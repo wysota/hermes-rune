@@ -40,9 +40,39 @@ pub fn create_session_params(request_id: &str) -> Value {
 /// `session.create` with a per-chat model selection. Canonical create accepts `model` and
 /// `provider` alongside the usual source/request id.
 pub fn create_session_params_with_model(request_id: &str, provider: &str, model: &str) -> Value {
+    create_session_params_with_selection(request_id, Some((provider, model)), None, None)
+}
+
+/// `session.create` with a per-chat model/provider pick and optional reasoning/fast settings.
+/// Canonical create names the effort `reasoning` (not `reasoning_effort`) and the speed tier
+/// `service_tier` (`priority` for Fast on, `normal` for Fast off).
+pub fn create_session_params_with_selection(
+    request_id: &str,
+    model: Option<(&str, &str)>,
+    reasoning_effort: Option<&str>,
+    service_tier: Option<&str>,
+) -> Value {
     let mut params = create_session_params(request_id);
-    params["provider"] = json!(provider);
-    params["model"] = json!(model);
+    if let Some((provider, model)) = model {
+        let provider = provider.trim();
+        let model = model.trim();
+        if !provider.is_empty() && !model.is_empty() {
+            params["provider"] = json!(provider);
+            params["model"] = json!(model);
+        }
+    }
+    if let Some(effort) = reasoning_effort
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        params["reasoning"] = json!(effort);
+    }
+    if let Some(tier) = service_tier
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        params["service_tier"] = json!(tier);
+    }
     params
 }
 
@@ -80,6 +110,37 @@ pub fn model_mutate_params(
             "provider": provider,
             "model": model,
         },
+    })
+}
+
+/// `session.mutate` switching the reasoning effort of a live session. The canonical owner fences
+/// policy edits on the session's current revision and execution generation.
+pub fn reasoning_mutate_params(
+    runtime_session_id: &str,
+    expected_revision: i64,
+    expected_generation: i64,
+    effort: &str,
+    request_id: &str,
+) -> Value {
+    json!({
+        "session_id": runtime_session_id,
+        "request_id": request_id,
+        "expected_revision": expected_revision,
+        "expected_generation": expected_generation,
+        "operation": "reasoning",
+        "payload": {
+            "effort": effort,
+        },
+    })
+}
+
+/// Session-scoped Fast toggle. The canonical owner serves `config.set` with key `fast`; `fast`
+/// enables priority speed while `normal` pins standard speed for this session only.
+pub fn fast_config_set_params(runtime_session_id: &str, fast: bool) -> Value {
+    json!({
+        "session_id": runtime_session_id,
+        "key": "fast",
+        "value": if fast { "fast" } else { "normal" },
     })
 }
 
@@ -198,6 +259,53 @@ mod tests {
         assert_eq!(
             model_options_params(Some("rt-1"), true),
             json!({"explicit_only": true, "session_id": "rt-1", "refresh": true})
+        );
+    }
+
+    #[test]
+    fn create_with_selection_carries_reasoning_and_speed_tier() {
+        let params = create_session_params_with_selection(
+            "req-2",
+            Some(("opencode-go", "deepseek-v4.1-flash")),
+            Some("high"),
+            Some("priority"),
+        );
+        assert_eq!(
+            params,
+            json!({
+                "source": "gui",
+                "request_id": "req-2",
+                "provider": "opencode-go",
+                "model": "deepseek-v4.1-flash",
+                "reasoning": "high",
+                "service_tier": "priority"
+            })
+        );
+        // Empty optional values are omitted rather than sent as empty strings.
+        let bare = create_session_params_with_selection("req-3", None, Some(""), Some(" "));
+        assert_eq!(bare, json!({"source": "gui", "request_id": "req-3"}));
+    }
+
+    #[test]
+    fn reasoning_mutation_and_fast_controls_use_the_canonical_shapes() {
+        assert_eq!(
+            reasoning_mutate_params("rt-1", 5, 2, "xhigh", "req-r"),
+            json!({
+                "session_id": "rt-1",
+                "request_id": "req-r",
+                "expected_revision": 5,
+                "expected_generation": 2,
+                "operation": "reasoning",
+                "payload": {"effort": "xhigh"}
+            })
+        );
+        assert_eq!(
+            fast_config_set_params("rt-1", true),
+            json!({"session_id": "rt-1", "key": "fast", "value": "fast"})
+        );
+        assert_eq!(
+            fast_config_set_params("rt-1", false),
+            json!({"session_id": "rt-1", "key": "fast", "value": "normal"})
         );
     }
 

@@ -8,23 +8,26 @@
 use std::sync::Arc;
 
 use hermes_protocol::requests::{
-    create_session_params, fresh_id, model_mutate_params, model_options_params,
+    create_session_params, fast_config_set_params, fresh_id, model_mutate_params,
+    model_options_params, reasoning_mutate_params,
 };
 use hermes_protocol::{
-    ClientIdentity, Endpoint, GatewayClient, ModelMutationReceipt, ModelOptionsResult,
-    SessionCreateResult, import_hermes_session, resolve_target,
+    ClientIdentity, ConfigSetReceipt, Endpoint, GatewayClient, ModelMutationReceipt,
+    ModelOptionsResult, SessionCreateResult, import_hermes_session, resolve_target,
 };
 
 fn main() {
     let mut url = None;
     let mut wanted_provider = None;
     let mut wanted_model = None;
+    let mut try_options = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--url" => url = args.next(),
             "--provider" => wanted_provider = args.next(),
             "--model" => wanted_model = args.next(),
+            "--try-options" => try_options = true,
             other => fail(&format!("unknown argument {other}")),
         }
     }
@@ -56,12 +59,32 @@ fn main() {
     );
     for provider in &options.providers {
         println!(
-            "  {} ({}) models={} auth={:?} warning={:?}",
+            "  {} ({}) models={} auth={:?} warning={:?} capabilities={}",
             provider.slug,
             provider.name,
             provider.models.len(),
             provider.authenticated,
-            provider.warning
+            provider.warning,
+            provider
+                .capabilities
+                .as_ref()
+                .map_or(0, |models| models.len())
+        );
+    }
+    if let Some(provider) = options
+        .providers
+        .iter()
+        .find(|provider| provider.slug == options.provider)
+        && let Some(caps) = provider.capabilities_for(&options.model)
+    {
+        println!(
+            "default model capabilities ({} / {}): fast={} reasoning={} can_disable_reasoning={:?} reasoning_efforts={:?}",
+            options.provider,
+            options.model,
+            caps.fast,
+            caps.reasoning,
+            caps.can_disable_reasoning,
+            caps.reasoning_efforts
         );
     }
 
@@ -75,6 +98,18 @@ fn main() {
             .map(|provider| (provider.slug.clone(), provider.models[0].clone()))
             .unwrap_or_else(|| fail("no selectable provider/model in the catalog")),
     };
+    if let Some(provider) = options.providers.iter().find(|row| row.slug == provider)
+        && let Some(caps) = provider.capabilities_for(&model)
+    {
+        println!(
+            "target model capabilities ({provider_slug} / {model}): fast={} reasoning={} can_disable_reasoning={:?} reasoning_efforts={:?}",
+            caps.fast,
+            caps.reasoning,
+            caps.can_disable_reasoning,
+            caps.reasoning_efforts,
+            provider_slug = provider.slug,
+        );
+    }
     println!("will switch the unprompted hidden session to: provider={provider} model={model}");
 
     let created: SessionCreateResult = request_json(
@@ -83,12 +118,14 @@ fn main() {
         create_session_params(&fresh_id("model-probe")),
         "session.create",
     );
-    let revision = created
-        .revision
-        .unwrap_or_else(|| fail("session.create returned no revision"));
-    let generation = created
-        .execution_generation
-        .unwrap_or_else(|| fail("session.create returned no execution_generation"));
+    let (mut revision, mut generation) = (
+        created
+            .revision
+            .unwrap_or_else(|| fail("session.create returned no revision")),
+        created
+            .execution_generation
+            .unwrap_or_else(|| fail("session.create returned no execution_generation")),
+    );
     println!(
         "created hidden session revision={revision} generation={generation} (not prompted; no stored row)"
     );
@@ -119,8 +156,59 @@ fn main() {
             if let Some(message) = receipt.confirm_message {
                 println!("confirmation message: {message}");
             }
+            revision = receipt.revision.unwrap_or(revision);
+            generation = receipt.execution_generation.unwrap_or(generation);
         }
         Err(error) => println!("session.mutate failed: {error}"),
+    }
+
+    if try_options {
+        match client.request(
+            "session.mutate",
+            reasoning_mutate_params(
+                &created.session_id,
+                revision,
+                generation,
+                "low",
+                &fresh_id("reasoning"),
+            ),
+        ) {
+            Ok(value) => {
+                let receipt: ModelMutationReceipt =
+                    serde_json::from_value(value.clone()).unwrap_or_default();
+                println!(
+                    "reasoning mutation receipt: effort={:?} revision={:?} generation={:?}",
+                    receipt.effort, receipt.revision, receipt.execution_generation
+                );
+            }
+            Err(error) => println!("reasoning mutation failed: {error}"),
+        }
+        match client.request(
+            "config.set",
+            fast_config_set_params(&created.session_id, true),
+        ) {
+            Ok(value) => {
+                let receipt: ConfigSetReceipt =
+                    serde_json::from_value(value.clone()).unwrap_or_default();
+                println!(
+                    "fast config.set receipt: key={:?} value={:?} raw={value}",
+                    receipt.key, receipt.value
+                );
+            }
+            Err(error) => println!("fast config.set failed: {error}"),
+        }
+        if let Ok(value) = client.request(
+            "session.info",
+            serde_json::json!({"session_id": created.session_id}),
+        ) {
+            println!(
+                "session.info policy: reasoning_effort={:?} reasoning_effort_wire={:?} fast={:?} service_tier={:?}",
+                value.get("reasoning_effort"),
+                value.get("reasoning_effort_wire"),
+                value.get("fast"),
+                value.get("service_tier")
+            );
+        }
     }
 
     if let Ok(value) = client.request(

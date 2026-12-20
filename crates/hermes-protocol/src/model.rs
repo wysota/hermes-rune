@@ -4,6 +4,8 @@
 //! optional fields. Wire names match the OpenRPC contract in
 //! `hermes-agent/apps/shared/src/gateway-contract.openrpc.json`.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -197,6 +199,26 @@ impl SessionRow {
     }
 }
 
+/// Per-model capabilities reported by `model.options` (`ModelCapabilities` in the canonical
+/// contract). Missing fields default so older gateways that omit the map still work.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ModelCapabilities {
+    #[serde(default)]
+    pub fast: bool,
+    #[serde(default)]
+    pub ultrafast: bool,
+    #[serde(default)]
+    pub daybreak: bool,
+    #[serde(default)]
+    pub context_window: Option<i64>,
+    #[serde(default)]
+    pub reasoning: bool,
+    #[serde(default)]
+    pub can_disable_reasoning: Option<bool>,
+    #[serde(default)]
+    pub reasoning_efforts: Option<Vec<String>>,
+}
+
 /// One provider row from `model.options`; `models` is the list of selectable model ids.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ModelProvider {
@@ -212,6 +234,16 @@ pub struct ModelProvider {
     pub authenticated: Option<bool>,
     #[serde(default)]
     pub warning: Option<String>,
+    #[serde(default)]
+    pub capabilities: Option<HashMap<String, ModelCapabilities>>,
+}
+
+impl ModelProvider {
+    pub fn capabilities_for(&self, model: &str) -> Option<&ModelCapabilities> {
+        self.capabilities
+            .as_ref()
+            .and_then(|models| models.get(model))
+    }
 }
 
 /// Result of `model.options`: the provider/model catalog plus the model currently selected for
@@ -240,10 +272,26 @@ pub struct ModelMutationReceipt {
     pub model: Option<String>,
     #[serde(default)]
     pub provider: Option<String>,
+    /// Present on a committed `reasoning` mutation receipt.
+    #[serde(default)]
+    pub effort: Option<String>,
     #[serde(default)]
     pub confirm_required: bool,
     #[serde(default)]
     pub confirm_message: Option<String>,
+}
+
+/// Result of a session-scoped `config.set` (used for `/fast`, whose value is a tier word).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ConfigSetReceipt {
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub value: Option<Value>,
+    #[serde(default)]
+    pub warning: Option<String>,
+    #[serde(default)]
+    pub deferred: Option<bool>,
 }
 
 /// Response of the REST session list (`GET /api/sessions`), the authoritative paged listing.
@@ -419,13 +467,21 @@ pub struct SessionCreateResult {
     pub info: Option<SessionInfoLite>,
 }
 
-/// The model/provider fields of a session snapshot's `info` block.
+/// The model/provider and live policy fields of a session snapshot's `info` block.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SessionInfoLite {
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
     pub provider: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort_wire: Option<String>,
+    #[serde(default)]
+    pub fast: Option<bool>,
+    #[serde(default)]
+    pub service_tier: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -588,6 +644,44 @@ mod tests {
         let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
         assert_eq!(ids, ["new", "lane", "old"]);
         assert_eq!(count_tree_sessions(&tree), 3);
+    }
+
+    #[test]
+    fn model_options_parse_capabilities_and_session_policy_fields() {
+        let options: ModelOptionsResult = serde_json::from_str(
+            r#"{
+              "provider": "opencode-go", "model": "deepseek-v4.1-flash",
+              "providers": [{
+                "slug": "opencode-go", "name": "OpenCode Go", "authenticated": true,
+                "models": ["deepseek-v4.1-flash"],
+                "capabilities": {
+                  "deepseek-v4.1-flash": {
+                    "fast": false, "reasoning": true, "can_disable_reasoning": true,
+                    "reasoning_efforts": ["low", "medium", "high"]
+                  }
+                }
+              }]
+            }"#,
+        )
+        .expect("model options parse");
+        let caps = options.providers[0]
+            .capabilities_for("deepseek-v4.1-flash")
+            .expect("capabilities present");
+        assert!(caps.reasoning);
+        assert!(!caps.fast);
+        assert_eq!(caps.can_disable_reasoning, Some(true));
+        assert_eq!(
+            caps.reasoning_efforts.as_deref(),
+            Some(&["low".to_owned(), "medium".to_owned(), "high".to_owned()][..])
+        );
+        let info: SessionInfoLite = serde_json::from_str(
+            r#"{"provider":"anthropic","model":"claude-sonnet-4.5","reasoning_effort":"high",
+                "reasoning_effort_wire":"high","fast":true,"service_tier":"priority"}"#,
+        )
+        .expect("info parses");
+        assert_eq!(info.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(info.fast, Some(true));
+        assert_eq!(info.service_tier.as_deref(), Some("priority"));
     }
 
     #[test]

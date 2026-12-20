@@ -154,6 +154,57 @@ fn clicking_outside_the_model_popup_dismisses_it() {
 }
 
 #[test]
+fn model_options_popup_edits_thinking_fast_and_effort() {
+    let mut state = State::demo_scene("models");
+    state.open_model_options(
+        "anthropic",
+        "Anthropic",
+        "claude-sonnet-4.5",
+        "model-row-options-0-0",
+    );
+    let mut rt = runtime(state, true);
+    for key in [
+        "model-options-popup",
+        "option-thinking",
+        "option-fast",
+        "model-option-effort-minimal",
+        "model-option-effort-xhigh",
+        "model-option-effort-ultra",
+    ] {
+        assert!(rt.find(key).is_some(), "missing options control `{key}`");
+    }
+
+    click(&mut rt, "model-option-effort-high");
+    assert_eq!(rt.state.reasoning_effort, "high");
+    assert!(rt.state.model_options_target.is_some(), "options stay open");
+
+    click(&mut rt, "option-fast");
+    assert!(rt.state.fast_mode);
+    assert_eq!(rt.state.service_tier, "priority");
+
+    click(&mut rt, "option-thinking");
+    assert_eq!(rt.state.reasoning_effort, "none");
+    click(&mut rt, "option-thinking");
+    assert_eq!(rt.state.reasoning_effort, "medium");
+
+    // The options popup is anchored beside the model chooser, above the composer.
+    let (picker_x, _) = rt.find("model-picker").expect("chooser");
+    let (options_x, _) = rt.find("model-options-popup").expect("options popup");
+    assert!(options_x > picker_x);
+}
+
+#[test]
+fn dismissing_the_model_options_popup_keeps_the_model_chooser_open() {
+    let mut rt = runtime(State::demo_scene("model-options"), true);
+    assert!(rt.find("model-options-popup").is_some());
+    click(&mut rt, "model-search");
+    assert!(rt.state.model_options_target.is_none());
+    assert!(rt.find("model-options-popup").is_none());
+    assert!(rt.state.model_picker_open);
+    assert!(rt.find("model-picker").is_some());
+}
+
+#[test]
 fn clicking_a_recent_model_switches_and_promotes_it() {
     let mut rt = runtime(State::demo_scene("empty"), true);
     click(&mut rt, "model-pill");

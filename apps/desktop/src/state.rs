@@ -3,21 +3,23 @@
 //! Every blocking RPC runs on a `rune::task::spawn` worker and lands back through
 //! `AppHandle::update`. State is only mutated on the UI thread.
 
+use std::collections::HashMap;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hermes_protocol::requests::{
-    approval_respond_params, clarify_skip_params, create_session_params,
-    create_session_params_with_model, fresh_id, interrupt_params, model_mutate_params,
-    model_options_params, reattach_session_params, resume_session_params, submit_prompt_params,
+    approval_respond_params, clarify_skip_params, create_session_params_with_selection,
+    fast_config_set_params, fresh_id, interrupt_params, model_mutate_params, model_options_params,
+    reasoning_mutate_params, reattach_session_params, resume_session_params, submit_prompt_params,
 };
 use hermes_protocol::{
-    ApprovalRequest, AuthProvider, ClientIdentity, Connection, Endpoint, GatewayClient,
-    GatewayEvent, ModelMutationReceipt, ModelOptionsResult, ModelProvider, Notice,
-    PromptSubmitResult, ProtocolError, SessionCreateResult, SessionHistoryResult,
-    SessionResumeResult, SessionRow, Timeline, flatten_project_sessions, import_hermes_session,
-    list_remote_sessions, probe_remote_auth, resolve_target, sign_in_remote_with_provider,
+    ApprovalRequest, AuthProvider, ClientIdentity, ConfigSetReceipt, Connection, Endpoint,
+    GatewayClient, GatewayEvent, ModelCapabilities, ModelMutationReceipt, ModelOptionsResult,
+    ModelProvider, Notice, PromptSubmitResult, ProtocolError, SessionCreateResult,
+    SessionHistoryResult, SessionInfoLite, SessionResumeResult, SessionRow, Timeline,
+    flatten_project_sessions, import_hermes_session, list_remote_sessions, probe_remote_auth,
+    resolve_target, sign_in_remote_with_provider,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -79,6 +81,71 @@ impl ModelChoice {
             format!("{provider} · {}", self.model)
         }
     }
+}
+
+/// Canonical reasoning ladder (excluding `none`, which is the Thinking toggle).
+pub const REASONING_EFFORTS: [&str; 7] =
+    ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+
+pub fn normalize_effort(effort: &str) -> String {
+    effort.trim().to_lowercase()
+}
+
+/// Resolve an inherited/empty/unrecognized effort to the level shown in the menu. `none` is
+/// preserved (thinking off); empty and unknown values fall back to the Hermes default `medium`.
+pub fn resolved_effort(effort: &str) -> String {
+    let level = normalize_effort(effort);
+    if level == "none" {
+        return level;
+    }
+    if REASONING_EFFORTS.contains(&level.as_str()) {
+        level
+    } else {
+        "medium".to_owned()
+    }
+}
+
+pub fn effort_label(level: &str) -> &'static str {
+    match normalize_effort(level).as_str() {
+        "minimal" => "Minimal",
+        "low" => "Low",
+        "medium" => "Medium",
+        "high" => "High",
+        "xhigh" => "Extra High",
+        "max" => "Max",
+        "ultra" => "Ultra",
+        _ => "Medium",
+    }
+}
+
+pub fn effort_short_label(level: &str) -> &'static str {
+    match normalize_effort(level).as_str() {
+        "none" => "Off",
+        "minimal" => "Min",
+        "low" => "Low",
+        "medium" => "Med",
+        "high" => "High",
+        "xhigh" => "XHigh",
+        "max" => "Max",
+        "ultra" => "Ultra",
+        _ => "Med",
+    }
+}
+
+/// Per-model options remembered for this app run (restored when the model is picked again).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModelPreset {
+    pub effort: Option<String>,
+    pub fast: Option<bool>,
+}
+
+/// The row whose model-options popup is open, and the key of its options button to anchor to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelOptionsTarget {
+    pub provider: String,
+    pub provider_label: String,
+    pub model: String,
+    pub anchor_key: String,
 }
 
 /// UI-only fields for the remote password sign-in card. Password input uses a secure `TextEdit`
@@ -166,6 +233,18 @@ pub struct State {
     pub model_search: TextEdit,
     /// Most-recently used models, newest first (this run only).
     pub recent_models: Vec<ModelChoice>,
+    /// Secondary model-options popup anchored beside the chooser row.
+    pub model_options_target: Option<ModelOptionsTarget>,
+    /// Per-model effort/fast presets remembered for this run.
+    pub model_presets: HashMap<(String, String), ModelPreset>,
+    /// Current context's reasoning effort (`none` = thinking off, empty = inherit).
+    pub reasoning_effort: String,
+    /// The level the gateway route actually sends when it clamps the pick (from session.info).
+    pub reasoning_effort_wire: String,
+    pub fast_mode: bool,
+    pub service_tier: String,
+    /// A model-option RPC is in flight; option controls wait for it.
+    pub model_option_busy: bool,
     pub session_revision: Option<i64>,
     pub error: Option<String>,
     pub note: Option<String>,
@@ -186,6 +265,7 @@ pub struct State {
     models_seq: u64,
     active_model_seq: u64,
     model_switch_seq: u64,
+    model_option_seq: u64,
 }
 
 impl State {
@@ -219,6 +299,13 @@ impl State {
             model_picker_open: false,
             model_search: TextEdit::new(""),
             recent_models: Vec::new(),
+            model_options_target: None,
+            model_presets: HashMap::new(),
+            reasoning_effort: String::new(),
+            reasoning_effort_wire: String::new(),
+            fast_mode: false,
+            service_tier: String::new(),
+            model_option_busy: false,
             session_revision: None,
             error: None,
             note: None,
@@ -236,7 +323,17 @@ impl State {
             models_seq: 0,
             active_model_seq: 0,
             model_switch_seq: 0,
+            model_option_seq: 0,
         }
+    }
+
+    fn reset_session_policy_state(&mut self) {
+        self.reasoning_effort.clear();
+        self.reasoning_effort_wire.clear();
+        self.fast_mode = false;
+        self.service_tier.clear();
+        self.model_options_target = None;
+        self.model_option_busy = false;
     }
 
     /// Start connecting once the first frame exists. No-op in demo/scene states.
@@ -294,6 +391,7 @@ impl State {
         self.active_model = None;
         self.model_picker_open = false;
         self.model_search.clear();
+        self.reset_session_policy_state();
         self.timeline.finalize_streaming();
 
         let endpoint = self.endpoint.clone();
@@ -451,6 +549,7 @@ impl State {
                 s.active_model = None;
                 s.model_picker_open = false;
                 s.model_search.clear();
+                s.reset_session_policy_state();
                 s.busy = false;
                 s.can_stop = false;
                 s.loading_history = false;
@@ -588,6 +687,7 @@ impl State {
             return;
         }
         self.model_picker_open = true;
+        self.model_options_target = None;
         self.model_search.clear();
         if !self.demo && self.model_providers.is_empty() {
             self.fetch_model_defaults(false);
@@ -607,7 +707,260 @@ impl State {
 
     pub fn close_model_picker(&mut self) {
         self.model_picker_open = false;
+        self.model_options_target = None;
         self.model_search.clear();
+    }
+
+    /// Capabilities for one provider/model pair from the last `model.options` response.
+    pub fn model_capabilities(&self, provider: &str, model: &str) -> Option<&ModelCapabilities> {
+        self.model_providers
+            .iter()
+            .find(|row| row.slug == provider)
+            .and_then(|row| row.capabilities_for(model))
+    }
+
+    pub fn model_is_displayed(&self, provider: &str, model: &str) -> bool {
+        self.displayed_model().is_some_and(|choice| {
+            choice.model == model && (choice.provider == provider || choice.provider.is_empty())
+        })
+    }
+
+    pub fn preset_for(&self, provider: &str, model: &str) -> Option<&ModelPreset> {
+        self.model_presets
+            .get(&(provider.to_owned(), model.to_owned()))
+    }
+
+    /// Raw effort shown for a row: the live/draft value for the active model, else its remembered
+    /// preset (empty = inherit the profile default).
+    pub fn effort_for_model(&self, provider: &str, model: &str) -> String {
+        if self.model_is_displayed(provider, model) {
+            self.reasoning_effort.clone()
+        } else {
+            self.preset_for(provider, model)
+                .and_then(|preset| preset.effort.clone())
+                .unwrap_or_default()
+        }
+    }
+
+    pub fn fast_for_model(&self, provider: &str, model: &str) -> bool {
+        if self.model_is_displayed(provider, model) {
+            self.fast_mode
+        } else {
+            self.preset_for(provider, model)
+                .and_then(|preset| preset.fast)
+                .unwrap_or(false)
+        }
+    }
+
+    /// Open (or toggle closed) the secondary options popup anchored beside a model row.
+    pub fn open_model_options(
+        &mut self,
+        provider: &str,
+        provider_label: &str,
+        model: &str,
+        anchor_key: &str,
+    ) {
+        if self.busy || self.model_option_busy || (self.phase != Phase::Ready && !self.demo) {
+            return;
+        }
+        let target = ModelOptionsTarget {
+            provider: provider.to_owned(),
+            provider_label: provider_label.to_owned(),
+            model: model.to_owned(),
+            anchor_key: anchor_key.to_owned(),
+        };
+        if self.model_options_target.as_ref() == Some(&target) {
+            self.model_options_target = None;
+        } else {
+            self.model_options_target = Some(target);
+        }
+    }
+
+    pub fn close_model_options(&mut self) {
+        self.model_options_target = None;
+    }
+
+    fn apply_local_policy(&mut self, effort: Option<&str>, fast: Option<bool>) {
+        if let Some(effort) = effort {
+            self.reasoning_effort = normalize_effort(effort);
+            self.reasoning_effort_wire.clear();
+        }
+        if let Some(fast) = fast {
+            self.fast_mode = fast;
+            self.service_tier = if fast { "priority" } else { "normal" }.to_owned();
+        }
+    }
+
+    fn apply_local_preset(&mut self, preset: &ModelPreset) {
+        self.apply_local_policy(preset.effort.as_deref(), preset.fast);
+    }
+
+    pub fn set_model_effort(&mut self, effort: &str) {
+        let level = normalize_effort(effort);
+        if !REASONING_EFFORTS.contains(&level.as_str()) {
+            return;
+        }
+        self.apply_model_option_patch(Some(level), None);
+    }
+
+    pub fn toggle_model_thinking(&mut self) {
+        let Some(target) = self.model_options_target.clone() else {
+            return;
+        };
+        let current = resolved_effort(&self.effort_for_model(&target.provider, &target.model));
+        let next = if current == "none" { "medium" } else { "none" };
+        self.apply_model_option_patch(Some(next.to_owned()), None);
+    }
+
+    pub fn toggle_model_fast(&mut self) {
+        let Some(target) = self.model_options_target.clone() else {
+            return;
+        };
+        let next = !self.fast_for_model(&target.provider, &target.model);
+        self.apply_model_option_patch(None, Some(next));
+    }
+
+    fn apply_model_option_patch(&mut self, effort: Option<String>, fast: Option<bool>) {
+        if self.busy || self.model_option_busy || (self.phase != Phase::Ready && !self.demo) {
+            return;
+        }
+        let Some(target) = self.model_options_target.clone() else {
+            return;
+        };
+        let target_current = self.model_is_displayed(&target.provider, &target.model);
+        let key = (target.provider.clone(), target.model.clone());
+
+        if !target_current || self.demo || self.selected.is_none() && self.runtime_session.is_none()
+        {
+            let entry = self.model_presets.entry(key).or_default();
+            if let Some(effort) = &effort {
+                entry.effort = Some(effort.clone());
+            }
+            if let Some(fast) = fast {
+                entry.fast = Some(fast);
+            }
+            if target_current {
+                self.apply_local_policy(effort.as_deref(), fast);
+            }
+            return;
+        }
+
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
+        self.model_option_busy = true;
+        self.model_option_seq += 1;
+        let seq = self.model_option_seq;
+        let generation = self.connect_gen;
+        let selected = self.selected.clone();
+        let runtime = self.runtime_session.clone();
+        let revision = self.session_revision;
+        let execution_generation = self.execution_generation;
+        let requested_effort = effort.clone();
+        let requested_fast = fast;
+        let _ = rune::task::spawn("hermes model options update", move || {
+            let outcome = (|| -> Result<ModelOptionOutcome, ProtocolError> {
+                let fence = ensure_live_session_blocking(
+                    &client,
+                    selected,
+                    runtime,
+                    revision,
+                    execution_generation,
+                )?;
+                let applied = apply_options_blocking(
+                    &client,
+                    &fence.runtime_id,
+                    fence.revision,
+                    fence.execution_generation,
+                    requested_effort.as_deref(),
+                    requested_fast,
+                )?;
+                Ok(ModelOptionOutcome { fence, applied })
+            })();
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.model_option_seq != seq {
+                    return;
+                }
+                s.model_option_busy = false;
+                match outcome {
+                    Ok(outcome) => {
+                        s.runtime_session = Some(outcome.fence.runtime_id);
+                        if let Some(stored) = outcome.fence.stored_session_id
+                            && s.selected.is_none()
+                        {
+                            s.selected = Some(stored);
+                        }
+                        s.session_revision = Some(outcome.applied.revision);
+                        s.note_generation(Some(outcome.applied.generation));
+                        if let Some(info) = outcome.fence.info {
+                            s.apply_session_info(&info);
+                        }
+                        if let Some(effort) = outcome.applied.effort.clone() {
+                            s.reasoning_effort = normalize_effort(&effort);
+                            s.reasoning_effort_wire.clear();
+                        }
+                        if let Some(fast) = outcome.applied.fast {
+                            s.fast_mode = fast;
+                            s.service_tier =
+                                outcome.applied.service_tier.clone().unwrap_or_else(|| {
+                                    if fast { "priority" } else { "normal" }.to_owned()
+                                });
+                        }
+                        let entry = s.model_presets.entry(key).or_default();
+                        if let Some(effort) =
+                            outcome.applied.effort.clone().or_else(|| effort.clone())
+                        {
+                            entry.effort = Some(effort);
+                        }
+                        if let Some(fast) = outcome.applied.fast.or(fast) {
+                            entry.fast = Some(fast);
+                        }
+                        if outcome.applied.deferred {
+                            s.note = Some(
+                                "Model option recorded; it applies when the current turn ends."
+                                    .to_owned(),
+                            );
+                        }
+                        s.error = None;
+                    }
+                    Err(error) => {
+                        s.error = Some(format!(
+                            "Could not update model options: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    /// Apply the model/provider/policy fields carried in a session snapshot or event.
+    pub fn apply_session_info(&mut self, info: &SessionInfoLite) {
+        let provider = info.provider.as_deref().map(str::trim).unwrap_or("");
+        let model = info.model.as_deref().map(str::trim).unwrap_or("");
+        if !provider.is_empty() && !model.is_empty() {
+            let provider_label = provider_label_for(&self.model_providers, provider);
+            let choice = ModelChoice {
+                provider: provider.to_owned(),
+                provider_label,
+                model: model.to_owned(),
+            };
+            self.record_recent_model(&choice);
+            self.active_model = Some(choice);
+        }
+        if let Some(effort) = info.reasoning_effort.as_deref() {
+            self.reasoning_effort = normalize_effort(effort);
+        }
+        if let Some(wire) = info.reasoning_effort_wire.as_deref() {
+            self.reasoning_effort_wire = wire.trim().to_owned();
+        }
+        if let Some(fast) = info.fast {
+            self.fast_mode = fast;
+        }
+        if let Some(tier) = info.service_tier.as_deref() {
+            self.service_tier = tier.trim().to_owned();
+        }
     }
 
     /// Fetch the provider/model catalog and the profile's default model. `refresh` asks the
@@ -744,7 +1097,12 @@ impl State {
             provider_label,
             model,
         };
+        let preset = self
+            .model_presets
+            .get(&(choice.provider.clone(), choice.model.clone()))
+            .cloned();
         self.model_picker_open = false;
+        self.model_options_target = None;
         self.model_search.clear();
         self.error = None;
         // Any in-flight session-model refresh must not overwrite the pick we are applying now.
@@ -754,12 +1112,18 @@ impl State {
             self.pending_model = Some(choice.clone());
             self.preferred_model = Some(choice.clone());
             self.record_recent_model(&choice);
+            if let Some(preset) = &preset {
+                self.apply_local_preset(preset);
+            }
             return;
         }
         if self.demo {
             self.active_model = Some(choice.clone());
             self.preferred_model = Some(choice.clone());
             self.record_recent_model(&choice);
+            if let Some(preset) = &preset {
+                self.apply_local_preset(preset);
+            }
             if let Some(row) = self
                 .selected
                 .as_deref()
@@ -792,6 +1156,7 @@ impl State {
                 revision,
                 execution_generation,
                 &chosen,
+                preset.as_ref(),
             );
             handle.update(move |s, tx| {
                 if s.connect_gen != generation || s.model_switch_seq != seq {
@@ -809,6 +1174,19 @@ impl State {
                         }
                         s.session_revision = Some(outcome.revision);
                         s.note_generation(Some(outcome.execution_generation));
+                        if let Some(info) = outcome.info {
+                            s.apply_session_info(&info);
+                        }
+                        if let Some(effort) = outcome.effort {
+                            s.reasoning_effort = normalize_effort(&effort);
+                            s.reasoning_effort_wire.clear();
+                        }
+                        if let Some(fast) = outcome.fast {
+                            s.fast_mode = fast;
+                            s.service_tier = outcome.service_tier.clone().unwrap_or_else(|| {
+                                if fast { "priority" } else { "normal" }.to_owned()
+                            });
+                        }
                         s.active_model = Some(choice.clone());
                         s.preferred_model = Some(choice.clone());
                         s.record_recent_model(&choice);
@@ -825,7 +1203,13 @@ impl State {
                                     .to_owned(),
                             );
                         }
-                        s.error = None;
+                        if let Some(error) = outcome.option_error {
+                            s.error = Some(format!(
+                                "Model switched, but its options could not be applied: {error}"
+                            ));
+                        } else {
+                            s.error = None;
+                        }
                     }
                     Err(error) => {
                         s.error = Some(format!(
@@ -1090,21 +1474,11 @@ impl State {
                 .unwrap_or_else(|| requested.to_owned()),
         );
         self.pending_model = None;
+        self.model_options_target = None;
         self.session_revision = revision;
         self.note_generation(execution_generation);
         if let Some(info) = info {
-            let provider = info.provider.unwrap_or_default();
-            let model = info.model.unwrap_or_default();
-            if !provider.trim().is_empty() && !model.trim().is_empty() {
-                let provider_label = provider_label_for(&self.model_providers, provider.trim());
-                let choice = ModelChoice {
-                    provider: provider.trim().to_owned(),
-                    provider_label,
-                    model: model.trim().to_owned(),
-                };
-                self.record_recent_model(&choice);
-                self.active_model = Some(choice);
-            }
+            self.apply_session_info(&info);
         }
         self.timeline.load_history(&messages);
         self.loading_history = false;
@@ -1150,6 +1524,7 @@ impl State {
         self.session_revision = None;
         self.model_picker_open = false;
         self.model_search.clear();
+        self.reset_session_policy_state();
         let row = self.sessions.iter().find(|row| row.id == id).cloned();
         if self.demo {
             self.selected = Some(id.to_owned());
@@ -1223,6 +1598,7 @@ impl State {
         self.active_model = None;
         self.pending_model = None;
         self.model_picker_open = false;
+        self.model_options_target = None;
         self.model_search.clear();
         self.title = "New chat".to_owned();
         self.timeline = Timeline::new();
@@ -1268,13 +1644,24 @@ impl State {
         let generation = self.connect_gen;
         let selected = self.selected.clone();
         let runtime = self.runtime_session.clone();
+        let is_new_chat = selected.is_none() && runtime.is_none();
         // A new chat may carry an explicit pick or the last model used in this run. Existing
         // conversations are switched through session.mutate instead (choose_model).
-        let new_chat_model = if selected.is_none() && runtime.is_none() {
+        let new_chat_model = if is_new_chat {
             self.pending_model
                 .clone()
                 .or_else(|| self.preferred_model.clone())
                 .filter(|choice| !choice.provider.is_empty() && !choice.model.is_empty())
+        } else {
+            None
+        };
+        let new_chat_reasoning = if is_new_chat {
+            Some(self.reasoning_effort.trim().to_owned()).filter(|value| !value.is_empty())
+        } else {
+            None
+        };
+        let new_chat_service_tier = if is_new_chat {
+            Some(if self.fast_mode { "priority" } else { "normal" }.to_owned())
         } else {
             None
         };
@@ -1290,6 +1677,8 @@ impl State {
             selected,
             runtime,
             new_chat_model,
+            new_chat_reasoning,
+            new_chat_service_tier,
         };
         let _ = rune::task::spawn("hermes prompt.submit", move || {
             let outcome = submit_turn(&client, &handle, &turn, &prompt);
@@ -1499,6 +1888,8 @@ impl State {
             Notice::Closed { reason } => {
                 // Keep the section visible; reconnecting reattaches it from a fresh snapshot.
                 self.model_picker_open = false;
+                self.model_options_target = None;
+                self.model_option_busy = false;
                 self.model_search.clear();
                 if self.selected.is_some() {
                     self.pending_resume = true;
@@ -1564,30 +1955,31 @@ impl State {
                     if let Some(revision) = event.payload.get("revision").and_then(Value::as_i64) {
                         self.session_revision = Some(revision);
                     }
-                    if event.kind == "session.info" {
-                        let provider = event
+                    let text = |key: &str| {
+                        event
                             .payload
-                            .get("provider")
+                            .get(key)
                             .and_then(Value::as_str)
                             .map(str::trim)
-                            .filter(|value| !value.is_empty());
-                        let model = event
-                            .payload
-                            .get("model")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|value| !value.is_empty());
-                        if let (Some(provider), Some(model)) = (provider, model) {
-                            let provider_label =
-                                provider_label_for(&self.model_providers, provider);
-                            let choice = ModelChoice {
-                                provider: provider.to_owned(),
-                                provider_label,
-                                model: model.to_owned(),
-                            };
-                            self.record_recent_model(&choice);
-                            self.active_model = Some(choice);
-                        }
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_owned)
+                    };
+                    let info = SessionInfoLite {
+                        model: text("model"),
+                        provider: text("provider"),
+                        reasoning_effort: text("reasoning_effort").or_else(|| text("effort")),
+                        reasoning_effort_wire: text("reasoning_effort_wire"),
+                        fast: event.payload.get("fast").and_then(Value::as_bool),
+                        service_tier: text("service_tier"),
+                    };
+                    if info.model.is_some()
+                        || info.provider.is_some()
+                        || info.reasoning_effort.is_some()
+                        || info.reasoning_effort_wire.is_some()
+                        || info.fast.is_some()
+                        || info.service_tier.is_some()
+                    {
+                        self.apply_session_info(&info);
                     }
                 }
             }
@@ -1880,10 +2272,22 @@ impl State {
             },
         ];
         if state.selected.is_some() {
-            state.active_model = Some(default_model);
+            state.active_model = Some(default_model.clone());
         }
-        if name == "models" {
+        state.reasoning_effort = "medium".to_owned();
+        state.reasoning_effort_wire = "medium".to_owned();
+        state.fast_mode = false;
+        state.service_tier = "normal".to_owned();
+        if name == "models" || name == "model-options" {
             state.model_picker_open = true;
+        }
+        if name == "model-options" {
+            state.model_options_target = Some(ModelOptionsTarget {
+                provider: default_model.provider.clone(),
+                provider_label: default_model.provider_label.clone(),
+                model: default_model.model.clone(),
+                anchor_key: "model-row-options-0-0".to_owned(),
+            });
         }
         state
     }
@@ -1921,12 +2325,156 @@ fn provider_label_for(providers: &[ModelProvider], slug: &str) -> String {
         .unwrap_or_else(|| slug.to_owned())
 }
 
+struct LiveFence {
+    runtime_id: String,
+    stored_session_id: Option<String>,
+    revision: i64,
+    execution_generation: i64,
+    info: Option<SessionInfoLite>,
+}
+
+/// Make sure the selected conversation has a live runtime and current revision/generation fences.
+/// A conversation only being viewed from history is resumed (history omitted) first.
+fn ensure_live_session_blocking(
+    client: &GatewayClient,
+    selected: Option<String>,
+    runtime: Option<String>,
+    revision: Option<i64>,
+    execution_generation: Option<i64>,
+) -> Result<LiveFence, ProtocolError> {
+    if let (Some(runtime_id), Some(revision), Some(execution_generation)) =
+        (runtime.clone(), revision, execution_generation)
+    {
+        return Ok(LiveFence {
+            runtime_id,
+            stored_session_id: selected,
+            revision,
+            execution_generation,
+            info: None,
+        });
+    }
+    let lookup = selected
+        .or(runtime)
+        .ok_or_else(|| ProtocolError::Rejected("No conversation is selected.".to_owned()))?;
+    let snapshot: SessionResumeResult = parse_value(
+        client.request("session.resume", resume_session_params(&lookup))?,
+        "session.resume",
+    )?;
+    let revision = snapshot.revision.ok_or_else(|| {
+        ProtocolError::Rejected(
+            "The gateway did not report a session revision; reopen the conversation and try again."
+                .to_owned(),
+        )
+    })?;
+    let execution_generation = snapshot.execution_generation.ok_or_else(|| {
+        ProtocolError::Rejected(
+            "The gateway did not report an execution generation; reopen the conversation and try again."
+                .to_owned(),
+        )
+    })?;
+    Ok(LiveFence {
+        runtime_id: snapshot.session_id,
+        stored_session_id: snapshot.stored_session_id.or(Some(lookup)),
+        revision,
+        execution_generation,
+        info: snapshot.info,
+    })
+}
+
+struct AppliedOptions {
+    revision: i64,
+    generation: i64,
+    effort: Option<String>,
+    fast: Option<bool>,
+    service_tier: Option<String>,
+    deferred: bool,
+}
+
+/// Apply effort and/or fast changes on a live session and return the updated fences.
+fn apply_options_blocking(
+    client: &GatewayClient,
+    runtime_id: &str,
+    revision: i64,
+    generation: i64,
+    effort: Option<&str>,
+    fast: Option<bool>,
+) -> Result<AppliedOptions, ProtocolError> {
+    let mut revision = revision;
+    let mut generation = generation;
+    let mut applied_effort = None;
+    let mut applied_fast = None;
+    let mut service_tier = None;
+    let mut deferred = false;
+
+    if let Some(effort) = effort
+        .map(normalize_effort)
+        .filter(|value| !value.is_empty())
+    {
+        let value = client.request(
+            "session.mutate",
+            reasoning_mutate_params(
+                runtime_id,
+                revision,
+                generation,
+                &effort,
+                &fresh_id("reasoning"),
+            ),
+        )?;
+        let receipt: ModelMutationReceipt = parse_value(value, "session.mutate")?;
+        if receipt.confirm_required || receipt.status.as_deref() == Some("confirmation_required") {
+            return Err(ProtocolError::Rejected(
+                receipt
+                    .confirm_message
+                    .unwrap_or_else(|| "The gateway requires confirmation.".to_owned()),
+            ));
+        }
+        revision = receipt.revision.unwrap_or(revision);
+        generation = receipt.execution_generation.unwrap_or(generation);
+        deferred |= receipt.status.as_deref() == Some("deferred");
+        applied_effort = Some(receipt.effort.unwrap_or(effort));
+    }
+
+    if let Some(fast) = fast {
+        let value = client.request("config.set", fast_config_set_params(runtime_id, fast))?;
+        let receipt: ConfigSetReceipt = parse_value(value, "config.set")?;
+        let (confirmed_fast, tier) = match receipt.value.as_ref().and_then(Value::as_str) {
+            Some("fast") | Some("priority") => (true, "priority".to_owned()),
+            Some("ultrafast") => (true, "ultrafast".to_owned()),
+            Some("normal") | Some("off") => (false, "normal".to_owned()),
+            Some(other) if !other.is_empty() => (fast, other.to_owned()),
+            _ => (fast, if fast { "priority" } else { "normal" }.to_owned()),
+        };
+        applied_fast = Some(confirmed_fast);
+        service_tier = Some(tier);
+        deferred |= receipt.deferred.unwrap_or(false);
+    }
+
+    Ok(AppliedOptions {
+        revision,
+        generation,
+        effort: applied_effort,
+        fast: applied_fast,
+        service_tier,
+        deferred,
+    })
+}
+
+struct ModelOptionOutcome {
+    fence: LiveFence,
+    applied: AppliedOptions,
+}
+
 struct ModelSwitchOutcome {
     runtime_id: String,
     stored_session_id: Option<String>,
     revision: i64,
     execution_generation: i64,
     deferred: bool,
+    info: Option<SessionInfoLite>,
+    effort: Option<String>,
+    fast: Option<bool>,
+    service_tier: Option<String>,
+    option_error: Option<String>,
 }
 
 fn switch_model_blocking(
@@ -1936,51 +2484,16 @@ fn switch_model_blocking(
     revision: Option<i64>,
     execution_generation: Option<i64>,
     choice: &ModelChoice,
+    preset: Option<&ModelPreset>,
 ) -> Result<ModelSwitchOutcome, ProtocolError> {
-    let ready_to_mutate = runtime.is_some() && revision.is_some() && execution_generation.is_some();
-    let (runtime_id, stored, mut revision, mut execution_generation) = if ready_to_mutate {
-        (
-            runtime.expect("checked above"),
-            selected,
-            revision.expect("checked above"),
-            execution_generation.expect("checked above"),
-        )
-    } else {
-        let lookup = selected
-            .or(runtime)
-            .ok_or_else(|| ProtocolError::Rejected("No conversation is selected.".to_owned()))?;
-        // A session being viewed from history has no live runtime/revision yet. Resume it
-        // (history omitted) so the canonical mutation has a generation and revision to fence on.
-        let snapshot: SessionResumeResult = parse_value(
-            client.request("session.resume", resume_session_params(&lookup))?,
-            "session.resume",
-        )?;
-        let revision = snapshot.revision.ok_or_else(|| {
-            ProtocolError::Rejected(
-                "The gateway did not report a session revision; reopen the conversation and try again."
-                    .to_owned(),
-            )
-        })?;
-        let generation = snapshot.execution_generation.ok_or_else(|| {
-            ProtocolError::Rejected(
-                "The gateway did not report an execution generation; reopen the conversation and try again."
-                    .to_owned(),
-            )
-        })?;
-        (
-            snapshot.session_id,
-            snapshot.stored_session_id.or(Some(lookup)),
-            revision,
-            generation,
-        )
-    };
-
+    let fence =
+        ensure_live_session_blocking(client, selected, runtime, revision, execution_generation)?;
     let value = client.request(
         "session.mutate",
         model_mutate_params(
-            &runtime_id,
-            revision,
-            execution_generation,
+            &fence.runtime_id,
+            fence.revision,
+            fence.execution_generation,
             &choice.provider,
             &choice.model,
             &fresh_id("model"),
@@ -1994,15 +2507,48 @@ fn switch_model_blocking(
             }),
         ));
     }
-    revision = receipt.revision.unwrap_or(revision);
-    execution_generation = receipt.execution_generation.unwrap_or(execution_generation);
-    let deferred = receipt.status.as_deref() == Some("deferred");
+    let mut revision = receipt.revision.unwrap_or(fence.revision);
+    let mut execution_generation = receipt
+        .execution_generation
+        .unwrap_or(fence.execution_generation);
+    let mut deferred = receipt.status.as_deref() == Some("deferred");
+    let mut effort = None;
+    let mut fast = None;
+    let mut service_tier = None;
+    let mut option_error = None;
+
+    if let Some(preset) = preset.filter(|preset| preset.effort.is_some() || preset.fast.is_some()) {
+        match apply_options_blocking(
+            client,
+            &fence.runtime_id,
+            revision,
+            execution_generation,
+            preset.effort.as_deref(),
+            preset.fast,
+        ) {
+            Ok(applied) => {
+                revision = applied.revision;
+                execution_generation = applied.generation;
+                deferred |= applied.deferred;
+                effort = applied.effort;
+                fast = applied.fast;
+                service_tier = applied.service_tier;
+            }
+            Err(error) => option_error = Some(friendly_error(&error)),
+        }
+    }
+
     Ok(ModelSwitchOutcome {
-        runtime_id,
-        stored_session_id: stored,
+        runtime_id: fence.runtime_id,
+        stored_session_id: fence.stored_session_id,
         revision,
         execution_generation,
         deferred,
+        info: fence.info,
+        effort,
+        fast,
+        service_tier,
+        option_error,
     })
 }
 
@@ -2026,6 +2572,8 @@ struct TurnRequest {
     selected: Option<String>,
     runtime: Option<String>,
     new_chat_model: Option<ModelChoice>,
+    new_chat_reasoning: Option<String>,
+    new_chat_service_tier: Option<String>,
 }
 
 /// Ensure a live runtime session exists and submit the prompt. Publishes the runtime id to state
@@ -2042,12 +2590,14 @@ fn submit_turn(
         selected,
         runtime,
         new_chat_model,
+        new_chat_reasoning,
+        new_chat_service_tier,
     } = turn;
     let (generation, seq) = (*generation, *seq);
     let (selected, runtime, new_chat_model) =
         (selected.clone(), runtime.clone(), new_chat_model.clone());
     let mut choice_for_ui: Option<ModelChoice> = None;
-    let (runtime_id, stored_id, session_generation, session_revision, model_info) =
+    let (runtime_id, stored_id, session_generation, session_revision, session_info) =
         if let Some(runtime) = runtime {
             (runtime, selected, None, None, None)
         } else if let Some(stored) = selected {
@@ -2055,27 +2605,23 @@ fn submit_turn(
             // refused by the canonical dispatcher with `4001 invalid_params`.
             let result = client.request("session.resume", resume_session_params(&stored))?;
             let resumed: SessionResumeResult = parse_value(result, "session.resume")?;
-            let model_info = resumed.info.and_then(|info| {
-                Some((info.provider?, info.model?)).filter(|(provider, model)| {
-                    !provider.trim().is_empty() && !model.trim().is_empty()
-                })
-            });
+            let info = resumed.info.clone();
             (
                 resumed.session_id,
                 resumed.stored_session_id.or(Some(stored)),
                 resumed.execution_generation,
                 resumed.revision,
-                model_info,
+                info,
             )
         } else {
-            let create_params = match &new_chat_model {
-                Some(choice) => create_session_params_with_model(
-                    &fresh_id("create"),
-                    &choice.provider,
-                    &choice.model,
-                ),
-                None => create_session_params(&fresh_id("create")),
-            };
+            let create_params = create_session_params_with_selection(
+                &fresh_id("create"),
+                new_chat_model
+                    .as_ref()
+                    .map(|choice| (choice.provider.as_str(), choice.model.as_str())),
+                new_chat_reasoning.as_deref(),
+                new_chat_service_tier.as_deref(),
+            );
             let result = client.request("session.create", create_params)?;
             let created: SessionCreateResult = parse_value(result, "session.create")?;
             choice_for_ui = new_chat_model;
@@ -2100,20 +2646,14 @@ fn submit_turn(
         if let Some(revision) = session_revision {
             s.session_revision = Some(revision);
         }
+        if let Some(info) = session_info {
+            s.apply_session_info(&info);
+        }
         if let Some(choice) = choice_for_ui {
             s.record_recent_model(&choice);
             s.active_model = Some(choice.clone());
             s.preferred_model = Some(choice);
             s.pending_model = None;
-        } else if let Some((provider, model)) = model_info {
-            let provider_label = provider_label_for(&s.model_providers, provider.trim());
-            let choice = ModelChoice {
-                provider: provider.trim().to_owned(),
-                provider_label,
-                model: model.trim().to_owned(),
-            };
-            s.record_recent_model(&choice);
-            s.active_model = Some(choice);
         }
         if let Some(stored) = stored_for_ui.filter(|stored| !stored.is_empty())
             && s.selected.is_none()
@@ -2136,6 +2676,28 @@ fn submit_turn(
 }
 
 pub fn friendly_error(error: &ProtocolError) -> String {
+    if let ProtocolError::Rpc { message, data, .. } = error {
+        let reason = data
+            .as_ref()
+            .and_then(|value| value.get("reason"))
+            .and_then(Value::as_str)
+            .unwrap_or(message.as_str());
+        let mapped = match reason {
+            "fast_unavailable" => Some("Fast mode is not available for this model or route."),
+            "revision_conflict" | "stale_generation" => {
+                Some("The conversation changed on the gateway; please try again.")
+            }
+            "session_busy" => Some("The conversation is busy; finish the current turn first."),
+            "model_resolution_failed" => {
+                Some("The gateway could not resolve that model or provider.")
+            }
+            "not_found" => Some("That conversation is no longer available on the gateway."),
+            _ => None,
+        };
+        if let Some(message) = mapped {
+            return message.to_owned();
+        }
+    }
     clip(&error.to_string(), 320)
 }
 
@@ -2159,6 +2721,28 @@ fn unix_now() -> f64 {
         .unwrap_or(0.0)
 }
 
+fn demo_capabilities(entries: &[(&str, bool, bool)]) -> Option<HashMap<String, ModelCapabilities>> {
+    Some(
+        entries
+            .iter()
+            .map(|(model, fast, reasoning)| {
+                (
+                    (*model).to_owned(),
+                    ModelCapabilities {
+                        fast: *fast,
+                        ultrafast: false,
+                        daybreak: false,
+                        context_window: Some(200_000),
+                        reasoning: *reasoning,
+                        can_disable_reasoning: Some(true),
+                        reasoning_efforts: None,
+                    },
+                )
+            })
+            .collect(),
+    )
+}
+
 fn demo_model_providers() -> Vec<ModelProvider> {
     vec![
         ModelProvider {
@@ -2172,6 +2756,11 @@ fn demo_model_providers() -> Vec<ModelProvider> {
             is_current: Some(true),
             authenticated: Some(true),
             warning: None,
+            capabilities: demo_capabilities(&[
+                ("claude-sonnet-4.5", true, true),
+                ("claude-opus-4.1", true, true),
+                ("claude-haiku-4.5", true, true),
+            ]),
         },
         ModelProvider {
             slug: "opencode-go".to_owned(),
@@ -2180,6 +2769,10 @@ fn demo_model_providers() -> Vec<ModelProvider> {
             is_current: Some(false),
             authenticated: Some(false),
             warning: Some("API key expired".to_owned()),
+            capabilities: demo_capabilities(&[
+                ("deepseek-v4-flash", true, true),
+                ("qwen3-coder", false, false),
+            ]),
         },
     ]
 }
@@ -2356,6 +2949,107 @@ mod tests {
         let mut state = State::demo_scene("streaming");
         state.open_model_picker();
         assert!(!state.model_picker_open);
+    }
+
+    #[test]
+    fn model_options_update_draft_policy_and_remember_per_model_presets() {
+        let mut state = State::demo_scene("empty");
+        state.model_picker_open = true;
+        state.model_options_target = Some(ModelOptionsTarget {
+            provider: "anthropic".to_owned(),
+            provider_label: "Anthropic".to_owned(),
+            model: "claude-sonnet-4.5".to_owned(),
+            anchor_key: "model-row-options-0-0".to_owned(),
+        });
+        state.set_model_effort("xhigh");
+        assert_eq!(state.reasoning_effort, "xhigh");
+        assert_eq!(resolved_effort(&state.reasoning_effort), "xhigh");
+        state.toggle_model_thinking();
+        assert_eq!(state.reasoning_effort, "none");
+        state.toggle_model_thinking();
+        assert_eq!(state.reasoning_effort, "medium");
+        state.toggle_model_fast();
+        assert!(state.fast_mode);
+        assert_eq!(state.service_tier, "priority");
+        assert_eq!(
+            state
+                .preset_for("anthropic", "claude-sonnet-4.5")
+                .and_then(|preset| preset.effort.as_deref()),
+            Some("medium")
+        );
+        assert_eq!(
+            state
+                .preset_for("anthropic", "claude-sonnet-4.5")
+                .and_then(|preset| preset.fast),
+            Some(true)
+        );
+
+        // Choosing another model with no preset keeps the current draft; setting its preset and
+        // switching to it restores the saved effort/fast.
+        state.choose_model("opencode-go".to_owned(), "deepseek-v4-flash".to_owned());
+        assert_eq!(
+            state.pending_model.as_ref().map(|c| c.model.as_str()),
+            Some("deepseek-v4-flash")
+        );
+        state.open_model_options(
+            "opencode-go",
+            "OpenCode Go",
+            "deepseek-v4-flash",
+            "model-row-options-1-0",
+        );
+        state.set_model_effort("high");
+        state.toggle_model_fast();
+        assert_eq!(state.reasoning_effort, "high");
+        state.choose_model("anthropic".to_owned(), "claude-opus-4.1".to_owned());
+        state.choose_model("opencode-go".to_owned(), "deepseek-v4-flash".to_owned());
+        assert_eq!(state.reasoning_effort, "high");
+        assert!(!state.fast_mode);
+    }
+
+    #[test]
+    fn options_for_an_inactive_model_only_save_a_preset() {
+        let mut state = State::demo_scene("demo");
+        state.open_model_options(
+            "anthropic",
+            "Anthropic",
+            "claude-opus-4.1",
+            "model-row-options-0-1",
+        );
+        state.set_model_effort("high");
+        assert_eq!(state.reasoning_effort, "medium");
+        assert_eq!(
+            state
+                .preset_for("anthropic", "claude-opus-4.1")
+                .and_then(|preset| preset.effort.as_deref()),
+            Some("high")
+        );
+        // Selecting the model restores that preset on the conversation.
+        state.choose_model("anthropic".to_owned(), "claude-opus-4.1".to_owned());
+        assert_eq!(state.reasoning_effort, "high");
+    }
+
+    #[test]
+    fn session_info_updates_reasoning_fast_and_service_tier() {
+        let mut state = State::demo_scene("demo");
+        state.apply_session_info(&hermes_protocol::SessionInfoLite {
+            model: Some("claude-sonnet-4.5".to_owned()),
+            provider: Some("anthropic".to_owned()),
+            reasoning_effort: Some("high".to_owned()),
+            reasoning_effort_wire: Some("high".to_owned()),
+            fast: Some(true),
+            service_tier: Some("priority".to_owned()),
+        });
+        assert_eq!(state.reasoning_effort, "high");
+        assert_eq!(state.reasoning_effort_wire, "high");
+        assert!(state.fast_mode);
+        assert_eq!(state.service_tier, "priority");
+    }
+
+    #[test]
+    fn model_options_cannot_open_while_a_turn_is_busy() {
+        let mut state = State::demo_scene("streaming");
+        state.open_model_options("anthropic", "Anthropic", "claude-sonnet-4.5", "row");
+        assert!(state.model_options_target.is_none());
     }
 
     #[test]

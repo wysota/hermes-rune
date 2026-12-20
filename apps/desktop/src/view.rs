@@ -11,7 +11,10 @@ use rune::{
 use crate::markdown::{
     Block, Inline, SyntaxClass, SyntaxSpan, highlight_code, parse_blocks, parse_inline,
 };
-use crate::state::{Phase, SignInState, State, clip};
+use crate::state::{
+    Phase, REASONING_EFFORTS, SignInState, State, clip, effort_label, effort_short_label,
+    resolved_effort,
+};
 use crate::theme::{Palette, palette};
 
 const BODY: TextStyle = TextStyle::new(14.0, 400.0).lh(21.5);
@@ -43,13 +46,17 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .child(sidebar(state, &p))
         .child(main(state, &p));
     if state.model_picker_open {
-        col()
+        let mut root = col()
             .key("app-root")
             .w_full()
             .h_full()
             .fill(p.bg)
             .child(app)
-            .child(model_picker(state, &p))
+            .child(model_picker(state, &p));
+        if state.model_options_target.is_some() {
+            root = root.child(model_options_popup(state, &p));
+        }
+        root
     } else {
         app
     }
@@ -456,54 +463,76 @@ fn model_picker(state: &State, p: &Palette) -> El {
             let selected = is_current(&choice.provider, &choice.model);
             let provider = choice.provider.clone();
             let model = choice.model.clone();
+            let options_anchor = format!("model-recent-options-{index}");
+            let effort_chip = model_effort_chip(state, &choice.provider, &choice.model, p);
+            let main = row()
+                .key(format!("model-recent-{index}"))
+                .role("button")
+                .label(format!(
+                    "Use {} from {}",
+                    choice.model, choice.provider_label
+                ))
+                .checked(selected)
+                .focusable(true)
+                .press_on_return()
+                .grow(1.0)
+                .min_w(0.0)
+                .items_center()
+                .gap(8.0)
+                .h(34.0)
+                .px(10.0)
+                .radius(8.0)
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .on_press(move |s: &mut State| {
+                    s.choose_model(provider.clone(), model.clone());
+                })
+                .child(
+                    text(if selected { "✓" } else { "" })
+                        .w(14.0)
+                        .font(SMALL_STRONG)
+                        .color(p.accent),
+                )
+                .child(
+                    text(choice.model.clone())
+                        .font(if selected { SMALL_STRONG } else { BODY })
+                        .color(p.text)
+                        .shrink()
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(
+                    text(choice.provider_label.clone())
+                        .font(SMALL)
+                        .color(p.text_faint),
+                );
+            let mut main = main;
+            if let Some(chip) = effort_chip {
+                main = main.child(chip);
+            }
+            let main = main.child(el().grow(1.0)).child(if selected {
+                text("Current").font(SMALL).color(p.accent)
+            } else {
+                text("").font(SMALL).color(p.text_faint)
+            });
             recent = recent.child(
                 row()
-                    .key(format!("model-recent-{index}"))
-                    .role("button")
-                    .label(format!(
-                        "Use {} from {}",
-                        choice.model, choice.provider_label
-                    ))
-                    .checked(selected)
-                    .focusable(true)
-                    .press_on_return()
+                    .key(format!("model-recent-row-{index}"))
                     .w_full()
                     .items_center()
-                    .gap(8.0)
+                    .gap(2.0)
                     .h(34.0)
-                    .px(10.0)
                     .radius(8.0)
                     .fill(if selected { p.accent_soft } else { p.panel })
-                    .hover_fill(p.hover)
-                    .press_fill(p.selected)
-                    .on_press(move |s: &mut State| {
-                        s.choose_model(provider.clone(), model.clone());
-                    })
-                    .child(
-                        text(if selected { "✓" } else { "" })
-                            .w(14.0)
-                            .font(SMALL_STRONG)
-                            .color(p.accent),
-                    )
-                    .child(
-                        text(choice.model.clone())
-                            .font(if selected { SMALL_STRONG } else { BODY })
-                            .color(p.text)
-                            .shrink()
-                            .min_w(0.0)
-                            .truncate(),
-                    )
-                    .child(
-                        text(choice.provider_label.clone())
-                            .font(SMALL)
-                            .color(p.text_faint),
-                    )
-                    .child(el().grow(1.0))
-                    .child(if selected {
-                        text("Current").font(SMALL).color(p.accent)
-                    } else {
-                        text("").font(SMALL).color(p.text_faint)
-                    }),
+                    .child(main)
+                    .child(model_options_button(
+                        state,
+                        p,
+                        options_anchor,
+                        &choice.provider,
+                        &choice.provider_label,
+                        &choice.model,
+                    )),
             );
         }
         list = list.child(recent);
@@ -574,49 +603,72 @@ fn model_picker(state: &State, p: &Palette) -> El {
             let selected = is_current(&provider.slug, model);
             let requested_provider = provider.slug.clone();
             let requested_model = model.clone();
+            let options_anchor = format!("model-row-options-{provider_index}-{model_index}");
+            let effort_chip = model_effort_chip(state, &provider.slug, model, p);
+            let mut main = row()
+                .key(format!("model-option-{provider_index}-{model_index}"))
+                .role("button")
+                .label(format!("Use {model} from {provider_label}"))
+                .checked(selected)
+                .focusable(true)
+                .press_on_return()
+                .grow(1.0)
+                .min_w(0.0)
+                .items_center()
+                .gap(8.0)
+                .h(34.0)
+                .px(10.0)
+                .radius(8.0)
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .on_press(move |s: &mut State| {
+                    s.choose_model(requested_provider.clone(), requested_model.clone());
+                })
+                .child(
+                    text(if selected { "✓" } else { "" })
+                        .w(14.0)
+                        .font(SMALL_STRONG)
+                        .color(p.accent),
+                )
+                .child(
+                    text(model.clone())
+                        .font(if selected { SMALL_STRONG } else { BODY })
+                        .color(if unauthenticated {
+                            p.text_muted
+                        } else {
+                            p.text
+                        })
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                );
+            if let Some(chip) = effort_chip {
+                main = main.child(chip);
+            }
+            main = main.child(if selected {
+                text("Current").font(SMALL).color(p.accent)
+            } else {
+                text("").font(SMALL).color(p.text_faint)
+            });
+            let row_key = format!("model-row-{provider_index}-{model_index}");
             group = group.child(
                 row()
-                    .key(format!("model-option-{provider_index}-{model_index}"))
-                    .role("button")
-                    .label(format!("Use {model} from {provider_label}"))
-                    .checked(selected)
-                    .focusable(true)
-                    .press_on_return()
+                    .key(row_key)
                     .w_full()
                     .items_center()
-                    .gap(8.0)
+                    .gap(2.0)
                     .h(34.0)
-                    .px(10.0)
                     .radius(8.0)
                     .fill(if selected { p.accent_soft } else { p.panel })
-                    .hover_fill(p.hover)
-                    .press_fill(p.selected)
-                    .on_press(move |s: &mut State| {
-                        s.choose_model(requested_provider.clone(), requested_model.clone());
-                    })
-                    .child(
-                        text(if selected { "✓" } else { "" })
-                            .w(14.0)
-                            .font(SMALL_STRONG)
-                            .color(p.accent),
-                    )
-                    .child(
-                        text(model.clone())
-                            .font(if selected { SMALL_STRONG } else { BODY })
-                            .color(if unauthenticated {
-                                p.text_muted
-                            } else {
-                                p.text
-                            })
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate(),
-                    )
-                    .child(if selected {
-                        text("Current").font(SMALL).color(p.accent)
-                    } else {
-                        text("").font(SMALL).color(p.text_faint)
-                    }),
+                    .child(main)
+                    .child(model_options_button(
+                        state,
+                        p,
+                        options_anchor,
+                        &provider.slug,
+                        &provider_label,
+                        model,
+                    )),
             );
         }
         list = list.child(group);
@@ -747,6 +799,348 @@ fn model_picker(state: &State, p: &Palette) -> El {
                 .pb(2.0)
                 .child(
                     text(footer)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(SMALL)
+                        .color(p.text_faint),
+                )
+                .child(text("Esc").font(SMALL).color(p.text_faint)),
+        )
+}
+
+fn model_effort_chip(state: &State, provider: &str, model: &str, p: &Palette) -> Option<El> {
+    let caps = state.model_capabilities(provider, model);
+    if caps.is_some_and(|caps| !caps.reasoning) {
+        return None;
+    }
+    let selected = state.model_is_displayed(provider, model);
+    let has_preset = state.preset_for(provider, model).is_some();
+    if !selected && !has_preset {
+        return None;
+    }
+    let resolved = resolved_effort(&state.effort_for_model(provider, model));
+    Some(
+        row()
+            .px(5.0)
+            .py(1.0)
+            .radius(5.0)
+            .fill(p.panel_alt)
+            .border(1.0, p.border_soft)
+            .child(
+                text(effort_short_label(&resolved))
+                    .font(TextStyle::new(10.0, 600.0).lh(14.0))
+                    .color(p.text_muted),
+            ),
+    )
+}
+
+fn model_options_button(
+    state: &State,
+    p: &Palette,
+    anchor_key: String,
+    provider: &str,
+    provider_label: &str,
+    model: &str,
+) -> El {
+    let open = state
+        .model_options_target
+        .as_ref()
+        .is_some_and(|target| target.anchor_key == anchor_key);
+    let enabled =
+        !state.busy && !state.model_option_busy && (state.phase == Phase::Ready || state.demo);
+    let provider = provider.to_owned();
+    let provider_label = provider_label.to_owned();
+    let model_label = model.to_owned();
+    let anchor = anchor_key.clone();
+    let mut button = row()
+        .key(anchor_key)
+        .role("button")
+        .label(format!("Options for {model}"))
+        .expanded(open)
+        .has_popup(HasPopup::Dialog)
+        .controls("model-options-popup")
+        .focusable(enabled)
+        .press_on_return()
+        .w(28.0)
+        .h(34.0)
+        .center()
+        .radius(8.0)
+        .fill(if open { p.selected } else { p.panel })
+        .child(
+            text("›")
+                .font(TextStyle::new(18.0, 600.0).lh(18.0))
+                .color(if open { p.text } else { p.text_faint }),
+        );
+    if enabled {
+        button =
+            button
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .on_press(move |s: &mut State| {
+                    s.open_model_options(&provider, &provider_label, &model_label, &anchor);
+                });
+    } else {
+        button = button.disabled(true);
+    }
+    button
+}
+
+fn toggle_track(on: bool, p: &Palette) -> El {
+    let knob =
+        el().size(14.0, 14.0)
+            .radius(7.0)
+            .fill(if on { p.accent_text } else { p.text_muted });
+    let mut track = row()
+        .w(34.0)
+        .h(20.0)
+        .items_center()
+        .px(3.0)
+        .radius(10.0)
+        .fill(if on { p.accent } else { p.panel_alt })
+        .border(1.0, if on { p.accent } else { p.border });
+    if on {
+        track = track.child(el().grow(1.0)).child(knob);
+    } else {
+        track = track.child(knob).child(el().grow(1.0));
+    }
+    track
+}
+
+fn model_options_popup(state: &State, p: &Palette) -> El {
+    let Some(target) = state.model_options_target.clone() else {
+        return el();
+    };
+    let caps = state.model_capabilities(&target.provider, &target.model);
+    let reasoning = caps.is_none_or(|caps| caps.reasoning);
+    let can_disable_reasoning = caps
+        .and_then(|caps| caps.can_disable_reasoning)
+        .unwrap_or(true);
+    let raw_effort = state.effort_for_model(&target.provider, &target.model);
+    let resolved = resolved_effort(&raw_effort);
+    let thinking_on = resolved != "none";
+    let fast_on = state.fast_for_model(&target.provider, &target.model);
+    let fast_supported = caps.is_some_and(|caps| caps.fast) || fast_on;
+    let show_thinking = reasoning && can_disable_reasoning;
+    let locked =
+        state.busy || state.model_option_busy || (state.phase != Phase::Ready && !state.demo);
+    let effort_choices: Vec<&'static str> =
+        match caps.and_then(|caps| caps.reasoning_efforts.as_ref()) {
+            Some(declared) if !declared.is_empty() => {
+                let filtered: Vec<&'static str> = REASONING_EFFORTS
+                    .iter()
+                    .copied()
+                    .filter(|level| {
+                        declared
+                            .iter()
+                            .any(|value| value.eq_ignore_ascii_case(level))
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    REASONING_EFFORTS.to_vec()
+                } else {
+                    filtered
+                }
+            }
+            _ => REASONING_EFFORTS.to_vec(),
+        };
+
+    let mut body = col()
+        .key("model-options-body")
+        .w_full()
+        .gap(2.0)
+        .child(
+            text(format!("Effort · {}", target.model))
+                .key("model-options-title")
+                .w_full()
+                .truncate()
+                .font(TextStyle::new(14.5, 650.0).lh(20.0))
+                .color(p.text)
+                .px(8.0)
+                .pt(4.0)
+                .pb(6.0),
+        )
+        .child(el().w_full().h(1.0).fill(p.border_soft).mb(4.0));
+
+    let mut has_any = false;
+    if show_thinking || fast_supported {
+        has_any = true;
+        body = body.child(
+            row()
+                .w_full()
+                .px(8.0)
+                .pt(2.0)
+                .pb(3.0)
+                .child(text("Options").font(SMALL_STRONG).color(p.text_muted)),
+        );
+        if show_thinking {
+            let mut thinking = row()
+                .key("option-thinking")
+                .role("switch")
+                .label("Thinking")
+                .checked(thinking_on)
+                .focusable(!locked)
+                .press_on_return()
+                .w_full()
+                .items_center()
+                .gap(10.0)
+                .h(34.0)
+                .px(8.0)
+                .radius(8.0)
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .child(
+                    text("Thinking")
+                        .font(BODY)
+                        .color(if locked { p.text_faint } else { p.text })
+                        .grow(1.0),
+                )
+                .child(toggle_track(thinking_on, p));
+            if locked {
+                thinking = thinking.disabled(true);
+            } else {
+                thinking = thinking.on_press(|s: &mut State| s.toggle_model_thinking());
+            }
+            body = body.child(thinking);
+        }
+        if fast_supported {
+            let mut fast = row()
+                .key("option-fast")
+                .role("switch")
+                .label("Fast")
+                .checked(fast_on)
+                .focusable(!locked)
+                .press_on_return()
+                .w_full()
+                .items_center()
+                .gap(10.0)
+                .h(34.0)
+                .px(8.0)
+                .radius(8.0)
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .child(
+                    text("Fast")
+                        .font(BODY)
+                        .color(if locked { p.text_faint } else { p.text })
+                        .grow(1.0),
+                )
+                .child(toggle_track(fast_on, p));
+            if locked {
+                fast = fast.disabled(true);
+            } else {
+                fast = fast.on_press(|s: &mut State| s.toggle_model_fast());
+            }
+            body = body.child(fast);
+        }
+        body = body.child(el().w_full().h(1.0).fill(p.border_soft).my(4.0));
+    }
+
+    if reasoning {
+        has_any = true;
+        body = body.child(
+            row()
+                .w_full()
+                .px(8.0)
+                .pt(2.0)
+                .pb(3.0)
+                .child(text("Effort").font(SMALL_STRONG).color(p.text_muted)),
+        );
+        for level in effort_choices {
+            let selected = thinking_on && resolved == level;
+            let level_owned = level.to_owned();
+            let mut option = row()
+                .key(format!("model-option-effort-{level}"))
+                .role("menuitemradio")
+                .label(effort_label(level))
+                .checked(selected)
+                .focusable(!locked)
+                .press_on_return()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .h(31.0)
+                .px(8.0)
+                .radius(8.0)
+                .fill(p.panel)
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .child(
+                    text(effort_label(level))
+                        .font(if selected { BODY_STRONG } else { BODY })
+                        .color(if locked { p.text_faint } else { p.text })
+                        .grow(1.0),
+                )
+                .child(
+                    text(if selected { "✓" } else { "" })
+                        .font(SMALL_STRONG)
+                        .color(p.accent),
+                );
+            if locked {
+                option = option.disabled(true);
+            } else {
+                option = option.on_press(move |s: &mut State| s.set_model_effort(&level_owned));
+            }
+            body = body.child(option);
+        }
+    }
+
+    if !has_any {
+        body = body.child(
+            text("No options are available for this model.")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted)
+                .px(8.0)
+                .py(10.0),
+        );
+    }
+
+    let status = if state.model_option_busy {
+        "Updating…"
+    } else if state.selected.is_none() && state.runtime_session.is_none() && !state.demo {
+        "Applies when the new chat starts"
+    } else if state.demo {
+        "Demo fixture · no gateway call"
+    } else {
+        "Applies to this model"
+    };
+
+    col()
+        .key("model-options-popup")
+        .role("dialog")
+        .labelled_by("model-options-title")
+        .w(262.0)
+        .padding(8.0)
+        .gap(0.0)
+        .radius(13.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .shadow(
+            16.0,
+            30.0,
+            Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.42,
+            },
+        )
+        .anchored(target.anchor_key.clone(), Side::Right, Align::Start, 6.0)
+        .modal(true, State::close_model_options)
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_model_options())
+        .focus_return(target.anchor_key.clone())
+        .child(body)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .px(8.0)
+                .pt(6.0)
+                .child(
+                    text(status)
                         .grow(1.0)
                         .min_w(0.0)
                         .truncate()

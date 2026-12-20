@@ -29,15 +29,16 @@ pub use hermes_config::{
     HermesLaunchTarget, default_registry_path, load_hermes_launch_target, load_launch_target_from,
 };
 pub use model::{
-    ApprovalRequest, AttachInfo, CapabilitiesResult, ClientIdentity, GatewayEvent,
-    ModelMutationReceipt, ModelOptionsResult, ModelProvider, PaginatedSessions, ProjectsTreeResult,
-    PromptSubmitResult, SessionCreateResult, SessionHistoryResult, SessionInfoLite,
-    SessionResumeResult, SessionRow, TranscriptMessage, count_tree_sessions,
-    flatten_project_sessions,
+    ApprovalRequest, AttachInfo, CapabilitiesResult, ClientIdentity, ConfigSetReceipt,
+    GatewayEvent, ModelCapabilities, ModelMutationReceipt, ModelOptionsResult, ModelProvider,
+    PaginatedSessions, ProjectsTreeResult, PromptSubmitResult, SessionCreateResult,
+    SessionHistoryResult, SessionInfoLite, SessionResumeResult, SessionRow, TranscriptMessage,
+    count_tree_sessions, flatten_project_sessions,
 };
 pub use requests::{
     approval_respond_params, clarify_skip_params, create_session_params,
-    create_session_params_with_model, fresh_id, interrupt_params, model_mutate_params,
-    model_options_params, reattach_session_params, resume_session_params, submit_prompt_params,
+    create_session_params_with_model, create_session_params_with_selection, fast_config_set_params,
+    fresh_id, interrupt_params, model_mutate_params, model_options_params, reasoning_mutate_params,
+    reattach_session_params, resume_session_params, submit_prompt_params,
 };
 pub use timeline::{Entry, EntryRole, EntryStatus, Timeline};
