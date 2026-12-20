@@ -347,6 +347,8 @@ pub struct State {
     pub settings_open: bool,
     pub settings_section: SettingsSection,
     pub settings_search: TextEdit,
+    pub settings_model_open: bool,
+    pub settings_model_search: TextEdit,
     /// Local gateway HTTP origin when `gateway attach` reported one (for REST session listing).
     pub api_origin: Option<String>,
     /// Loopback local gateway metadata for minting one-request native HTTP tickets.
@@ -516,6 +518,8 @@ impl State {
             settings_open: false,
             settings_section: SettingsSection::default(),
             settings_search: TextEdit::new(""),
+            settings_model_open: false,
+            settings_model_search: TextEdit::new(""),
             api_origin: None,
             local_http: None,
             agents_open: false,
@@ -870,18 +874,89 @@ impl State {
             self.agents_open = false;
             self.settings_section = SettingsSection::default();
             self.settings_search = TextEdit::new("");
+            self.settings_model_open = false;
+            self.settings_model_search = TextEdit::new("");
         } else {
             self.settings_search = TextEdit::new("");
+            self.settings_model_open = false;
+            self.settings_model_search = TextEdit::new("");
         }
     }
 
     pub fn close_settings(&mut self) {
         self.settings_open = false;
         self.settings_search = TextEdit::new("");
+        self.settings_model_open = false;
+        self.settings_model_search = TextEdit::new("");
     }
 
     pub fn set_settings_section(&mut self, section: SettingsSection) {
         self.settings_section = section;
+        self.settings_model_open = false;
+        self.settings_model_search = TextEdit::new("");
+    }
+
+    pub fn toggle_settings_model_picker(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.settings_model_open = !self.settings_model_open;
+        self.settings_model_search = TextEdit::new("");
+        if self.settings_model_open
+            && !self.demo
+            && self.model_providers.is_empty()
+            && !self.model_catalog_loading
+        {
+            self.fetch_model_defaults(false);
+        }
+    }
+
+    pub fn set_preferred_model_from_settings(&mut self, provider: &str, model: &str) {
+        let provider = provider.trim();
+        let model = model.trim();
+        if provider.is_empty() || model.is_empty() {
+            return;
+        }
+        let provider_label = provider_label_for(&self.model_providers, provider);
+        let choice = ModelChoice {
+            provider: provider.to_owned(),
+            provider_label,
+            model: model.to_owned(),
+        };
+        self.preferred_model = Some(choice.clone());
+        if self.selected.is_none() && self.runtime_session.is_none() {
+            self.pending_model = Some(choice.clone());
+        }
+        self.record_recent_model(&choice);
+        self.settings_model_open = false;
+        self.settings_model_search = TextEdit::new("");
+        self.persist_preferences();
+        self.note = Some(format!("Preferred model set to {}.", choice.label()));
+    }
+
+    pub fn set_default_reasoning_effort(&mut self, effort: &str) {
+        let trimmed = effort.trim();
+        self.reasoning_effort = if trimmed.is_empty() {
+            String::new()
+        } else {
+            normalize_effort(trimmed)
+        };
+        self.reasoning_effort_wire.clear();
+        self.persist_preferences();
+        self.note = Some(format!(
+            "Default reasoning effort set to {}.",
+            effort_short_label(&resolved_effort(&self.reasoning_effort))
+        ));
+    }
+
+    pub fn set_default_fast_mode(&mut self, fast: bool) {
+        self.fast_mode = fast;
+        self.service_tier = if fast { "priority" } else { "normal" }.to_owned();
+        self.persist_preferences();
+        self.note = Some(format!(
+            "Default Fast mode {}.",
+            if fast { "on" } else { "off" }
+        ));
     }
 
     pub fn set_appearance(&mut self, appearance: Option<bool>) {
@@ -3535,6 +3610,23 @@ impl State {
                 })
             })
             .collect()
+    }
+
+    /// Write the original bytes of a ready chat image to `path` after the Save dialog.
+    pub fn save_media_image(&mut self, source: &str, path: &std::path::Path) {
+        let Some(bytes) = self.media.image_bytes(source) else {
+            self.error = Some("That image is no longer available to download.".to_owned());
+            return;
+        };
+        match std::fs::write(path, bytes.as_ref()) {
+            Ok(()) => {
+                self.error = None;
+                self.note = Some(format!("Image saved to {}", path.display()));
+            }
+            Err(error) => {
+                self.error = Some(format!("Could not save image: {error}"));
+            }
+        }
     }
 
     /// Attach Rune's repaint waker to the inline media image cache (called by app setup).

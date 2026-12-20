@@ -21,7 +21,7 @@ use crate::preferences::ToolActionPreview;
 use crate::state::{AttachmentKind, ComposerAttachment};
 use crate::state::{
     Phase, REASONING_EFFORTS, SignInState, State, clip, effort_label, effort_short_label,
-    profile_label_for, resolved_effort,
+    normalize_effort, profile_label_for, resolved_effort,
 };
 use crate::theme::{Palette, palette};
 
@@ -174,8 +174,16 @@ fn sidebar(state: &State, p: &Palette) -> El {
             .wrap(),
         );
     } else {
+        let mut delete_rendered = false;
         for (index, session) in visible.iter().enumerate() {
             list = list.child(session_row(index, session, state, p));
+            if state.confirm_delete.as_deref() == Some(session.id.as_str()) {
+                list = list.child(session_delete_panel(p));
+                delete_rendered = true;
+            }
+        }
+        if !delete_rendered && state.confirm_delete.is_some() {
+            list = list.child(session_delete_panel(p));
         }
     }
     if state.loading_more_sessions {
@@ -245,7 +253,6 @@ fn sidebar(state: &State, p: &Palette) -> El {
                     .on_edit(|s: &mut State| &mut s.session_search),
             ),
         )
-        .child(sidebar_management(state, p))
         .child(
             row().w_full().px(18.0).pt(12.0).pb(6.0).child(
                 text("SESSIONS")
@@ -260,6 +267,7 @@ fn sidebar(state: &State, p: &Palette) -> El {
 fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette) -> El {
     let selected = state.selected.as_deref() == Some(session.id.as_str());
     let enabled = !state.busy && (state.demo || state.phase == Phase::Ready);
+    let renaming = selected && state.rename_open;
     let title = session.display_title().to_owned();
     let id = session.id.clone();
     let mut meta = format!("{} messages", session.message_count);
@@ -273,31 +281,79 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette) -
     let fill = if selected { p.selected } else { p.sidebar };
     let mut main = col()
         .key(format!("session-row-{index}"))
-        .role("button")
-        .label(format!("Open session {title}"))
-        .focusable(true)
-        .press_on_return()
         .grow(1.0)
         .min_w(0.0)
         .gap(3.0)
-        .py(9.0)
-        .child(
-            text(title.clone())
-                .w_full()
-                .truncate()
-                .font(if selected { BODY_STRONG } else { BODY })
-                .color(if selected { p.text } else { p.text_muted }),
-        )
-        .child(
-            text(meta)
-                .w_full()
-                .truncate()
-                .font(SMALL)
-                .color(p.text_faint),
-        );
-    if enabled {
-        main = main.on_press(move |s: &mut State| s.select_session(&id));
+        .py(if renaming { 7.0 } else { 9.0 });
+    if !renaming {
+        main = main
+            .role("button")
+            .label(format!("Open session {title}"))
+            .focusable(true)
+            .press_on_return();
+    }
+    if renaming {
+        main = main
+            .child(
+                text_input(&state.rename_draft, TextStyle::new(13.0, 500.0).lh(18.0))
+                    .key("session-rename-input")
+                    .label("Session title")
+                    .placeholder("Session title", p.text_faint)
+                    .single_line()
+                    .select_all_on_focus(true)
+                    .color(p.text)
+                    .w_full()
+                    .h(30.0)
+                    .px(7.0)
+                    .py(5.0)
+                    .radius(7.0)
+                    .fill(p.panel)
+                    .border(1.0, p.border)
+                    .focus_border(p.accent)
+                    .on_edit(|s: &mut State| &mut s.rename_draft)
+                    .on_submit(|s: &mut State, _| s.commit_rename_session()),
+            )
+            .child(
+                text(meta)
+                    .w_full()
+                    .truncate()
+                    .font(SMALL)
+                    .color(p.text_faint),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(5.0)
+                    .child(
+                        mini_action_button("session-rename-save", "Save", p)
+                            .on_press(|s: &mut State| s.commit_rename_session()),
+                    )
+                    .child(
+                        mini_action_button("session-rename-cancel", "Cancel", p)
+                            .on_press(|s: &mut State| s.cancel_rename_session()),
+                    ),
+            );
     } else {
+        main = main
+            .child(
+                text(title.clone())
+                    .w_full()
+                    .truncate()
+                    .font(if selected { BODY_STRONG } else { BODY })
+                    .color(if selected { p.text } else { p.text_muted }),
+            )
+            .child(
+                text(meta)
+                    .w_full()
+                    .truncate()
+                    .font(SMALL)
+                    .color(p.text_faint),
+            );
+    }
+    if enabled && !renaming {
+        main = main.on_press(move |s: &mut State| s.select_session(&id));
+    } else if !enabled && !renaming {
         main = main.disabled(true);
     }
     let mut card = row()
@@ -311,7 +367,7 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette) -
         .fill(fill)
         .border(1.0, if selected { p.border } else { p.sidebar })
         .child(main);
-    if selected && enabled {
+    if selected && enabled && !renaming {
         let open = state.session_menu_open;
         card = card.child(
             row()
@@ -337,6 +393,9 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette) -
                         .color(p.text_muted),
                 ),
         );
+    }
+    if renaming {
+        card = card.on_escape(|s: &mut State, _tx: &mut rune::Tx| s.cancel_rename_session());
     }
     card
 }
@@ -396,12 +455,13 @@ fn session_menu(state: &State, p: &Palette) -> El {
         .modal(true, State::close_session_menu)
         .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_session_menu())
         .focus_return("session-menu-button")
-        .child(
-            menu_row("session-menu-rename", "Rename…", false).on_press(|s: &mut State| {
+        .child(menu_row("session-menu-rename", "Rename…", false).on_press(
+            |s: &mut State, tx: &mut rune::Tx| {
                 s.close_session_menu();
                 s.begin_rename_session();
-            }),
-        )
+                tx.focus("session-rename-input", true);
+            },
+        ))
         .child(
             menu_row("session-menu-branch", "Branch", false).on_press(|s: &mut State| {
                 s.close_session_menu();
@@ -2639,6 +2699,50 @@ fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
             let scale = (max_w / width).min(max_h / height).min(1.0);
             let display_w = (width * scale).max(1.0);
             let display_h = (height * scale).max(1.0);
+            let download_name = name.clone();
+            let download_source = source.clone();
+            let download_button = row()
+                .key(format!("{key}-download"))
+                .role("button")
+                .label(format!("Download {download_name}"))
+                .focusable(true)
+                .press_on_return()
+                .h(30.0)
+                .px(10.0)
+                .items_center()
+                .gap(6.0)
+                .radius(8.0)
+                .fill(p.panel)
+                .border(1.0, p.border)
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .group_opacity(0.0, 1.0)
+                .child(
+                    text("↓")
+                        .font(TextStyle::new(14.0, 700.0).lh(18.0))
+                        .color(p.text),
+                )
+                .child(text("Download").font(SMALL_STRONG).color(p.text))
+                .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                    let options = FileDialogOptions {
+                        title: "Download image".into(),
+                        file_name: Some(download_name.clone()),
+                        confirm_label: Some("Save".into()),
+                        ..Default::default()
+                    };
+                    let source_for_save = download_source.clone();
+                    tx.save_file(options, move |s: &mut State, result, tx| match result {
+                        Ok(Some(path)) => {
+                            s.save_media_image(&source_for_save, &path);
+                            tx.instant();
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            s.error = Some(format!("Download dialog unavailable: {error}"));
+                            tx.instant();
+                        }
+                    });
+                });
             col()
                 .key(format!("{key}-media-image"))
                 .role("group")
@@ -2653,14 +2757,22 @@ fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
                         .fill(p.panel_alt)
                         .border(1.0, p.border_soft)
                         .child(
-                            el().key(format!("{key}-img"))
+                            col()
+                                .key(format!("{key}-frame"))
                                 .w(display_w)
                                 .h(display_h)
-                                .radius(10.0)
-                                .clip_rounded(10.0)
-                                .pixels_fit(image.pixels(), SurfaceFit::Fit)
-                                .role("img")
-                                .label(format!("Inline image {name}")),
+                                .hover_group()
+                                .child(
+                                    el().key(format!("{key}-img"))
+                                        .w(display_w)
+                                        .h(display_h)
+                                        .radius(10.0)
+                                        .clip_rounded(10.0)
+                                        .pixels_fit(image.pixels(), SurfaceFit::Fit)
+                                        .role("img")
+                                        .label(format!("Inline image {name}")),
+                                )
+                                .child(download_button.pin(None, Some(8.0), Some(8.0), None)),
                         ),
                 )
                 .child(
@@ -3140,76 +3252,35 @@ fn mini_action_button(key: &str, label: &str, p: &Palette) -> El {
         )
 }
 
-fn sidebar_management(state: &State, p: &Palette) -> El {
-    if state.rename_open {
-        let input = text_input(&state.rename_draft, TextStyle::new(13.0, 400.0).lh(18.0))
-            .key("session-rename-input")
-            .label("Session title")
-            .placeholder("Session title", p.text_faint)
-            .single_line()
-            .color(p.text)
-            .grow(1.0)
-            .min_w(0.0)
-            .h(34.0)
-            .px(9.0)
-            .py(7.0)
-            .radius(8.0)
-            .fill(p.panel)
-            .border(1.0, p.border)
-            .focus_border(p.accent)
-            .on_edit(|s: &mut State| &mut s.rename_draft)
-            .on_submit(|s: &mut State, _| s.commit_rename_session());
-        return row()
-            .key("session-rename-panel")
-            .w_full()
-            .items_center()
-            .gap(5.0)
-            .px(12.0)
-            .py(5.0)
-            .child(input)
-            .child(
-                mini_action_button("session-rename-save", "Save", p)
-                    .on_press(|s: &mut State| s.commit_rename_session()),
-            )
-            .child(
-                mini_action_button("session-rename-cancel", "Cancel", p)
-                    .on_press(|s: &mut State| s.cancel_rename_session()),
-            );
-    }
-    if let Some(id) = &state.confirm_delete {
-        let _ = id;
-        return col()
-            .key("session-delete-panel")
-            .w_full()
-            .gap(5.0)
-            .mx(12.0)
-            .my(4.0)
-            .px(9.0)
-            .py(8.0)
-            .radius(9.0)
-            .fill(p.danger_bg)
-            .border(1.0, p.danger)
-            .child(
-                text("Delete this session? This cannot be undone.")
-                    .font(SMALL)
-                    .color(p.danger)
-                    .wrap(),
-            )
-            .child(
-                row()
-                    .items_center()
-                    .gap(5.0)
-                    .child(
-                        mini_action_button("session-delete-confirm", "Delete", p)
-                            .on_press(|s: &mut State| s.confirm_delete_session()),
-                    )
-                    .child(
-                        mini_action_button("session-delete-cancel", "Cancel", p)
-                            .on_press(|s: &mut State| s.cancel_delete_session()),
-                    ),
-            );
-    }
-    col().w_full()
+fn session_delete_panel(p: &Palette) -> El {
+    col()
+        .key("session-delete-panel")
+        .w_full()
+        .gap(5.0)
+        .px(9.0)
+        .py(8.0)
+        .radius(9.0)
+        .fill(p.danger_bg)
+        .border(1.0, p.danger)
+        .child(
+            text("Delete this session? This cannot be undone.")
+                .font(SMALL)
+                .color(p.danger)
+                .wrap(),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(5.0)
+                .child(
+                    mini_action_button("session-delete-confirm", "Delete", p)
+                        .on_press(|s: &mut State| s.confirm_delete_session()),
+                )
+                .child(
+                    mini_action_button("session-delete-cancel", "Cancel", p)
+                        .on_press(|s: &mut State| s.cancel_delete_session()),
+                ),
+        )
 }
 
 fn profile_pill(state: &State, p: &Palette) -> El {
@@ -6242,9 +6313,14 @@ fn settings_card(key: &str, heading: &str, rows: Vec<El>, p: &Palette) -> El {
         .border(1.0, p.border);
     for (index, row_el) in rows.into_iter().enumerate() {
         if index > 0 {
-            list = list.child(settings_divider(p));
+            list = list.child(settings_divider(p).key(format!("{key}-divider-{index}")));
         }
-        list = list.child(row_el);
+        list = list.child(
+            col()
+                .key(format!("{key}-row-{index}"))
+                .w_full()
+                .child(row_el),
+        );
     }
     col()
         .w_full()
@@ -6255,6 +6331,274 @@ fn settings_card(key: &str, heading: &str, rows: Vec<El>, p: &Palette) -> El {
                 .color(p.text_muted),
         )
         .child(list)
+}
+
+fn settings_model_control(state: &State, p: &Palette) -> El {
+    let current = state
+        .preferred_model
+        .as_ref()
+        .map(|model| model.label())
+        .unwrap_or_else(|| "Follow the profile default".to_owned());
+    let open = state.settings_model_open;
+    let enabled = !state.busy && (state.phase == Phase::Ready || state.demo);
+    let mut button = row()
+        .key("settings-model-toggle")
+        .role("button")
+        .label(format!("Preferred model: {current}. Change model"))
+        .expanded(open)
+        .focusable(enabled)
+        .press_on_return()
+        .items_center()
+        .gap(7.0)
+        .h(30.0)
+        .px(11.0)
+        .radius(8.0)
+        .fill(if open { p.accent_soft } else { p.panel_alt })
+        .border(1.0, if open { p.accent } else { p.border_soft })
+        .child(text(clip(&current, 34)).font(SMALL_STRONG).color(if open {
+            p.accent
+        } else {
+            p.text
+        }))
+        .child(
+            text(if open { "▴" } else { "▾" })
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+    if enabled {
+        button = button
+            .hover_fill(p.hover)
+            .press_fill(p.selected)
+            .on_press(|s: &mut State| s.toggle_settings_model_picker());
+    } else {
+        button = button.disabled(true);
+    }
+    button
+}
+
+fn settings_model_panel(state: &State, p: &Palette) -> El {
+    let query = state.settings_model_search.text.trim().to_lowercase();
+    let mut list = col().key("settings-model-list").w_full().gap(2.0);
+    let mut matched = 0usize;
+    for (provider_index, provider) in state.model_providers.iter().enumerate() {
+        let provider_label = if provider.name.trim().is_empty() {
+            provider.slug.clone()
+        } else {
+            provider.name.clone()
+        };
+        let provider_matches = query.is_empty()
+            || provider_label.to_lowercase().contains(&query)
+            || provider.slug.to_lowercase().contains(&query);
+        let models: Vec<(usize, &String)> = provider
+            .models
+            .iter()
+            .enumerate()
+            .filter(|(_, model)| provider_matches || model.to_lowercase().contains(&query))
+            .collect();
+        if models.is_empty() {
+            continue;
+        }
+        matched += models.len();
+        let mut group = col()
+            .key(format!("settings-model-group-{provider_index}"))
+            .w_full()
+            .gap(2.0)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .px(8.0)
+                    .pt(7.0)
+                    .pb(2.0)
+                    .child(
+                        text(provider_label.clone())
+                            .font(SMALL_STRONG)
+                            .color(p.text_muted),
+                    )
+                    .child(
+                        text(format!("{} models", provider.models.len()))
+                            .font(SMALL)
+                            .color(p.text_faint),
+                    ),
+            );
+        if provider.authenticated == Some(false)
+            || provider
+                .warning
+                .as_deref()
+                .is_some_and(|warning| !warning.trim().is_empty())
+        {
+            group = group.child(
+                text(
+                    provider
+                        .warning
+                        .clone()
+                        .filter(|warning| !warning.trim().is_empty())
+                        .unwrap_or_else(|| "Provider is not signed in.".to_owned()),
+                )
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.warning)
+                .px(8.0)
+                .pb(2.0),
+            );
+        }
+        for (model_index, model) in models {
+            let selected = state.preferred_model.as_ref().is_some_and(|choice| {
+                choice.model == *model
+                    && (choice.provider == provider.slug || choice.provider.is_empty())
+            });
+            let requested_provider = provider.slug.clone();
+            let requested_model = model.clone();
+            group = group.child(
+                row()
+                    .key(format!(
+                        "settings-model-option-{provider_index}-{model_index}"
+                    ))
+                    .role("button")
+                    .label(format!("Use {model} from {provider_label}"))
+                    .checked(selected)
+                    .focusable(true)
+                    .press_on_return()
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .h(30.0)
+                    .px(8.0)
+                    .radius(6.0)
+                    .fill(if selected {
+                        p.accent_soft
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(p.hover)
+                    .press_fill(p.selected)
+                    .on_press(move |s: &mut State| {
+                        s.set_preferred_model_from_settings(&requested_provider, &requested_model)
+                    })
+                    .child(
+                        text(if selected { "✓" } else { "" })
+                            .w(14.0)
+                            .font(SMALL_STRONG)
+                            .color(p.accent),
+                    )
+                    .child(
+                        text(model.clone())
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .font(if selected { SMALL_STRONG } else { BODY })
+                            .color(p.text),
+                    ),
+            );
+        }
+        list = list.child(group);
+    }
+    if matched == 0 {
+        let message = if state.model_providers.is_empty() && state.model_catalog_loading {
+            "Loading models…"
+        } else if state.model_providers.is_empty() {
+            "No models are available for this profile. Configure a provider in Hermes first."
+        } else {
+            "No models match your search."
+        };
+        list = list.child(
+            text(message)
+                .w_full()
+                .wrap()
+                .font(BODY)
+                .color(p.text_muted)
+                .padding(10.0),
+        );
+    }
+    let search = text_input(
+        &state.settings_model_search,
+        TextStyle::new(13.0, 400.0).lh(18.0),
+    )
+    .key("settings-model-search")
+    .label("Search models")
+    .placeholder("Search providers or models", p.text_faint)
+    .single_line()
+    .color(p.text)
+    .w_full()
+    .h(32.0)
+    .px(9.0)
+    .py(6.0)
+    .radius(8.0)
+    .fill(p.panel)
+    .border(1.0, p.border_soft)
+    .focus_border(p.accent)
+    .on_edit(|s: &mut State| &mut s.settings_model_search);
+    col()
+        .key("settings-model-panel")
+        .w_full()
+        .gap(6.0)
+        .px(12.0)
+        .py(10.0)
+        .fill(p.panel_alt)
+        .border_sides([1.0, 0.0, 1.0, 0.0], p.border_soft)
+        .child(search)
+        .child(
+            col()
+                .key("settings-model-list-scroll")
+                .w_full()
+                .h(220.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(list)
+                .scroll_bar_styled(avatar_scroll_bar(p)),
+        )
+}
+
+fn settings_effort_control(state: &State, p: &Palette) -> El {
+    let current = normalize_effort(&state.reasoning_effort);
+    let mut choices = row().items_center().gap(4.0).flex_wrap().max_w(460.0);
+    for (value, label) in [
+        ("", "Default"),
+        ("none", "Off"),
+        ("minimal", "Min"),
+        ("low", "Low"),
+        ("medium", "Med"),
+        ("high", "High"),
+        ("xhigh", "XHigh"),
+        ("max", "Max"),
+        ("ultra", "Ultra"),
+    ] {
+        let key = format!(
+            "settings-effort-{}",
+            if value.is_empty() { "default" } else { value }
+        );
+        choices = choices.child(settings_choice_button(
+            &key,
+            label,
+            current == value,
+            p,
+            move |s: &mut State| s.set_default_reasoning_effort(value),
+        ));
+    }
+    choices
+}
+
+fn settings_fast_control(state: &State, p: &Palette) -> El {
+    row()
+        .items_center()
+        .gap(4.0)
+        .child(settings_choice_button(
+            "settings-fast-off",
+            "Off",
+            !state.fast_mode,
+            p,
+            |s: &mut State| s.set_default_fast_mode(false),
+        ))
+        .child(settings_choice_button(
+            "settings-fast-on",
+            "On",
+            state.fast_mode,
+            p,
+            |s: &mut State| s.set_default_fast_mode(true),
+        ))
 }
 
 fn settings_popup(state: &State, p: &Palette) -> El {
@@ -6502,47 +6846,41 @@ fn settings_popup(state: &State, p: &Palette) -> El {
             )
         }
         SettingsSection::Models => {
-            let model_line = state
-                .preferred_model
-                .as_ref()
-                .map(|model| model.label())
-                .unwrap_or_else(|| "Follow the profile default".to_owned());
-            let effort_line = format!(
-                "{} · Fast {}",
-                effort_short_label(&resolved_effort(&state.reasoning_effort)),
-                if state.fast_mode { "on" } else { "off" }
-            );
-            settings_card(
-                "settings-card-models",
-                "Models",
-                vec![
-                    settings_row(
-                        "Preferred model",
-                        "Starts new chats with the model you last picked in the composer. Per-agent defaults are configured in Agent configuration.",
-                        settings_value(model_line, p),
-                        p,
-                    ),
-                    settings_row(
-                        "Reasoning & Fast",
-                        "Default reasoning effort and Fast mode inherited by new chats.",
-                        settings_value(effort_line, p),
-                        p,
-                    ),
-                    settings_row(
-                        "Reset model preferences",
-                        "Forget the preferred model, reasoning effort and Fast setting saved for new chats.",
-                        agent_action_button(
-                            "settings-clear-model",
-                            "Clear model preferences",
-                            true,
-                            p,
-                            |s| s.clear_model_preferences(),
-                        ),
-                        p,
-                    ),
-                ],
+            let model_control = settings_model_control(state, p);
+            let mut rows = vec![settings_row(
+                "Preferred model",
+                "Starts new chats with the model you pick here. Per-agent defaults are configured in Agent configuration.",
+                model_control,
                 p,
-            )
+            )];
+            if state.settings_model_open {
+                rows.push(settings_model_panel(state, p));
+            }
+            rows.push(settings_row(
+                "Reasoning effort",
+                "Default reasoning effort inherited by new chats. Off disables reasoning on new chats.",
+                settings_effort_control(state, p),
+                p,
+            ));
+            rows.push(settings_row(
+                "Fast mode",
+                "Default Fast mode inherited by new chats when the model supports it.",
+                settings_fast_control(state, p),
+                p,
+            ));
+            rows.push(settings_row(
+                "Reset model preferences",
+                "Forget the preferred model, reasoning effort and Fast setting saved for new chats.",
+                agent_action_button(
+                    "settings-clear-model",
+                    "Clear model preferences",
+                    true,
+                    p,
+                    |s| s.clear_model_preferences(),
+                ),
+                p,
+            ));
+            settings_card("settings-card-models", "Models", rows, p)
         }
         SettingsSection::Privacy => {
             let prefs_path = crate::preferences::default_path()

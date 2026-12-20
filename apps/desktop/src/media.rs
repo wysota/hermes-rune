@@ -231,6 +231,7 @@ pub struct MediaEntry {
 pub struct MediaStore {
     cache: Option<ImageCache>,
     items: HashMap<String, MediaEntry>,
+    bytes: HashMap<String, Arc<[u8]>>,
     generation: u64,
 }
 
@@ -265,6 +266,12 @@ impl MediaStore {
     pub fn remove(&mut self, source: &str) {
         self.generation = self.generation.wrapping_add(1);
         self.items.remove(source);
+        self.bytes.remove(source);
+    }
+
+    /// Original downloaded bytes for a ready media image, used by the transcript download action.
+    pub fn image_bytes(&self, source: &str) -> Option<Arc<[u8]>> {
+        self.bytes.get(source).cloned()
     }
 
     /// Bump the store generation when an image decode/failure wake arrives so view memos rebuild.
@@ -326,7 +333,9 @@ impl MediaStore {
 
     pub fn insert_ready(&mut self, source: &str, bytes: impl Into<Arc<[u8]>>) {
         self.generation = self.generation.wrapping_add(1);
-        let image = self.ensure_cache().load(bytes.into());
+        let bytes: Arc<[u8]> = bytes.into();
+        let image = self.ensure_cache().load(bytes.clone());
+        self.bytes.insert(source.to_owned(), bytes);
         self.items.insert(
             source.to_owned(),
             MediaEntry {
@@ -337,6 +346,7 @@ impl MediaStore {
 
     pub fn insert_failed(&mut self, source: &str, message: String) {
         self.generation = self.generation.wrapping_add(1);
+        self.bytes.remove(source);
         self.items.insert(
             source.to_owned(),
             MediaEntry {
@@ -349,9 +359,11 @@ impl MediaStore {
     pub fn preload_fixture(&mut self, source: &str, bytes: &[u8]) {
         self.generation = self.generation.wrapping_add(1);
         let cache = ImageCache::new(Arc::new(|| {}));
-        let image = cache.load(bytes.to_vec());
+        let bytes: Arc<[u8]> = Arc::from(bytes);
+        let image = cache.load(bytes.clone());
         let _ = image.wait();
         self.cache = Some(cache);
+        self.bytes.insert(source.to_owned(), bytes);
         self.items.insert(
             source.to_owned(),
             MediaEntry {

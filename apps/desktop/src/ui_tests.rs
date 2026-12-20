@@ -367,6 +367,14 @@ fn media_scene_preloads_the_image_and_sync_marks_unknown_images_loading() {
         .is_some(),
         "decoded image element missing"
     );
+    assert!(
+        rt.find(&format!(
+            "entry-1-{}-b0-download",
+            rt.state.timeline.entries()[1].id
+        ))
+        .is_some(),
+        "on-hover image download button missing"
+    );
 
     let mut live = State::new(Endpoint::default(), None);
     live.timeline.apply_event(&GatewayEvent::new(
@@ -421,6 +429,47 @@ fn media_memos_update_when_async_decode_finishes() {
         "decoded image card should replace the placeholder"
     );
     assert!(rt.find(&image_key).is_some());
+}
+
+#[test]
+fn chat_image_download_button_saves_the_original_bytes() {
+    let mut rt = runtime(State::demo_scene("media"), true);
+    let entry_id = rt.state.timeline.entries()[1].id.clone();
+    let image_key = format!("entry-1-{entry_id}-b0-img");
+    let download_key = format!("entry-1-{entry_id}-b0-download");
+    let (image_x, image_y) = rt.find(&image_key).expect("decoded chat image");
+    rt.pointer_move(image_x, image_y);
+    rt.frame(1.0 / 60.0);
+    let (button_x, button_y) = rt.find(&download_key).expect("download button");
+    rt.pointer_down(button_x, button_y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(button_x, button_y);
+    rt.frame(1.0 / 60.0);
+
+    let path = std::env::temp_dir().join(format!(
+        "hermes-rune-download-test-{}-{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    rt.resolve_file_dialog(Some(path.clone()))
+        .expect("resolve save dialog");
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        std::fs::read(&path).expect("downloaded image exists"),
+        include_bytes!("../../../fixtures/demo-cat.png")
+    );
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("Image saved to")
+    );
+    let _ = std::fs::remove_file(path);
 }
 
 #[test]
@@ -536,6 +585,70 @@ fn sidebar_search_and_session_actions_are_wired() {
     assert!(rt.find("session-delete-panel").is_some());
     assert!(rt.find("session-delete-confirm").is_some());
     assert!(rt.find("session-delete-cancel").is_some());
+}
+
+#[test]
+fn session_rename_is_inline_in_card_and_delete_confirm_sits_under_selected_row() {
+    fn rect(rt: &Runtime<State>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element `{key}`"))
+            .rect
+    }
+
+    let mut rt = runtime(State::demo_scene("demo"), true);
+    let card_before = rect(&rt, "session-card-0");
+    click(&mut rt, "session-menu-button");
+    click(&mut rt, "session-menu-rename");
+    assert!(rt.state.rename_open);
+    let card_renaming = rect(&rt, "session-card-0");
+    let input = rect(&rt, "session-rename-input");
+    assert!(
+        input[0] >= card_renaming[0]
+            && input[1] >= card_renaming[1]
+            && input[0] + input[2] <= card_renaming[0] + card_renaming[2] + 1.0
+            && input[1] + input[3] <= card_renaming[1] + card_renaming[3] + 1.0,
+        "rename input should be inside the session card: input={input:?} card={card_renaming:?}"
+    );
+    assert!(
+        input[1] < card_before[1] + card_before[3] + 20.0,
+        "rename input should replace the title inside the row, not sit above the session list"
+    );
+    rt.key(KeyEvent {
+        key: Key::Text("Zed".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.rename_draft.text.contains("Zed"),
+        "inline rename input should receive focus and typing: {:?}",
+        rt.state.rename_draft.text
+    );
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.rename_open, "Escape should cancel inline rename");
+
+    click(&mut rt, "session-menu-button");
+    click(&mut rt, "session-menu-delete");
+    rt.settle_all();
+    for _ in 0..20 {
+        rt.frame(1.0 / 60.0);
+    }
+    let card = rect(&rt, "session-card-0");
+    let panel = rect(&rt, "session-delete-panel");
+    let next = rect(&rt, "session-row-1");
+    assert!(
+        panel[1] >= card[1] + card[3] - 1.0 && panel[1] < next[1],
+        "delete confirmation should sit directly under its session item: card={card:?} panel={panel:?} next={next:?}"
+    );
+    assert!(
+        (panel[2] - card[2]).abs() < 1.0,
+        "delete confirmation should match the session item width: card={card:?} panel={panel:?}"
+    );
 }
 
 #[test]
@@ -663,6 +776,49 @@ fn settings_panel_is_full_size_and_exposes_appearance_connection_and_privacy_con
     assert!(rt.find("settings-panel").is_none());
     assert!(rt.find("composer").is_some());
     assert_eq!(rt.state.settings_search.text, "");
+}
+
+#[test]
+fn settings_model_reasoning_and_fast_controls_are_editable_in_demo() {
+    let mut rt = runtime(State::demo_scene("settings"), true);
+    click(&mut rt, "settings-nav-models");
+    assert!(rt.find("settings-model-toggle").is_some());
+    assert!(rt.find("settings-effort-high").is_some());
+    assert!(rt.find("settings-fast-on").is_some());
+
+    click(&mut rt, "settings-model-toggle");
+    assert!(rt.find("settings-model-panel").is_some());
+    assert!(rt.find("settings-model-search").is_some());
+    assert!(rt.find("settings-model-option-0-0").is_some());
+    assert!(rt.find("settings-model-option-1-1").is_some());
+    click(&mut rt, "settings-model-search");
+    rt.key(KeyEvent {
+        key: Key::Text("qwen".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.settings_model_search.text, "qwen");
+    assert!(rt.find("settings-model-option-1-1").is_some());
+    assert!(rt.find("settings-model-option-0-0").is_none());
+    click(&mut rt, "settings-model-option-1-1");
+    let preferred = rt.state.preferred_model.as_ref().expect("model picked");
+    assert_eq!(preferred.provider, "opencode-go");
+    assert_eq!(preferred.model, "qwen3-coder");
+    assert!(rt.find("settings-model-panel").is_none());
+
+    click(&mut rt, "settings-effort-high");
+    assert_eq!(rt.state.reasoning_effort, "high");
+    click(&mut rt, "settings-fast-on");
+    assert!(rt.state.fast_mode);
+    assert_eq!(rt.state.service_tier, "priority");
+    click(&mut rt, "settings-fast-off");
+    assert!(!rt.state.fast_mode);
+    assert_eq!(rt.state.service_tier, "normal");
+
+    click(&mut rt, "settings-clear-model");
+    assert!(rt.state.preferred_model.is_none());
+    assert!(rt.state.reasoning_effort.is_empty());
+    assert!(!rt.state.fast_mode);
 }
 
 #[test]
@@ -1306,6 +1462,30 @@ fn agent_description_and_schema_driven_config_edit_in_demo() {
     );
     click(&mut rt, "agent-config-cancel");
     assert!(!rt.state.agent_config_dirty());
+}
+
+#[test]
+fn agent_config_text_inputs_accept_typing_in_demo() {
+    let mut rt = runtime(State::demo_scene("agent-workspace"), true);
+    assert!(rt.find("agent-config-terminal-cwd-input").is_some());
+    click(&mut rt, "agent-config-terminal-cwd-input");
+    rt.key(KeyEvent {
+        key: Key::Text("X".into()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .agent_config_text
+            .get("terminal.cwd")
+            .is_some_and(|edit| edit.text.contains('X')),
+        "text input should accept typing: {:?}",
+        rt.state
+            .agent_config_text
+            .get("terminal.cwd")
+            .map(|e| &e.text)
+    );
+    assert!(rt.state.agent_config_dirty());
 }
 
 #[test]
