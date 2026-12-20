@@ -652,12 +652,43 @@ fn chat_image_click_opens_full_size_overlay_and_closes() {
     let mut rt = runtime(State::demo_scene("media"), true);
     let entry_id = rt.state.timeline.entries()[1].id.clone();
     let image_key = format!("entry-1-{entry_id}-b0-img");
+    let inline_before = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(&image_key))
+        .expect("inline image")
+        .rect;
+    assert!((inline_before[2] - 520.0).abs() < 0.5);
+
     click(&mut rt, &image_key);
     assert!(rt.state.image_viewer.is_some());
     assert!(
         rt.find_by_role("dialog", "Image preview cat.jpg").is_ok(),
         "image lightbox dialog missing"
     );
+    let first_open = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("image-viewer-picture"))
+        .expect("full-size image picture")
+        .rect;
+    assert!(
+        first_open[2] > inline_before[2] + 1.0 && first_open[2] < 639.0,
+        "opening should zoom out from the inline image toward its full size, got {first_open:?}"
+    );
+    for _ in 0..240 {
+        rt.frame(1.0 / 120.0);
+        let Some(picture) = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("image-viewer-picture"))
+        else {
+            break;
+        };
+        if (picture.rect[2] - 640.0).abs() < 0.05 && (picture.rect[3] - 400.0).abs() < 0.05 {
+            break;
+        }
+    }
     let picture = rt
         .elements()
         .into_iter()
@@ -682,9 +713,37 @@ fn chat_image_click_opens_full_size_overlay_and_closes() {
     );
 
     click(&mut rt, "image-viewer-close");
-    rt.frame(1.0 / 60.0);
     assert!(rt.state.image_viewer.is_none());
     assert!(rt.find("image-viewer").is_none());
+    let first_return = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(&image_key))
+        .expect("inline image returning")
+        .rect;
+    assert!(
+        first_return[2] > inline_before[2] + 1.0 && first_return[2] < 639.0,
+        "closing should zoom the overlay image back toward the chat slot, got {first_return:?}"
+    );
+    let mut returned = first_return;
+    for _ in 0..240 {
+        rt.frame(1.0 / 120.0);
+        let Some(el) = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(&image_key))
+        else {
+            break;
+        };
+        returned = el.rect;
+        if (0..4).all(|axis| (returned[axis] - inline_before[axis]).abs() < 0.5) {
+            break;
+        }
+    }
+    assert!(
+        (0..4).all(|axis| (returned[axis] - inline_before[axis]).abs() < 0.5),
+        "closing should land on the inline image rect {inline_before:?}, got {returned:?}"
+    );
 
     click(&mut rt, &image_key);
     assert!(rt.find("image-viewer").is_some());
@@ -695,6 +754,9 @@ fn chat_image_click_opens_full_size_overlay_and_closes() {
     rt.frame(1.0 / 60.0);
     assert!(rt.state.image_viewer.is_none());
     assert!(rt.find("image-viewer").is_none());
+    for _ in 0..120 {
+        rt.frame(1.0 / 120.0);
+    }
 
     click(&mut rt, &image_key);
     assert!(rt.find("image-viewer").is_some());
@@ -725,6 +787,10 @@ fn large_chat_image_scales_down_to_fit_the_window() {
     rt.pointer_up(400.0, 200.0);
     rt.frame(1.0 / 60.0);
     assert!(rt.state.image_viewer.is_some());
+    // Let the zoom-in flight land before checking the fitted geometry.
+    for _ in 0..120 {
+        rt.frame(1.0 / 120.0);
+    }
     let picture = rt
         .elements()
         .into_iter()
@@ -3100,4 +3166,103 @@ fn agent_settings_empty_roster_and_model_catalog_states_render() {
     let rt = runtime(state, true);
     assert!(rt.find("agent-empty-detail").is_some());
     assert!(rt.find("agent-create").is_some());
+}
+
+#[test]
+fn closing_image_lightbox_keeps_transcript_scroll_position() {
+    let mut state = State::demo_scene("media");
+    state.timeline = hermes_protocol::Timeline::new();
+    for index in 0..5 {
+        state
+            .timeline
+            .add_user_message(&format!("Filler question {index}"), None);
+        state.timeline.apply_event(&GatewayEvent::new(
+            "message.complete",
+            Some("demo-runtime"),
+            json!({"text": format!("Filler reply {index}\n\n{}", "Some long reply text to take space. ".repeat(8))}),
+        ));
+    }
+    state
+        .timeline
+        .add_user_message("Show me a picture of a cat", None);
+    state.timeline.apply_event(&GatewayEvent::new(
+        "message.start",
+        Some("demo-runtime"),
+        json!({}),
+    ));
+    state.timeline.apply_event(&GatewayEvent::new(
+        "message.complete",
+        Some("demo-runtime"),
+        json!({"text": "MEDIA:/home/wysota/.hermes/cache/scratch/cat.jpg\n\nA sleepy orange tabby on a bed. Demo fixture loaded from `MEDIA:` — no gateway call."}),
+    ));
+    let mut rt = runtime(state, true);
+    let transcript_key = rt
+        .elements()
+        .into_iter()
+        .find_map(|e| {
+            e.key
+                .as_deref()
+                .filter(|key| key.starts_with("transcript-demo") && e.scroll_axes[1])
+                .map(str::to_owned)
+        })
+        .expect("transcript viewport");
+    let initial = rt
+        .scroll_offset_f64(&transcript_key)
+        .expect("initial scroll offset")
+        .1;
+    let max = rt.scroll_max_f64(&transcript_key).expect("scroll range").1;
+    assert!(
+        (initial - max).abs() < 0.5 && initial > 200.0,
+        "transcript should start pinned to bottom: offset={initial}, max={max}"
+    );
+    rt.wheel(800.0, 300.0, 120.0);
+    for _ in 0..30 {
+        rt.frame(1.0 / 120.0);
+    }
+    let before = rt
+        .scroll_offset_f64(&transcript_key)
+        .expect("scrolled offset")
+        .1;
+    assert!(
+        before < initial - 50.0,
+        "test should start away from the bottom, offset={before} initial={initial}"
+    );
+    let image_key = rt
+        .elements()
+        .into_iter()
+        .find_map(|e| {
+            e.key
+                .as_deref()
+                .filter(|key| key.ends_with("-img") && !key.starts_with("image-viewer"))
+                .map(str::to_owned)
+        })
+        .expect("image key");
+
+    click(&mut rt, &image_key);
+    assert!(rt.state.image_viewer.is_some());
+    for _ in 0..100 {
+        rt.frame(1.0 / 120.0);
+    }
+    let while_open = rt
+        .scroll_offset_f64(&transcript_key)
+        .expect("offset while open")
+        .1;
+    assert!(
+        (while_open - before).abs() < 0.5,
+        "opening the image should keep transcript scroll {before}, got {while_open}"
+    );
+
+    click(&mut rt, "image-viewer-close");
+    assert!(rt.state.image_viewer.is_none());
+    for _ in 0..100 {
+        rt.frame(1.0 / 120.0);
+    }
+    let after = rt
+        .scroll_offset_f64(&transcript_key)
+        .expect("offset after close")
+        .1;
+    assert!(
+        (after - before).abs() < 0.5,
+        "closing the image should keep transcript scroll {before}, got {after} (bottom is {max})"
+    );
 }

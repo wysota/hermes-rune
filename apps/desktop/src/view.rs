@@ -22,8 +22,8 @@ use crate::preferences::ToolActionPreview;
 use crate::session_source::{SourceBadge, SourceGlyph};
 use crate::state::{AttachmentKind, ComposerAttachment};
 use crate::state::{
-    Phase, REASONING_EFFORTS, SignInState, State, clip, effort_label, effort_short_label,
-    normalize_effort, profile_label_for, resolved_effort,
+    ImageViewer, Phase, REASONING_EFFORTS, SignInState, State, clip, effort_label,
+    effort_short_label, normalize_effort, profile_label_for, resolved_effort,
 };
 use crate::theme::{Palette, palette};
 
@@ -95,37 +95,30 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         })
         .child(sidebar_shell(state, &p, dark))
         .child(main(state, &p, dark, reduced_motion));
-    if state.model_picker_open
-        || state.model_options_open
-        || state.profile_picker_open
-        || state.session_menu_open
-        || state.image_viewer.is_some()
-    {
-        let mut root = col()
-            .key("app-root")
-            .w_full()
-            .h_full()
-            .fill(p.bg)
-            .child(app);
-        if state.model_picker_open {
-            root = root.child(model_picker(state, &p));
-        }
-        if state.model_options_open {
-            root = root.child(model_options_popup(state, &p));
-        }
-        if state.profile_picker_open {
-            root = root.child(profile_picker(state, &p));
-        }
-        if state.session_menu_open {
-            root = root.child(session_menu(state, &p));
-        }
-        if let Some(source) = state.image_viewer.as_deref() {
-            root = root.child(image_viewer_overlay(source, state, &p, window_w, window_h));
-        }
-        root
-    } else {
-        app
+    // Keep one stable root around the app so opening or closing an overlay never remounts the
+    // transcript viewport (which would drop its scroll position back to the bottom).
+    let mut root = col()
+        .key("app-root")
+        .w_full()
+        .h_full()
+        .fill(p.bg)
+        .child(app);
+    if state.model_picker_open {
+        root = root.child(model_picker(state, &p));
     }
+    if state.model_options_open {
+        root = root.child(model_options_popup(state, &p));
+    }
+    if state.profile_picker_open {
+        root = root.child(profile_picker(state, &p));
+    }
+    if state.session_menu_open {
+        root = root.child(session_menu(state, &p));
+    }
+    if let Some(viewer) = state.image_viewer.as_ref() {
+        root = root.child(image_viewer_overlay(viewer, state, &p, window_w, window_h));
+    }
+    root
 }
 
 const SIDEBAR_HANDLE_WIDTH: f32 = 6.0;
@@ -1959,6 +1952,10 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
                         }
                     })
                     .collect();
+                let viewer_matched = state
+                    .image_viewer
+                    .as_ref()
+                    .map(|viewer| viewer.matched.as_str());
                 let version = (
                     dark,
                     reduced_motion,
@@ -1969,6 +1966,7 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
                     preview_mode,
                     preview_id,
                     media_generation,
+                    viewer_matched,
                     expanded_actions,
                     slots
                         .iter()
@@ -2022,6 +2020,11 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
                     entry.streaming,
                 );
             let stream_line = state.stream_reveal_line(entry);
+            let viewer_in_entry = state.image_viewer.as_ref().is_some_and(|viewer| {
+                viewer
+                    .matched
+                    .starts_with(&format!("entry-{index}-{}-", entry.id))
+            });
             // Unchanged entries reuse their built Rune subtree instead of re-parsing Markdown,
             // re-highlighting code and recreating widgets on every keystroke or token delta.
             let version = (
@@ -2036,6 +2039,7 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
                 (show_edit, show_regenerate, thought_open, stream_line),
                 media_generation,
                 avatar_version,
+                viewer_in_entry,
             );
             let memo_id = format!("{transcript_key}-entry-{index}-{}", entry.id);
             column = column.child(memo(memo_id, version, || {
@@ -3567,13 +3571,14 @@ const IMAGE_VIEWER_FRAME_PAD: f32 = 4.0;
 /// Full-window image lightbox: shows the image at its full natural size when it fits, or scales
 /// it down proportionally to fit inside the window. Clicking the scrim, Close, or Escape closes it.
 fn image_viewer_overlay(
-    raw_source: &str,
+    viewer: &ImageViewer,
     state: &State,
     p: &Palette,
     window_w: f32,
     window_h: f32,
 ) -> El {
-    let source = media::normalize_source(raw_source);
+    let source = media::normalize_source(&viewer.source);
+    let matched = viewer.matched.clone();
     let name = media::display_name(&source);
     let max_w = (window_w - 2.0 * IMAGE_VIEWER_PAD - 2.0 * IMAGE_VIEWER_FRAME_PAD).max(1.0);
     let max_h = (window_h - 2.0 * IMAGE_VIEWER_PAD - 2.0 * IMAGE_VIEWER_FRAME_PAD).max(1.0);
@@ -3595,6 +3600,7 @@ fn image_viewer_overlay(
                         .pixels_fit(image.pixels(), SurfaceFit::Fit)
                         .role("img")
                         .label(format!("Full-size image {name}"))
+                        .matched(matched)
                 }
                 None => media_placeholder("image-viewer", &name, "Decoding image…", p, false),
             }
@@ -3635,9 +3641,8 @@ fn image_viewer_overlay(
                 .w_full()
                 .h_full()
                 .fill(scrim)
-                .on_background_press(|s: &mut State, tx: &mut rune::Tx| {
+                .on_background_press(|s: &mut State, _tx: &mut rune::Tx| {
                     s.close_image_viewer();
-                    tx.instant();
                 })
                 .a11y_hidden(),
         )
@@ -3677,9 +3682,8 @@ fn image_viewer_overlay(
                 .hover_fill(p.hover)
                 .press_fill(p.selected)
                 .child(text("Close").font(SMALL_STRONG).color(p.text))
-                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                .on_press(|s: &mut State, _tx: &mut rune::Tx| {
                     s.close_image_viewer();
-                    tx.instant();
                 }),
         )
 }
@@ -3759,6 +3763,12 @@ fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
             let download_source = source.clone();
             let open_source = source.clone();
             let open_name = name.clone();
+            let matched_id = format!("{key}-img");
+            let viewer_open = state
+                .image_viewer
+                .as_ref()
+                .is_some_and(|viewer| viewer.matched == matched_id);
+            let open_matched = matched_id.clone();
             let download_button = row()
                 .key(format!("{key}-download"))
                 .role("button")
@@ -3813,8 +3823,15 @@ fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
                                 .w(display_w)
                                 .h(display_h)
                                 .hover_group()
-                                .child(
-                                    el().key(format!("{key}-img"))
+                                .child(if viewer_open {
+                                    // Keep the inline slot occupied while the overlay image is open,
+                                    // so the transcript layout and scroll position do not shift.
+                                    el().key(format!("{key}-img-placeholder"))
+                                        .w(display_w)
+                                        .h(display_h)
+                                        .transition(Transition::none())
+                                } else {
+                                    el().key(matched_id.clone())
                                         .w(display_w)
                                         .h(display_h)
                                         .radius(10.0)
@@ -3825,11 +3842,14 @@ fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
                                         .focusable(true)
                                         .press_on_return()
                                         .cursor(Cursor::Pointer)
-                                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
-                                            s.open_image_viewer(open_source.clone());
-                                            tx.instant();
-                                        }),
-                                )
+                                        .matched(matched_id)
+                                        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                                            s.open_image_viewer(
+                                                open_source.clone(),
+                                                open_matched.clone(),
+                                            );
+                                        })
+                                })
                                 .child(download_button.pin(None, Some(8.0), Some(8.0), None)),
                         ),
                 )

@@ -311,6 +311,14 @@ impl SignInState {
     }
 }
 
+/// Full-window image preview state: the normalized source and the matched-motion id
+/// shared with the inline chat image so opening/closing can zoom between the two.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageViewer {
+    pub source: String,
+    pub matched: String,
+}
+
 pub struct State {
     pub endpoint: Endpoint,
     pub demo: bool,
@@ -468,8 +476,8 @@ pub struct State {
     pub editing: Option<EditingMessage>,
     /// True while a file drag hovers the window.
     pub drop_hover: bool,
-    /// Source path of the image open in the full-window preview overlay.
-    pub image_viewer: Option<String>,
+    /// Source path and matched-motion id of the image open in the full-window preview overlay.
+    pub image_viewer: Option<ImageViewer>,
     last_event_seq: Option<i64>,
     replay_epoch: Option<String>,
     replay_seq: u64,
@@ -4699,8 +4707,11 @@ impl State {
         self.model_options_open = false;
     }
 
-    pub fn open_image_viewer(&mut self, source: impl Into<String>) {
-        self.image_viewer = Some(source.into());
+    pub fn open_image_viewer(&mut self, source: impl Into<String>, matched: impl Into<String>) {
+        self.image_viewer = Some(ImageViewer {
+            source: source.into(),
+            matched: matched.into(),
+        });
         self.model_picker_open = false;
         self.model_options_open = false;
         self.profile_picker_open = false;
