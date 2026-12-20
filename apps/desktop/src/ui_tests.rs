@@ -1461,8 +1461,18 @@ fn state_with_live_tool(preview_mode: ToolActionPreview) -> State {
     state
 }
 
+fn state_with_completed_tool(preview_mode: ToolActionPreview) -> State {
+    let mut state = state_with_live_tool(preview_mode);
+    state.handle_event(GatewayEvent::new(
+        "tool.complete",
+        Some("live-runtime"),
+        json!({"tool_id":"t1","summary":"All passed"}),
+    ));
+    state
+}
+
 #[test]
-fn new_live_actions_preview_separately_while_collapsed_then_hide() {
+fn running_tool_stays_visible_with_spinners_until_finished() {
     let state = state_with_live_tool(ToolActionPreview::Separate);
     let expiry = state
         .tool_action_preview
@@ -1472,6 +1482,86 @@ fn new_live_actions_preview_separately_while_collapsed_then_hide() {
     let group_key = format!("{}:t1", state.transcript_epoch());
     let mut rt = runtime(state, true);
     assert!(!rt.state.tool_group_expanded(&group_key));
+    assert!(
+        rt.find("tool-group-spinner-t1").is_some(),
+        "the working-for header should show a spinner while the tool runs"
+    );
+    assert!(
+        rt.find("tool-group-active-row-t1").is_some(),
+        "a running tool entry must stay visible outside the collapsed group"
+    );
+    assert!(
+        rt.find("tool-group-active-row-t1-spinner").is_some(),
+        "the running tool entry should show its own spinner"
+    );
+    assert!(rt.find("tool-group-preview-row-t1").is_none());
+
+    // The preview timeout must not hide a tool that is still running.
+    rt.update(|state, tx| {
+        assert!(state.expire_tool_action_preview_at(expiry + 0.1));
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.tool_action_preview.is_none());
+    assert!(rt.find("tool-group-active-row-t1").is_some());
+    assert!(rt.find("tool-group-active-row-t1-spinner").is_some());
+    assert!(rt.find("tool-group-spinner-t1").is_some());
+
+    // Expanding the group moves the active row into its body but keeps both spinners alive.
+    click(&mut rt, "tool-group-toggle-t1");
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("tool-group-active-row-t1").is_none());
+    assert!(rt.find("tool-group-row-t1-0-spinner").is_some());
+    assert!(rt.find("tool-group-spinner-t1").is_some());
+    click(&mut rt, "tool-group-toggle-t1");
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    // Finishing the tool stops both spinners and collapses the row into the group; the
+    // completed-action preview then fades out and leaves the group header.
+    rt.update(|state, tx| {
+        state.handle_event(GatewayEvent::new(
+            "tool.complete",
+            Some("live-runtime"),
+            json!({"tool_id":"t1","summary":"All passed"}),
+        ));
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("tool-group-active-row-t1").is_none());
+    assert!(rt.find("tool-group-active-row-t1-spinner").is_none());
+    assert!(rt.find("tool-group-spinner-t1").is_none());
+    assert!(rt.find("tool-group-preview-row-t1").is_some());
+    let expiry = rt
+        .state
+        .tool_action_preview
+        .as_ref()
+        .expect("completion arms a preview")
+        .expires_at;
+    rt.update(|state, tx| {
+        assert!(state.expire_tool_action_preview_at(expiry + 0.1));
+        tx.animated();
+    });
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("tool-group-preview-row-t1").is_none());
+    assert!(rt.find("tool-group-toggle-t1").is_some());
+}
+
+#[test]
+fn new_live_actions_preview_separately_while_collapsed_then_hide() {
+    let state = state_with_completed_tool(ToolActionPreview::Separate);
+    let expiry = state
+        .tool_action_preview
+        .as_ref()
+        .expect("a completed action arms a preview")
+        .expires_at;
+    let group_key = format!("{}:t1", state.transcript_epoch());
+    let mut rt = runtime(state, true);
+    assert!(!rt.state.tool_group_expanded(&group_key));
+    assert!(rt.find("tool-group-active-row-t1").is_none());
     assert!(rt.find("tool-group-preview-row-t1").is_some());
     assert!(rt.find("tool-group-inline-preview-t1").is_none());
 
@@ -1497,6 +1587,11 @@ fn new_live_action_preview_fades_in_and_out() {
             Some("live-runtime"),
             json!({"tool_id":"t1","name":"terminal","context":"Run tests","preview":"cargo test"}),
         ));
+        state.handle_event(GatewayEvent::new(
+            "tool.complete",
+            Some("live-runtime"),
+            json!({"tool_id":"t1","summary":"All passed"}),
+        ));
         tx.animated();
     });
     rt.frame(1.0 / 60.0);
@@ -1507,7 +1602,7 @@ fn new_live_action_preview_fades_in_and_out() {
             .find(|element| element.key.as_deref() == Some("tool-group-preview-row-t1"))
             .map(|element| element.opacity)
     };
-    let entering = preview_opacity(&rt).expect("preview row mounts on tool.start");
+    let entering = preview_opacity(&rt).expect("preview row mounts when the action completes");
     assert!(
         entering < 1.0,
         "preview row should fade in from transparent, opacity={entering}"
@@ -1567,6 +1662,11 @@ fn new_live_action_inline_preview_fades_in_and_out() {
             Some("live-runtime"),
             json!({"tool_id":"t1","name":"terminal","context":"Run tests","preview":"cargo test"}),
         ));
+        state.handle_event(GatewayEvent::new(
+            "tool.complete",
+            Some("live-runtime"),
+            json!({"tool_id":"t1","summary":"All passed"}),
+        ));
         tx.animated();
     });
     rt.frame(1.0 / 60.0);
@@ -1577,7 +1677,7 @@ fn new_live_action_inline_preview_fades_in_and_out() {
             .find(|element| element.key.as_deref() == Some("tool-group-inline-preview-t1"))
             .map(|element| element.opacity)
     };
-    let entering = preview_opacity(&rt).expect("inline preview mounts on tool.start");
+    let entering = preview_opacity(&rt).expect("inline preview mounts when the action completes");
     assert!(
         entering < 1.0,
         "inline preview should fade in, opacity={entering}"
@@ -1618,15 +1718,16 @@ fn new_live_action_inline_preview_fades_in_and_out() {
 
 #[test]
 fn new_live_actions_preview_inline_after_the_header_then_hide() {
-    let state = state_with_live_tool(ToolActionPreview::Inline);
+    let state = state_with_completed_tool(ToolActionPreview::Inline);
     let expiry = state
         .tool_action_preview
         .as_ref()
-        .expect("a new action arms a preview")
+        .expect("a completed action arms a preview")
         .expires_at;
     let mut rt = runtime(state, true);
     assert!(rt.find("tool-group-inline-preview-t1").is_some());
     assert!(rt.find("tool-group-preview-row-t1").is_none());
+    assert!(rt.find("tool-group-active-row-t1").is_none());
 
     rt.update(|state, tx| {
         assert!(state.expire_tool_action_preview_at(expiry + 0.1));

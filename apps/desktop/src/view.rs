@@ -1942,6 +1942,7 @@ fn transcript(state: &State, p: &Palette, dark: bool) -> El {
                         slots,
                         state,
                         p,
+                        dark,
                     )
                 }));
                 index = group.end;
@@ -1967,7 +1968,7 @@ fn transcript(state: &State, p: &Palette, dark: bool) -> El {
             );
             let memo_id = format!("{transcript_key}-entry-{index}-{}", entry.id);
             column = column.child(memo(memo_id, version, || {
-                render_entry(index, entry, state, p, show_edit, show_regenerate)
+                render_entry(index, entry, state, p, show_edit, show_regenerate, dark)
             }));
             index += 1;
         }
@@ -2091,6 +2092,7 @@ fn render_entry(
     p: &Palette,
     show_edit: bool,
     show_regenerate: bool,
+    dark: bool,
 ) -> El {
     let key = format!("entry-{index}-{}", entry.id);
     match entry.role {
@@ -2200,7 +2202,7 @@ fn render_entry(
         EntryRole::Tool => {
             let action_key = format!("{}:{}", state.transcript_epoch(), entry.id);
             let expanded = state.tool_action_expanded(&action_key);
-            tool_row(key, action_key, expanded, entry, state, p)
+            tool_row(key, action_key, expanded, entry, state, p, dark)
         }
         EntryRole::System => row().key(key).w_full().justify_center().child(
             col()
@@ -2409,6 +2411,16 @@ fn table_cell(
         .child(body)
 }
 
+fn tool_spinner(key: String, label: String, size: f32, p: &Palette, dark: bool) -> El {
+    Spinner::new()
+        .size(size)
+        .color(p.accent)
+        .essential(true)
+        .build(&Kit::neutral(dark))
+        .key(key)
+        .label(label)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn tool_group(
     widget_key: String,
@@ -2419,8 +2431,20 @@ fn tool_group(
     entries: &[Entry],
     state: &State,
     p: &Palette,
+    dark: bool,
 ) -> El {
     let (preview_mode, preview_entry) = preview;
+    // Running entries are rendered outside the collapsed group body until they finish, so the
+    // transient preview only applies to recently completed actions.
+    let preview_entry = preview_entry.filter(|entry| entry.status != EntryStatus::Running);
+    let active_entries: Vec<&Entry> = if open {
+        Vec::new()
+    } else {
+        entries
+            .iter()
+            .filter(|entry| entry.status == EntryStatus::Running)
+            .collect()
+    };
     let first_id = &entries[0].id;
     let summary = tool_group_summary(group);
     let count = entries.len();
@@ -2469,8 +2493,17 @@ fn tool_group(
                 })
                 .motion(Spring::new(0.22, 0.0))
                 .a11y_hidden(),
-        )
-        .child(text(summary).font(SMALL_STRONG).color(p.text_muted));
+        );
+    if group.running {
+        toggle = toggle.child(tool_spinner(
+            format!("tool-group-spinner-{first_id}"),
+            format!("{summary} — agent working"),
+            14.0,
+            p,
+            dark,
+        ));
+    }
+    toggle = toggle.child(text(summary).font(SMALL_STRONG).color(p.text_muted));
     if let Some(label) = inline_preview {
         toggle = toggle.child(
             text(format!("· {label}"))
@@ -2483,12 +2516,12 @@ fn tool_group(
                 .transition(Transition::opacity()),
         );
     }
+    let epoch = state.transcript_epoch();
     let mut body = col()
         .key(format!("tool-group-body-{first_id}"))
         .w_full()
         .min_w(0.0)
         .gap(6.0);
-    let epoch = state.transcript_epoch();
     for (offset, entry) in entries.iter().enumerate() {
         let action_key = format!("{epoch}:{}", entry.id);
         let expanded = state.tool_action_expanded(&action_key);
@@ -2499,33 +2532,51 @@ fn tool_group(
             entry,
             state,
             p,
+            dark,
         ));
     }
     let body = body.animated_height_auto(open, Curve::tween_proportional(0.22, Easing::EASE_OUT));
     let mut group = col().key(widget_key).w_full().gap(3.0).child(toggle);
-    if preview_mode == ToolActionPreview::Separate {
-        let mut preview_body = col()
-            .key(format!("tool-group-preview-body-{first_id}"))
-            .w_full()
-            .min_w(0.0);
-        if let Some(entry) = preview_entry {
-            let action_key = format!("{epoch}:{}", entry.id);
-            let expanded = state.tool_action_expanded(&action_key);
-            preview_body = preview_body.child(tool_row(
-                format!("tool-group-preview-row-{}", entry.id),
-                action_key,
-                expanded,
-                entry,
-                state,
-                p,
-            ));
-        }
-        let preview_body = preview_body.animated_height_auto(
-            preview_entry.is_some() && !open,
-            Curve::tween_proportional(0.22, Easing::EASE_OUT),
-        );
-        group = group.child(preview_body);
+    let preview_row = (preview_mode == ToolActionPreview::Separate)
+        .then_some(preview_entry)
+        .flatten();
+    let has_live_rows = !active_entries.is_empty() || preview_row.is_some();
+    let mut live_body = col()
+        .key(format!("tool-group-preview-body-{first_id}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0);
+    for entry in active_entries {
+        let action_key = format!("{epoch}:{}", entry.id);
+        let expanded = state.tool_action_expanded(&action_key);
+        live_body = live_body.child(tool_row(
+            format!("tool-group-active-row-{}", entry.id),
+            action_key,
+            expanded,
+            entry,
+            state,
+            p,
+            dark,
+        ));
     }
+    if let Some(entry) = preview_row {
+        let action_key = format!("{epoch}:{}", entry.id);
+        let expanded = state.tool_action_expanded(&action_key);
+        live_body = live_body.child(tool_row(
+            format!("tool-group-preview-row-{}", entry.id),
+            action_key,
+            expanded,
+            entry,
+            state,
+            p,
+            dark,
+        ));
+    }
+    let live_body = live_body.animated_height_auto(
+        !open && has_live_rows,
+        Curve::tween_proportional(0.22, Easing::EASE_OUT),
+    );
+    group = group.child(live_body);
     group.child(body)
 }
 
@@ -2562,16 +2613,28 @@ fn tool_row(
     entry: &Entry,
     state: &State,
     p: &Palette,
+    dark: bool,
 ) -> El {
     let (dot, status_label, status_color) = match entry.status {
-        EntryStatus::Running => (p.accent, "running", p.accent),
-        EntryStatus::Done => (p.success, "done", p.text_faint),
-        EntryStatus::Failed => (p.danger, "failed", p.danger),
+        EntryStatus::Running => (None, "running", p.accent),
+        EntryStatus::Done => (Some(p.success), "done", p.text_faint),
+        EntryStatus::Failed => (Some(p.danger), "failed", p.danger),
     };
     let content = crate::tool_content::action_content(entry);
     let expandable = content.has_content();
     let title = entry.title.clone().unwrap_or_else(|| "Tool".to_owned());
     let detail = entry.detail.clone().unwrap_or_default();
+    let status_indicator = if let Some(dot) = dot {
+        el().size(7.0, 7.0).radius(3.5).fill(dot)
+    } else {
+        tool_spinner(
+            format!("{key}-spinner"),
+            format!("{title} is running"),
+            14.0,
+            p,
+            dark,
+        )
+    };
     let mut header = row()
         .w_full()
         .items_center()
@@ -2594,7 +2657,7 @@ fn tool_row(
         } else {
             el().size(12.0, 12.0)
         })
-        .child(el().size(7.0, 7.0).radius(3.5).fill(dot))
+        .child(status_indicator)
         .child(
             text(title.clone())
                 .font(SMALL_STRONG)
