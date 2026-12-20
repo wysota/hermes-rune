@@ -45,7 +45,7 @@ fn main() {
     let options: ModelOptionsResult = request_json(
         &client,
         "model.options",
-        model_options_params(None),
+        model_options_params(None, false),
         "model.options",
     );
     println!(
@@ -125,7 +125,7 @@ fn main() {
 
     if let Ok(value) = client.request(
         "model.options",
-        model_options_params(Some(&created.session_id)),
+        model_options_params(Some(&created.session_id), false),
     ) && let Ok(scoped) = serde_json::from_value::<ModelOptionsResult>(value)
     {
         println!(

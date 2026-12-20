@@ -4,8 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_protocol::{Entry, EntryRole, EntryStatus, SessionRow};
 use rune::{
-    Align, Color, Cx, El, ScrollSpec, Span, TextEdit, TextStyle, col, el, rich, row, text,
-    text_input,
+    Align, Color, Cx, El, HasPopup, ScrollSpec, Side, Span, TextEdit, TextStyle, col, el, rich,
+    row, text, text_input,
 };
 
 use crate::markdown::{
@@ -31,7 +31,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let dark = state.appearance.unwrap_or_else(|| cx.system_dark());
     let p = palette(dark);
     let [top, right, bottom, left] = cx.safe_area();
-    let mut app = row()
+    let app = row()
         .key("app")
         .w_full()
         .h_full()
@@ -43,41 +43,16 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .child(sidebar(state, &p))
         .child(main(state, &p));
     if state.model_picker_open {
-        let layer = col()
-            .key("model-picker-layer")
-            .absolute(0.0, 0.0)
-            .w_full()
-            .h_full()
-            .items_center()
-            .justify_center()
-            .fill(Color {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.55,
-            })
-            .child(model_picker(state, &p));
-        app = col()
-            .key("app-stack")
+        col()
+            .key("app-root")
             .w_full()
             .h_full()
             .fill(p.bg)
-            .child(
-                row()
-                    .key("app")
-                    .w_full()
-                    .h_full()
-                    .fill(p.bg)
-                    .pt(top)
-                    .pr(right)
-                    .pb(bottom)
-                    .pl(left)
-                    .child(sidebar(state, &p))
-                    .child(main(state, &p)),
-            )
-            .child(layer);
+            .child(app)
+            .child(model_picker(state, &p))
+    } else {
+        app
     }
-    app
 }
 
 fn sidebar(state: &State, p: &Palette) -> El {
@@ -397,7 +372,6 @@ fn chat_header(state: &State, p: &Palette) -> El {
                         .color(p.text_faint),
                 ),
         )
-        .child(model_pill(state, p))
         .child(status_pill(state, p))
 }
 
@@ -409,30 +383,45 @@ fn model_pill(state: &State, p: &Palette) -> El {
         None => "Choose model".to_owned(),
     };
     let enabled = !state.busy && (state.phase == Phase::Ready || state.demo);
+    let open = state.model_picker_open;
     let mut pill = row()
         .key("model-pill")
         .role("button")
         .label(format!("Model: {label}. Change model"))
+        .expanded(open)
+        .has_popup(HasPopup::Dialog)
+        .controls("model-picker")
         .focusable(enabled)
         .press_on_return()
         .items_center()
         .gap(6.0)
-        .h(32.0)
-        .px(10.0)
-        .radius(999.0)
-        .fill(p.panel)
-        .border(1.0, p.border_soft)
-        .child(text(clip(&label, 40)).font(SMALL_STRONG).color(if enabled {
+        .h(28.0)
+        .px(9.0)
+        .radius(8.0)
+        .fill(if open { p.selected } else { Color::TRANSPARENT })
+        .border(1.0, if open { p.border } else { Color::TRANSPARENT })
+        .child(
+            el().size(7.0, 7.0)
+                .radius(3.5)
+                .fill(if enabled { p.accent } else { p.text_faint }),
+        )
+        .child(text(clip(&label, 42)).font(SMALL_STRONG).color(if enabled {
             p.text
         } else {
             p.text_faint
         }))
-        .child(text("change").font(SMALL).color(p.text_faint));
+        .child(text("▾").font(SMALL).color(p.text_muted));
     if enabled {
         pill = pill
             .hover_fill(p.hover)
             .press_fill(p.selected)
-            .on_press(|s: &mut State| s.open_model_picker());
+            .on_press(|s: &mut State| {
+                if s.model_picker_open {
+                    s.close_model_picker();
+                } else {
+                    s.open_model_picker();
+                }
+            });
     } else {
         pill = pill.disabled(true);
     }
@@ -443,8 +432,82 @@ fn model_picker(state: &State, p: &Palette) -> El {
     let query = state.model_search.text.trim().to_lowercase();
     let current = state.displayed_model();
     let choosing_for_new_chat = state.selected.is_none() && state.runtime_session.is_none();
-    let mut list = col().key("model-list").w_full().gap(4.0);
+    let mut list = col().key("model-list").w_full().gap(2.0);
     let mut matched_models = 0usize;
+
+    let is_current = |provider: &str, model: &str| {
+        current.as_ref().is_some_and(|choice| {
+            choice.model == model && (choice.provider == provider || choice.provider.is_empty())
+        })
+    };
+
+    // Recent picks first, like the original Hermes/OpenCode menus; hidden while searching so a
+    // query never shows duplicates.
+    if query.is_empty() && !state.recent_models.is_empty() {
+        let mut recent = col().key("model-recent-group").w_full().gap(2.0).child(
+            row()
+                .w_full()
+                .px(10.0)
+                .pt(8.0)
+                .pb(3.0)
+                .child(text("Recent").font(SMALL_STRONG).color(p.text_muted)),
+        );
+        for (index, choice) in state.recent_models.iter().enumerate() {
+            let selected = is_current(&choice.provider, &choice.model);
+            let provider = choice.provider.clone();
+            let model = choice.model.clone();
+            recent = recent.child(
+                row()
+                    .key(format!("model-recent-{index}"))
+                    .role("button")
+                    .label(format!(
+                        "Use {} from {}",
+                        choice.model, choice.provider_label
+                    ))
+                    .checked(selected)
+                    .focusable(true)
+                    .press_on_return()
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .h(34.0)
+                    .px(10.0)
+                    .radius(8.0)
+                    .fill(if selected { p.accent_soft } else { p.panel })
+                    .hover_fill(p.hover)
+                    .press_fill(p.selected)
+                    .on_press(move |s: &mut State| {
+                        s.choose_model(provider.clone(), model.clone());
+                    })
+                    .child(
+                        text(if selected { "✓" } else { "" })
+                            .w(14.0)
+                            .font(SMALL_STRONG)
+                            .color(p.accent),
+                    )
+                    .child(
+                        text(choice.model.clone())
+                            .font(if selected { SMALL_STRONG } else { BODY })
+                            .color(p.text)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(
+                        text(choice.provider_label.clone())
+                            .font(SMALL)
+                            .color(p.text_faint),
+                    )
+                    .child(el().grow(1.0))
+                    .child(if selected {
+                        text("Current").font(SMALL).color(p.accent)
+                    } else {
+                        text("").font(SMALL).color(p.text_faint)
+                    }),
+            );
+        }
+        list = list.child(recent);
+    }
 
     for (provider_index, provider) in state.model_providers.iter().enumerate() {
         let provider_label = if provider.name.trim().is_empty() {
@@ -465,47 +528,50 @@ fn model_picker(state: &State, p: &Palette) -> El {
             continue;
         }
         matched_models += models.len();
+        let unauthenticated = provider.authenticated == Some(false);
+        let mut heading = row()
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .px(10.0)
+            .pt(10.0)
+            .pb(3.0)
+            .child(
+                text(provider_label.clone())
+                    .font(SMALL_STRONG)
+                    .color(p.text_muted),
+            )
+            .child(
+                text(format!("{} models", provider.models.len()))
+                    .font(SMALL)
+                    .color(p.text_faint),
+            )
+            .child(el().grow(1.0));
+        if unauthenticated
+            || provider
+                .warning
+                .as_deref()
+                .is_some_and(|w| !w.trim().is_empty())
+        {
+            heading = heading.child(
+                text(
+                    provider
+                        .warning
+                        .clone()
+                        .filter(|w| !w.trim().is_empty())
+                        .unwrap_or_else(|| "not authenticated".to_owned()),
+                )
+                .font(SMALL)
+                .color(p.warning),
+            );
+        }
         let mut group = col()
             .key(format!("model-group-{provider_index}"))
             .w_full()
             .gap(2.0)
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .gap(8.0)
-                    .px(6.0)
-                    .pt(8.0)
-                    .pb(3.0)
-                    .child(
-                        text(provider_label.clone())
-                            .font(SMALL_STRONG)
-                            .color(p.text_muted),
-                    )
-                    .child(
-                        text(format!("{} models", provider.models.len()))
-                            .font(SMALL)
-                            .color(p.text_faint),
-                    )
-                    .child(el().grow(1.0))
-                    .child(if provider.authenticated == Some(false) {
-                        text(
-                            provider
-                                .warning
-                                .clone()
-                                .unwrap_or_else(|| "not authenticated".to_owned()),
-                        )
-                        .font(SMALL)
-                        .color(p.warning)
-                    } else {
-                        text("").font(SMALL).color(p.text_faint)
-                    }),
-            );
+            .child(heading);
         for (model_index, model) in models {
-            let selected = current.as_ref().is_some_and(|choice| {
-                choice.model == *model
-                    && (choice.provider == provider.slug || choice.provider.is_empty())
-            });
+            let selected = is_current(&provider.slug, model);
             let requested_provider = provider.slug.clone();
             let requested_model = model.clone();
             group = group.child(
@@ -513,34 +579,44 @@ fn model_picker(state: &State, p: &Palette) -> El {
                     .key(format!("model-option-{provider_index}-{model_index}"))
                     .role("button")
                     .label(format!("Use {model} from {provider_label}"))
+                    .checked(selected)
                     .focusable(true)
                     .press_on_return()
                     .w_full()
                     .items_center()
                     .gap(8.0)
+                    .h(34.0)
                     .px(10.0)
-                    .py(8.0)
                     .radius(8.0)
                     .fill(if selected { p.accent_soft } else { p.panel })
-                    .border(1.0, if selected { p.accent } else { p.panel })
                     .hover_fill(p.hover)
                     .press_fill(p.selected)
                     .on_press(move |s: &mut State| {
                         s.choose_model(requested_provider.clone(), requested_model.clone());
                     })
                     .child(
+                        text(if selected { "✓" } else { "" })
+                            .w(14.0)
+                            .font(SMALL_STRONG)
+                            .color(p.accent),
+                    )
+                    .child(
                         text(model.clone())
                             .font(if selected { SMALL_STRONG } else { BODY })
-                            .color(p.text)
+                            .color(if unauthenticated {
+                                p.text_muted
+                            } else {
+                                p.text
+                            })
                             .grow(1.0)
                             .min_w(0.0)
                             .truncate(),
                     )
-                    .child(
-                        text(if selected { "Current" } else { "" })
-                            .font(SMALL)
-                            .color(p.accent),
-                    ),
+                    .child(if selected {
+                        text("Current").font(SMALL).color(p.accent)
+                    } else {
+                        text("").font(SMALL).color(p.text_faint)
+                    }),
             );
         }
         list = list.child(group);
@@ -571,70 +647,114 @@ fn model_picker(state: &State, p: &Palette) -> El {
         .single_line()
         .autofocus()
         .color(p.text)
-        .w_full()
-        .h(42.0)
-        .px(12.0)
-        .radius(10.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(36.0)
+        .px(10.0)
+        .radius(9.0)
         .fill(p.panel_alt)
         .border(1.0, p.border)
+        .focus_border(p.accent)
         .on_edit(|s: &mut State| &mut s.model_search);
 
-    let footer = if choosing_for_new_chat {
-        "Applies to this new chat and becomes the model for later new chats during this run."
+    let refresh_label = if state.model_catalog_loading {
+        "Refreshing…"
     } else {
-        "Switches the model for this conversation. A running turn picks it up when it ends."
+        "Refresh"
+    };
+    let refresh_enabled = !state.demo && !state.model_catalog_loading && !state.busy;
+    let mut refresh = row()
+        .key("model-refresh")
+        .role("button")
+        .label("Refresh models from gateway")
+        .focusable(refresh_enabled)
+        .press_on_return()
+        .h(36.0)
+        .px(10.0)
+        .items_center()
+        .radius(9.0)
+        .fill(p.panel)
+        .border(1.0, p.border_soft)
+        .child(text(refresh_label).font(SMALL).color(p.text_muted));
+    if refresh_enabled {
+        refresh = refresh
+            .hover_fill(p.hover)
+            .press_fill(p.selected)
+            .on_press(|s: &mut State| s.refresh_model_catalog());
+    } else {
+        refresh = refresh.disabled(true);
+    }
+
+    let footer = if choosing_for_new_chat {
+        "New chat · picked model carries to later new chats"
+    } else {
+        "Applies to this conversation · running turns pick it up when they end"
     };
 
     col()
         .key("model-picker")
         .role("dialog")
         .labelled_by("model-picker-title")
-        .w(540.0)
-        .padding(18.0)
-        .gap(12.0)
+        .w(480.0)
+        .padding(10.0)
+        .gap(8.0)
         .radius(14.0)
         .fill(p.panel)
         .border(1.0, p.border)
         .shadow(
-            16.0,
-            32.0,
+            18.0,
+            36.0,
             Color {
                 r: 0.0,
                 g: 0.0,
                 b: 0.0,
-                a: 0.45,
+                a: 0.42,
             },
         )
+        .anchored("composer-shell", Side::Top, Align::Start, 8.0)
         .modal(true, State::close_model_picker)
         .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_model_picker())
         .focus_return("model-pill")
         .child(
             row()
+                .key("model-picker-title")
                 .w_full()
                 .items_center()
                 .gap(8.0)
-                .child(
-                    text("Choose a model")
-                        .key("model-picker-title")
-                        .font(H2)
-                        .color(p.text),
-                )
-                .child(el().grow(1.0))
-                .child(text("Esc").font(SMALL).color(p.text_faint)),
+                .child(search)
+                .child(refresh),
         )
-        .child(search)
         .child(
             col()
                 .key("model-list-scroll")
                 .w_full()
-                .h(350.0)
+                .h(330.0)
+                .radius(10.0)
+                .fill(p.panel)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .scroll_edge_fade(14.0)
+                .scroll_edge_fade(12.0)
+                .padding(4.0)
                 .child(list),
         )
-        .child(text(footer).w_full().wrap().font(SMALL).color(p.text_faint))
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .px(4.0)
+                .pb(2.0)
+                .child(
+                    text(footer)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(SMALL)
+                        .color(p.text_faint),
+                )
+                .child(text("Esc").font(SMALL).color(p.text_faint)),
+        )
 }
 
 fn status_pill(state: &State, p: &Palette) -> El {
@@ -1503,45 +1623,53 @@ fn composer(state: &State, p: &Palette) -> El {
         )
     };
 
-    let shell = row()
+    let shell = col()
         .key("composer-shell")
         .w_full()
-        .items_end()
-        .gap(8.0)
-        .pl(8.0)
-        .pr(8.0)
+        .gap(4.0)
+        .px(8.0)
         .py(8.0)
         .radius(15.0)
         .fill(p.panel)
         .border(1.0, p.border)
-        .child(field)
-        .child(action);
-
-    let hint = row()
-        .w_full()
-        .items_center()
-        .gap(8.0)
-        .px(4.0)
         .child(
-            text("Enter = newline  ·  Cmd/Ctrl + Enter = send")
-                .font(SMALL)
-                .color(p.text_faint),
+            row()
+                .w_full()
+                .items_end()
+                .gap(8.0)
+                .child(field)
+                .child(action),
         )
-        .child(el().grow(1.0))
         .child(
-            text(if state.busy {
-                if state.can_stop {
-                    "Turn in progress"
-                } else {
-                    "Starting turn…"
-                }
-            } else if state.demo {
-                "Demo mode"
-            } else {
-                ""
-            })
-            .font(SMALL)
-            .color(if state.busy { p.accent } else { p.text_faint }),
+            row()
+                .key("composer-controls")
+                .w_full()
+                .items_center()
+                .gap(10.0)
+                .px(2.0)
+                .pt(2.0)
+                .child(model_pill(state, p))
+                .child(el().grow(1.0))
+                .child(
+                    text("Enter = newline  ·  Cmd/Ctrl + Enter = send")
+                        .font(SMALL)
+                        .color(p.text_faint),
+                )
+                .child(
+                    text(if state.busy {
+                        if state.can_stop {
+                            "Turn in progress"
+                        } else {
+                            "Starting turn…"
+                        }
+                    } else if state.demo {
+                        "Demo mode"
+                    } else {
+                        ""
+                    })
+                    .font(SMALL)
+                    .color(if state.busy { p.accent } else { p.text_faint }),
+                ),
         );
 
     col()
@@ -1553,14 +1681,7 @@ fn composer(state: &State, p: &Palette) -> El {
         .pb(12.0)
         .fill(p.bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
-        .child(
-            col()
-                .w_full()
-                .max_w(880.0)
-                .gap(7.0)
-                .child(shell)
-                .child(hint),
-        )
+        .child(col().w_full().max_w(880.0).child(shell))
 }
 
 #[derive(Clone, Copy)]

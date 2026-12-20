@@ -48,10 +48,14 @@ pub fn create_session_params_with_model(request_id: &str, provider: &str, model:
 
 /// `model.options` for the picker: only explicitly configured providers. With `session_id` the
 /// result is layered over that session's live model/provider; without it, over the profile default.
-pub fn model_options_params(session_id: Option<&str>) -> Value {
+/// `refresh` asks the gateway to bust its provider-model cache and re-pull live inventories.
+pub fn model_options_params(session_id: Option<&str>, refresh: bool) -> Value {
     let mut params = json!({"explicit_only": true});
     if let Some(session_id) = session_id.filter(|id| !id.is_empty()) {
         params["session_id"] = json!(session_id);
+    }
+    if refresh {
+        params["refresh"] = json!(true);
     }
     params
 }
@@ -179,14 +183,21 @@ mod tests {
 
     #[test]
     fn model_options_params_are_explicit_only_and_optional_session_scoped() {
-        assert_eq!(model_options_params(None), json!({"explicit_only": true}));
         assert_eq!(
-            model_options_params(Some("rt-1")),
+            model_options_params(None, false),
+            json!({"explicit_only": true})
+        );
+        assert_eq!(
+            model_options_params(Some("rt-1"), false),
             json!({"explicit_only": true, "session_id": "rt-1"})
         );
         assert_eq!(
-            model_options_params(Some("")),
-            json!({"explicit_only": true})
+            model_options_params(Some(""), true),
+            json!({"explicit_only": true, "refresh": true})
+        );
+        assert_eq!(
+            model_options_params(Some("rt-1"), true),
+            json!({"explicit_only": true, "session_id": "rt-1", "refresh": true})
         );
     }
 

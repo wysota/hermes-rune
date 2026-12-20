@@ -128,6 +128,45 @@ fn model_picker_opens_from_the_pill_and_switches_the_session_model() {
 }
 
 #[test]
+fn model_picker_pops_above_the_composer_and_toggles_from_the_pill() {
+    let mut rt = runtime(State::demo_scene("empty"), true);
+    let (_, shell_y) = rt.find("composer-shell").expect("composer shell");
+    assert!(shell_y > 600.0);
+    click(&mut rt, "model-pill");
+    let (_, picker_y) = rt.find("model-picker").expect("model popup");
+    assert!(
+        picker_y < shell_y,
+        "the model popup should float above the composer, picker_y={picker_y} shell_y={shell_y}"
+    );
+    assert!(rt.find("model-refresh").is_some());
+    assert!(rt.find("model-recent-group").is_some());
+    click(&mut rt, "model-pill");
+    assert!(rt.find("model-picker").is_none());
+}
+
+#[test]
+fn clicking_outside_the_model_popup_dismisses_it() {
+    let mut rt = runtime(State::demo_scene("models"), true);
+    assert!(rt.find("model-picker").is_some());
+    click(&mut rt, "composer");
+    assert!(!rt.state.model_picker_open);
+    assert!(rt.find("model-picker").is_none());
+}
+
+#[test]
+fn clicking_a_recent_model_switches_and_promotes_it() {
+    let mut rt = runtime(State::demo_scene("empty"), true);
+    click(&mut rt, "model-pill");
+    click(&mut rt, "model-recent-1");
+    assert!(!rt.state.model_picker_open);
+    assert_eq!(rt.state.recent_models[0].model, "deepseek-v4-flash");
+    assert_eq!(
+        rt.state.pending_model.as_ref().map(|c| c.model.as_str()),
+        Some("deepseek-v4-flash")
+    );
+}
+
+#[test]
 fn model_search_filters_providers_and_models() {
     let mut state = State::demo_scene("models");
     state.model_search = rune::TextEdit::new("qwen");

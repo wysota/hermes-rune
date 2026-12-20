@@ -164,6 +164,8 @@ pub struct State {
     pub pending_model: Option<ModelChoice>,
     pub model_picker_open: bool,
     pub model_search: TextEdit,
+    /// Most-recently used models, newest first (this run only).
+    pub recent_models: Vec<ModelChoice>,
     pub session_revision: Option<i64>,
     pub error: Option<String>,
     pub note: Option<String>,
@@ -216,6 +218,7 @@ impl State {
             pending_model: None,
             model_picker_open: false,
             model_search: TextEdit::new(""),
+            recent_models: Vec::new(),
             session_revision: None,
             error: None,
             note: None,
@@ -456,7 +459,7 @@ impl State {
                 s.timeline.finalize_streaming();
                 let should_resume = s.pending_resume && s.selected.is_some();
                 s.pending_resume = false;
-                s.fetch_model_defaults();
+                s.fetch_model_defaults(false);
                 s.refresh_sessions();
                 if should_resume {
                     s.resume_active_session();
@@ -587,11 +590,19 @@ impl State {
         self.model_picker_open = true;
         self.model_search.clear();
         if !self.demo && self.model_providers.is_empty() {
-            self.fetch_model_defaults();
+            self.fetch_model_defaults(false);
         }
         if !self.demo {
             self.fetch_session_model();
         }
+    }
+
+    fn record_recent_model(&mut self, choice: &ModelChoice) {
+        self.recent_models.retain(|existing| {
+            !(existing.provider == choice.provider && existing.model == choice.model)
+        });
+        self.recent_models.insert(0, choice.clone());
+        self.recent_models.truncate(5);
     }
 
     pub fn close_model_picker(&mut self) {
@@ -599,8 +610,9 @@ impl State {
         self.model_search.clear();
     }
 
-    /// Fetch the provider/model catalog and the profile's default model.
-    pub fn fetch_model_defaults(&mut self) {
+    /// Fetch the provider/model catalog and the profile's default model. `refresh` asks the
+    /// gateway to re-pull provider inventories instead of using its cached list.
+    pub fn fetch_model_defaults(&mut self, refresh: bool) {
         let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
             return;
         };
@@ -610,7 +622,7 @@ impl State {
         self.model_catalog_loading = true;
         let _ = rune::task::spawn("hermes model.options", move || {
             let result = client
-                .request("model.options", model_options_params(None))
+                .request("model.options", model_options_params(None, refresh))
                 .and_then(|value| parse_value::<ModelOptionsResult>(value, "model.options"));
             handle.update(move |s, tx| {
                 if s.connect_gen != generation || s.models_seq != seq {
@@ -623,16 +635,29 @@ impl State {
                     let model = options.model.trim();
                     if !provider.is_empty() && !model.is_empty() {
                         let provider_label = provider_label_for(&s.model_providers, provider);
-                        s.default_model = Some(ModelChoice {
+                        let choice = ModelChoice {
                             provider: provider.to_owned(),
                             provider_label,
                             model: model.to_owned(),
-                        });
+                        };
+                        s.default_model = Some(choice.clone());
+                        if s.recent_models.is_empty() {
+                            s.recent_models.push(choice);
+                        }
                     }
                 }
                 tx.instant();
             });
         });
+    }
+
+    /// Ask the gateway to refresh provider inventories and refresh the current session's model.
+    pub fn refresh_model_catalog(&mut self) {
+        if self.demo || self.phase != Phase::Ready || self.busy {
+            return;
+        }
+        self.fetch_model_defaults(true);
+        self.fetch_session_model();
     }
 
     /// Refresh the model/provider of the selected conversation from `model.options` with that
@@ -658,13 +683,13 @@ impl State {
         let generation = self.connect_gen;
         let _ = rune::task::spawn("hermes model.options session", move || {
             let scoped = client
-                .request("model.options", model_options_params(Some(&context)))
+                .request("model.options", model_options_params(Some(&context), false))
                 .and_then(|value| parse_value::<ModelOptionsResult>(value, "model.options"))
                 .map(|options| (options, true));
             let result = match scoped {
                 Ok(ok) => Ok(ok),
                 Err(_) => client
-                    .request("model.options", model_options_params(None))
+                    .request("model.options", model_options_params(None, false))
                     .and_then(|value| parse_value::<ModelOptionsResult>(value, "model.options"))
                     .map(|options| (options, false)),
             };
@@ -686,11 +711,13 @@ impl State {
                         let model = options.model.trim();
                         if !provider.is_empty() && !model.is_empty() {
                             let provider_label = provider_label_for(&s.model_providers, provider);
-                            s.active_model = Some(ModelChoice {
+                            let choice = ModelChoice {
                                 provider: provider.to_owned(),
                                 provider_label,
                                 model: model.to_owned(),
-                            });
+                            };
+                            s.record_recent_model(&choice);
+                            s.active_model = Some(choice);
                         }
                     }
                 }
@@ -719,15 +746,20 @@ impl State {
         };
         self.model_picker_open = false;
         self.model_search.clear();
-        self.preferred_model = Some(choice.clone());
         self.error = None;
+        // Any in-flight session-model refresh must not overwrite the pick we are applying now.
+        self.active_model_seq += 1;
 
         if self.selected.is_none() && self.runtime_session.is_none() {
-            self.pending_model = Some(choice);
+            self.pending_model = Some(choice.clone());
+            self.preferred_model = Some(choice.clone());
+            self.record_recent_model(&choice);
             return;
         }
         if self.demo {
             self.active_model = Some(choice.clone());
+            self.preferred_model = Some(choice.clone());
+            self.record_recent_model(&choice);
             if let Some(row) = self
                 .selected
                 .as_deref()
@@ -778,6 +810,8 @@ impl State {
                         s.session_revision = Some(outcome.revision);
                         s.note_generation(Some(outcome.execution_generation));
                         s.active_model = Some(choice.clone());
+                        s.preferred_model = Some(choice.clone());
+                        s.record_recent_model(&choice);
                         if let Some(row) = s
                             .selected
                             .as_deref()
@@ -1063,11 +1097,13 @@ impl State {
             let model = info.model.unwrap_or_default();
             if !provider.trim().is_empty() && !model.trim().is_empty() {
                 let provider_label = provider_label_for(&self.model_providers, provider.trim());
-                self.active_model = Some(ModelChoice {
+                let choice = ModelChoice {
                     provider: provider.trim().to_owned(),
                     provider_label,
                     model: model.trim().to_owned(),
-                });
+                };
+                self.record_recent_model(&choice);
+                self.active_model = Some(choice);
             }
         }
         self.timeline.load_history(&messages);
@@ -1544,11 +1580,13 @@ impl State {
                         if let (Some(provider), Some(model)) = (provider, model) {
                             let provider_label =
                                 provider_label_for(&self.model_providers, provider);
-                            self.active_model = Some(ModelChoice {
+                            let choice = ModelChoice {
                                 provider: provider.to_owned(),
                                 provider_label,
                                 model: model.to_owned(),
-                            });
+                            };
+                            self.record_recent_model(&choice);
+                            self.active_model = Some(choice);
                         }
                     }
                 }
@@ -1833,6 +1871,14 @@ impl State {
             model: "claude-sonnet-4.5".to_owned(),
         };
         state.default_model = Some(default_model.clone());
+        state.recent_models = vec![
+            default_model.clone(),
+            ModelChoice {
+                provider: "opencode-go".to_owned(),
+                provider_label: "OpenCode Go".to_owned(),
+                model: "deepseek-v4-flash".to_owned(),
+            },
+        ];
         if state.selected.is_some() {
             state.active_model = Some(default_model);
         }
@@ -2055,16 +2101,19 @@ fn submit_turn(
             s.session_revision = Some(revision);
         }
         if let Some(choice) = choice_for_ui {
+            s.record_recent_model(&choice);
             s.active_model = Some(choice.clone());
             s.preferred_model = Some(choice);
             s.pending_model = None;
         } else if let Some((provider, model)) = model_info {
             let provider_label = provider_label_for(&s.model_providers, provider.trim());
-            s.active_model = Some(ModelChoice {
+            let choice = ModelChoice {
                 provider: provider.trim().to_owned(),
                 provider_label,
                 model: model.trim().to_owned(),
-            });
+            };
+            s.record_recent_model(&choice);
+            s.active_model = Some(choice);
         }
         if let Some(stored) = stored_for_ui.filter(|stored| !stored.is_empty())
             && s.selected.is_none()
@@ -2263,6 +2312,13 @@ mod tests {
         assert_eq!(pending.provider_label, "OpenCode Go");
         assert_eq!(pending.model, "deepseek-v4-flash");
         assert_eq!(state.displayed_model().unwrap().model, "deepseek-v4-flash");
+        assert_eq!(
+            state
+                .recent_models
+                .first()
+                .map(|choice| choice.model.as_str()),
+            Some("deepseek-v4-flash")
+        );
 
         state.new_chat();
         assert!(state.pending_model.is_none());
