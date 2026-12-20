@@ -94,6 +94,16 @@ pub struct SyntaxSpan {
 
 /// Split a Markdown document into renderable blocks.
 pub fn parse_blocks(source: &str) -> Vec<Block> {
+    parse_blocks_with(source, false)
+}
+
+/// Streaming variant: soft line breaks stay line breaks, so buffered prose can appear line by
+/// line while the answer is arriving.
+pub fn parse_blocks_streaming(source: &str) -> Vec<Block> {
+    parse_blocks_with(source, true)
+}
+
+fn parse_blocks_with(source: &str, preserve_lines: bool) -> Vec<Block> {
     let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
     let lines: Vec<&str> = normalized.lines().collect();
     let mut blocks = Vec::new();
@@ -237,7 +247,7 @@ pub fn parse_blocks(source: &str) -> Vec<Block> {
             {
                 break;
             }
-            paragraph.push(' ');
+            paragraph.push(if preserve_lines { '\n' } else { ' ' });
             paragraph.push_str(next_trimmed.trim_end());
             index += 1;
         }

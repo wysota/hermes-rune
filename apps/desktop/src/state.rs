@@ -24,9 +24,9 @@ use hermes_protocol::requests::{
 };
 use hermes_protocol::{
     ApprovalRequest, AttachedImageResult, AuthProvider, ClientIdentity, ConfigFieldSchema,
-    ConfigSchemaResponse, ConfigSetReceipt, Connection, Endpoint, FileAttachResult, GatewayClient,
-    GatewayEvent, LocalGatewayAccess, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
-    ModelOptionsResult, ModelProvider, Notice, ProfileModelPin, ProfileRow,
+    ConfigSchemaResponse, ConfigSetReceipt, Connection, Endpoint, Entry, FileAttachResult,
+    GatewayClient, GatewayEvent, LocalGatewayAccess, McpServerEntry, ModelCapabilities,
+    ModelMutationReceipt, ModelOptionsResult, ModelProvider, Notice, ProfileModelPin, ProfileRow,
     ProfilesConfigureResult, ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult,
     ProfilesListResult, ProfilesSetAssetResult, PromptSubmitResult, ProtocolError,
     SessionCompressResult, SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult,
@@ -62,6 +62,13 @@ pub struct ToolActionPreviewState {
     pub group_key: String,
     pub expires_at: f64,
     seq: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct StreamRevealState {
+    visible_lines: usize,
+    target_lines: usize,
+    scheduled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -335,6 +342,8 @@ pub struct State {
     pub tool_action_preview_mode: ToolActionPreview,
     /// Transient preview of the newest live action in a collapsed group.
     pub tool_action_preview: Option<ToolActionPreviewState>,
+    /// Streaming assistant replies reveal buffered text one source line at a time.
+    stream_reveal: HashMap<String, StreamRevealState>,
     pub draft: TextEdit,
     /// A send/resume/turn is in flight; session switching and another send wait for it.
     pub busy: bool,
@@ -516,6 +525,7 @@ impl State {
             thought_expansion: HashMap::new(),
             tool_action_preview_mode: ToolActionPreview::default(),
             tool_action_preview: None,
+            stream_reveal: HashMap::new(),
             draft: TextEdit::new(""),
             busy: false,
             can_stop: false,
@@ -733,6 +743,7 @@ impl State {
         self.session_revision = None;
         self.title = "New chat".to_owned();
         self.timeline = Timeline::new();
+        self.stream_reveal.clear();
         self.pending_approval = None;
         self.pending_resume = false;
         self.busy = false;
@@ -789,6 +800,7 @@ impl State {
         self.expanded_tool_groups.clear();
         self.expanded_tool_actions.clear();
         self.thought_expansion.clear();
+        self.stream_reveal.clear();
         self.clear_tool_action_preview();
         self.reset_event_replay();
         self.sessions.clear();
@@ -4017,6 +4029,137 @@ impl State {
         self.thought_expansion.insert(thought_id.to_owned(), next);
     }
 
+    pub(crate) fn stream_reveal_key_for(&self, entry_id: &str) -> String {
+        format!("{}:{}", self.transcript_epoch(), entry_id)
+    }
+
+    /// Visible streaming prefix: buffered text is revealed one source line at a time.
+    pub fn stream_visible_text<'a>(&self, entry: &'a Entry) -> &'a str {
+        let key = self.stream_reveal_key_for(&entry.id);
+        match self.stream_reveal.get(&key) {
+            Some(state) => stream_line_prefix(&entry.text, state.visible_lines),
+            None => &entry.text,
+        }
+    }
+
+    pub fn stream_revealing(&self, entry: &Entry) -> bool {
+        self.stream_reveal
+            .contains_key(&self.stream_reveal_key_for(&entry.id))
+    }
+
+    pub fn stream_reveal_line(&self, entry: &Entry) -> Option<usize> {
+        self.stream_reveal
+            .get(&self.stream_reveal_key_for(&entry.id))
+            .map(|state| state.visible_lines)
+    }
+
+    fn sync_stream_reveal(&mut self) {
+        let epoch = self.transcript_epoch();
+        let candidates: Vec<(String, bool, usize)> = self
+            .timeline
+            .entries()
+            .iter()
+            .filter(|entry| {
+                entry.role == hermes_protocol::EntryRole::Assistant && !entry.text.is_empty()
+            })
+            .map(|entry| {
+                (
+                    format!("{epoch}:{}", entry.id),
+                    entry.streaming,
+                    stream_line_count(&entry.text),
+                )
+            })
+            .collect();
+        let tracked: Vec<(String, bool, usize)> = candidates
+            .into_iter()
+            .filter(|(key, streaming, _)| *streaming || self.stream_reveal.contains_key(key))
+            .collect();
+        self.stream_reveal.retain(|key, state| {
+            let Some((_, streaming, target)) = tracked.iter().find(|(k, _, _)| k == key) else {
+                return false;
+            };
+            state.target_lines = *target;
+            if state.visible_lines > *target {
+                state.visible_lines = *target;
+            }
+            *streaming || state.visible_lines < state.target_lines
+        });
+        let mut to_schedule = Vec::new();
+        for (key, streaming, target) in tracked {
+            if !streaming && !self.stream_reveal.contains_key(&key) {
+                continue;
+            }
+            let state = self.stream_reveal.entry(key.clone()).or_default();
+            state.target_lines = target;
+            if state.visible_lines == 0 && target > 0 {
+                state.visible_lines = 1;
+            }
+            if state.visible_lines > target {
+                state.visible_lines = target;
+            }
+            if state.visible_lines < target && !state.scheduled {
+                state.scheduled = true;
+                to_schedule.push(key);
+            }
+        }
+        for key in to_schedule {
+            self.spawn_stream_reveal_timer(key);
+        }
+    }
+
+    fn spawn_stream_reveal_timer(&mut self, key: String) {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let _ = rune::task::spawn_after(
+            "hermes reveal stream line",
+            Duration::from_millis(45),
+            move || {
+                handle.update(move |s, tx| {
+                    if s.reveal_next_stream_line(&key) {
+                        tx.animated();
+                    }
+                });
+            },
+        );
+    }
+
+    pub(crate) fn reveal_next_stream_line(&mut self, key: &str) -> bool {
+        let streaming = self
+            .timeline
+            .entries()
+            .iter()
+            .find(|entry| {
+                entry.role == hermes_protocol::EntryRole::Assistant
+                    && self.stream_reveal_key_for(&entry.id) == key
+            })
+            .map(|entry| entry.streaming);
+        let Some(state) = self.stream_reveal.get_mut(key) else {
+            return false;
+        };
+        state.scheduled = false;
+        if state.visible_lines >= state.target_lines {
+            let remove = streaming == Some(false);
+            if remove {
+                self.stream_reveal.remove(key);
+            }
+            return false;
+        }
+        state.visible_lines += 1;
+        let more = state.visible_lines < state.target_lines;
+        let finished = !more && streaming == Some(false);
+        if more {
+            state.scheduled = true;
+        }
+        if finished {
+            self.stream_reveal.remove(key);
+        }
+        if more {
+            self.spawn_stream_reveal_timer(key.to_owned());
+        }
+        true
+    }
+
     pub fn clear_tool_action_preview(&mut self) {
         if self.tool_action_preview.take().is_some() {
             self.tool_action_preview_seq = self.tool_action_preview_seq.wrapping_add(1);
@@ -4353,6 +4496,8 @@ impl State {
                                 | "tool.complete"
                                 | "reasoning.delta"
                                 | "reasoning.available"
+                                | "message.delta"
+                                | "message.complete"
                         )
                 );
                 bridge.update(move |s, tx| {
@@ -5348,6 +5493,7 @@ impl State {
             self.apply_session_info(&info);
         }
         self.timeline.load_history(&messages);
+        self.stream_reveal.clear();
         self.sync_media();
         if let Some(id) = self.selected.clone() {
             self.request_transcript_results(&id);
@@ -5516,6 +5662,7 @@ impl State {
         self.expanded_tool_groups.clear();
         self.expanded_tool_actions.clear();
         self.thought_expansion.clear();
+        self.stream_reveal.clear();
         self.clear_tool_action_preview();
         if self.demo {
             self.selected = Some(id.to_owned());
@@ -5603,6 +5750,7 @@ impl State {
         self.expanded_tool_groups.clear();
         self.expanded_tool_actions.clear();
         self.thought_expansion.clear();
+        self.stream_reveal.clear();
         self.clear_tool_action_preview();
         self.draft.clear();
         self.pending_approval = None;
@@ -5779,6 +5927,7 @@ impl State {
         self.session_revision = None;
         self.title = "New chat".to_owned();
         self.timeline = Timeline::new();
+        self.stream_reveal.clear();
         self.pending_approval = None;
         self.pending_resume = false;
         self.attachments.clear();
@@ -5931,6 +6080,7 @@ impl State {
         };
         if self.demo {
             self.timeline.truncate_from(index);
+            self.stream_reveal.clear();
             self.note = Some("Demo: last turn undone.".to_owned());
             return;
         }
@@ -5996,6 +6146,7 @@ impl State {
                         s.session_revision = Some(outcome.revision);
                         s.note_generation(Some(outcome.execution_generation));
                         s.timeline.truncate_from(index);
+                        s.stream_reveal.clear();
                         s.note = Some("Undid the last turn.".to_owned());
                         s.error = None;
                     }
@@ -6410,6 +6561,7 @@ impl State {
         }
         if self.demo {
             self.timeline.truncate_from(target_index);
+            self.stream_reveal.clear();
             self.timeline.add_user_message(&text, Some(unix_now()));
             self.demo_reply(&text);
             self.editing = None;
@@ -6865,6 +7017,7 @@ impl State {
                 let completes = event.kind == "message.complete";
                 let now = unix_now();
                 self.timeline.apply_event_at(&event, Some(now));
+                self.sync_stream_reveal();
                 self.note_live_tool_preview(&event, now);
                 if completes {
                     self.busy = false;
@@ -7844,6 +7997,7 @@ fn rewrite_turn_blocking(
             s.session_revision = Some(revision);
             s.note_generation(Some(generation));
             s.timeline.truncate_from(target_index);
+            s.stream_reveal.clear();
             s.timeline.add_user_message(&text_for_ui, Some(unix_now()));
             s.busy = true;
             s.can_stop = false;
@@ -7889,6 +8043,30 @@ pub fn friendly_error(error: &ProtocolError) -> String {
         }
     }
     clip(&error.to_string(), 320)
+}
+
+fn stream_line_count(text: &str) -> usize {
+    if text.is_empty() {
+        0
+    } else {
+        text.lines().count()
+    }
+}
+
+fn stream_line_prefix(text: &str, lines: usize) -> &str {
+    if lines == 0 {
+        return "";
+    }
+    let mut seen = 0usize;
+    for (index, ch) in text.char_indices() {
+        if ch == '\n' {
+            seen += 1;
+            if seen == lines {
+                return &text[..=index];
+            }
+        }
+    }
+    text
 }
 
 pub fn clip(text: &str, max_chars: usize) -> String {
@@ -8414,10 +8592,6 @@ fn demo_timeline() -> Timeline {
         Some(tool_start + 281.0),
     );
     timeline.apply_event_at(
-        &GatewayEvent::new("message.start", Some("demo-runtime"), json!({})),
-        Some(now - 4.0),
-    );
-    timeline.apply_event_at(
         &GatewayEvent::new(
             "reasoning.delta",
             Some("demo-runtime"),
@@ -8425,7 +8599,11 @@ fn demo_timeline() -> Timeline {
                 "text": "The contract already covers tool events, so I'll summarize the main turn flow and call out the approval round-trip."
             }),
         ),
-        Some(now - 4.0),
+        Some(now - 19.5),
+    );
+    timeline.apply_event_at(
+        &GatewayEvent::new("message.start", Some("demo-runtime"), json!({})),
+        Some(now - 19.0),
     );
     let reply = r#"The spike keeps the **existing Hermes gateway** as the source of truth. The Rune process only renders state and sends RPCs.
 

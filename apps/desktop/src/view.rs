@@ -14,7 +14,8 @@ use crate::agent_avatar::{self, AGENT_MASKS, AVATAR_GRID, AgentMask};
 use crate::agent_config::{self, FieldKind};
 
 use crate::markdown::{
-    Block, Inline, SyntaxClass, SyntaxSpan, TableAlign, highlight_code, parse_blocks, parse_inline,
+    Block, Inline, SyntaxClass, SyntaxSpan, TableAlign, highlight_code, parse_blocks,
+    parse_blocks_streaming, parse_inline,
 };
 use crate::media::{self, MediaStatus};
 use crate::preferences::ToolActionPreview;
@@ -1923,7 +1924,7 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
         let mut index = 0;
         while index < entries.len() {
             let entry = &entries[index];
-            if entry.role == EntryRole::Tool
+            if matches!(entry.role, EntryRole::Tool | EntryRole::Reasoning)
                 && let Some(group) = state.timeline.tool_group_at(index)
             {
                 let first_id = entry.id.clone();
@@ -1942,7 +1943,16 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
                 let epoch = state.transcript_epoch();
                 let expanded_actions: Vec<bool> = slots
                     .iter()
-                    .map(|entry| state.tool_action_expanded(&format!("{epoch}:{}", entry.id)))
+                    .map(|entry| {
+                        let action_key = format!("{epoch}:{}", entry.id);
+                        match entry.role {
+                            EntryRole::Tool => state.tool_action_expanded(&action_key),
+                            EntryRole::Reasoning => {
+                                state.thought_expanded(&action_key, entry.streaming)
+                            }
+                            _ => false,
+                        }
+                    })
                     .collect();
                 let version = (
                     dark,
@@ -2006,6 +2016,7 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
                     &format!("{}:{}", state.transcript_epoch(), entry.id),
                     entry.streaming,
                 );
+            let stream_line = state.stream_reveal_line(entry);
             // Unchanged entries reuse their built Rune subtree instead of re-parsing Markdown,
             // re-highlighting code and recreating widgets on every keystroke or token delta.
             let version = (
@@ -2017,7 +2028,7 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
                 entry.title.as_deref(),
                 entry.detail.as_deref(),
                 entry.attachments.as_slice(),
-                (show_edit, show_regenerate, thought_open),
+                (show_edit, show_regenerate, thought_open, stream_line),
                 media_generation,
                 avatar_version,
             );
@@ -2052,17 +2063,14 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
         .py(22.0)
         .fill(p.bg)
         .child(column);
-    // Always show the transcript's scroll bar while messages overflow the viewport, instead of
-    // relying on the system's hidden-at-rest overlay setting.
+    // Native overlay scroll bar: hidden at rest, revealed while the pointer is over the
+    // transcript, with no background trough.
     let bar = ScrollBarStyle::native(p.text_faint, p.text_muted)
         .inside()
-        .always_visible()
         .width(6.0)
         .hover_width(8.0)
         .track_inset(6.0)
-        .min_thumb(36.0)
-        .track(p.panel_alt)
-        .track_hover(p.hover);
+        .min_thumb(36.0);
     viewport.scroll_bar_styled(bar)
 }
 
@@ -2220,6 +2228,13 @@ fn render_entry(
         }
         EntryRole::Assistant => {
             let avatar = agent_avatar_for_name(state, &state.profile, 28.0, p);
+            let revealing = entry.streaming || state.stream_revealing(entry);
+            let visible = state.stream_visible_text(entry);
+            let body = if revealing {
+                render_markdown_view(&key, visible, state, p, true)
+            } else {
+                render_markdown(&key, &entry.text, state, p)
+            };
             let mut bubbles = col().grow(1.0).min_w(0.0).gap(7.0).child(
                 col()
                     .key(format!("{key}-body"))
@@ -2231,7 +2246,7 @@ fn render_entry(
                     .border(1.0, p.border_soft)
                     .selection_group(true)
                     .freeze_while_selected(true)
-                    .child(render_markdown(&key, &entry.text, state, p)),
+                    .child(body),
             );
             if entry.streaming {
                 bubbles = bubbles.child(
@@ -2388,21 +2403,28 @@ fn thought_row(
         .gap(if expanded { 4.0 } else { 0.0 })
         .child(header);
     if !display.trim().is_empty() {
-        let content = col()
+        let content = row()
             .key(format!("{key}-body"))
             .w_full()
             .min_w(0.0)
+            .gap(0.0)
             .pl(22.0)
             .pr(8.0)
             .pb(6.0)
             .selection_group(true)
             .freeze_while_selected(true)
-            .child(thought_markdown(
+            .child(
+                el().key(format!("{key}-quote"))
+                    .w(2.0)
+                    .radius(1.0)
+                    .fill(p.border),
+            )
+            .child(col().grow(1.0).min_w(0.0).pl(10.0).child(thought_markdown(
                 &format!("{key}-thought"),
                 &display,
                 state,
                 p,
-            ));
+            )));
         let body = col()
             .key(format!("{key}-body-slot"))
             .w_full()
@@ -2635,12 +2657,45 @@ fn entry_action_button(key: String, label: &str, p: &Palette) -> El {
 }
 
 fn render_markdown(prefix: &str, source: &str, state: &State, p: &Palette) -> El {
-    let blocks = parse_blocks(source);
+    render_markdown_view(prefix, source, state, p, false)
+}
+
+fn render_markdown_view(
+    prefix: &str,
+    source: &str,
+    state: &State,
+    p: &Palette,
+    streaming: bool,
+) -> El {
+    let blocks = if streaming {
+        parse_blocks_streaming(source)
+    } else {
+        parse_blocks(source)
+    };
+    let fade = streaming.then_some(0.16);
     let mut column = col().w_full().gap(8.0);
     for (index, block) in blocks.iter().enumerate() {
         let key = format!("{prefix}-b{index}");
         let element = match block {
-            Block::Paragraph(markdown) => inline_text(parse_inline(markdown), BODY, p, p.text),
+            Block::Paragraph(markdown) if streaming => {
+                let mut lines_col = col().w_full().min_w(0.0).gap(0.0);
+                for (line_index, line) in markdown.split('\n').enumerate() {
+                    let line = line.trim_end();
+                    if line.is_empty() {
+                        lines_col = lines_col
+                            .child(el().key(format!("{key}-line-{line_index}")).w_full().h(6.0));
+                        continue;
+                    }
+                    lines_col = lines_col.child(
+                        maybe_reveal(inline_text(parse_inline(line), BODY, p, p.text), fade)
+                            .key(format!("{key}-line-{line_index}")),
+                    );
+                }
+                lines_col
+            }
+            Block::Paragraph(markdown) => {
+                maybe_reveal(inline_text(parse_inline(markdown), BODY, p, p.text), fade)
+            }
             Block::Media { path } => media_card(&key, path, state, p),
             Block::Heading { level, text } => {
                 let style = match level {
@@ -2649,7 +2704,7 @@ fn render_markdown(prefix: &str, source: &str, state: &State, p: &Palette) -> El
                     3 => H3,
                     _ => TextStyle::new(14.5, 600.0).lh(21.0),
                 };
-                inline_text(parse_inline(text), style, p, p.text)
+                maybe_reveal(inline_text(parse_inline(text), style, p, p.text), fade)
             }
             Block::Code { lang, code } => code_block(&key, lang, code, p),
             Block::ListItem {
@@ -2674,11 +2729,9 @@ fn render_markdown(prefix: &str, source: &str, state: &State, p: &Palette) -> El
                     .color(p.text_muted)
                     .w(24.0),
                 )
-                .child(col().grow(1.0).min_w(0.0).child(inline_text(
-                    parse_inline(content),
-                    BODY,
-                    p,
-                    p.text,
+                .child(col().grow(1.0).min_w(0.0).child(maybe_reveal(
+                    inline_text(parse_inline(content), BODY, p, p.text),
+                    fade,
                 ))),
             Block::Quote(text) => row()
                 .key(key)
@@ -2693,11 +2746,14 @@ fn render_markdown(prefix: &str, source: &str, state: &State, p: &Palette) -> El
                         .py(7.0)
                         .radius(8.0)
                         .fill(p.panel_alt)
-                        .child(inline_text(
-                            parse_inline(text),
-                            TextStyle::new(14.0, 400.0).lh(21.5).italic(),
-                            p,
-                            p.text_muted,
+                        .child(maybe_reveal(
+                            inline_text(
+                                parse_inline(text),
+                                TextStyle::new(14.0, 400.0).lh(21.5).italic(),
+                                p,
+                                p.text_muted,
+                            ),
+                            fade,
                         )),
                 ),
             Block::Table {
@@ -2719,6 +2775,13 @@ fn render_markdown(prefix: &str, source: &str, state: &State, p: &Palette) -> El
         column = column.child(text("").font(BODY).color(p.text));
     }
     column
+}
+
+fn maybe_reveal(element: El, fade: Option<f32>) -> El {
+    match fade {
+        Some(seconds) => element.reveal(seconds),
+        None => element,
+    }
 }
 
 fn table_view(
@@ -2835,7 +2898,10 @@ fn tool_group(
     } else {
         entries
             .iter()
-            .filter(|entry| entry.status == EntryStatus::Running)
+            .filter(|entry| {
+                entry.status == EntryStatus::Running
+                    || (entry.role == EntryRole::Reasoning && entry.streaming)
+            })
             .collect()
     };
     let first_id = &entries[0].id;
@@ -2844,11 +2910,24 @@ fn tool_group(
         Some(duration) => format!("{summary_label} {duration}"),
         None => summary_label.clone(),
     };
-    let count = entries.len();
-    let count_label = if count == 1 {
-        "1 action".to_owned()
+    let tool_count = entries
+        .iter()
+        .filter(|entry| entry.role == EntryRole::Tool)
+        .count();
+    let thought_count = entries
+        .iter()
+        .filter(|entry| entry.role == EntryRole::Reasoning)
+        .count();
+    let count_label = if tool_count > 0 {
+        if tool_count == 1 {
+            "1 action".to_owned()
+        } else {
+            format!("{tool_count} actions")
+        }
+    } else if thought_count == 1 {
+        "1 thought".to_owned()
     } else {
-        format!("{count} actions")
+        format!("{thought_count} thoughts")
     };
     let inline_preview = (preview_mode == ToolActionPreview::Inline && !open)
         .then(|| preview_entry.map(tool_action_preview_label))
@@ -2935,11 +3014,9 @@ fn tool_group(
         .gap(6.0);
     for (offset, entry) in entries.iter().enumerate() {
         let action_key = format!("{epoch}:{}", entry.id);
-        let expanded = state.tool_action_expanded(&action_key);
-        body = body.child(tool_row(
+        body = body.child(work_entry_row(
             format!("tool-group-row-{}-{offset}", entry.id),
             action_key,
-            expanded,
             entry,
             state,
             p,
@@ -2960,11 +3037,9 @@ fn tool_group(
         .gap(6.0);
     for entry in active_entries {
         let action_key = format!("{epoch}:{}", entry.id);
-        let expanded = state.tool_action_expanded(&action_key);
-        live_body = live_body.child(tool_row(
+        live_body = live_body.child(work_entry_row(
             format!("tool-group-active-row-{}", entry.id),
             action_key,
-            expanded,
             entry,
             state,
             p,
@@ -2974,11 +3049,9 @@ fn tool_group(
     }
     if let Some(entry) = preview_row {
         let action_key = format!("{epoch}:{}", entry.id);
-        let expanded = state.tool_action_expanded(&action_key);
-        live_body = live_body.child(tool_row(
+        live_body = live_body.child(work_entry_row(
             format!("tool-group-preview-row-{}", entry.id),
             action_key,
-            expanded,
             entry,
             state,
             p,
@@ -3016,6 +3089,47 @@ fn tool_action_preview_label(entry: &Entry) -> String {
             } else {
                 clip(text, 60)
             }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn work_entry_row(
+    key: String,
+    action_state_key: String,
+    entry: &Entry,
+    state: &State,
+    p: &Palette,
+    dark: bool,
+    reduced_motion: bool,
+) -> El {
+    match entry.role {
+        EntryRole::Reasoning => {
+            let default_open = entry.streaming;
+            let expanded = state.thought_expanded(&action_state_key, default_open);
+            thought_row(
+                key,
+                action_state_key,
+                expanded,
+                default_open,
+                entry,
+                state,
+                p,
+                reduced_motion,
+            )
+        }
+        _ => {
+            let expanded = state.tool_action_expanded(&action_state_key);
+            tool_row(
+                key,
+                action_state_key,
+                expanded,
+                entry,
+                state,
+                p,
+                dark,
+                reduced_motion,
+            )
         }
     }
 }

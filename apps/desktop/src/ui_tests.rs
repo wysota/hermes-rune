@@ -1249,18 +1249,50 @@ fn profile_picker_opens_the_agent_appearance_editor_in_demo() {
 }
 
 #[test]
-fn transcript_has_a_visible_scroll_bar_on_long_conversations() {
-    let rt = runtime(State::demo_scene("demo"), true);
-    let (x, _) = rt
-        .find("scroll-bar")
-        .expect("overflowing transcript mounts its scroll bar");
+fn transcript_scroll_bar_reveals_only_on_hover_with_no_track_background() {
+    let mut rt = runtime(State::demo_scene("demo"), true);
+    let bar = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("scroll-bar"))
+    };
+    let at_rest = bar(&rt).expect("overflowing transcript mounts its scroll bar");
     assert!(
-        x > 1200.0,
-        "scroll bar should sit on the transcript's right edge, got x={x}"
+        at_rest.opacity < 0.01,
+        "scroll bar should be hidden without hover, opacity={}",
+        at_rest.opacity
     );
     assert!(
-        rt.find("thumb").is_some(),
-        "scroll bar thumb should be mounted"
+        at_rest.effective_fill.is_none(),
+        "scroll bar track must have no background"
+    );
+
+    rt.pointer_move(700.0, 300.0);
+    rt.frame(1.0 / 60.0);
+    let hovered = bar(&rt).expect("hovered scroll bar");
+    assert!(
+        hovered.opacity > 0.99,
+        "hovering the chat panel should reveal the scroll bar, opacity={}",
+        hovered.opacity
+    );
+    assert!(
+        hovered.effective_fill.is_none(),
+        "hovered scroll bar track must still have no background"
+    );
+    let thumb = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("thumb"))
+        .expect("scroll bar thumb");
+    assert!(thumb.rect[3] > 0.0);
+
+    rt.pointer_leave();
+    rt.frame(1.0 / 60.0);
+    let hidden = bar(&rt).expect("hidden scroll bar");
+    assert!(
+        hidden.opacity < 0.01,
+        "leaving the chat panel should hide the scroll bar, opacity={}",
+        hidden.opacity
     );
 }
 
@@ -1525,7 +1557,7 @@ fn tool_action_groups_collapse_and_expand_with_animation() {
 }
 
 #[test]
-fn live_reasoning_renders_a_shimmering_thinking_row_and_folds_into_a_thought() {
+fn live_reasoning_renders_inside_the_work_group_with_a_quote_line() {
     let mut state = State::demo_scene("empty");
     state.selected = Some("demo-rust".to_owned());
     state.runtime_session = Some("live-runtime".to_owned());
@@ -1533,23 +1565,32 @@ fn live_reasoning_renders_a_shimmering_thinking_row_and_folds_into_a_thought() {
         &GatewayEvent::new(
             "reasoning.delta",
             Some("live-runtime"),
-            json!({"text": "<think>First inspect the files.\nSecond check the parser.</think>"}),
+            json!({"text": "First inspect the files.\nSecond check the parser."}),
         ),
         Some(10.0),
     );
     let id = state.timeline.entries()[0].id.clone();
     let action_key = format!("{}:{id}", state.transcript_epoch());
-    let toggle = format!("entry-0-{id}-toggle");
+    let group_toggle = format!("tool-group-toggle-{id}");
+    let active = format!("tool-group-active-row-{id}");
+    let active_toggle = format!("{active}-toggle");
     let mut rt = runtime(state, true);
-    assert!(
-        rt.find_by_role("button", "Thinking. Hide thought details")
-            .is_ok()
+    let button_label = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .and_then(|element| element.label)
+    };
+    assert!(rt.find(&group_toggle).is_some());
+    assert_eq!(
+        button_label(&rt, &active_toggle).as_deref(),
+        Some("Thinking. Hide thought details")
     );
     assert!(
-        rt.find(&format!("entry-0-{id}-title-sheen")).is_some(),
+        rt.find(&format!("{active}-title-sheen")).is_some(),
         "live thought label should use the shimmer sheen"
     );
-    assert!(rt.find(&format!("entry-0-{id}-snippet")).is_none());
+    assert!(rt.find(&format!("{active}-snippet")).is_none());
     assert!(rt.elements().iter().any(|element| {
         element
             .text
@@ -1557,31 +1598,34 @@ fn live_reasoning_renders_a_shimmering_thinking_row_and_folds_into_a_thought() {
             .is_some_and(|text| text.contains("First inspect the files."))
     }));
 
-    click(&mut rt, &toggle);
+    click(&mut rt, &active_toggle);
     rt.settle_all();
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.thought_expanded(&action_key, true));
-    assert!(
-        rt.find_by_role("button", "Thinking. Show thought details")
-            .is_ok()
+    assert_eq!(
+        button_label(&rt, &active_toggle).as_deref(),
+        Some("Thinking. Show thought details")
     );
     let collapsed_body = rt
         .elements()
         .into_iter()
-        .find(|element| element.key.as_deref() == Some(&format!("entry-0-{id}-body-slot")))
+        .find(|element| element.key.as_deref() == Some(&format!("{active}-body-slot")))
         .expect("thought body slot");
     assert!(
         collapsed_body.rect[3] < 0.5,
         "collapsed thought body should occupy no height, got {}",
         collapsed_body.rect[3]
     );
-    let snippet = |rt: &Runtime<State>| {
+    let snippet = |rt: &Runtime<State>, key: &str| {
         rt.elements()
             .into_iter()
-            .find(|element| element.key.as_deref() == Some(&format!("entry-0-{id}-snippet")))
+            .find(|element| element.key.as_deref() == Some(key))
             .and_then(|element| element.text)
     };
-    assert_eq!(snippet(&rt).as_deref(), Some("Second check the parser."));
+    assert_eq!(
+        snippet(&rt, &format!("{active}-snippet")).as_deref(),
+        Some("Second check the parser.")
+    );
 
     rt.update(|state, tx| {
         state.timeline.apply_event_at(
@@ -1604,25 +1648,62 @@ fn live_reasoning_renders_a_shimmering_thinking_row_and_folds_into_a_thought() {
     });
     rt.frame(1.0 / 60.0);
     assert!(
-        rt.find_by_role("button", "Thought for 3s. Show thought details")
-            .is_ok()
+        rt.find(&active).is_none(),
+        "finished thought joins the group"
     );
     assert!(
-        rt.find(&format!("entry-0-{id}-title-sheen")).is_none(),
+        rt.find(&format!("{active}-title-sheen")).is_none(),
         "settled thought should stop shimmering"
     );
-    assert_eq!(snippet(&rt).as_deref(), Some("First inspect the files."));
+    let group_label = button_label(&rt, &group_toggle).unwrap_or_default();
+    assert!(
+        group_label.contains("Worked for 3s") && group_label.contains("1 thought"),
+        "group summary should include the settled thought: {group_label}"
+    );
 
-    click(&mut rt, &toggle);
+    click(&mut rt, &group_toggle);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    let thought_row = format!("tool-group-row-{id}-0");
+    let thought_toggle = format!("{thought_row}-toggle");
+    assert_eq!(
+        button_label(&rt, &thought_toggle).as_deref(),
+        Some("Thought for 3s. Show thought details")
+    );
+    assert_eq!(
+        snippet(&rt, &format!("{thought_row}-snippet")).as_deref(),
+        Some("First inspect the files.")
+    );
+
+    click(&mut rt, &thought_toggle);
     rt.settle_all();
     rt.frame(1.0 / 60.0);
     assert!(rt.state.thought_expanded(&action_key, false));
-    assert!(
-        rt.find_by_role("button", "Thought for 3s. Hide thought details")
-            .is_ok()
+    assert_eq!(
+        button_label(&rt, &thought_toggle).as_deref(),
+        Some("Thought for 3s. Hide thought details")
     );
-    assert!(rt.find(&format!("entry-0-{id}-body-slot")).is_some());
-    assert!(rt.elements().iter().any(|element| {
+    assert!(rt.find(&format!("{thought_row}-body-slot")).is_some());
+    let elements = rt.elements();
+    let quote = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some(&format!("{thought_row}-quote")))
+        .expect("quoted thought rail");
+    assert!(
+        (quote.rect[2] - 2.0).abs() < 0.5,
+        "thought quote line should be 2 pt wide, got {}",
+        quote.rect[2]
+    );
+    assert!(
+        quote.effective_fill.is_some(),
+        "thought quote line should paint on the left side of the body"
+    );
+    assert!(
+        quote.rect[3] > 10.0,
+        "thought quote line should span the quoted body height, got {}",
+        quote.rect[3]
+    );
+    assert!(elements.iter().any(|element| {
         element
             .text
             .as_deref()
@@ -1631,7 +1712,7 @@ fn live_reasoning_renders_a_shimmering_thinking_row_and_folds_into_a_thought() {
 }
 
 #[test]
-fn history_reasoning_renders_as_an_expandable_thought() {
+fn history_reasoning_renders_inside_the_work_group() {
     let mut state = State::demo_scene("empty");
     state.selected = Some("demo-rust".to_owned());
     state.timeline.load_history(&[
@@ -1648,24 +1729,116 @@ fn history_reasoning_renders_as_an_expandable_thought() {
         .unwrap(),
     ]);
     let id = state.timeline.entries()[0].id.clone();
-    let toggle = format!("entry-0-{id}-toggle");
+    let group_toggle = format!("tool-group-toggle-{id}");
+    let thought_toggle = format!("tool-group-row-{id}-0-toggle");
     let mut rt = runtime(state, true);
-    assert!(
-        rt.find_by_role("button", "Thought. Show thought details")
-            .is_ok()
+    let button_label = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .and_then(|element| element.label)
+    };
+    assert_eq!(
+        button_label(&rt, &group_toggle).as_deref(),
+        Some("Worked, 1 thought. Expand agent actions")
     );
-    click(&mut rt, &toggle);
+    assert_eq!(
+        button_label(&rt, &thought_toggle).as_deref(),
+        Some("Thought. Show thought details")
+    );
+    click(&mut rt, &group_toggle);
     rt.settle_all();
     rt.frame(1.0 / 60.0);
-    assert!(
-        rt.find_by_role("button", "Thought. Hide thought details")
-            .is_ok()
+    click(&mut rt, &thought_toggle);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        button_label(&rt, &thought_toggle).as_deref(),
+        Some("Thought. Hide thought details")
     );
+    assert!(rt.find(&format!("tool-group-row-{id}-0-quote")).is_some());
     assert!(rt.elements().iter().any(|element| {
         element.text.as_deref().is_some_and(|text| {
             text.contains("I should check the stored transcript before answering.")
         })
     }));
+}
+
+#[test]
+fn streaming_answer_reveals_buffered_text_line_by_line() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.runtime_session = Some("live-runtime".to_owned());
+    let mut rt = runtime(state, true);
+    rt.update(|state, tx| {
+        state.handle_event(GatewayEvent::new(
+            "message.delta",
+            Some("live-runtime"),
+            json!({"text": "First streamed line.\nSecond streamed line.\nThird streamed line."}),
+        ));
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    let id = rt.state.timeline.entries()[0].id.clone();
+    let reveal_key = rt.state.stream_reveal_key_for(&id);
+    let visible_lines =
+        |rt: &Runtime<State>| rt.state.stream_reveal_line(&rt.state.timeline.entries()[0]);
+    let text_contains = |rt: &Runtime<State>, needle: &str| {
+        rt.elements().iter().any(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains(needle))
+        })
+    };
+    assert_eq!(visible_lines(&rt), Some(1));
+    assert!(text_contains(&rt, "First streamed line."));
+    assert!(!text_contains(&rt, "Second streamed line."));
+
+    rt.update(|state, tx| {
+        assert!(state.reveal_next_stream_line(&reveal_key));
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(visible_lines(&rt), Some(2));
+    assert!(text_contains(&rt, "Second streamed line."));
+    assert!(!text_contains(&rt, "Third streamed line."));
+
+    rt.update(|state, tx| {
+        assert!(state.reveal_next_stream_line(&reveal_key));
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(visible_lines(&rt), Some(3));
+    assert!(text_contains(&rt, "Third streamed line."));
+    let line_rects: Vec<[f32; 4]> = (0..3)
+        .map(|line| {
+            let key = format!("entry-0-{id}-b0-line-{line}");
+            rt.elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(key.as_str()))
+                .unwrap_or_else(|| panic!("missing revealed line {line}"))
+                .rect
+        })
+        .collect();
+    assert!(
+        line_rects[1][1] > line_rects[0][1] + 15.0 && line_rects[2][1] > line_rects[1][1] + 15.0,
+        "streamed lines should render on separate lines: {line_rects:?}"
+    );
+
+    rt.update(|state, tx| {
+        state.handle_event(GatewayEvent::new(
+            "message.complete",
+            Some("live-runtime"),
+            json!({"text": "First streamed line.\nSecond streamed line.\nThird streamed line."}),
+        ));
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.stream_revealing(&rt.state.timeline.entries()[0]));
+    assert!(text_contains(&rt, "First streamed line."));
+    assert!(text_contains(&rt, "Second streamed line."));
+    assert!(text_contains(&rt, "Third streamed line."));
 }
 
 fn state_with_terminal_tool_complete() -> State {

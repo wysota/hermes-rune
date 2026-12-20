@@ -112,20 +112,22 @@ impl Timeline {
         self.streaming_index.is_some()
     }
 
-    /// The consecutive tool-action run starting at `start`, including its duration when the
-    /// entries carry timestamps. Returns `None` when `start` is not a tool entry.
+    /// The consecutive agent-work run (tool actions and thoughts) starting at `start`,
+    /// including its duration when the entries carry timestamps. Returns `None` when `start`
+    /// is not a tool or reasoning entry.
     pub fn tool_group_at(&self, start: usize) -> Option<ToolGroup> {
-        if self.entries.get(start)?.role != EntryRole::Tool {
+        if !is_work_role(self.entries.get(start)?.role) {
             return None;
         }
         let mut end = start + 1;
-        while end < self.entries.len() && self.entries[end].role == EntryRole::Tool {
+        while end < self.entries.len() && is_work_role(self.entries[end].role) {
             end += 1;
         }
         let group = &self.entries[start..end];
-        let running = group
-            .iter()
-            .any(|entry| entry.status == EntryStatus::Running);
+        let running = group.iter().any(|entry| {
+            entry.status == EntryStatus::Running
+                || (entry.role == EntryRole::Reasoning && entry.streaming)
+        });
         let started_at = group.iter().find_map(|entry| entry.timestamp);
         let mut finished_at = group
             .iter()
@@ -137,9 +139,9 @@ impl Timeline {
             started_at.is_some_and(|start| finished_at.is_none_or(|finish| finish <= start));
         if group.iter().all(|entry| entry.finished_at.is_none())
             && reached_end
-            && let Some(next) = self.entries[end..]
-                .iter()
-                .find(|entry| entry.role != EntryRole::Reasoning)
+            && let Some(next) = self
+                .entries
+                .get(end)
                 .filter(|entry| entry.role == EntryRole::Assistant)
                 .and_then(|entry| entry.finished_at.or(entry.timestamp))
             && finished_at.is_none_or(|current| next > current)
@@ -783,6 +785,10 @@ impl Timeline {
     }
 }
 
+fn is_work_role(role: EntryRole) -> bool {
+    matches!(role, EntryRole::Tool | EntryRole::Reasoning)
+}
+
 fn non_empty(value: Option<&str>) -> Option<String> {
     value
         .map(str::trim)
@@ -1024,6 +1030,7 @@ mod tests {
         assert_eq!(thought.text, "I should check the files.");
         assert!(thought.streaming);
         assert_eq!(thought.timestamp, Some(2.0));
+        assert!(timeline.tool_groups()[0].running);
 
         timeline.apply_event_at(
             &event(
@@ -1064,6 +1071,11 @@ mod tests {
         assert_eq!(entries[3].text, "Done.");
         assert!(!entries[3].streaming);
         assert_eq!(entries[3].finished_at, Some(7.0));
+
+        let groups = timeline.tool_groups();
+        assert_eq!(groups.len(), 1, "thoughts join the surrounding work group");
+        assert_eq!((groups[0].start, groups[0].end), (0, 3));
+        assert_eq!(groups[0].duration_seconds, Some(4.0));
     }
 
     #[test]
