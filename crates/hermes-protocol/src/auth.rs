@@ -25,7 +25,7 @@ use serde::Deserialize;
 use serde_json::json;
 use url::Url;
 
-use crate::attach::{Endpoint, GatewayTarget};
+use crate::attach::{Endpoint, GatewayTarget, LocalGatewayAccess};
 use crate::error::ProtocolError;
 use crate::model::PaginatedSessions;
 
@@ -296,6 +296,7 @@ impl RemoteSession {
             display_host: self.display_host.clone(),
             origin: Some(self.base_url.clone()),
             protocol: None,
+            local_http: None,
         })
     }
 }
@@ -446,6 +447,23 @@ fn list_sessions_with(
     limit: usize,
     offset: usize,
 ) -> Result<PaginatedSessions, HttpFailure> {
+    let token = token.map(str::trim).filter(|token| !token.is_empty());
+    list_sessions_with_header(
+        client,
+        base_url,
+        limit,
+        offset,
+        token.map(|token| ("X-Hermes-Session-Token", token)),
+    )
+}
+
+fn list_sessions_with_header(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    limit: usize,
+    offset: usize,
+    auth_header: Option<(&str, &str)>,
+) -> Result<PaginatedSessions, HttpFailure> {
     let url = format!(
         "{base_url}/api/sessions?limit={limit}&offset={offset}&min_messages=0&archived=exclude&order=recent&exclude_sources=cron"
     );
@@ -453,8 +471,8 @@ fn list_sessions_with(
         .get(&url)
         .header(reqwest::header::ACCEPT, "application/json")
         .timeout(Duration::from_secs(30));
-    if let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) {
-        request = request.header("X-Hermes-Session-Token", token);
+    if let Some((name, value)) = auth_header {
+        request = request.header(name, value);
     }
     let response = request.send().map_err(|error| {
         HttpFailure::Other(ProtocolError::Transport(format!(
@@ -481,6 +499,309 @@ fn list_sessions_with(
             "Remote gateway returned an invalid session list: {error}"
         )))
     })
+}
+
+/// Validate a locally attached gateway's HTTP origin: same-machine loopback only, no path or
+/// credentials. Returns the normalized base URL without a trailing slash.
+fn local_api_base(origin: &str) -> Result<String, ProtocolError> {
+    let raw = origin.trim();
+    let parsed = Url::parse(raw)
+        .map_err(|error| ProtocolError::Config(format!("Invalid local gateway origin: {error}")))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err(ProtocolError::Config(
+            "Local gateway origin must use http(s).".to_owned(),
+        ));
+    }
+    if !matches!(parsed.host_str(), Some("127.0.0.1" | "::1")) {
+        return Err(ProtocolError::Config(
+            "Local gateway origin must be a loopback address.".to_owned(),
+        ));
+    }
+    if parsed.username() != "" || parsed.password().is_some() {
+        return Err(ProtocolError::Config(
+            "Local gateway origin must not contain credentials.".to_owned(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(ProtocolError::Config(
+            "Local gateway origin must not contain a query or fragment.".to_owned(),
+        ));
+    }
+    if !matches!(parsed.path(), "" | "/") {
+        return Err(ProtocolError::Config(
+            "Local gateway origin must be a bare origin.".to_owned(),
+        ));
+    }
+    let (_, base_url, _) = http_base(raw)?;
+    Ok(base_url)
+}
+
+#[cfg(unix)]
+fn control_socket_error(message: &str) -> ProtocolError {
+    ProtocolError::Auth(format!("Local gateway HTTP ticket failed: {message}"))
+}
+
+#[cfg(unix)]
+fn private_dir(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_dir() && meta.mode() & 0o077 == 0)
+}
+
+/// A profile home may carry the operator's usual read/search mode bits (for example 0750 or
+/// 0701); only write access for group/other would allow another user to swap the socket.
+#[cfg(unix)]
+fn safe_home_dir(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.file_type().is_dir() && meta.mode() & 0o022 == 0)
+}
+
+#[cfg(unix)]
+fn private_node(path: &Path, want_socket: bool) -> bool {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    std::fs::symlink_metadata(path).is_ok_and(|meta| {
+        let kind_ok = if want_socket {
+            meta.file_type().is_socket()
+        } else {
+            meta.file_type().is_file()
+        };
+        kind_ok && meta.mode() & 0o077 == 0
+    })
+}
+
+#[cfg(unix)]
+fn is_home_hash(value: &str) -> bool {
+    value.len() == 16 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[cfg(unix)]
+fn pointer_control_socket(home: &Path) -> Result<std::path::PathBuf, ProtocolError> {
+    let pointer = home.join("gateway.sock.path");
+    if !private_node(&pointer, false) {
+        return Err(control_socket_error(
+            "unsafe or missing gateway control pointer",
+        ));
+    }
+    let text = std::fs::read_to_string(&pointer)
+        .map_err(|_| control_socket_error("could not read gateway control pointer"))?;
+    if text.len() > 4096 {
+        return Err(control_socket_error("invalid gateway control pointer"));
+    }
+    let target = std::path::PathBuf::from(text.trim());
+    if !target.is_absolute()
+        || target.file_name().and_then(|name| name.to_str()) != Some("control.sock")
+    {
+        return Err(control_socket_error("invalid gateway control pointer"));
+    }
+    let Some(parent) = target.parent() else {
+        return Err(control_socket_error("invalid gateway control pointer"));
+    };
+    let parent_name = parent
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("");
+    let Some(hash) = parent_name.strip_prefix("hermes-gw-") else {
+        return Err(control_socket_error("invalid gateway control pointer"));
+    };
+    if !is_home_hash(hash) || !private_dir(parent) || !private_node(&target, true) {
+        return Err(control_socket_error(
+            "unsafe gateway control pointer target",
+        ));
+    }
+    Ok(target.to_path_buf())
+}
+
+#[cfg(unix)]
+fn resolve_control_socket(control_home: &Path) -> Result<std::path::PathBuf, ProtocolError> {
+    if !safe_home_dir(control_home) {
+        return Err(control_socket_error(
+            "gateway profile home is missing or group/world-writable",
+        ));
+    }
+    let direct = control_home.join("gateway.sock");
+    match std::fs::symlink_metadata(&direct) {
+        Ok(meta) => {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt};
+            if meta.file_type().is_socket() && meta.mode() & 0o077 == 0 {
+                return Ok(direct);
+            }
+            if meta.file_type().is_socket() {
+                // A mount can leave an owned socket with wider mode; the private pointer is the
+                // gateway's own validated fallback.
+                if let Ok(path) = pointer_control_socket(control_home) {
+                    return Ok(path);
+                }
+            }
+            Err(control_socket_error("unsafe gateway control socket"))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            pointer_control_socket(control_home)
+        }
+        Err(_) => Err(control_socket_error("gateway control socket is missing")),
+    }
+}
+
+/// One JSON line to the gateway's private control socket, one JSON line back. Unix socket only;
+/// the socket's filesystem/peer permissions are the authentication boundary.
+#[cfg(unix)]
+fn query_local_control(
+    control_home: &Path,
+    request: &serde_json::Value,
+) -> Result<serde_json::Value, ProtocolError> {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let socket_path = resolve_control_socket(control_home)?;
+    let mut stream = UnixStream::connect(&socket_path)
+        .map_err(|_| control_socket_error("could not connect to gateway control socket"))?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|_| control_socket_error("could not set control socket timeout"))?;
+    stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|_| control_socket_error("could not set control socket timeout"))?;
+    let mut line = serde_json::to_string(request)
+        .map_err(|_| control_socket_error("could not encode control request"))?;
+    line.push('\n');
+    stream
+        .write_all(line.as_bytes())
+        .map_err(|_| control_socket_error("could not write control request"))?;
+    let mut reader = BufReader::new(stream);
+    let mut response = String::new();
+    reader
+        .by_ref()
+        .take(65_537)
+        .read_line(&mut response)
+        .map_err(|_| control_socket_error("gateway control socket timed out"))?;
+    if response.len() > 65_536 || !response.ends_with('\n') {
+        return Err(control_socket_error("invalid gateway control response"));
+    }
+    serde_json::from_str(response.trim_end())
+        .map_err(|_| control_socket_error("invalid gateway control response"))
+}
+
+#[cfg(not(unix))]
+fn query_local_control(
+    _control_home: &Path,
+    _request: &serde_json::Value,
+) -> Result<serde_json::Value, ProtocolError> {
+    Err(ProtocolError::Config(
+        "Local gateway HTTP tickets are not supported on this platform yet.".to_owned(),
+    ))
+}
+
+/// Mint one single-use `native-http` ticket for the profile home `profile_home` (or the attached
+/// profile when omitted), via the gateway's private control socket. This is the same same-user
+/// bootstrap Hermes Desktop uses for its local REST calls; the ticket never leaves this process
+/// except in the one HTTP request header it authorizes.
+pub fn mint_local_native_ticket(
+    access: &LocalGatewayAccess,
+    profile_home: Option<&str>,
+) -> Result<String, ProtocolError> {
+    let profile = profile_home
+        .map(str::trim)
+        .filter(|profile| !profile.is_empty())
+        .unwrap_or(access.profile_id.trim());
+    if profile.is_empty() || !Path::new(profile).is_absolute() {
+        return Err(ProtocolError::Config(
+            "Local gateway profile home is invalid.".to_owned(),
+        ));
+    }
+    let control_home = access
+        .control_home
+        .as_deref()
+        .map(str::trim)
+        .filter(|home| !home.is_empty())
+        .unwrap_or(access.profile_id.trim());
+    if !Path::new(control_home).is_absolute() {
+        return Err(ProtocolError::Config(
+            "Local gateway control home is invalid.".to_owned(),
+        ));
+    }
+    let request = json!({
+        "protocol": 1,
+        "id": 1,
+        "verb": "session-ticket",
+        "params": {
+            "profile_id": profile,
+            "instance_id": access.instance_id,
+            "purpose": "native-http"
+        }
+    });
+    let response = query_local_control(Path::new(control_home), &request)?;
+    if response.get("ok").and_then(serde_json::Value::as_bool) != Some(true) {
+        let detail = response
+            .get("error")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("gateway refused the ticket");
+        return Err(ProtocolError::Auth(format!(
+            "Local gateway refused the HTTP ticket: {}",
+            truncate(detail, 200)
+        )));
+    }
+    if response.get("protocol").and_then(serde_json::Value::as_u64) != Some(1)
+        || response.get("id").and_then(serde_json::Value::as_u64) != Some(1)
+    {
+        return Err(ProtocolError::Auth(
+            "Invalid local gateway ticket response.".to_owned(),
+        ));
+    }
+    let grant = response.get("result").cloned().unwrap_or_default();
+    let ticket = grant
+        .get("ticket")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if ticket.is_empty()
+        || grant.get("profile_id").and_then(serde_json::Value::as_str) != Some(profile)
+        || grant.get("instance_id").and_then(serde_json::Value::as_str)
+            != Some(access.instance_id.as_str())
+        || grant
+            .get("runtime_protocol")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|protocol| protocol != 1)
+    {
+        return Err(ProtocolError::Auth(
+            "Invalid local gateway ticket response.".to_owned(),
+        ));
+    }
+    Ok(ticket.to_owned())
+}
+
+/// Read one page of the authoritative local session list using a per-request native HTTP ticket
+/// (`X-Hermes-Gateway-Ticket`). `profile_home` selects a served profile's home; `None` uses the
+/// locally attached profile.
+pub fn list_local_gateway_sessions(
+    access: &LocalGatewayAccess,
+    profile_home: Option<&str>,
+    limit: usize,
+    offset: usize,
+) -> Result<PaginatedSessions, ProtocolError> {
+    let base_url = local_api_base(&access.api_origin)?;
+    let client = http_client()?;
+    for attempt in 0..2 {
+        let ticket = mint_local_native_ticket(access, profile_home)?;
+        let result = list_sessions_with_header(
+            &client,
+            &base_url,
+            limit,
+            offset,
+            Some(("X-Hermes-Gateway-Ticket", ticket.as_str())),
+        );
+        match result {
+            Ok(page) => return Ok(page),
+            Err(HttpFailure::Auth) if attempt == 0 => continue,
+            Err(HttpFailure::Auth) => {
+                return Err(ProtocolError::Auth(
+                    "Local gateway rejected the session-list ticket. Retry connecting.".to_owned(),
+                ));
+            }
+            Err(HttpFailure::Other(error)) => return Err(error),
+        }
+    }
+    Err(ProtocolError::Auth(
+        "Local gateway rejected the session-list ticket. Retry connecting.".to_owned(),
+    ))
 }
 
 /// Ask a remote gateway whether it requires auth and which interactive providers it offers.

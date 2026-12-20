@@ -5,9 +5,10 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
+use hermes_protocol::requests::events_since_params;
 use hermes_protocol::{
-    ClientIdentity, GatewayClient, Notice, ProtocolError, SessionRow, flatten_project_sessions,
-    resolve_remote,
+    ClientIdentity, GatewayClient, Notice, ProtocolError, SessionEventsSinceResult,
+    SessionResumeResult, SessionRow, flatten_project_sessions, resolve_remote,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -296,4 +297,229 @@ async fn a_socket_closed_before_ready_reports_a_handshake_error() {
         other => panic!("expected handshake error, got {other:?}"),
     }
     server.await.unwrap();
+}
+
+async fn mock_handshake(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
+    send_text(
+        ws,
+        json!({
+            "jsonrpc": "2.0",
+            "method": "event",
+            "params": {"type": "gateway.ready", "payload": {"resumed_handshake": false, "replay_epoch": "epoch-A"}}
+        }),
+    )
+    .await;
+    let caps = read_json(ws).await;
+    assert_eq!(caps["method"], "client.capabilities");
+    send_text(
+        ws,
+        json!({
+            "jsonrpc": "2.0",
+            "id": caps["id"],
+            "result": {"server_requests": ["approval"], "declines_not_shown": true}
+        }),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reconnect_after_socket_drop_replays_missed_events_with_profile_scope() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        // First socket: resume, see one live delta, then lose the TCP connection abruptly.
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        mock_handshake(&mut ws).await;
+        let resume = read_json(&mut ws).await;
+        assert_eq!(resume["method"], "session.resume");
+        assert_eq!(resume["params"]["session_id"], "stored-1");
+        assert!(resume["params"].get("profile").is_none());
+        send_text(
+            &mut ws,
+            json!({
+                "jsonrpc": "2.0",
+                "id": resume["id"],
+                "result": {
+                    "session_id": "rt-1",
+                    "stored_session_id": "stored-1",
+                    "message_count": 1,
+                    "messages": [{"role": "user", "text": "Hello"}],
+                    "running": true,
+                    "execution_generation": 2,
+                    "last_sequence": 5,
+                    "replay_epoch": "epoch-A",
+                    "revision": 3,
+                    "prompts": []
+                }
+            }),
+        )
+        .await;
+        send_text(
+            &mut ws,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {
+                    "type": "message.delta",
+                    "session_id": "rt-1",
+                    "execution_generation": 2,
+                    "seq": 6,
+                    "replay_epoch": "epoch-A",
+                    "payload": {"text": "Hel"}
+                }
+            }),
+        )
+        .await;
+        drop(ws);
+
+        // Second socket: the client reattaches and asks for the missed tail after seq 5.
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        mock_handshake(&mut ws).await;
+        let resume = read_json(&mut ws).await;
+        assert_eq!(resume["method"], "session.resume");
+        assert_eq!(resume["params"]["profile"], "karolina");
+        send_text(
+            &mut ws,
+            json!({
+                "jsonrpc": "2.0",
+                "id": resume["id"],
+                "result": {
+                    "session_id": "rt-1",
+                    "stored_session_id": "stored-1",
+                    "message_count": 1,
+                    "messages": [{"role": "user", "text": "Hello"}],
+                    "running": true,
+                    "execution_generation": 2,
+                    "last_sequence": 5,
+                    "replay_epoch": "epoch-A",
+                    "revision": 3,
+                    "prompts": []
+                }
+            }),
+        )
+        .await;
+        let replay = read_json(&mut ws).await;
+        assert_eq!(replay["method"], "session.events.since");
+        assert_eq!(replay["params"]["session_id"], "rt-1");
+        assert_eq!(replay["params"]["last_seen"], 5);
+        assert_eq!(replay["params"]["replay_epoch"], "epoch-A");
+        assert_eq!(replay["params"]["profile"], "karolina");
+        send_text(
+            &mut ws,
+            json!({
+                "jsonrpc": "2.0",
+                "id": replay["id"],
+                "result": {
+                    "events": [
+                        {
+                            "type": "message.delta",
+                            "session_id": "rt-1",
+                            "execution_generation": 2,
+                            "seq": 6,
+                            "replay_epoch": "epoch-A",
+                            "payload": {"text": "Hel"}
+                        },
+                        {
+                            "type": "message.delta",
+                            "session_id": "rt-1",
+                            "execution_generation": 2,
+                            "seq": 7,
+                            "replay_epoch": "epoch-A",
+                            "payload": {"text": "lo"}
+                        },
+                        {
+                            "type": "message.complete",
+                            "session_id": "rt-1",
+                            "execution_generation": 2,
+                            "seq": 8,
+                            "replay_epoch": "epoch-A",
+                            "payload": {"text": "Hello"}
+                        }
+                    ],
+                    "latest_seq": 8,
+                    "truncated": false,
+                    "epoch": "epoch-A",
+                    "open_requests": []
+                }
+            }),
+        )
+        .await;
+        let _ = ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "done".into(),
+            }))
+            .await;
+    });
+
+    let url = format!("ws://{addr}");
+    let first_target = resolve_remote(&url, None).unwrap();
+    let mut first = GatewayClient::connect(first_target, ClientIdentity::default()).unwrap();
+    let first_notices = first.take_notices().unwrap();
+    let first_resume: SessionResumeResult = serde_json::from_value(
+        first
+            .client
+            .request("session.resume", json!({"session_id": "stored-1"}))
+            .expect("first resume"),
+    )
+    .unwrap();
+    assert_eq!(first_resume.session_id, "rt-1");
+    assert_eq!(first_resume.last_sequence, Some(5));
+    assert_eq!(first_resume.replay_epoch.as_deref(), Some("epoch-A"));
+
+    // The live delta arrives, then the socket drops without a clean close handshake.
+    let delta = next_matching(
+        &first_notices,
+        |notice| matches!(notice, Notice::Event(event) if event.kind == "message.delta"),
+    );
+    match delta {
+        Notice::Event(event) => assert_eq!(event.seq, Some(6)),
+        _ => unreachable!(),
+    }
+    let closed = next_matching(&first_notices, |notice| {
+        matches!(notice, Notice::Closed { .. })
+    });
+    assert!(matches!(closed, Notice::Closed { .. }));
+    first.join();
+
+    // Reconnect to the same gateway, switch to a named profile, reattach and replay.
+    let second_target = resolve_remote(&url, None).unwrap();
+    let mut second = GatewayClient::connect(second_target, ClientIdentity::default()).unwrap();
+    let second_notices = second.take_notices().unwrap();
+    second.client.set_profile(Some("karolina"));
+    let resume: SessionResumeResult = serde_json::from_value(
+        second
+            .client
+            .request("session.resume", json!({"session_id": "stored-1"}))
+            .expect("reconnect resume"),
+    )
+    .unwrap();
+    assert_eq!(resume.last_sequence, Some(5));
+    let replay: SessionEventsSinceResult = serde_json::from_value(
+        second
+            .client
+            .request(
+                "session.events.since",
+                events_since_params(
+                    &resume.session_id,
+                    resume.last_sequence,
+                    resume.replay_epoch.as_deref(),
+                ),
+            )
+            .expect("events replay"),
+    )
+    .unwrap();
+    assert_eq!(replay.events.len(), 3);
+    assert_eq!(replay.latest_seq, 8);
+    assert!(!replay.truncated);
+    assert_eq!(replay.epoch, "epoch-A");
+    let closed = next_matching(&second_notices, |notice| {
+        matches!(notice, Notice::Closed { .. })
+    });
+    assert!(matches!(closed, Notice::Closed { .. }));
+    server.await.unwrap();
+    second.join();
 }

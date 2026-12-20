@@ -7,10 +7,14 @@
 use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
-use hermes_protocol::requests::{create_session_params, fresh_id, submit_prompt_params};
+use hermes_protocol::requests::{
+    create_session_params, events_since_params, fresh_id, reattach_session_params,
+    submit_prompt_params,
+};
 use hermes_protocol::{
     ClientIdentity, Endpoint, GatewayClient, Notice, PromptSubmitResult, SessionCreateResult,
-    SessionRow, flatten_project_sessions, resolve_target,
+    SessionEventsSinceResult, SessionResumeResult, SessionRow, flatten_project_sessions,
+    resolve_target,
 };
 use serde_json::json;
 
@@ -159,6 +163,49 @@ fn main() {
         started.elapsed().as_secs_f64()
     );
     eprintln!("assistant text: {:?}", clip(streamed.trim(), 200));
+
+    // Verify the reconnect replay RPC shape against the real gateway on this hidden session:
+    // resume reports the snapshot watermark, and events.since accepts it (and the replay epoch)
+    // with the canonical result shape.
+    if completed {
+        let snapshot = client
+            .request("session.resume", reattach_session_params(&runtime_id))
+            .and_then(|value| {
+                serde_json::from_value::<SessionResumeResult>(value).map_err(|error| {
+                    hermes_protocol::ProtocolError::InvalidFrame(error.to_string())
+                })
+            });
+        match snapshot {
+            Ok(snapshot) => {
+                let replay = client
+                    .request(
+                        "session.events.since",
+                        events_since_params(
+                            &runtime_id,
+                            snapshot.last_sequence,
+                            snapshot.replay_epoch.as_deref(),
+                        ),
+                    )
+                    .and_then(|value| {
+                        serde_json::from_value::<SessionEventsSinceResult>(value).map_err(|error| {
+                            hermes_protocol::ProtocolError::InvalidFrame(error.to_string())
+                        })
+                    });
+                match replay {
+                    Ok(replay) => eprintln!(
+                        "events.since: last_seen={:?} events={} latest_seq={} truncated={} epoch_present={}",
+                        snapshot.last_sequence,
+                        replay.events.len(),
+                        replay.latest_seq,
+                        replay.truncated,
+                        !replay.epoch.trim().is_empty()
+                    ),
+                    Err(error) => eprintln!("events.since check failed: {error}"),
+                }
+            }
+            Err(error) => eprintln!("replay snapshot check failed: {error}"),
+        }
+    }
 
     // The owner refuses prunes of live sessions. Try on this connection, then close the socket
     // (releasing the live session) and prune the hidden stored row from a fresh connection.

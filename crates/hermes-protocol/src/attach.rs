@@ -59,6 +59,20 @@ pub struct GatewayTarget {
     pub display_host: String,
     pub origin: Option<String>,
     pub protocol: Option<String>,
+    /// Same-user local gateway metadata used to mint one-request native HTTP grants. Never holds
+    /// a ticket or token itself.
+    pub local_http: Option<LocalGatewayAccess>,
+}
+
+/// Non-secret identity of a locally attached gateway endpoint. Used to mint a single-use
+/// `native-http` ticket on the gateway's private control socket for REST calls such as the
+/// authoritative session list.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalGatewayAccess {
+    pub api_origin: String,
+    pub profile_id: String,
+    pub instance_id: String,
+    pub control_home: Option<String>,
 }
 
 impl std::fmt::Debug for GatewayTarget {
@@ -247,6 +261,7 @@ pub fn resolve_remote(url: &str, token: Option<&str>) -> Result<GatewayTarget, P
         display_host,
         origin: Some(origin),
         protocol: None,
+        local_http: None,
     })
 }
 
@@ -263,12 +278,40 @@ pub fn resolve_target(endpoint: &Endpoint) -> Result<GatewayTarget, ProtocolErro
                 Some(port) => format!("{host}:{port}"),
                 None => host.to_owned(),
             };
+            let local_http = info.endpoint.as_ref().and_then(|endpoint| {
+                let api_origin = endpoint
+                    .api_origin
+                    .clone()
+                    .filter(|origin| !origin.trim().is_empty())?;
+                let profile_id = endpoint
+                    .profile_id
+                    .clone()
+                    .filter(|profile| !profile.trim().is_empty())?;
+                let instance_id = endpoint
+                    .instance_id
+                    .clone()
+                    .filter(|instance| !instance.trim().is_empty())?;
+                Some(LocalGatewayAccess {
+                    api_origin,
+                    profile_id,
+                    instance_id,
+                    control_home: endpoint
+                        .control_home
+                        .clone()
+                        .filter(|home| !home.trim().is_empty()),
+                })
+            });
+            let origin = info
+                .endpoint
+                .as_ref()
+                .and_then(|endpoint| endpoint.api_origin.clone());
             Ok(GatewayTarget {
                 url: info.url,
                 protocols: info.protocols,
                 display_host,
-                origin: info.endpoint.and_then(|endpoint| endpoint.api_origin),
+                origin,
                 protocol: info.protocol,
+                local_http,
             })
         }
         Endpoint::Remote { url, token } => resolve_remote(url, token.as_deref()),

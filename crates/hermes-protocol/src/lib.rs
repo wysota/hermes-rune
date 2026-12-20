@@ -16,13 +16,14 @@ pub mod requests;
 pub mod timeline;
 
 pub use attach::{
-    Endpoint, GatewayTarget, attach_local, redact_url, resolve_remote, resolve_target,
+    Endpoint, GatewayTarget, LocalGatewayAccess, attach_local, redact_url, resolve_remote,
+    resolve_target,
 };
 pub use auth::{
     AuthProvider, RemoteAuthInfo, RemoteSession, base64_data_url, decode_data_url, encode_base64,
-    http_base, import_hermes_session, import_session_from_cookie_db, list_remote_sessions,
-    probe_remote_auth, read_gateway_media, read_gateway_media_for, sign_in_remote,
-    sign_in_remote_with_provider,
+    http_base, import_hermes_session, import_session_from_cookie_db, list_local_gateway_sessions,
+    list_remote_sessions, mint_local_native_ticket, probe_remote_auth, read_gateway_media,
+    read_gateway_media_for, sign_in_remote, sign_in_remote_with_provider,
 };
 pub use client::{Connection, DEFAULT_REQUEST_TIMEOUT, GatewayClient, Notice};
 pub use error::ProtocolError;

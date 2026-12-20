@@ -20,13 +20,14 @@ use hermes_protocol::requests::{
 };
 use hermes_protocol::{
     ApprovalRequest, AttachedImageResult, AuthProvider, ClientIdentity, ConfigSetReceipt,
-    Connection, Endpoint, FileAttachResult, GatewayClient, GatewayEvent, ModelCapabilities,
-    ModelMutationReceipt, ModelOptionsResult, ModelProvider, Notice, ProfileRow,
+    Connection, Endpoint, FileAttachResult, GatewayClient, GatewayEvent, LocalGatewayAccess,
+    ModelCapabilities, ModelMutationReceipt, ModelOptionsResult, ModelProvider, Notice, ProfileRow,
     ProfilesListResult, PromptSubmitResult, ProtocolError, SessionCompressResult,
     SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult, SessionHistoryResult,
     SessionInfoLite, SessionListResult, SessionResumeResult, SessionRow, Timeline, base64_data_url,
-    encode_base64, flatten_project_sessions, import_hermes_session, list_remote_sessions,
-    probe_remote_auth, read_gateway_media_for, resolve_target, sign_in_remote_with_provider,
+    encode_base64, flatten_project_sessions, import_hermes_session, list_local_gateway_sessions,
+    list_remote_sessions, probe_remote_auth, read_gateway_media_for, resolve_target,
+    sign_in_remote_with_provider,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -269,6 +270,8 @@ pub struct State {
     pub settings_open: bool,
     /// Local gateway HTTP origin when `gateway attach` reported one (for REST session listing).
     pub api_origin: Option<String>,
+    /// Loopback local gateway metadata for minting one-request native HTTP tickets.
+    pub local_http: Option<LocalGatewayAccess>,
     // ── model / provider picker ─────────────────────────────────────────────────────────────
     pub model_providers: Vec<ModelProvider>,
     pub model_catalog_loading: bool,
@@ -369,6 +372,7 @@ impl State {
             session_menu_open: false,
             settings_open: false,
             api_origin: None,
+            local_http: None,
             model_providers: Vec::new(),
             model_catalog_loading: false,
             default_model: None,
@@ -460,6 +464,16 @@ impl State {
                             s.fetch_model_defaults(false);
                             s.refresh_sessions();
                         }
+                    } else if s.phase == Phase::Ready
+                        && s.profile != "default"
+                        && !s.busy
+                        && s.profiles
+                            .iter()
+                            .any(|row| row.name == s.profile && !row.path.trim().is_empty())
+                    {
+                        // A persisted non-default profile starts before the roster is known; now
+                        // that its home path arrived, re-list through the local REST path.
+                        s.refresh_sessions();
                     }
                 }
                 tx.instant();
@@ -968,6 +982,8 @@ impl State {
             old.client.close();
         }
         self.client = None;
+        self.api_origin = None;
+        self.local_http = None;
         self.phase = Phase::Connecting;
         self.host = "Connecting…".to_owned();
         self.error = None;
@@ -1073,13 +1089,16 @@ impl State {
             }
 
             let mut target_origin = None;
+            let mut target_local_http = None;
             let connected = if let Some(target) = imported_target.take() {
                 target_origin = target.origin.clone();
+                target_local_http = target.local_http.clone();
                 GatewayClient::connect(target, ClientIdentity::default())
             } else {
                 match resolve_target(&endpoint) {
                     Ok(target) => {
                         target_origin = target.origin.clone();
+                        target_local_http = target.local_http.clone();
                         GatewayClient::connect(target, ClientIdentity::default())
                     }
                     Err(error) => Err(error),
@@ -1135,6 +1154,7 @@ impl State {
                 s.connection = Some(connection);
                 s.client = Some(client);
                 s.api_origin = target_origin;
+                s.local_http = target_local_http;
                 s.phase = Phase::Ready;
                 s.host = host;
                 s.error = None;
@@ -1903,8 +1923,18 @@ impl State {
             return;
         };
         let endpoint = self.endpoint.clone();
-        let api_origin = self.api_origin.clone();
+        let local_http = self.local_http.clone();
         let profile = self.profile.clone();
+        let profile_home = self
+            .profiles
+            .iter()
+            .find(|row| row.name == profile)
+            .map(|row| row.path.trim().to_owned())
+            .filter(|path| !path.is_empty());
+        // A local REST ticket is bound to a profile home: use the attached profile before the
+        // roster arrives, or a known served profile's path. Until a non-default home is known,
+        // fall through to profile-scoped `session.list`.
+        let local_http = local_http.filter(|_| profile == "default" || profile_home.is_some());
         self.sessions_seq += 1;
         let seq = self.sessions_seq;
         let generation = self.connect_gen;
@@ -1913,7 +1943,38 @@ impl State {
         }
         let _ = rune::task::spawn("hermes session list", move || {
             let result: Result<(Vec<SessionRow>, Option<i64>), ProtocolError> =
-                if profile != "default" {
+                if let Some(access) = local_http {
+                    // Same-user local REST: mint a one-request native ticket for this profile home.
+                    // Fall back to the profile-scoped WebSocket list or project-tree preview when
+                    // the local control socket cannot issue one.
+                    match list_local_gateway_sessions(
+                        &access,
+                        profile_home.as_deref(),
+                        limit,
+                        offset,
+                    ) {
+                        Ok(page) => Ok((page.sessions, Some(page.total))),
+                        Err(error) if append => Err(error),
+                        Err(error) => {
+                            if profile != "default" {
+                                client
+                                    .request("session.list", session_list_params(200))
+                                    .and_then(|value| {
+                                        parse_value::<SessionListResult>(value, "session.list")
+                                    })
+                                    .map(|list| {
+                                        let total = list.sessions.len() as i64;
+                                        (list.sessions, Some(total))
+                                    })
+                                    .map_err(|_| error)
+                            } else {
+                                fetch_tree_sessions(&client)
+                                    .map(|rows| (rows, None))
+                                    .map_err(|_| error)
+                            }
+                        }
+                    }
+                } else if profile != "default" {
                     // Named profiles list through the profile-scoped WebSocket method; the REST
                     // /api/sessions endpoint serves only the launch profile.
                     client
@@ -1925,11 +1986,9 @@ impl State {
                         })
                 } else {
                     // Signed-in and token remotes use the authoritative REST list (all rows, paging).
-                    // Local attach falls back to the WebSocket project tree preview.
+                    // Local attach without control-socket metadata falls back to the project tree.
                     let rest = match &endpoint {
-                        Endpoint::LocalAttach { .. } => api_origin
-                            .as_deref()
-                            .map(|origin| list_remote_sessions(origin, None, limit, offset)),
+                        Endpoint::LocalAttach { .. } => None,
                         Endpoint::Remote { url, token } => {
                             Some(list_remote_sessions(url, token.as_deref(), limit, offset))
                         }

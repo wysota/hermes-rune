@@ -132,6 +132,8 @@ pub struct AttachEndpoint {
     #[serde(default)]
     pub profile_id: Option<String>,
     #[serde(default)]
+    pub control_home: Option<String>,
+    #[serde(default)]
     pub runtime_protocol: Option<u32>,
 }
 

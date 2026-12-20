@@ -482,3 +482,191 @@ fn password_sign_in_validates_empty_fields_before_any_request() {
         other => panic!("expected auth error, got {other:?}"),
     }
 }
+
+#[test]
+fn local_sessions_refuse_a_non_loopback_api_origin() {
+    let access = hermes_protocol::LocalGatewayAccess {
+        api_origin: "http://192.0.2.10:9119".to_owned(),
+        profile_id: "/tmp/hermes-home".to_owned(),
+        instance_id: "inst-1".to_owned(),
+        control_home: None,
+    };
+    let error = hermes_protocol::list_local_gateway_sessions(&access, None, 40, 0)
+        .expect_err("non-loopback local origin must be refused");
+    assert!(error.to_string().contains("loopback"), "error was {error}");
+}
+
+#[cfg(unix)]
+fn unique_private_home(label: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!(
+        "hermes-rune-{label}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp home");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).expect("private home");
+    dir
+}
+
+#[cfg(unix)]
+#[test]
+fn local_native_http_tickets_authorize_each_paginated_session_request() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let home = unique_private_home("local-rest");
+    let home_text = home.to_string_lossy().into_owned();
+    let socket = home.join("gateway.sock");
+    let control = UnixListener::bind(&socket).expect("bind control socket");
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+        .expect("private socket");
+    let control_home = home_text.clone();
+    let control_server = std::thread::spawn(move || {
+        for index in 0..2 {
+            let (mut stream, _) = control.accept().expect("accept control");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("control timeout");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone control"));
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("control request line");
+            let request: serde_json::Value =
+                serde_json::from_str(line.trim()).expect("control request JSON");
+            assert_eq!(request["protocol"], 1);
+            assert_eq!(request["id"], 1);
+            assert_eq!(request["verb"], "session-ticket");
+            assert_eq!(request["params"]["profile_id"], control_home);
+            assert_eq!(request["params"]["instance_id"], "inst-local");
+            assert_eq!(request["params"]["purpose"], "native-http");
+            assert!(request["params"].get("scope").is_none());
+            let reply = serde_json::json!({
+                "ok": true,
+                "protocol": 1,
+                "id": 1,
+                "result": {
+                    "ticket": format!("native-ticket-{}", index + 1),
+                    "expires_in_seconds": 30,
+                    "instance_id": "inst-local",
+                    "profile_id": control_home,
+                    "runtime_protocol": 1
+                }
+            });
+            stream
+                .write_all(format!("{reply}\n").as_bytes())
+                .expect("control reply");
+        }
+    });
+    let (base, requests, http_server) = spawn_mock(2, move |request| {
+        assert_eq!(request.method, "GET");
+        assert!(!request.headers.contains_key("cookie"));
+        assert!(!request.headers.contains_key("x-hermes-session-token"));
+        if request.path.contains("offset=0") {
+            assert_eq!(
+                request
+                    .headers
+                    .get("x-hermes-gateway-ticket")
+                    .map(String::as_str),
+                Some("native-ticket-1")
+            );
+            MockResponse::json(
+                200,
+                r#"{"sessions":[{"id":"local-1","title":"Local REST","source":"desktop","message_count":4,"last_active":9.0}],"total":2,"limit":1,"offset":0}"#,
+            )
+        } else {
+            assert!(request.path.contains("offset=1"), "{}", request.path);
+            assert_eq!(
+                request
+                    .headers
+                    .get("x-hermes-gateway-ticket")
+                    .map(String::as_str),
+                Some("native-ticket-2")
+            );
+            MockResponse::json(
+                200,
+                r#"{"sessions":[{"id":"local-2","title":"Second local","source":"desktop","message_count":1,"last_active":8.0}],"total":2,"limit":1,"offset":1}"#,
+            )
+        }
+    });
+    let access = hermes_protocol::LocalGatewayAccess {
+        api_origin: base,
+        profile_id: home_text,
+        instance_id: "inst-local".to_owned(),
+        control_home: None,
+    };
+    let first = hermes_protocol::list_local_gateway_sessions(&access, None, 1, 0)
+        .expect("first local REST page");
+    assert_eq!(first.total, 2);
+    assert_eq!(first.sessions[0].id, "local-1");
+    let second = hermes_protocol::list_local_gateway_sessions(&access, None, 1, 1)
+        .expect("second local REST page");
+    assert_eq!(second.sessions[0].id, "local-2");
+    control_server.join().expect("control server");
+    http_server.join().expect("http server");
+    assert_eq!(requests.lock().expect("lock").len(), 2);
+    let _ = std::fs::remove_dir_all(&home);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_native_ticket_supports_a_profile_and_validated_pointer_socket() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::UnixListener;
+
+    let home = unique_private_home("pointer-home");
+    let runtime = unique_private_home("pointer-target");
+    let hash = "0123456789abcdef";
+    let target_dir = runtime.join(format!("hermes-gw-{hash}"));
+    std::fs::create_dir_all(&target_dir).expect("target dir");
+    std::fs::set_permissions(&target_dir, std::fs::Permissions::from_mode(0o700))
+        .expect("private target dir");
+    let socket = target_dir.join("control.sock");
+    let control = UnixListener::bind(&socket).expect("bind pointer target");
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))
+        .expect("private socket");
+    let pointer = home.join("gateway.sock.path");
+    std::fs::write(&pointer, socket.to_string_lossy().as_bytes()).expect("pointer");
+    std::fs::set_permissions(&pointer, std::fs::Permissions::from_mode(0o600))
+        .expect("private pointer");
+    let profile_home = home.join("profiles/karolina");
+    let profile_text = profile_home.to_string_lossy().into_owned();
+    let expected_profile = profile_text.clone();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = control.accept().expect("accept control");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("request");
+        let request: serde_json::Value = serde_json::from_str(line.trim()).expect("JSON");
+        assert_eq!(request["params"]["profile_id"], expected_profile);
+        assert_eq!(request["params"]["purpose"], "native-http");
+        let reply = serde_json::json!({
+            "ok": true,
+            "protocol": 1,
+            "id": 1,
+            "result": {
+                "ticket": "pointer-ticket",
+                "instance_id": "inst-pointer",
+                "profile_id": expected_profile,
+                "runtime_protocol": 1
+            }
+        });
+        stream
+            .write_all(format!("{reply}\n").as_bytes())
+            .expect("reply");
+    });
+    let access = hermes_protocol::LocalGatewayAccess {
+        api_origin: "http://127.0.0.1:9119".to_owned(),
+        profile_id: "unused-control-home".to_owned(),
+        instance_id: "inst-pointer".to_owned(),
+        control_home: Some(home.to_string_lossy().into_owned()),
+    };
+    let ticket = hermes_protocol::mint_local_native_ticket(&access, Some(&profile_text))
+        .expect("pointer ticket");
+    assert_eq!(ticket, "pointer-ticket");
+    server.join().expect("server");
+    let _ = std::fs::remove_dir_all(&home);
+    let _ = std::fs::remove_dir_all(&runtime);
+}
