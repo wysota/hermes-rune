@@ -4,14 +4,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_protocol::{Entry, EntryRole, EntryStatus, SessionRow};
 use rune::{
-    Align, Color, Cx, El, HasPopup, ScrollSpec, Side, Span, SurfaceFit, TextEdit, TextStyle, col,
-    el, rich, row, text, text_input,
+    Align, Color, Cx, El, FileDialogOptions, HasPopup, ScrollSpec, Side, Span, SurfaceFit,
+    TextEdit, TextStyle, col, el, rich, row, text, text_input,
 };
 
 use crate::markdown::{
     Block, Inline, SyntaxClass, SyntaxSpan, highlight_code, parse_blocks, parse_inline,
 };
 use crate::media::{self, MediaStatus};
+use crate::state::{AttachmentKind, ComposerAttachment};
 use crate::state::{
     Phase, REASONING_EFFORTS, SignInState, State, clip, effort_label, effort_short_label,
     resolved_effort,
@@ -44,6 +45,18 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .pr(right)
         .pb(bottom)
         .pl(left)
+        .accepts_files(|_| true)
+        .on_drop_hover(|s: &mut State, over, tx: &mut rune::Tx| {
+            if s.drop_hover != over {
+                s.drop_hover = over;
+                tx.instant();
+            }
+        })
+        .on_drop_files(|s: &mut State, files, tx: &mut rune::Tx| {
+            s.drop_hover = false;
+            s.add_attachment_paths(files);
+            tx.instant();
+        })
         .child(sidebar(state, &p))
         .child(main(state, &p));
     if state.model_picker_open || state.model_options_open {
@@ -1517,24 +1530,67 @@ fn welcome(state: &State, p: &Palette) -> El {
 
 fn render_entry(index: usize, entry: &Entry, state: &State, p: &Palette) -> El {
     let key = format!("entry-{index}-{}", entry.id);
+    let last_user = state
+        .timeline
+        .entries()
+        .iter()
+        .rposition(|entry| entry.role == EntryRole::User);
     match entry.role {
-        EntryRole::User => row().key(key).w_full().justify_end().child(
-            col()
-                .max_w(640.0)
-                .px(14.0)
-                .py(10.0)
-                .radius(15.0)
-                .fill(p.user_bubble)
-                .border(1.0, p.border_soft)
-                .child(
-                    text(entry.text.clone())
-                        .font(BODY)
-                        .color(p.text)
-                        .w_full()
-                        .wrap()
-                        .selectable(true),
-                ),
-        ),
+        EntryRole::User => {
+            let mut content = col().gap(6.0).max_w(640.0);
+            if !entry.attachments.is_empty() {
+                let mut chips = row().gap(6.0).flex_wrap().w_full();
+                for name in &entry.attachments {
+                    chips = chips.child(
+                        row()
+                            .px(7.0)
+                            .py(3.0)
+                            .radius(6.0)
+                            .fill(p.panel_alt)
+                            .border(1.0, p.border_soft)
+                            .child(text(clip(name, 28)).font(SMALL).color(p.text_muted)),
+                    );
+                }
+                content = content.child(chips);
+            }
+            content = content.child(
+                text(entry.text.clone())
+                    .font(BODY)
+                    .color(p.text)
+                    .w_full()
+                    .wrap()
+                    .selectable(true),
+            );
+            let mut actions = row().items_center().gap(4.0);
+            let copy_text = entry.text.clone();
+            actions = actions.child(
+                entry_action_button(format!("copy-entry-{index}"), "Copy", p)
+                    .on_press(move |_: &mut State, tx: &mut rune::Tx| tx.copy(&copy_text)),
+            );
+            if last_user == Some(index) && !state.busy {
+                actions = actions.child(
+                    entry_action_button(format!("edit-entry-{index}"), "Edit", p)
+                        .on_press(move |s: &mut State| s.begin_edit(index)),
+                );
+            }
+            row().key(key).w_full().justify_end().child(
+                col()
+                    .items_end()
+                    .max_w(660.0)
+                    .gap(4.0)
+                    .child(
+                        col()
+                            .max_w(640.0)
+                            .px(14.0)
+                            .py(10.0)
+                            .radius(15.0)
+                            .fill(p.user_bubble)
+                            .border(1.0, p.border_soft)
+                            .child(content),
+                    )
+                    .child(actions),
+            )
+        }
         EntryRole::Assistant => {
             let avatar = el()
                 .size(28.0, 28.0)
@@ -1563,6 +1619,23 @@ fn render_entry(index: usize, entry: &Entry, state: &State, p: &Palette) -> El {
                         .child(el().size(6.0, 6.0).radius(3.0).fill(p.accent))
                         .child(text("Streaming…").font(SMALL).color(p.accent)),
                 );
+            } else {
+                let mut actions = row().items_center().gap(4.0).pl(4.0);
+                let copy_text = entry.text.clone();
+                actions = actions.child(
+                    entry_action_button(format!("copy-entry-{index}"), "Copy", p)
+                        .on_press(move |_: &mut State, tx: &mut rune::Tx| tx.copy(&copy_text)),
+                );
+                if let Some(last_user) = last_user
+                    && index > last_user
+                    && !state.busy
+                {
+                    actions = actions.child(
+                        entry_action_button(format!("regenerate-entry-{index}"), "Regenerate", p)
+                            .on_press(move |s: &mut State| s.regenerate_at(index)),
+                    );
+                }
+                bubbles = bubbles.child(actions);
             }
             row()
                 .key(key)
@@ -1639,6 +1712,23 @@ fn render_entry(index: usize, entry: &Entry, state: &State, p: &Palette) -> El {
                 ),
         ),
     }
+}
+
+fn entry_action_button(key: String, label: &str, p: &Palette) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .press_on_return()
+        .h(24.0)
+        .px(8.0)
+        .items_center()
+        .radius(6.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(p.hover)
+        .press_fill(p.selected)
+        .child(text(label).font(SMALL).color(p.text_faint))
 }
 
 fn render_markdown(prefix: &str, source: &str, state: &State, p: &Palette) -> El {
@@ -2113,8 +2203,164 @@ fn approval_card(pending: &crate::state::PendingApproval, p: &Palette) -> El {
     card.child(choices)
 }
 
+fn attach_button(state: &State, p: &Palette) -> El {
+    let enabled =
+        !state.busy && state.editing.is_none() && (state.phase == Phase::Ready || state.demo);
+    let mut button = row()
+        .key("attach-file")
+        .role("button")
+        .label("Attach files")
+        .focusable(enabled)
+        .press_on_return()
+        .h(28.0)
+        .px(9.0)
+        .items_center()
+        .radius(8.0)
+        .fill(Color::TRANSPARENT)
+        .border(1.0, Color::TRANSPARENT)
+        .child(text("+ Attach").font(SMALL_STRONG).color(if enabled {
+            p.text
+        } else {
+            p.text_faint
+        }));
+    if enabled {
+        button = button.hover_fill(p.hover).press_fill(p.selected).on_press(
+            |_: &mut State, tx: &mut rune::Tx| {
+                let options = FileDialogOptions {
+                    title: "Attach files".into(),
+                    ..Default::default()
+                };
+                tx.open_files(
+                    options,
+                    |s: &mut State, result, tx: &mut rune::Tx| match result {
+                        Ok(Some(paths)) => {
+                            s.add_attachment_paths(&paths);
+                            tx.instant();
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            s.note = Some(format!("File dialog unavailable: {error}"));
+                        }
+                    },
+                );
+            },
+        );
+    } else {
+        button = button.disabled(true);
+    }
+    button
+}
+
+fn format_bytes(bytes: usize) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.0} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn attachment_chip(attachment: &ComposerAttachment, state: &State, p: &Palette) -> El {
+    let preview_key = attachment.preview_key();
+    let image_preview = if attachment.kind == AttachmentKind::Image {
+        state.media.get(&preview_key).and_then(|entry| {
+            if let MediaStatus::Ready(image) = &entry.status {
+                Some(image.clone())
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    let thumb = if let Some(image) = image_preview {
+        el().size(30.0, 30.0)
+            .radius(7.0)
+            .clip_rounded(7.0)
+            .pixels_fit(image.pixels(), SurfaceFit::Fill)
+            .role("img")
+            .label(format!("Attachment preview {}", attachment.name))
+    } else {
+        row()
+            .size(30.0, 30.0)
+            .center()
+            .radius(7.0)
+            .fill(p.panel)
+            .border(1.0, p.border_soft)
+            .child(
+                text(if attachment.kind == AttachmentKind::Image {
+                    "IMG"
+                } else {
+                    "FILE"
+                })
+                .font(TextStyle::new(9.0, 700.0).lh(12.0))
+                .color(p.text_muted),
+            )
+    };
+    let detail = if attachment.loading {
+        "Reading…".to_owned()
+    } else if let Some(error) = &attachment.error {
+        clip(error, 34)
+    } else {
+        attachment
+            .bytes
+            .as_ref()
+            .map(|bytes| format_bytes(bytes.len()))
+            .unwrap_or_default()
+    };
+    let failed = attachment.error.is_some();
+    let id = attachment.id;
+    let name = attachment.name.clone();
+    row()
+        .key(format!("attachment-{id}"))
+        .role("group")
+        .label(format!("Attachment {name}"))
+        .items_center()
+        .gap(7.0)
+        .h(42.0)
+        .pl(5.0)
+        .pr(4.0)
+        .radius(10.0)
+        .fill(p.panel_alt)
+        .border(1.0, if failed { p.danger } else { p.border_soft })
+        .child(thumb)
+        .child(
+            col()
+                .max_w(170.0)
+                .gap(0.0)
+                .child(
+                    text(clip(&attachment.name, 28))
+                        .font(SMALL_STRONG)
+                        .color(p.text)
+                        .truncate(),
+                )
+                .child(
+                    text(detail)
+                        .font(SMALL)
+                        .color(if failed { p.danger } else { p.text_faint })
+                        .truncate(),
+                ),
+        )
+        .child(
+            row()
+                .key(format!("attachment-remove-{id}"))
+                .role("button")
+                .label(format!("Remove {}", attachment.name))
+                .focusable(true)
+                .press_on_return()
+                .size(22.0, 22.0)
+                .center()
+                .radius(5.0)
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .on_press(move |s: &mut State| s.remove_attachment(id))
+                .child(text("×").font(SMALL_STRONG).color(p.text_muted)),
+        )
+}
+
 fn composer(state: &State, p: &Palette) -> El {
-    let input_enabled = !state.busy && (state.phase == Phase::Ready || state.demo);
+    let input_enabled = (state.phase == Phase::Ready || state.demo) && !state.loading_history;
     let field = text_input(&state.draft, TextStyle::new(14.0, 400.0).lh(21.5))
         .key("composer")
         .label("Message Hermes")
@@ -2130,10 +2376,59 @@ fn composer(state: &State, p: &Palette) -> El {
         .autofocus()
         .return_inserts_newline(true)
         .on_edit(|s: &mut State| &mut s.draft)
-        .on_submit(|s: &mut State, _| s.send());
+        .on_submit(|s: &mut State, _| {
+            if s.busy {
+                s.queue_current();
+            } else {
+                s.send();
+            }
+        })
+        .on_input_paste(
+            |s: &mut State, content: &rune::ClipboardContent, tx: &mut rune::Tx| {
+                if s.busy {
+                    return false;
+                }
+                let mut handled = false;
+                if let Some(image) = content.image() {
+                    s.add_pasted_image(image.png().to_vec());
+                    handled = true;
+                }
+                if !content.files().is_empty() {
+                    s.add_attachment_paths(content.files());
+                    handled = true;
+                }
+                if handled {
+                    tx.instant();
+                }
+                handled
+            },
+        );
 
-    let action = if state.busy && state.can_stop {
-        button("stop", "Stop", p, ButtonKind::Danger, true, |s| s.stop())
+    let action: El = if state.busy {
+        let mut actions = row().items_center().gap(6.0);
+        if state.can_stop {
+            actions = actions.child(button("stop", "Stop", p, ButtonKind::Danger, true, |s| {
+                s.stop()
+            }));
+        }
+        actions = actions
+            .child(button(
+                "steer",
+                "Steer",
+                p,
+                ButtonKind::Secondary,
+                state.can_steer(),
+                |s| s.steer_current(),
+            ))
+            .child(button(
+                "queue",
+                "Queue",
+                p,
+                ButtonKind::Primary,
+                state.can_queue(),
+                |s| s.queue_current(),
+            ));
+        actions
     } else {
         button(
             "send",
@@ -2145,7 +2440,7 @@ fn composer(state: &State, p: &Palette) -> El {
         )
     };
 
-    let shell = col()
+    let mut shell = col()
         .key("composer-shell")
         .w_full()
         .gap(4.0)
@@ -2153,7 +2448,48 @@ fn composer(state: &State, p: &Palette) -> El {
         .py(8.0)
         .radius(15.0)
         .fill(p.panel)
-        .border(1.0, p.border)
+        .border(1.0, if state.drop_hover { p.accent } else { p.border });
+
+    if state.editing.is_some() {
+        let mut banner = row()
+            .key("edit-banner")
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .px(8.0)
+            .py(5.0)
+            .radius(8.0)
+            .fill(p.accent_soft)
+            .border(1.0, p.accent)
+            .child(text("Editing message").font(SMALL_STRONG).color(p.accent))
+            .child(
+                text("Send replaces this turn and later replies")
+                    .font(SMALL)
+                    .color(p.text_muted)
+                    .grow(1.0),
+            );
+        banner = banner.child(
+            entry_action_button("edit-cancel".to_owned(), "Cancel", p)
+                .on_press(|s: &mut State| s.cancel_edit()),
+        );
+        shell = shell.child(banner);
+    }
+
+    if !state.attachments.is_empty() {
+        let mut strip = row()
+            .key("composer-attachments")
+            .w_full()
+            .flex_wrap()
+            .gap(6.0)
+            .px(2.0)
+            .pt(2.0);
+        for attachment in &state.attachments {
+            strip = strip.child(attachment_chip(attachment, state, p));
+        }
+        shell = shell.child(strip);
+    }
+
+    shell = shell
         .child(
             row()
                 .w_full()
@@ -2167,9 +2503,10 @@ fn composer(state: &State, p: &Palette) -> El {
                 .key("composer-controls")
                 .w_full()
                 .items_center()
-                .gap(10.0)
+                .gap(8.0)
                 .px(2.0)
                 .pt(2.0)
+                .child(attach_button(state, p))
                 .child(model_pill(state, p))
                 .child(options_pill(state, p))
                 .child(el().grow(1.0))
@@ -2185,6 +2522,8 @@ fn composer(state: &State, p: &Palette) -> El {
                         } else {
                             "Starting turn…"
                         }
+                    } else if state.drop_hover {
+                        "Drop files to attach"
                     } else if state.demo {
                         "Demo mode"
                     } else {

@@ -5,19 +5,23 @@
 
 use std::collections::HashMap;
 use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hermes_protocol::requests::{
     approval_respond_params, clarify_skip_params, create_session_params_with_selection,
-    fast_config_set_params, fresh_id, interrupt_params, model_mutate_params, model_options_params,
-    reasoning_mutate_params, reattach_session_params, resume_session_params, submit_prompt_params,
+    fast_config_set_params, file_attach_data_url_params, fresh_id, image_attach_bytes_params,
+    interrupt_params, model_mutate_params, model_options_params, reasoning_mutate_params,
+    reattach_session_params, resume_session_params, rewind_mutate_params, steer_params,
+    submit_prompt_params,
 };
 use hermes_protocol::{
-    ApprovalRequest, AuthProvider, ClientIdentity, ConfigSetReceipt, Connection, Endpoint,
-    GatewayClient, GatewayEvent, ModelCapabilities, ModelMutationReceipt, ModelOptionsResult,
-    ModelProvider, Notice, PromptSubmitResult, ProtocolError, SessionCreateResult,
-    SessionHistoryResult, SessionInfoLite, SessionResumeResult, SessionRow, Timeline,
+    ApprovalRequest, AttachedImageResult, AuthProvider, ClientIdentity, ConfigSetReceipt,
+    Connection, Endpoint, FileAttachResult, GatewayClient, GatewayEvent, ModelCapabilities,
+    ModelMutationReceipt, ModelOptionsResult, ModelProvider, Notice, PromptSubmitResult,
+    ProtocolError, SessionCorrectionResult, SessionCreateResult, SessionHistoryResult,
+    SessionInfoLite, SessionResumeResult, SessionRow, Timeline, base64_data_url, encode_base64,
     flatten_project_sessions, import_hermes_session, list_remote_sessions, probe_remote_auth,
     read_gateway_media, resolve_target, sign_in_remote_with_provider,
 };
@@ -81,6 +85,43 @@ impl ModelChoice {
             format!("{provider} · {}", self.model)
         }
     }
+}
+
+pub const MAX_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentKind {
+    Image,
+    File,
+}
+
+#[derive(Debug, Clone)]
+pub struct ComposerAttachment {
+    pub id: u64,
+    pub name: String,
+    pub kind: AttachmentKind,
+    pub bytes: Option<Arc<[u8]>>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+impl ComposerAttachment {
+    pub fn preview_key(&self) -> String {
+        format!("attachment:{}", self.id)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AttachmentUpload {
+    pub name: String,
+    pub kind: AttachmentKind,
+    pub bytes: Arc<[u8]>,
+}
+
+#[derive(Debug, Clone)]
+pub struct EditingMessage {
+    pub entry_id: String,
+    pub row_id: Option<i64>,
 }
 
 /// Canonical reasoning ladder (excluding `none`, which is the Thinking toggle).
@@ -229,6 +270,12 @@ pub struct State {
     pub model_option_busy: bool,
     /// Inline media decoded from `MEDIA:` directives in assistant replies.
     pub media: crate::media::MediaStore,
+    /// Files/images staged in the composer for the next turn.
+    pub attachments: Vec<ComposerAttachment>,
+    /// Active edit-and-resend target for the latest user turn.
+    pub editing: Option<EditingMessage>,
+    /// True while a file drag hovers the window.
+    pub drop_hover: bool,
     pub session_revision: Option<i64>,
     pub error: Option<String>,
     pub note: Option<String>,
@@ -250,6 +297,7 @@ pub struct State {
     active_model_seq: u64,
     model_switch_seq: u64,
     model_option_seq: u64,
+    next_attachment_id: u64,
 }
 
 impl State {
@@ -290,6 +338,9 @@ impl State {
             service_tier: String::new(),
             model_option_busy: false,
             media: crate::media::MediaStore::default(),
+            attachments: Vec::new(),
+            editing: None,
+            drop_hover: false,
             session_revision: None,
             error: None,
             note: None,
@@ -308,7 +359,237 @@ impl State {
             active_model_seq: 0,
             model_switch_seq: 0,
             model_option_seq: 0,
+            next_attachment_id: 0,
         }
+    }
+
+    pub fn load_preferences(&mut self) {
+        self.apply_preferences(crate::preferences::load());
+    }
+
+    pub fn apply_preferences(&mut self, prefs: crate::preferences::Preferences) {
+        if let Some(saved) = prefs.preferred_model
+            && !saved.provider.trim().is_empty()
+            && !saved.model.trim().is_empty()
+        {
+            self.preferred_model = Some(ModelChoice {
+                provider: saved.provider.trim().to_owned(),
+                provider_label: saved.provider_label.trim().to_owned(),
+                model: saved.model.trim().to_owned(),
+            });
+        }
+        if let Some(effort) = prefs.reasoning_effort {
+            self.reasoning_effort = normalize_effort(&effort);
+        }
+        if let Some(fast) = prefs.fast_mode {
+            self.fast_mode = fast;
+            self.service_tier = if fast { "priority" } else { "normal" }.to_owned();
+        }
+    }
+
+    fn persist_preferences(&self) {
+        let prefs = crate::preferences::Preferences::from_state(
+            self.preferred_model.as_ref(),
+            &self.reasoning_effort,
+            self.fast_mode,
+        );
+        let _ = crate::preferences::save(&prefs);
+    }
+
+    pub fn attachments_ready(&self) -> bool {
+        self.attachments
+            .iter()
+            .all(|attachment| !attachment.loading && attachment.error.is_none())
+    }
+
+    pub fn add_attachment_paths(&mut self, paths: &[PathBuf]) {
+        if self.busy {
+            self.note = Some("Finish the current turn before attaching files.".to_owned());
+            return;
+        }
+        for path in paths {
+            self.add_attachment_path(path.clone());
+        }
+    }
+
+    fn add_attachment_path(&mut self, path: PathBuf) {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        if name.trim().is_empty() {
+            return;
+        }
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => {
+                self.note = Some(format!("{name} is not a file."));
+                return;
+            }
+            Err(error) => {
+                self.note = Some(format!("Could not read {name}: {error}"));
+                return;
+            }
+        };
+        if metadata.len() > MAX_ATTACHMENT_BYTES as u64 {
+            self.note = Some(format!(
+                "{name} is too large (limit {} MB).",
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            ));
+            return;
+        }
+        let kind = if crate::media::is_image_path(&name) {
+            AttachmentKind::Image
+        } else {
+            AttachmentKind::File
+        };
+        self.next_attachment_id += 1;
+        let id = self.next_attachment_id;
+        let preview_key = format!("attachment:{id}");
+        self.attachments.push(ComposerAttachment {
+            id,
+            name: name.clone(),
+            kind,
+            bytes: None,
+            loading: true,
+            error: None,
+        });
+        if let Some(handle) = self.handle.clone() {
+            let path_for_read = path.clone();
+            let _ = rune::task::spawn("hermes attachment read", move || {
+                let result = std::fs::read(&path_for_read)
+                    .map_err(|error| format!("Could not read {name}: {error}"));
+                handle.update(move |s, tx| {
+                    let Some(attachment) = s
+                        .attachments
+                        .iter_mut()
+                        .find(|attachment| attachment.id == id)
+                    else {
+                        return;
+                    };
+                    attachment.loading = false;
+                    match result {
+                        Ok(bytes) if bytes.len() <= MAX_ATTACHMENT_BYTES => {
+                            let bytes: Arc<[u8]> = bytes.into();
+                            if attachment.kind == AttachmentKind::Image {
+                                s.media.insert_ready(&preview_key, bytes.clone());
+                            }
+                            attachment.bytes = Some(bytes);
+                            attachment.error = None;
+                        }
+                        Ok(_) => {
+                            attachment.error = Some(format!(
+                                "{} is too large (limit {} MB).",
+                                attachment.name,
+                                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+                            ));
+                        }
+                        Err(error) => attachment.error = Some(error),
+                    }
+                    tx.instant();
+                });
+            });
+        } else {
+            // No app loop (headless tests): read synchronously so fixtures stay deterministic.
+            match std::fs::read(&path) {
+                Ok(bytes) if bytes.len() <= MAX_ATTACHMENT_BYTES => {
+                    let bytes: Arc<[u8]> = bytes.into();
+                    if kind == AttachmentKind::Image {
+                        self.media.insert_ready(&preview_key, bytes.clone());
+                    }
+                    if let Some(attachment) = self
+                        .attachments
+                        .iter_mut()
+                        .find(|attachment| attachment.id == id)
+                    {
+                        attachment.bytes = Some(bytes);
+                        attachment.loading = false;
+                    }
+                }
+                Ok(_) => {
+                    if let Some(attachment) = self
+                        .attachments
+                        .iter_mut()
+                        .find(|attachment| attachment.id == id)
+                    {
+                        attachment.loading = false;
+                        attachment.error = Some(format!(
+                            "{name} is too large (limit {} MB).",
+                            MAX_ATTACHMENT_BYTES / (1024 * 1024)
+                        ));
+                    }
+                }
+                Err(error) => {
+                    if let Some(attachment) = self
+                        .attachments
+                        .iter_mut()
+                        .find(|attachment| attachment.id == id)
+                    {
+                        attachment.loading = false;
+                        attachment.error = Some(format!("Could not read {name}: {error}"));
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn add_attachment_bytes(&mut self, name: String, bytes: Vec<u8>) {
+        if self.busy {
+            self.note = Some("Finish the current turn before attaching files.".to_owned());
+            return;
+        }
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            self.note = Some(format!(
+                "{name} is too large (limit {} MB).",
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            ));
+            return;
+        }
+        let kind = if crate::media::is_image_path(&name) {
+            AttachmentKind::Image
+        } else {
+            AttachmentKind::File
+        };
+        self.next_attachment_id += 1;
+        let id = self.next_attachment_id;
+        let preview_key = format!("attachment:{id}");
+        let bytes: Arc<[u8]> = bytes.into();
+        if kind == AttachmentKind::Image {
+            self.media.insert_ready(&preview_key, bytes.clone());
+        }
+        self.attachments.push(ComposerAttachment {
+            id,
+            name,
+            kind,
+            bytes: Some(bytes),
+            loading: false,
+            error: None,
+        });
+    }
+
+    pub fn add_pasted_image(&mut self, bytes: Vec<u8>) {
+        let next = self.next_attachment_id + 1;
+        self.add_attachment_bytes(format!("pasted-image-{next}.png"), bytes);
+    }
+
+    pub fn remove_attachment(&mut self, id: u64) {
+        self.attachments.retain(|attachment| attachment.id != id);
+    }
+
+    fn upload_attachments(&self) -> Vec<AttachmentUpload> {
+        self.attachments
+            .iter()
+            .filter_map(|attachment| {
+                attachment.bytes.as_ref().map(|bytes| AttachmentUpload {
+                    name: attachment.name.clone(),
+                    kind: attachment.kind,
+                    bytes: bytes.clone(),
+                })
+            })
+            .collect()
     }
 
     /// Attach Rune's repaint waker to the inline media image cache (called by app setup).
@@ -845,6 +1126,7 @@ impl State {
         }
         if self.demo || self.selected.is_none() && self.runtime_session.is_none() {
             self.apply_local_policy(effort.as_deref(), fast);
+            self.persist_preferences();
             return;
         }
 
@@ -915,6 +1197,7 @@ impl State {
                                     .to_owned(),
                             );
                         }
+                        s.persist_preferences();
                         s.error = None;
                     }
                     Err(error) => {
@@ -1102,6 +1385,7 @@ impl State {
             self.pending_model = Some(choice.clone());
             self.preferred_model = Some(choice.clone());
             self.record_recent_model(&choice);
+            self.persist_preferences();
             return;
         }
         if self.demo {
@@ -1115,6 +1399,7 @@ impl State {
             {
                 row.model = choice.model;
             }
+            self.persist_preferences();
             return;
         }
 
@@ -1176,6 +1461,7 @@ impl State {
                                     .to_owned(),
                             );
                         }
+                        s.persist_preferences();
                         s.error = None;
                     }
                     Err(error) => {
@@ -1588,21 +1874,52 @@ impl State {
     }
 
     pub fn can_send(&self) -> bool {
+        let has_content = if self.editing.is_some() {
+            !self.draft.text.trim().is_empty()
+        } else {
+            !self.draft.text.trim().is_empty() || !self.attachments.is_empty()
+        };
         !self.busy
-            && !self.draft.text.trim().is_empty()
+            && has_content
+            && self.attachments_ready()
             && (self.demo || (self.phase == Phase::Ready && self.client.is_some()))
     }
 
+    pub fn can_queue(&self) -> bool {
+        self.busy
+            && !self.draft.text.trim().is_empty()
+            && (self.demo
+                || (self.phase == Phase::Ready
+                    && self.client.is_some()
+                    && self.runtime_session.is_some()))
+    }
+
+    pub fn can_steer(&self) -> bool {
+        self.can_queue() && (self.demo || self.can_stop)
+    }
+
     pub fn send(&mut self) {
+        if self.editing.is_some() {
+            self.send_edit();
+            return;
+        }
         if !self.can_send() {
             return;
         }
         let prompt = self.draft.text.trim().to_owned();
+        let attachment_names: Vec<String> = self
+            .attachments
+            .iter()
+            .map(|attachment| attachment.name.clone())
+            .collect();
+        let uploads = self.upload_attachments();
+        let restored_attachments = self.attachments.clone();
         self.draft.clear();
+        self.attachments.clear();
         self.error = None;
 
         if self.demo {
-            self.demo_send(&prompt);
+            self.demo_send(&prompt, &attachment_names);
             return;
         }
         let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
@@ -1634,7 +1951,11 @@ impl State {
         } else {
             None
         };
-        let user_entry = self.timeline.add_user_message(&prompt, Some(unix_now()));
+        let user_entry = self.timeline.add_user_message_with_attachments(
+            &prompt,
+            attachment_names,
+            Some(unix_now()),
+        );
         self.busy = true;
         self.can_stop = false;
         self.pending_approval = None;
@@ -1648,7 +1969,9 @@ impl State {
             new_chat_model,
             new_chat_reasoning,
             new_chat_service_tier,
+            attachments: uploads,
         };
+        let user_entry_for_ui = user_entry.clone();
         let _ = rune::task::spawn("hermes prompt.submit", move || {
             let outcome = submit_turn(&client, &handle, &turn, &prompt);
             let prompt_for_ui = prompt.clone();
@@ -1657,8 +1980,12 @@ impl State {
                     return;
                 }
                 match outcome {
-                    Ok(receipt_generation) => {
-                        s.note_generation(receipt_generation);
+                    Ok(receipt) => {
+                        s.note_generation(receipt.generation);
+                        if let Some(row_id) = receipt.user_row_id {
+                            s.timeline
+                                .set_entry_row_id(&user_entry_for_ui, Some(row_id));
+                        }
                         if s.busy {
                             s.can_stop = true;
                             s.note = None;
@@ -1671,9 +1998,321 @@ impl State {
                         s.can_stop = false;
                         s.note = None;
                         s.timeline.finalize_streaming();
-                        s.timeline.mark_entry_failed(&user_entry);
+                        s.timeline.mark_entry_failed(&user_entry_for_ui);
                         if s.draft.text.is_empty() {
                             s.draft = TextEdit::new(prompt_for_ui);
+                        }
+                        if s.attachments.is_empty() {
+                            s.attachments = restored_attachments;
+                        }
+                        s.error = Some(friendly_error(&error));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn queue_current(&mut self) {
+        if !self.can_queue() {
+            return;
+        }
+        let text = self.draft.text.trim().to_owned();
+        self.draft.clear();
+        self.error = None;
+        if self.demo {
+            self.note = Some(format!(
+                "Demo: queued “{}” for the next turn.",
+                clip(&text, 60)
+            ));
+            return;
+        }
+        let (Some(client), Some(handle), Some(runtime)) = (
+            self.client.clone(),
+            self.handle.clone(),
+            self.runtime_session.clone(),
+        ) else {
+            self.draft = TextEdit::new(text);
+            return;
+        };
+        let generation = self.connect_gen;
+        self.note = Some("Queueing message…".to_owned());
+        let params = submit_prompt_params(&runtime, &text, &fresh_id("sub"));
+        let _ = rune::task::spawn("hermes queue prompt", move || {
+            let result = client
+                .request("prompt.submit", params)
+                .and_then(|value| parse_value::<PromptSubmitResult>(value, "prompt.submit"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation {
+                    return;
+                }
+                match result {
+                    Ok(receipt) => {
+                        s.note_generation(receipt.execution_generation);
+                        s.note = Some("Queued for the next turn.".to_owned());
+                        s.error = None;
+                    }
+                    Err(error) => {
+                        if s.draft.text.is_empty() {
+                            s.draft = TextEdit::new(text);
+                        }
+                        s.note = None;
+                        s.error = Some(format!(
+                            "Could not queue message: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn steer_current(&mut self) {
+        if !self.can_steer() {
+            return;
+        }
+        let text = self.draft.text.trim().to_owned();
+        self.draft.clear();
+        self.error = None;
+        if self.demo {
+            self.note = Some(format!(
+                "Demo: steered the running turn with “{}”.",
+                clip(&text, 60)
+            ));
+            return;
+        }
+        let (Some(client), Some(handle), Some(runtime)) = (
+            self.client.clone(),
+            self.handle.clone(),
+            self.runtime_session.clone(),
+        ) else {
+            self.draft = TextEdit::new(text);
+            return;
+        };
+        let generation = self.connect_gen;
+        self.note = Some("Steering the running turn…".to_owned());
+        let _ = rune::task::spawn("hermes steer turn", move || {
+            let outcome = (|| -> Result<(bool, Option<i64>), ProtocolError> {
+                let value = client.request("session.steer", steer_params(&runtime, &text))?;
+                let correction: SessionCorrectionResult = parse_value(value, "session.steer")?;
+                if matches!(correction.status.as_str(), "queued" | "redirected") {
+                    return Ok((true, None));
+                }
+                // `rejected` means the agent cannot take a live steer (or is idle): queue the
+                // same text as the next normal prompt.
+                let value = client.request(
+                    "prompt.submit",
+                    submit_prompt_params(&runtime, &text, &fresh_id("sub")),
+                )?;
+                let receipt: PromptSubmitResult = parse_value(value, "prompt.submit")?;
+                Ok((false, receipt.execution_generation))
+            })();
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation {
+                    return;
+                }
+                match outcome {
+                    Ok((steered, generation)) => {
+                        s.note_generation(generation);
+                        s.note = Some(
+                            if steered {
+                                "Steered the running turn."
+                            } else {
+                                "Queued for the next turn."
+                            }
+                            .to_owned(),
+                        );
+                        s.error = None;
+                    }
+                    Err(error) => {
+                        if s.draft.text.is_empty() {
+                            s.draft = TextEdit::new(text);
+                        }
+                        s.note = None;
+                        s.error = Some(format!(
+                            "Could not steer the turn: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn begin_edit(&mut self, index: usize) {
+        if self.busy {
+            return;
+        }
+        let entries = self.timeline.entries();
+        let last_user = entries
+            .iter()
+            .rposition(|entry| entry.role == hermes_protocol::EntryRole::User);
+        if last_user != Some(index) {
+            return;
+        }
+        let Some(entry) = entries.get(index).cloned() else {
+            return;
+        };
+        if entry.role != hermes_protocol::EntryRole::User {
+            return;
+        }
+        self.attachments.clear();
+        self.draft = TextEdit::new(entry.text.clone());
+        self.editing = Some(EditingMessage {
+            entry_id: entry.id,
+            row_id: entry.row_id,
+        });
+        self.error = None;
+        self.note = Some("Editing message — Send replaces this turn.".to_owned());
+    }
+
+    pub fn cancel_edit(&mut self) {
+        self.editing = None;
+        self.draft.clear();
+        self.note = None;
+    }
+
+    pub fn regenerate_at(&mut self, index: usize) {
+        if self.busy {
+            return;
+        }
+        let entries = self.timeline.entries().to_vec();
+        let Some(entry) = entries.get(index) else {
+            return;
+        };
+        if entry.role != hermes_protocol::EntryRole::Assistant {
+            return;
+        }
+        let Some(last_user) = entries
+            .iter()
+            .rposition(|entry| entry.role == hermes_protocol::EntryRole::User)
+        else {
+            return;
+        };
+        if index < last_user {
+            return;
+        }
+        let user = entries[last_user].clone();
+        self.start_rewrite(last_user, user.row_id, user.text, false);
+    }
+
+    fn send_edit(&mut self) {
+        let Some(editing) = self.editing.clone() else {
+            return;
+        };
+        let text = self.draft.text.trim().to_owned();
+        if text.is_empty() || self.busy {
+            return;
+        }
+        let Some(index) = self
+            .timeline
+            .entries()
+            .iter()
+            .position(|entry| entry.id == editing.entry_id)
+        else {
+            self.cancel_edit();
+            return;
+        };
+        self.start_rewrite(index, editing.row_id, text, true);
+    }
+
+    fn start_rewrite(
+        &mut self,
+        target_index: usize,
+        row_id: Option<i64>,
+        text: String,
+        from_edit: bool,
+    ) {
+        if self.busy {
+            return;
+        }
+        if self.demo {
+            self.timeline.truncate_from(target_index);
+            self.timeline.add_user_message(&text, Some(unix_now()));
+            self.demo_reply(&text);
+            self.editing = None;
+            self.draft.clear();
+            self.error = None;
+            self.note = Some("Demo: turn rewritten locally.".to_owned());
+            return;
+        }
+        let Some(row_id) = row_id else {
+            self.error = Some(
+                "This message has no durable row id yet; reopen the conversation and try again."
+                    .to_owned(),
+            );
+            return;
+        };
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
+        self.send_seq += 1;
+        let seq = self.send_seq;
+        let connect_gen = self.connect_gen;
+        let selected = self.selected.clone();
+        let runtime = self.runtime_session.clone();
+        let revision = self.session_revision;
+        let execution_generation = self.execution_generation;
+        self.busy = true;
+        self.can_stop = false;
+        self.note = Some(
+            if from_edit {
+                "Resending edited message…"
+            } else {
+                "Regenerating response…"
+            }
+            .to_owned(),
+        );
+        let request = RewriteRequest {
+            connect_gen,
+            seq,
+            selected,
+            runtime,
+            revision,
+            execution_generation,
+            row_id,
+            target_index,
+            text: text.clone(),
+        };
+        let _ = rune::task::spawn("hermes rewrite turn", move || {
+            let outcome = rewrite_turn_blocking(&client, &handle, &request);
+            let final_text = request.text.clone();
+            handle.update(move |s, tx| {
+                if s.connect_gen != connect_gen || s.send_seq != seq {
+                    return;
+                }
+                match outcome {
+                    Ok(outcome) => {
+                        s.session_revision = Some(outcome.revision);
+                        s.note_generation(outcome.generation);
+                        if let Some(user_row_id) = outcome.user_row_id
+                            && let Some(entry) = s
+                                .timeline
+                                .entries()
+                                .iter()
+                                .rposition(|entry| entry.role == hermes_protocol::EntryRole::User)
+                                .and_then(|index| s.timeline.entries().get(index).cloned())
+                        {
+                            s.timeline.set_entry_row_id(&entry.id, Some(user_row_id));
+                        }
+                        if s.busy {
+                            s.can_stop = true;
+                            s.note = None;
+                        }
+                        s.editing = None;
+                        s.draft.clear();
+                        s.error = None;
+                        s.refresh_sessions();
+                    }
+                    Err(error) => {
+                        s.busy = false;
+                        s.can_stop = false;
+                        s.note = None;
+                        s.timeline.finalize_streaming();
+                        if from_edit && s.draft.text.is_empty() {
+                            s.draft = TextEdit::new(final_text);
                         }
                         s.error = Some(friendly_error(&error));
                     }
@@ -2269,11 +2908,33 @@ impl State {
         if name == "model-options" {
             state.model_options_open = true;
         }
+        if name == "attachments" {
+            state.selected = Some("demo-rust".to_owned());
+            state.title = "Attachments demo".to_owned();
+            state.timeline = demo_timeline();
+            state.draft = TextEdit::new("Compare these attachments");
+            state.add_attachment_bytes(
+                "cat-preview.png".to_owned(),
+                include_bytes!("../../../fixtures/demo-cat.png").to_vec(),
+            );
+            state.add_attachment_bytes(
+                "notes.txt".to_owned(),
+                b"release checklist\n- verify media\n- test rewind\n".to_vec(),
+            );
+        }
         state
     }
 
-    fn demo_send(&mut self, prompt: &str) {
-        self.timeline.add_user_message(prompt, Some(unix_now()));
+    fn demo_send(&mut self, prompt: &str, attachments: &[String]) {
+        self.timeline.add_user_message_with_attachments(
+            prompt,
+            attachments.to_vec(),
+            Some(unix_now()),
+        );
+        self.demo_reply(prompt);
+    }
+
+    fn demo_reply(&mut self, prompt: &str) {
         let reply = format!(
             "This is a **demo reply** — no model was called.\n\nYou wrote:\n\n> {}\n\n```rust\nfn main() {{\n    println!(\"Rune renders natively\");\n}}\n```\n\n- The real client streams `message.delta` events.\n- Tool calls appear as compact rows.",
             clip(prompt, 200)
@@ -2516,6 +3177,12 @@ struct TurnRequest {
     new_chat_model: Option<ModelChoice>,
     new_chat_reasoning: Option<String>,
     new_chat_service_tier: Option<String>,
+    attachments: Vec<AttachmentUpload>,
+}
+
+struct TurnReceipt {
+    generation: Option<i64>,
+    user_row_id: Option<i64>,
 }
 
 /// Ensure a live runtime session exists and submit the prompt. Publishes the runtime id to state
@@ -2525,7 +3192,7 @@ fn submit_turn(
     handle: &AppHandle<State>,
     turn: &TurnRequest,
     prompt: &str,
-) -> Result<Option<i64>, ProtocolError> {
+) -> Result<TurnReceipt, ProtocolError> {
     let TurnRequest {
         generation,
         seq,
@@ -2534,6 +3201,7 @@ fn submit_turn(
         new_chat_model,
         new_chat_reasoning,
         new_chat_service_tier,
+        attachments,
     } = turn;
     let (generation, seq) = (*generation, *seq);
     let (selected, runtime, new_chat_model) =
@@ -2575,6 +3243,50 @@ fn submit_turn(
                 None,
             )
         };
+
+    // Stage attachments on the live runtime before submitting the text that references them.
+    let mut attachment_refs = Vec::new();
+    for upload in attachments {
+        match upload.kind {
+            AttachmentKind::Image => {
+                let encoded = encode_base64(&upload.bytes);
+                let value = client.request(
+                    "image.attach_bytes",
+                    image_attach_bytes_params(&runtime_id, &encoded, &upload.name),
+                )?;
+                let attached: AttachedImageResult = parse_value(value, "image.attach_bytes")?;
+                if !attached.attached {
+                    return Err(ProtocolError::Rejected(attached.message.unwrap_or_else(
+                        || format!("Could not attach image {}.", upload.name),
+                    )));
+                }
+            }
+            AttachmentKind::File => {
+                let data_url = base64_data_url("application/octet-stream", &upload.bytes);
+                let value = client.request(
+                    "file.attach",
+                    file_attach_data_url_params(&runtime_id, &upload.name, &data_url),
+                )?;
+                let attached: FileAttachResult = parse_value(value, "file.attach")?;
+                if !attached.attached || attached.ref_text.trim().is_empty() {
+                    return Err(ProtocolError::Rejected(
+                        attached
+                            .message
+                            .unwrap_or_else(|| format!("Could not attach {}.", upload.name)),
+                    ));
+                }
+                attachment_refs.push(attached.ref_text.trim().to_owned());
+            }
+        }
+    }
+    let final_prompt = if attachment_refs.is_empty() {
+        prompt.to_owned()
+    } else if prompt.trim().is_empty() {
+        attachment_refs.join("\n")
+    } else {
+        format!("{}\n{}", attachment_refs.join("\n"), prompt)
+    };
+
     let runtime_for_ui = runtime_id.clone();
     let stored_for_ui = stored_id.clone();
     let handle_for_publish = handle.clone();
@@ -2602,7 +3314,7 @@ fn submit_turn(
         {
             s.selected = Some(stored);
         }
-        if s.title == "Hermes" || s.title == "New chat" {
+        if (s.title == "Hermes" || s.title == "New chat") && !prompt_for_ui.trim().is_empty() {
             s.title = preview_title(&prompt_for_ui);
         }
         tx.instant();
@@ -2610,11 +3322,123 @@ fn submit_turn(
 
     let result = client.request(
         "prompt.submit",
-        submit_prompt_params(&runtime_id, prompt, &fresh_id("sub")),
+        submit_prompt_params(&runtime_id, &final_prompt, &fresh_id("sub")),
     )?;
     // The canonical receipt carries the admission's execution generation; older gateways omit it.
     let receipt: PromptSubmitResult = parse_value(result, "prompt.submit")?;
-    Ok(receipt.execution_generation.or(session_generation))
+    Ok(TurnReceipt {
+        generation: receipt.execution_generation.or(session_generation),
+        user_row_id: receipt.user_row_id,
+    })
+}
+
+struct RewriteOutcome {
+    revision: i64,
+    generation: Option<i64>,
+    user_row_id: Option<i64>,
+}
+
+/// Rewind to the durable user row and resubmit new text, publishing the rewind to state before the
+/// submit so events from the replacement turn have somewhere to land.
+struct RewriteRequest {
+    connect_gen: u64,
+    seq: u64,
+    selected: Option<String>,
+    runtime: Option<String>,
+    revision: Option<i64>,
+    execution_generation: Option<i64>,
+    row_id: i64,
+    target_index: usize,
+    text: String,
+}
+
+fn rewrite_turn_blocking(
+    client: &GatewayClient,
+    handle: &AppHandle<State>,
+    request: &RewriteRequest,
+) -> Result<RewriteOutcome, ProtocolError> {
+    let RewriteRequest {
+        connect_gen,
+        seq,
+        selected,
+        runtime,
+        revision,
+        execution_generation,
+        row_id,
+        target_index,
+        text,
+    } = request;
+    let (connect_gen, seq) = (*connect_gen, *seq);
+    let (row_id, target_index) = (*row_id, *target_index);
+    let text = text.as_str();
+    let fence = ensure_live_session_blocking(
+        client,
+        selected.clone(),
+        runtime.clone(),
+        *revision,
+        *execution_generation,
+    )?;
+    let value = client.request(
+        "session.mutate",
+        rewind_mutate_params(
+            &fence.runtime_id,
+            fence.revision,
+            fence.execution_generation,
+            row_id,
+            &fresh_id("rewind"),
+        ),
+    )?;
+    let receipt: ModelMutationReceipt = parse_value(value, "session.mutate")?;
+    if receipt.confirm_required || receipt.status.as_deref() == Some("confirmation_required") {
+        return Err(ProtocolError::Rejected(
+            receipt
+                .confirm_message
+                .unwrap_or_else(|| "The gateway requires confirmation.".to_owned()),
+        ));
+    }
+    let revision = receipt.revision.unwrap_or(fence.revision);
+    let generation = receipt
+        .execution_generation
+        .unwrap_or(fence.execution_generation);
+    {
+        let runtime_for_ui = fence.runtime_id.clone();
+        let stored_for_ui = fence.stored_session_id.clone();
+        let info = fence.info.clone();
+        let text_for_ui = text.to_owned();
+        handle.update(move |s, tx| {
+            if s.connect_gen != connect_gen || s.send_seq != seq {
+                return;
+            }
+            s.runtime_session = Some(runtime_for_ui);
+            if let Some(stored) = stored_for_ui.filter(|stored| !stored.is_empty())
+                && s.selected.is_none()
+            {
+                s.selected = Some(stored);
+            }
+            if let Some(info) = &info {
+                s.apply_session_info(info);
+            }
+            s.session_revision = Some(revision);
+            s.note_generation(Some(generation));
+            s.timeline.truncate_from(target_index);
+            s.timeline.add_user_message(&text_for_ui, Some(unix_now()));
+            s.busy = true;
+            s.can_stop = false;
+            s.pending_approval = None;
+            s.note = Some("Sending…".to_owned());
+            tx.instant();
+        });
+    }
+    let result = client.request(
+        "prompt.submit",
+        submit_prompt_params(&fence.runtime_id, text, &fresh_id("sub")),
+    )?;
+    let submitted: PromptSubmitResult = parse_value(result, "prompt.submit")?;
+    Ok(RewriteOutcome {
+        revision,
+        generation: submitted.execution_generation.or(Some(generation)),
+        user_row_id: submitted.user_row_id,
+    })
 }
 
 pub fn friendly_error(error: &ProtocolError) -> String {
@@ -2990,6 +3814,102 @@ mod tests {
         let mut state = State::demo_scene("streaming");
         state.toggle_model_options();
         assert!(!state.model_options_open);
+    }
+
+    #[test]
+    fn composer_attachments_load_preview_formats_and_remove() {
+        let mut state = State::demo_scene("empty");
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo-cat.png");
+        state.add_attachment_paths(&[fixture]);
+        assert_eq!(state.attachments.len(), 1);
+        let attachment = &state.attachments[0];
+        assert_eq!(attachment.kind, AttachmentKind::Image);
+        assert!(!attachment.loading);
+        assert!(attachment.bytes.is_some());
+        assert!(state.media.contains(&attachment.preview_key()));
+        assert!(!state.draft.text.trim().is_empty() || state.can_send());
+        let id = attachment.id;
+        state.remove_attachment(id);
+        assert!(state.attachments.is_empty());
+
+        state.add_attachment_bytes("notes.txt".to_owned(), b"hello".to_vec());
+        assert_eq!(state.attachments[0].kind, AttachmentKind::File);
+        assert!(state.can_send());
+        state.add_pasted_image(vec![1, 2, 3]);
+        assert_eq!(state.attachments.len(), 2);
+        assert_eq!(state.attachments[1].kind, AttachmentKind::Image);
+    }
+
+    #[test]
+    fn queue_and_steer_while_busy_update_the_draft_and_note_in_demo() {
+        let mut state = State::demo_scene("streaming");
+        state.draft = TextEdit::new("late guidance");
+        assert!(state.can_queue());
+        assert!(state.can_steer());
+        state.queue_current();
+        assert!(state.draft.text.is_empty());
+        assert!(state.note.as_deref().unwrap_or("").contains("queued"));
+
+        state.draft = TextEdit::new("change course");
+        state.steer_current();
+        assert!(state.draft.text.is_empty());
+        assert!(state.note.as_deref().unwrap_or("").contains("steered"));
+    }
+
+    #[test]
+    fn editing_and_regenerating_the_latest_turn_rewrites_the_demo_transcript() {
+        let mut state = State::demo_scene("demo");
+        let initial = state.timeline.entries().len();
+        assert!(initial >= 3);
+        state.begin_edit(0);
+        assert!(state.editing.is_some());
+        assert_eq!(state.draft.text, state.timeline.entries()[0].text);
+        state.draft = TextEdit::new("Updated question");
+        state.send();
+        assert!(state.editing.is_none());
+        assert_eq!(state.timeline.entries().len(), 2);
+        assert_eq!(state.timeline.entries()[0].text, "Updated question");
+        assert_eq!(
+            state.timeline.entries()[1].role,
+            hermes_protocol::EntryRole::Assistant
+        );
+
+        // Regenerate drops the latest user+assistant pair and rebuilds them.
+        let snapshot = state.timeline.entries()[0].text.clone();
+        let assistant_index = state
+            .timeline
+            .entries()
+            .iter()
+            .rposition(|entry| entry.role == hermes_protocol::EntryRole::Assistant)
+            .unwrap();
+        state.regenerate_at(assistant_index);
+        assert_eq!(state.timeline.entries().len(), 2);
+        assert_eq!(state.timeline.entries()[0].text, snapshot);
+    }
+
+    #[test]
+    fn apply_preferences_restores_model_effort_and_fast_without_credentials() {
+        let mut state = State::demo_scene("empty");
+        state.apply_preferences(crate::preferences::Preferences {
+            preferred_model: Some(crate::preferences::PreferenceModel {
+                provider: "opencode-go".to_owned(),
+                provider_label: "OpenCode Go".to_owned(),
+                model: "deepseek-v4-flash".to_owned(),
+            }),
+            reasoning_effort: Some("high".to_owned()),
+            fast_mode: Some(true),
+        });
+        assert_eq!(
+            state
+                .preferred_model
+                .as_ref()
+                .map(|model| model.model.as_str()),
+            Some("deepseek-v4-flash")
+        );
+        assert_eq!(state.displayed_model().unwrap().model, "deepseek-v4-flash");
+        assert_eq!(state.reasoning_effort, "high");
+        assert!(state.fast_mode);
+        assert_eq!(state.service_tier, "priority");
     }
 
     #[test]

@@ -263,8 +263,8 @@ impl MediaStore {
         });
     }
 
-    pub fn insert_ready(&mut self, source: &str, bytes: Vec<u8>) {
-        let image = self.ensure_cache().load(bytes);
+    pub fn insert_ready(&mut self, source: &str, bytes: impl Into<Arc<[u8]>>) {
+        let image = self.ensure_cache().load(bytes.into());
         self.items.insert(
             source.to_owned(),
             MediaEntry {

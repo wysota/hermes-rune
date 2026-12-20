@@ -315,6 +315,71 @@ fn media_scene_preloads_the_image_and_sync_marks_unknown_images_loading() {
 }
 
 #[test]
+fn composer_renders_attachment_chips_and_removes_them() {
+    let mut state = State::demo_scene("empty");
+    state.add_attachment_bytes("notes.txt".to_owned(), b"hello world".to_vec());
+    let mut rt = runtime(state, true);
+    assert!(rt.find("attach-file").is_some());
+    assert!(rt.find("composer-attachments").is_some());
+    assert!(rt.find("attachment-1").is_some());
+    click(&mut rt, "attachment-remove-1");
+    assert!(rt.state.attachments.is_empty());
+    assert!(rt.find("attachment-1").is_none());
+}
+
+#[test]
+fn editing_a_message_shows_the_edit_banner_and_cancel_restores_the_composer() {
+    let mut state = State::demo_scene("demo");
+    state.begin_edit(0);
+    let mut rt = runtime(state, true);
+    assert!(rt.find("edit-banner").is_some());
+    assert!(rt.find("edit-cancel").is_some());
+    click(&mut rt, "edit-cancel");
+    assert!(rt.state.editing.is_none());
+    assert!(rt.state.draft.text.is_empty());
+    assert!(rt.find("edit-banner").is_none());
+}
+
+#[test]
+fn message_actions_copy_edit_and_regenerate() {
+    let rt = runtime(State::demo_scene("demo"), true);
+    assert!(rt.find("copy-entry-0").is_some());
+    assert!(rt.find("edit-entry-0").is_some());
+    let assistant_index = rt
+        .state
+        .timeline
+        .entries()
+        .iter()
+        .rposition(|entry| entry.role == hermes_protocol::EntryRole::Assistant)
+        .unwrap();
+    assert!(
+        rt.find(&format!("regenerate-entry-{assistant_index}"))
+            .is_some()
+    );
+
+    let mut rt = runtime(State::demo_scene("demo"), true);
+    click(&mut rt, &format!("regenerate-entry-{assistant_index}"));
+    assert_eq!(rt.state.timeline.entries().len(), 2);
+    assert_eq!(
+        rt.state.timeline.entries()[1].role,
+        hermes_protocol::EntryRole::Assistant
+    );
+}
+
+#[test]
+fn busy_composer_offers_queue_steer_and_stop() {
+    let mut state = State::demo_scene("streaming");
+    state.draft = rune::TextEdit::new("follow up");
+    let mut rt = runtime(state, true);
+    assert!(rt.find("stop").is_some());
+    assert!(rt.find("steer").is_some());
+    assert!(rt.find("queue").is_some());
+    click(&mut rt, "queue");
+    assert!(rt.state.draft.text.is_empty());
+    assert!(rt.state.note.as_deref().unwrap_or("").contains("queued"));
+}
+
+#[test]
 fn signin_scene_renders_the_password_form() {
     let rt = runtime(State::demo_scene("signin"), true);
     for key in [

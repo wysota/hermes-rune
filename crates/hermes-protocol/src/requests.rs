@@ -113,6 +113,57 @@ pub fn model_mutate_params(
     })
 }
 
+/// `session.mutate` taking back a user turn and everything after it (`target_message_id` is the
+/// durable user row id from history / a submit receipt).
+pub fn rewind_mutate_params(
+    runtime_session_id: &str,
+    expected_revision: i64,
+    expected_generation: i64,
+    target_message_id: i64,
+    request_id: &str,
+) -> Value {
+    json!({
+        "session_id": runtime_session_id,
+        "request_id": request_id,
+        "expected_revision": expected_revision,
+        "expected_generation": expected_generation,
+        "operation": "rewind",
+        "payload": {
+            "target_message_id": target_message_id,
+        },
+    })
+}
+
+/// `session.steer` / `session.redirect`: inject guidance into the running turn.
+pub fn steer_params(runtime_session_id: &str, text: &str) -> Value {
+    json!({
+        "session_id": runtime_session_id,
+        "text": text,
+    })
+}
+
+/// Upload one pasted/selected image into the session's next-turn queue.
+pub fn image_attach_bytes_params(
+    runtime_session_id: &str,
+    content_base64: &str,
+    filename: &str,
+) -> Value {
+    json!({
+        "session_id": runtime_session_id,
+        "content_base64": content_base64,
+        "filename": filename,
+    })
+}
+
+/// Stage a non-image file by value and return the `@file:` reference to prepend to the prompt.
+pub fn file_attach_data_url_params(runtime_session_id: &str, name: &str, data_url: &str) -> Value {
+    json!({
+        "session_id": runtime_session_id,
+        "name": name,
+        "data_url": data_url,
+    })
+}
+
 /// `session.mutate` switching the reasoning effort of a live session. The canonical owner fences
 /// policy edits on the session's current revision and execution generation.
 pub fn reasoning_mutate_params(
@@ -403,5 +454,35 @@ mod tests {
         let b = fresh_id("sub");
         assert!(a.starts_with("sub-"));
         assert_ne!(a, b);
+    }
+    #[test]
+    fn attachment_queue_steer_and_rewind_params_match_the_contract() {
+        assert_eq!(
+            rewind_mutate_params("rt-1", 9, 4, 42, "req-w"),
+            json!({
+                "session_id": "rt-1",
+                "request_id": "req-w",
+                "expected_revision": 9,
+                "expected_generation": 4,
+                "operation": "rewind",
+                "payload": {"target_message_id": 42}
+            })
+        );
+        assert_eq!(
+            steer_params("rt-1", "look at the tests"),
+            json!({"session_id": "rt-1", "text": "look at the tests"})
+        );
+        assert_eq!(
+            image_attach_bytes_params("rt-1", "UE5H", "cat.png"),
+            json!({"session_id": "rt-1", "content_base64": "UE5H", "filename": "cat.png"})
+        );
+        assert_eq!(
+            file_attach_data_url_params("rt-1", "notes.md", "data:text/plain;base64,aGk="),
+            json!({
+                "session_id": "rt-1",
+                "name": "notes.md",
+                "data_url": "data:text/plain;base64,aGk="
+            })
+        );
     }
 }

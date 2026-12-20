@@ -8,6 +8,7 @@
 
 mod markdown;
 mod media;
+mod preferences;
 mod state;
 mod theme;
 #[cfg(test)]
@@ -53,6 +54,9 @@ impl Cli {
         };
         if let Some(appearance) = self.appearance {
             state.appearance = Some(appearance);
+        }
+        if !self.demo {
+            state.load_preferences();
         }
         state
     }
@@ -190,6 +194,7 @@ fn main() {
             ("approval", |s| *s = State::demo_scene("approval")),
             ("models", |s| *s = State::demo_scene("models")),
             ("model-options", |s| *s = State::demo_scene("model-options")),
+            ("attachments", |s| *s = State::demo_scene("attachments")),
             ("media", |s| *s = State::demo_scene("media")),
             ("streaming", |s| *s = State::demo_scene("streaming")),
             ("empty", |s| *s = State::demo_scene("empty")),

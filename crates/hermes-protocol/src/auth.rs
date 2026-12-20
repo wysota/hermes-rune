@@ -969,6 +969,36 @@ fn read_data_url_with(
     decode_data_url(&data_url).map_err(HttpFailure::Other)
 }
 
+/// Encode bytes as standard padded base64 for `image.attach_bytes` / `file.attach` payloads.
+pub fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 63) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((triple >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(triple & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Build a base64 data URL for a file attachment upload.
+pub fn base64_data_url(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{mime};base64,{}", encode_base64(bytes))
+}
+
 /// Decode a `data:<mime>;base64,...` URL (or raw base64 payload) into bytes.
 pub fn decode_data_url(data_url: &str) -> Result<Vec<u8>, ProtocolError> {
     let trimmed = data_url.trim();
@@ -1112,6 +1142,14 @@ mod tests {
         assert_eq!(decode_data_url("UE5H").expect("raw base64"), b"PNG");
         assert!(decode_data_url("data:image/png;base64,***").is_err());
         assert!(decode_data_url("data:image/png").is_err());
+        for sample in [b"".as_slice(), b"P", b"PN", b"PNG", b"hello world"] {
+            let encoded = encode_base64(sample);
+            assert_eq!(decode_data_url(&encoded).unwrap(), sample);
+            assert!(
+                base64_data_url("application/octet-stream", sample)
+                    .starts_with("data:application/octet-stream;base64,")
+            );
+        }
     }
 
     #[test]

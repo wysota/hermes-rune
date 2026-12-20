@@ -1,0 +1,137 @@
+//! Non-secret UI preferences persisted between runs (`preferred model`, reasoning effort, Fast).
+//! Credentials, cookies, tickets and tokens are never written here.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::state::ModelChoice;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreferenceModel {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub provider_label: String,
+    #[serde(default)]
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Preferences {
+    #[serde(default)]
+    pub preferred_model: Option<PreferenceModel>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub fast_mode: Option<bool>,
+}
+
+impl Preferences {
+    pub fn from_state(choice: Option<&ModelChoice>, effort: &str, fast: bool) -> Self {
+        Self {
+            preferred_model: choice.map(|choice| PreferenceModel {
+                provider: choice.provider.clone(),
+                provider_label: choice.provider_label.clone(),
+                model: choice.model.clone(),
+            }),
+            reasoning_effort: Some(effort.trim().to_ascii_lowercase()),
+            fast_mode: Some(fast),
+        }
+    }
+}
+
+/// User config path: `$HERMES_RUNE_CONFIG_DIR/preferences.json`, else
+/// `$XDG_CONFIG_HOME/hermes-rune/preferences.json`, else `$HOME/.config/hermes-rune/preferences.json`.
+pub fn default_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("HERMES_RUNE_CONFIG_DIR")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir).join("preferences.json"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+        && !xdg.is_empty()
+    {
+        return Some(
+            PathBuf::from(xdg)
+                .join("hermes-rune")
+                .join("preferences.json"),
+        );
+    }
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(|home| {
+            PathBuf::from(home)
+                .join(".config")
+                .join("hermes-rune")
+                .join("preferences.json")
+        })
+}
+
+pub fn load() -> Preferences {
+    default_path()
+        .map(|path| load_from(&path))
+        .unwrap_or_default()
+}
+
+pub fn load_from(path: &Path) -> Preferences {
+    fs::read_to_string(path)
+        .ok()
+        .and_then(|text| serde_json::from_str::<Preferences>(&text).ok())
+        .unwrap_or_default()
+}
+
+pub fn save(preferences: &Preferences) -> Result<(), String> {
+    let path = default_path().ok_or_else(|| "no config directory is available".to_owned())?;
+    save_to(&path, preferences)
+}
+
+pub fn save_to(path: &Path, preferences: &Preferences) -> Result<(), String> {
+    let Some(parent) = path.parent() else {
+        return Err("preferences path has no parent directory".to_owned());
+    };
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let text = serde_json::to_string_pretty(preferences).map_err(|error| error.to_string())?;
+    // Write-then-rename so a crash cannot leave a half-written preferences file.
+    let temp = path.with_extension("json.tmp");
+    fs::write(&temp, text).map_err(|error| error.to_string())?;
+    fs::rename(&temp, path).map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preferences_round_trip_without_credentials() {
+        let dir = std::env::temp_dir().join(format!(
+            "hermes-rune-prefs-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let path = dir.join("nested").join("preferences.json");
+        let prefs = Preferences {
+            preferred_model: Some(PreferenceModel {
+                provider: "anthropic".to_owned(),
+                provider_label: "Anthropic".to_owned(),
+                model: "claude-sonnet-4.5".to_owned(),
+            }),
+            reasoning_effort: Some("high".to_owned()),
+            fast_mode: Some(true),
+        };
+        save_to(&path, &prefs).expect("save");
+        assert_eq!(load_from(&path), prefs);
+        let raw = fs::read_to_string(&path).expect("read");
+        assert!(!raw.contains("password"));
+        assert!(!raw.contains("cookie"));
+        assert!(!raw.contains("ticket"));
+        // Corrupt files fall back to defaults rather than blocking startup.
+        fs::write(&path, "{not json").expect("corrupt");
+        assert_eq!(load_from(&path), Preferences::default());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

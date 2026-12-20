@@ -279,6 +279,56 @@ pub struct ModelMutationReceipt {
     pub confirm_required: bool,
     #[serde(default)]
     pub confirm_message: Option<String>,
+    /// `rewind` receipts also carry the rewound count and boundary ids.
+    #[serde(default)]
+    pub rewound_count: Option<i64>,
+    #[serde(default)]
+    pub target_message: Option<Value>,
+    #[serde(default)]
+    pub new_head_id: Option<i64>,
+    #[serde(default)]
+    pub replacement_message_id: Option<i64>,
+}
+
+/// Receipt of `image.attach_bytes` / `image.attach` (an image queued for the next turn).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AttachedImageResult {
+    #[serde(default)]
+    pub attached: bool,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub count: Option<i64>,
+}
+
+/// Receipt of `file.attach`; `ref_text` is the `@file:` reference prepended to the prompt.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FileAttachResult {
+    #[serde(default)]
+    pub attached: bool,
+    #[serde(default, deserialize_with = "string_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub path: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub ref_path: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub ref_text: String,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// Receipt of `session.steer` / `session.redirect`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionCorrectionResult {
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub text: String,
 }
 
 /// Result of a session-scoped `config.set` (used for `/fast`, whose value is a tier word).

@@ -32,6 +32,10 @@ pub struct Entry {
     pub status: EntryStatus,
     pub streaming: bool,
     pub timestamp: Option<f64>,
+    /// Durable transcript row id (history rows and user submits) — the target for rewind/edit.
+    pub row_id: Option<i64>,
+    /// Attachment labels shown with a user turn.
+    pub attachments: Vec<String>,
 }
 
 impl Entry {
@@ -45,6 +49,8 @@ impl Entry {
             status: EntryStatus::Done,
             streaming: false,
             timestamp,
+            row_id: None,
+            attachments: Vec::new(),
         }
     }
 }
@@ -85,12 +91,14 @@ impl Timeline {
             match role {
                 "user" => {
                     if !text.trim().is_empty() {
-                        self.push_message(EntryRole::User, text, message.timestamp);
+                        let id = self.push_message(EntryRole::User, text, message.timestamp);
+                        self.set_entry_row_id(&id, message.row_id);
                     }
                 }
                 "assistant" => {
                     if !text.trim().is_empty() {
-                        self.push_message(EntryRole::Assistant, text, message.timestamp);
+                        let id = self.push_message(EntryRole::Assistant, text, message.timestamp);
+                        self.set_entry_row_id(&id, message.row_id);
                     }
                 }
                 "tool" => {
@@ -114,6 +122,8 @@ impl Timeline {
                         status: EntryStatus::Done,
                         streaming: false,
                         timestamp: message.timestamp,
+                        row_id: message.row_id,
+                        attachments: Vec::new(),
                     };
                     // Some backends put a short preview in the row text itself.
                     if !text.trim().is_empty()
@@ -136,6 +146,31 @@ impl Timeline {
     /// can mark it failed or remove it when admission reports an error.
     pub fn add_user_message(&mut self, text: &str, timestamp: Option<f64>) -> String {
         self.push_message(EntryRole::User, text.to_owned(), timestamp)
+    }
+
+    pub fn add_user_message_with_attachments(
+        &mut self,
+        text: &str,
+        attachments: Vec<String>,
+        timestamp: Option<f64>,
+    ) -> String {
+        let id = self.push_message(EntryRole::User, text.to_owned(), timestamp);
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.attachments = attachments;
+        }
+        id
+    }
+
+    pub fn set_entry_row_id(&mut self, id: &str, row_id: Option<i64>) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.row_id = row_id;
+        }
+    }
+
+    /// Drop every entry from `index` onward (used after a committed rewind).
+    pub fn truncate_from(&mut self, index: usize) {
+        self.entries.truncate(index);
+        self.reindex_streaming(index);
     }
 
     pub fn remove_entry(&mut self, id: &str) {
@@ -163,6 +198,8 @@ impl Timeline {
             status: EntryStatus::Done,
             streaming: false,
             timestamp: None,
+            row_id: None,
+            attachments: Vec::new(),
         });
     }
 
@@ -247,6 +284,8 @@ impl Timeline {
                         status: EntryStatus::Running,
                         streaming: false,
                         timestamp: None,
+                        row_id: None,
+                        attachments: Vec::new(),
                     });
                 }
             }
@@ -293,6 +332,8 @@ impl Timeline {
                         status,
                         streaming: false,
                         timestamp: None,
+                        row_id: None,
+                        attachments: Vec::new(),
                     });
                 }
             }
@@ -324,6 +365,8 @@ impl Timeline {
             status: EntryStatus::Done,
             streaming: true,
             timestamp: None,
+            row_id: None,
+            attachments: Vec::new(),
         });
         self.streaming_index = Some(self.entries.len() - 1);
     }
