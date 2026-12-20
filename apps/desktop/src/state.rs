@@ -30,12 +30,11 @@ use hermes_protocol::{
     ProfilesConfigureResult, ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult,
     ProfilesListResult, ProfilesSetAssetResult, PromptSubmitResult, ProtocolError,
     SessionCompressResult, SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult,
-    SessionHistoryResult, SessionInfoLite, SessionListResult, SessionMessagesResult,
-    SessionResumeResult, SessionRow, SkillEntry, Timeline, ToolsetEntry, base64_data_url,
-    decode_data_url, encode_base64, encode_path_segment, flatten_project_sessions,
-    import_hermes_session, list_local_gateway_sessions, list_remote_sessions_for_profile,
-    probe_remote_auth, profile_rest_request, read_gateway_media_for, resolve_target,
-    sign_in_remote_with_provider,
+    SessionInfoLite, SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow,
+    SkillEntry, Timeline, ToolsetEntry, base64_data_url, decode_data_url, encode_base64,
+    encode_path_segment, flatten_project_sessions, import_hermes_session,
+    list_local_gateway_sessions, list_remote_sessions_for_profile, probe_remote_auth,
+    profile_rest_request, read_gateway_media_for, resolve_target, sign_in_remote_with_provider,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -5793,8 +5792,10 @@ impl State {
         }
     }
 
-    /// Open a stored session's durable transcript. Does not build a live agent; that happens on
-    /// the first send through `session.resume`.
+    /// Open a stored session and attach its live event stream from a full `session.resume`
+    /// snapshot. Attaching means a turn already running on the gateway streams its deltas, tool
+    /// rows and completion into the transcript immediately instead of needing a session switch
+    /// to reload history; the agent itself still does no model work until a prompt is sent.
     pub fn select_session(&mut self, id: &str) {
         if self.busy || matches!(self.phase, Phase::SignInRequired | Phase::Connecting) {
             return;
@@ -5844,14 +5845,19 @@ impl State {
         self.error = None;
         self.note = None;
         self.loading_history = true;
+        self.buffering_events = true;
+        self.buffered_events.clear();
         self.history_seq += 1;
         let seq = self.history_seq;
         let generation = self.connect_gen;
         let requested = id.to_owned();
-        let _ = rune::task::spawn("hermes session.history", move || {
+        let _ = rune::task::spawn("hermes session open", move || {
             let result = client
-                .request("session.history", json!({"session_id": requested}))
-                .and_then(|value| parse_value::<SessionHistoryResult>(value, "session.history"));
+                .request("session.resume", reattach_session_params(&requested))
+                .and_then(|value| parse_value::<SessionResumeResult>(value, "session.resume"));
+            if let Ok(snapshot) = &result {
+                request_live_reasoning(&client, &snapshot.session_id);
+            }
             handle.update(move |s, tx| {
                 if s.connect_gen != generation
                     || s.history_seq != seq
@@ -5861,14 +5867,10 @@ impl State {
                 }
                 s.loading_history = false;
                 match result {
-                    Ok(history) => {
-                        s.timeline.load_history(&history.messages);
-                        s.seed_transcript_render_window();
-                        s.sync_media();
-                        s.request_transcript_results(&requested);
-                        s.error = None;
-                    }
+                    Ok(snapshot) => s.apply_resumed_session(snapshot, &requested),
                     Err(error) => {
+                        s.buffering_events = false;
+                        s.buffered_events.clear();
                         s.timeline = Timeline::new();
                         s.reset_transcript_render_window();
                         s.error = Some(format!(
@@ -9436,6 +9438,80 @@ mod tests {
         assert!(state.pending_approval.is_none());
         assert_eq!(state.timeline.entries().len(), 3);
         assert_eq!(state.execution_generation, Some(5));
+    }
+
+    #[test]
+    fn opening_an_already_running_session_streams_live_output_immediately() {
+        let snapshot: SessionResumeResult = serde_json::from_value(json!({
+            "session_id": "runtime-live",
+            "stored_session_id": "stored-running",
+            "messages": [
+                {"role": "user", "text": "Start the long task"}
+            ],
+            "running": true,
+            "execution_generation": 7,
+            "revision": 3,
+            "last_sequence": 40,
+            "replay_epoch": "epoch-live"
+        }))
+        .expect("resume snapshot parses");
+        let mut state = State::new(Endpoint::default(), None);
+        state.phase = Phase::Ready;
+        state.selected = Some("stored-running".to_owned());
+        // The open path buffers notices until the snapshot binds the runtime session.
+        state.buffering_events = true;
+        state.apply_resumed_session(snapshot, "stored-running");
+        assert_eq!(state.runtime_session.as_deref(), Some("runtime-live"));
+        assert!(state.busy);
+        assert!(state.can_stop);
+        assert!(!state.buffering_events);
+        assert_eq!(state.timeline.entries().len(), 1);
+
+        state.handle_event(GatewayEvent {
+            kind: "message.start".to_owned(),
+            session_id: Some("runtime-live".to_owned()),
+            execution_generation: Some(7),
+            seq: Some(41),
+            replay_epoch: Some("epoch-live".to_owned()),
+            ..GatewayEvent::default()
+        });
+        state.handle_event(GatewayEvent {
+            kind: "message.delta".to_owned(),
+            session_id: Some("runtime-live".to_owned()),
+            execution_generation: Some(7),
+            seq: Some(42),
+            replay_epoch: Some("epoch-live".to_owned()),
+            payload: json!({"text": "Streaming while the app opens."}),
+            ..GatewayEvent::default()
+        });
+        assert!(
+            state
+                .timeline
+                .entries()
+                .iter()
+                .any(|entry| entry.streaming
+                    && entry.text.contains("Streaming while the app opens.")),
+            "live output from an already-running turn must append without switching sessions"
+        );
+        state.handle_event(GatewayEvent {
+            kind: "message.complete".to_owned(),
+            session_id: Some("runtime-live".to_owned()),
+            execution_generation: Some(7),
+            seq: Some(43),
+            replay_epoch: Some("epoch-live".to_owned()),
+            payload: json!({"text": "Streaming while the app opens."}),
+            ..GatewayEvent::default()
+        });
+        assert!(!state.busy);
+        assert!(!state.can_stop);
+        assert!(
+            state
+                .timeline
+                .entries()
+                .iter()
+                .any(|entry| !entry.streaming && entry.text == "Streaming while the app opens."),
+            "message.complete should finalize the streamed reply"
+        );
     }
 
     #[test]
