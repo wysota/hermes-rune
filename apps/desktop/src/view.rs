@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hermes_protocol::{Entry, EntryRole, EntryStatus, ProfileRow, SessionRow, ToolGroup};
 use rune::{
     Align, Color, Cursor, Curve, Cx, Drag, Easing, El, FileDialogOptions, GridTrack, HasPopup,
-    Icon, Link, Phase as DragPhase, ScrollSpec, Side, Span, Spring, SurfaceFit, TextEdit,
+    Icon, Link, LoopSpec, Phase as DragPhase, ScrollSpec, Side, Span, Spring, SurfaceFit, TextEdit,
     TextStyle, Transition, col, el, icon, memo, rich, row, text, text_input,
 };
 use rune_kit_core::{Kit, ScrollBar, ScrollBarStyle, Spinner, glyphs};
@@ -29,6 +29,7 @@ use crate::theme::{Palette, palette};
 const BODY: TextStyle = TextStyle::new(14.0, 400.0).lh(21.5);
 const BODY_STRONG: TextStyle = TextStyle::new(14.0, 600.0).lh(21.5);
 const SMALL: TextStyle = TextStyle::new(12.0, 500.0).lh(17.0);
+const SMALL_REGULAR: TextStyle = TextStyle::new(12.0, 400.0).lh(17.0);
 const SMALL_STRONG: TextStyle = TextStyle::new(12.0, 600.0).lh(17.0);
 const TITLE: TextStyle = TextStyle::new(15.5, 600.0).lh(21.0);
 const BRAND: TextStyle = TextStyle::new(15.0, 700.0).lh(20.0);
@@ -49,6 +50,7 @@ const TABLE_HEADER: TextStyle = TextStyle::new(13.0, 650.0).lh(19.0);
 
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     cx.zoom(state.zoom);
+    let reduced_motion = cx.is_reduced_motion();
     let dark = state.appearance.unwrap_or_else(|| cx.system_dark());
     let p = palette(dark);
     let [top, right, bottom, left] = cx.safe_area();
@@ -88,7 +90,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             tx.instant();
         })
         .child(sidebar_shell(state, &p, dark))
-        .child(main(state, &p, dark));
+        .child(main(state, &p, dark, reduced_motion));
     if state.model_picker_open
         || state.model_options_open
         || state.profile_picker_open
@@ -769,7 +771,7 @@ fn disconnected_view(state: &State, p: &Palette) -> El {
         .child(status)
 }
 
-fn main(state: &State, p: &Palette, dark: bool) -> El {
+fn main(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> El {
     if state.phase == Phase::SignInRequired
         && let Some(sign_in) = &state.sign_in
     {
@@ -816,7 +818,7 @@ fn main(state: &State, p: &Palette, dark: bool) -> El {
         content = content.child(model_confirm_card(state, p));
     }
     content = content
-        .child(transcript(state, p, dark))
+        .child(transcript(state, p, dark, reduced_motion))
         .child(composer(state, p));
     col()
         .key("main")
@@ -1878,7 +1880,7 @@ fn sign_in_view(sign_in: &SignInState, p: &Palette) -> El {
         .child(card)
 }
 
-fn transcript(state: &State, p: &Palette, dark: bool) -> El {
+fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> El {
     let transcript_key = format!(
         "transcript-{}-{}",
         state.selected.as_deref().unwrap_or("new"),
@@ -1942,6 +1944,7 @@ fn transcript(state: &State, p: &Palette, dark: bool) -> El {
                     .collect();
                 let version = (
                     dark,
+                    reduced_motion,
                     open,
                     group.running,
                     group.started_at.map(f64::to_bits),
@@ -1988,6 +1991,7 @@ fn transcript(state: &State, p: &Palette, dark: bool) -> El {
                         state,
                         p,
                         dark,
+                        reduced_motion,
                     )
                 }));
                 index = group.end;
@@ -1998,7 +2002,7 @@ fn transcript(state: &State, p: &Palette, dark: bool) -> El {
             // Unchanged entries reuse their built Rune subtree instead of re-parsing Markdown,
             // re-highlighting code and recreating widgets on every keystroke or token delta.
             let version = (
-                dark,
+                (dark, reduced_motion),
                 entry.role as u8,
                 entry.status as u8,
                 entry.streaming,
@@ -2013,7 +2017,16 @@ fn transcript(state: &State, p: &Palette, dark: bool) -> El {
             );
             let memo_id = format!("{transcript_key}-entry-{index}-{}", entry.id);
             column = column.child(memo(memo_id, version, || {
-                render_entry(index, entry, state, p, show_edit, show_regenerate, dark)
+                render_entry(
+                    index,
+                    entry,
+                    state,
+                    p,
+                    show_edit,
+                    show_regenerate,
+                    dark,
+                    reduced_motion,
+                )
             }));
             index += 1;
         }
@@ -2130,6 +2143,7 @@ fn welcome(state: &State, p: &Palette) -> El {
         .child(suggestions)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_entry(
     index: usize,
     entry: &Entry,
@@ -2138,6 +2152,7 @@ fn render_entry(
     show_edit: bool,
     show_regenerate: bool,
     dark: bool,
+    reduced_motion: bool,
 ) -> El {
     let key = format!("entry-{index}-{}", entry.id);
     match entry.role {
@@ -2247,7 +2262,16 @@ fn render_entry(
         EntryRole::Tool => {
             let action_key = format!("{}:{}", state.transcript_epoch(), entry.id);
             let expanded = state.tool_action_expanded(&action_key);
-            tool_row(key, action_key, expanded, entry, state, p, dark)
+            tool_row(
+                key,
+                action_key,
+                expanded,
+                entry,
+                state,
+                p,
+                dark,
+                reduced_motion,
+            )
         }
         EntryRole::System => row().key(key).w_full().justify_center().child(
             col()
@@ -2477,6 +2501,7 @@ fn tool_group(
     state: &State,
     p: &Palette,
     dark: bool,
+    reduced_motion: bool,
 ) -> El {
     let (preview_mode, preview_entry) = preview;
     // Running entries are rendered outside the collapsed group body until they finish, so the
@@ -2491,7 +2516,11 @@ fn tool_group(
             .collect()
     };
     let first_id = &entries[0].id;
-    let summary = tool_group_summary(group);
+    let (summary_label, summary_duration) = tool_group_summary(group);
+    let summary = match summary_duration.as_deref() {
+        Some(duration) => format!("{summary_label} {duration}"),
+        None => summary_label.clone(),
+    };
     let count = entries.len();
     let count_label = if count == 1 {
         "1 action".to_owned()
@@ -2548,7 +2577,21 @@ fn tool_group(
             dark,
         ));
     }
-    toggle = toggle.child(text(summary).font(SMALL_STRONG).color(p.text_muted));
+    let mut summary_el = row().items_center().gap(4.0).child(
+        text(summary_label)
+            .key(format!("tool-group-summary-label-{first_id}"))
+            .font(SMALL_REGULAR)
+            .color(p.text_muted),
+    );
+    if let Some(duration) = summary_duration {
+        summary_el = summary_el.child(
+            text(duration)
+                .key(format!("tool-group-summary-duration-{first_id}"))
+                .font(SMALL_STRONG)
+                .color(p.text_muted),
+        );
+    }
+    toggle = toggle.child(summary_el);
     if let Some(label) = inline_preview {
         toggle = toggle.child(
             text(format!("· {label}"))
@@ -2578,6 +2621,7 @@ fn tool_group(
             state,
             p,
             dark,
+            reduced_motion,
         ));
     }
     let body = body.animated_height_auto(open, Curve::tween_proportional(0.22, Easing::EASE_OUT));
@@ -2602,6 +2646,7 @@ fn tool_group(
             state,
             p,
             dark,
+            reduced_motion,
         ));
     }
     if let Some(entry) = preview_row {
@@ -2615,6 +2660,7 @@ fn tool_group(
             state,
             p,
             dark,
+            reduced_motion,
         ));
     }
     let live_body = live_body.animated_height_auto(
@@ -2651,6 +2697,7 @@ fn tool_action_preview_label(entry: &Entry) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tool_row(
     key: String,
     action_state_key: String,
@@ -2659,6 +2706,7 @@ fn tool_row(
     state: &State,
     p: &Palette,
     dark: bool,
+    reduced_motion: bool,
 ) -> El {
     let (dot, status_label, status_color) = match entry.status {
         EntryStatus::Running => (None, "running", p.accent),
@@ -2680,10 +2728,28 @@ fn tool_row(
             dark,
         )
     };
+    let title_el = if entry.status == EntryStatus::Running && !reduced_motion {
+        shimmer_tool_title(&format!("{key}-title"), title.clone(), SMALL_STRONG, p)
+    } else {
+        text(title.clone())
+            .key(format!("{key}-title"))
+            .font(SMALL_STRONG)
+            .color(p.text)
+            .truncate()
+    };
+    // A shell command moves into the expanded output console, leaving just the trigger title
+    // above it, as OpenCode's tool row does while open.
+    let header_detail = if expanded && content.command.is_some() {
+        String::new()
+    } else {
+        detail.clone()
+    };
     let mut header = row()
         .w_full()
+        .h(28.0)
         .items_center()
         .gap(7.0)
+        .px(4.0)
         .radius(6.0)
         .fill(Color::TRANSPARENT)
         .hover_fill(p.hover)
@@ -2703,14 +2769,9 @@ fn tool_row(
             el().size(12.0, 12.0)
         })
         .child(status_indicator)
+        .child(title_el)
         .child(
-            text(title.clone())
-                .font(SMALL_STRONG)
-                .color(p.text)
-                .truncate(),
-        )
-        .child(
-            text(detail.clone())
+            text(header_detail)
                 .font(SMALL)
                 .color(p.text_muted)
                 .grow(1.0)
@@ -2745,25 +2806,23 @@ fn tool_row(
             .press_on_return()
             .on_press(move |s: &mut State| s.toggle_tool_action(&action_state_key));
     }
-    // Keep the collapsed card's top and bottom padding symmetric: only add the header-to-details
-    // gap while the details body is expanded, since a zero-height live-height body still
-    // contributes a flex gap otherwise.
+    // The outer row is transparent. Only the expanded output console carries a surface; keep
+    // its header-to-console gap collapsed while shut so a zero-height animated body adds none.
     let mut card = col()
         .key(key.clone())
         .w_full()
         .gap(if expandable && expanded { 6.0 } else { 0.0 })
-        .px(12.0)
-        .py(9.0)
-        .radius(10.0)
-        .fill(p.tool_bg)
-        .border(1.0, p.border_soft)
         .child(header);
     if expandable {
-        let mut body = col()
-            .key(format!("{key}-details"))
+        let mut console = col()
+            .key(format!("{key}-details-console"))
             .w_full()
             .min_w(0.0)
-            .gap(8.0);
+            .radius(8.0)
+            .clip_rounded(8.0)
+            .fill(p.code_bg)
+            .border(1.0, p.border_soft);
+        let has_command = content.command.as_deref().is_some();
         if let Some(command) = content.command.as_deref() {
             let mut command_row = row()
                 .w_full()
@@ -2783,19 +2842,19 @@ fn tool_row(
             if let Some(code) = content.exit_code {
                 command_row = command_row.child(exit_code_chip(code, p));
             }
-            body = body.child(
+            console = console.child(
                 col()
+                    .key(format!("{key}-command-section"))
                     .w_full()
-                    .px(10.0)
-                    .py(8.0)
-                    .radius(8.0)
+                    .px(12.0)
+                    .py(10.0)
                     .fill(p.code_bg)
-                    .border(1.0, p.border_soft)
                     .child(command_row),
             );
         }
+        let mut output_children: Vec<El> = Vec::new();
         if let Some(output) = content.output.as_deref() {
-            body = body.child(
+            output_children.push(
                 text(output.to_owned())
                     .key(format!("{key}-output"))
                     .w_full()
@@ -2807,7 +2866,7 @@ fn tool_row(
             );
         }
         if let Some(stderr) = content.stderr.as_deref() {
-            body = body.child(
+            output_children.push(
                 col()
                     .w_full()
                     .gap(3.0)
@@ -2828,10 +2887,10 @@ fn tool_row(
             );
         }
         if let Some(source) = content.image_source.as_deref() {
-            body = body.child(media_card(&format!("{key}-image"), source, state, p));
+            output_children.push(media_card(&format!("{key}-image"), source, state, p));
         }
         if let Some(analysis) = content.analysis.as_deref() {
-            body = body.child(
+            output_children.push(
                 row()
                     .w_full()
                     .items_start()
@@ -2850,7 +2909,7 @@ fn tool_row(
             );
         }
         if let Some(error) = content.error.as_deref() {
-            body = body.child(
+            output_children.push(
                 text(format!("Error: {error}"))
                     .w_full()
                     .wrap()
@@ -2861,7 +2920,7 @@ fn tool_row(
             );
         }
         if let Some(text_body) = content.body.as_deref() {
-            body = body.child(
+            output_children.push(
                 text(text_body.to_owned())
                     .key(format!("{key}-text-body"))
                     .w_full()
@@ -2872,37 +2931,126 @@ fn tool_row(
                     .selection_color(p.selection),
             );
         }
-        let body =
-            body.animated_height_auto(expanded, Curve::tween_proportional(0.20, Easing::EASE_OUT));
+        if !output_children.is_empty() {
+            if has_command {
+                console = console.child(
+                    el().key(format!("{key}-details-rule"))
+                        .w_full()
+                        .h(1.0)
+                        .fill(p.border_soft),
+                );
+            }
+            let mut output_section = col()
+                .key(format!("{key}-output-section"))
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .px(12.0)
+                .py(10.0)
+                .fill(p.tool_bg);
+            for child in output_children {
+                output_section = output_section.child(child);
+            }
+            console = console.child(output_section);
+        }
+        let body = col()
+            .key(format!("{key}-details"))
+            .w_full()
+            .min_w(0.0)
+            .child(console)
+            .animated_height_auto(expanded, Curve::tween_proportional(0.20, Easing::EASE_OUT));
         card = card.child(body);
     }
     card.transition(Transition::opacity())
 }
 
+/// OpenCode Desktop's `TextShimmer` sweep for an active tool trigger: a muted label with a
+/// soft-edged bright copy counter-sliding through a clipped window that sweeps across it.
+fn shimmer_tool_title(key: &str, words: String, font: TextStyle, p: &Palette) -> El {
+    const BAND_WIDTH: f32 = 140.0;
+    const SPEED: f32 = 145.0;
+    const INTENSITY: f32 = 0.85;
+    let label_w = rune::text::measure(&words, &[], font, None).0.max(4.0);
+    let span = label_w + BAND_WIDTH;
+    let period = f64::from((span / SPEED.max(20.0)).max(0.05));
+    let soft = BAND_WIDTH / 2.0;
+    let x0 = -BAND_WIDTH;
+    let x1 = x0 + span;
+    let (a, c) = (x0 / BAND_WIDTH, x1 / BAND_WIDTH);
+    let spec = |from: f32, to: f32| LoopSpec {
+        ..LoopSpec::slide(period, [from, 0.0], [to, 0.0])
+            .easing(Easing::LINEAR)
+            .fps(rune::AnimRate::DEFAULT_ICON_FPS)
+    };
+    // Keep the counter-sliding child and its text leaf unkeyed under the keyed mask so Rune
+    // treats the pair as a real counter-slide.
+    let lit_copy = el()
+        .absolute(0.0, 0.0)
+        .w(BAND_WIDTH)
+        .h_full()
+        .transition(Transition::none())
+        .instant_changes()
+        .looping(spec(-a, -c))
+        .child(
+            text(words.clone())
+                .font(font)
+                .color(p.text_muted.mix(p.text, INTENSITY))
+                .absolute(0.0, 0.0),
+        );
+    let sheen = el()
+        .key(format!("{key}-sheen"))
+        .absolute(0.0, 0.0)
+        .w(BAND_WIDTH)
+        .h_full()
+        .clip_fade_x(soft)
+        .transition(Transition::none())
+        .instant_changes()
+        .looping(spec(a, c))
+        .a11y_hidden()
+        .child(lit_copy);
+    row()
+        .key(format!("{key}-shimmer"))
+        .shrink()
+        .min_w(0.0)
+        .child(
+            text(words)
+                .key(format!("{key}-label"))
+                .font(font)
+                .color(p.text_muted),
+        )
+        .child(sheen)
+}
+
 fn exit_code_chip(code: i64, p: &Palette) -> El {
-    let color = if code == 0 { p.success } else { p.warning };
+    let (fill, border, color) = if code == 0 {
+        (p.code_header, p.border_soft, p.success)
+    } else {
+        (p.danger_bg, p.danger, p.danger)
+    };
     row()
         .px(6.0)
         .py(2.0)
         .radius(5.0)
-        .fill(p.code_header)
-        .border(1.0, p.border_soft)
+        .fill(fill)
+        .border(1.0, border)
         .child(text(format!("exit {code}")).font(CODE_LABEL).color(color))
 }
 
-fn tool_group_summary(group: ToolGroup) -> String {
+fn tool_group_summary(group: ToolGroup) -> (String, Option<String>) {
     if group.running {
         match group.started_at {
-            Some(started) => format!(
-                "Working for {}",
-                format_work_duration((unix_now_seconds() - started).max(0.0))
+            Some(started) => (
+                "Working for".to_owned(),
+                Some(format_work_duration(
+                    (unix_now_seconds() - started).max(0.0),
+                )),
             ),
-            None => "Working…".to_owned(),
+            None => ("Working…".to_owned(), None),
         }
     } else {
         match group.duration_seconds {
-            Some(seconds) => format!("Worked for {}", format_work_duration(seconds)),
-            None => "Worked".to_owned(),
+            Some(seconds) => ("Worked for".to_owned(), Some(format_work_duration(seconds))),
+            None => ("Worked".to_owned(), None),
         }
     }
 }

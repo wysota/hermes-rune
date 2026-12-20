@@ -1524,6 +1524,180 @@ fn tool_action_groups_collapse_and_expand_with_animation() {
     assert!(rt.find(toggle_key).is_some());
 }
 
+fn state_with_terminal_tool_complete() -> State {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.runtime_session = Some("live-runtime".to_owned());
+    state.handle_event(GatewayEvent::new(
+        "tool.start",
+        Some("live-runtime"),
+        json!({
+            "tool_id":"t1",
+            "name":"terminal",
+            "args":{"command":"curl -sL example.com"}
+        }),
+    ));
+    state.handle_event(GatewayEvent::new(
+        "tool.complete",
+        Some("live-runtime"),
+        json!({
+            "tool_id":"t1",
+            "name":"terminal",
+            "args":{"command":"curl -sL example.com"},
+            "result":{
+                "stdout":"200 image/jpeg 812476",
+                "exit_code":0
+            },
+            "is_error":false
+        }),
+    ));
+    state.clear_tool_action_preview();
+    state
+}
+
+#[test]
+fn tool_group_summary_renders_regular_label_with_bold_duration() {
+    let state = State::demo_scene("demo");
+    let tool_id = state
+        .timeline
+        .entries()
+        .iter()
+        .find(|entry| entry.role == hermes_protocol::EntryRole::Tool)
+        .expect("demo timeline has a tool action")
+        .id
+        .clone();
+    let rt = runtime(state, true);
+    let elements = rt.elements();
+    let label = elements
+        .iter()
+        .find(|element| {
+            element.key.as_deref() == Some(&format!("tool-group-summary-label-{tool_id}"))
+        })
+        .expect("worked-for label");
+    let duration = elements
+        .iter()
+        .find(|element| {
+            element.key.as_deref() == Some(&format!("tool-group-summary-duration-{tool_id}"))
+        })
+        .expect("worked-for duration");
+    assert_eq!(label.text.as_deref(), Some("Worked for"));
+    assert_eq!(duration.text.as_deref(), Some("4m 41s"));
+    let label_weight = label.text_style.as_ref().expect("label text style").weight;
+    let duration_weight = duration
+        .text_style
+        .as_ref()
+        .expect("duration text style")
+        .weight;
+    assert_eq!(label_weight, 400.0, "Worked for should be regular weight");
+    assert_eq!(duration_weight, 600.0, "duration should be bold");
+}
+
+#[test]
+fn running_tool_title_shimmers_and_stops_when_finished() {
+    let state = state_with_live_tool(ToolActionPreview::Separate);
+    let mut rt = runtime(state, true);
+    assert!(rt.find("tool-group-active-row-t1-title-shimmer").is_some());
+    assert_eq!(
+        rt.elements()
+            .into_iter()
+            .find(|element| {
+                element.key.as_deref() == Some("tool-group-active-row-t1-title-label")
+            })
+            .and_then(|element| element.text),
+        Some("Run tests".to_owned())
+    );
+    let phase = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("tool-group-active-row-t1-title-sheen"))
+            .and_then(|element| element.loop_phase)
+    };
+    let first = phase(&rt).expect("active tool title sheen loop");
+    rt.frame(0.25);
+    let next = phase(&rt).expect("active tool title sheen loop after frame");
+    assert!(
+        (next - first).abs() > 1e-6,
+        "active tool title sheen should advance: {first} -> {next}"
+    );
+
+    rt.update(|state, tx| {
+        state.handle_event(GatewayEvent::new(
+            "tool.complete",
+            Some("live-runtime"),
+            json!({"tool_id":"t1","summary":"All passed"}),
+        ));
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("tool-group-active-row-t1-title-shimmer").is_none(),
+        "completed tool should not keep the active title shimmer"
+    );
+    let elements = rt.elements();
+    assert!(elements.iter().any(|element| {
+        element.key.as_deref() == Some("tool-group-preview-row-t1-title")
+            && element.text.as_deref() == Some("Run tests")
+    }));
+    assert!(!elements.iter().any(|element| {
+        element
+            .key
+            .as_deref()
+            .is_some_and(|key| key.starts_with("tool-group-preview-row-t1-title-shimmer"))
+    }));
+}
+
+#[test]
+fn tool_rows_are_transparent_and_only_expanded_output_has_a_surface() {
+    let state = state_with_terminal_tool_complete();
+    let mut rt = runtime(state, true);
+    let card = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("tool-group-row-t1-0"))
+            .expect("tool row")
+    };
+    assert!(
+        card(&rt).effective_fill.is_none(),
+        "outer tool row should not paint a card background"
+    );
+    click(&mut rt, "tool-group-toggle-t1");
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    assert!(
+        card(&rt).effective_fill.is_none(),
+        "collapsed nested tool row should stay transparent"
+    );
+    click(&mut rt, "tool-action-toggle-t1");
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    let elements = rt.elements();
+    let row = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("tool-group-row-t1-0"))
+        .expect("expanded tool row");
+    assert!(
+        row.effective_fill.is_none(),
+        "expanded tool row should stay transparent outside its output console"
+    );
+    let header = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("tool-action-toggle-t1"))
+        .expect("tool header");
+    assert_eq!(
+        header.fill.a, 0.0,
+        "tool header should keep a transparent authored fill while expanded"
+    );
+    let console = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("tool-group-row-t1-0-details-console"))
+        .expect("expanded output console");
+    assert!(
+        console.effective_fill.is_some(),
+        "expanded output console should own the background surface"
+    );
+    assert!(rt.find("tool-group-row-t1-0-details-rule").is_some());
+}
+
 fn state_with_live_tool(preview_mode: ToolActionPreview) -> State {
     let mut state = State::demo_scene("empty");
     state.selected = Some("demo-rust".to_owned());
