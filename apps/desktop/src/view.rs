@@ -4,13 +4,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_protocol::{Entry, EntryRole, EntryStatus, SessionRow};
 use rune::{
-    Align, Color, Cx, El, HasPopup, ScrollSpec, Side, Span, TextEdit, TextStyle, col, el, rich,
-    row, text, text_input,
+    Align, Color, Cx, El, HasPopup, ScrollSpec, Side, Span, SurfaceFit, TextEdit, TextStyle, col,
+    el, rich, row, text, text_input,
 };
 
 use crate::markdown::{
     Block, Inline, SyntaxClass, SyntaxSpan, highlight_code, parse_blocks, parse_inline,
 };
+use crate::media::{self, MediaStatus};
 use crate::state::{
     Phase, REASONING_EFFORTS, SignInState, State, clip, effort_label, effort_short_label,
     resolved_effort,
@@ -1405,7 +1406,7 @@ fn transcript(state: &State, p: &Palette) -> El {
         column = column.child(welcome(state, p));
     } else {
         for (index, entry) in state.timeline.entries().iter().enumerate() {
-            column = column.child(render_entry(index, entry, p));
+            column = column.child(render_entry(index, entry, state, p));
         }
     }
 
@@ -1514,7 +1515,7 @@ fn welcome(state: &State, p: &Palette) -> El {
         .child(suggestions)
 }
 
-fn render_entry(index: usize, entry: &Entry, p: &Palette) -> El {
+fn render_entry(index: usize, entry: &Entry, state: &State, p: &Palette) -> El {
     let key = format!("entry-{index}-{}", entry.id);
     match entry.role {
         EntryRole::User => row().key(key).w_full().justify_end().child(
@@ -1551,7 +1552,7 @@ fn render_entry(index: usize, entry: &Entry, p: &Palette) -> El {
                     .radius(14.0)
                     .fill(p.panel)
                     .border(1.0, p.border_soft)
-                    .child(render_markdown(&key, &entry.text, p)),
+                    .child(render_markdown(&key, &entry.text, state, p)),
             );
             if entry.streaming {
                 bubbles = bubbles.child(
@@ -1640,13 +1641,14 @@ fn render_entry(index: usize, entry: &Entry, p: &Palette) -> El {
     }
 }
 
-fn render_markdown(prefix: &str, source: &str, p: &Palette) -> El {
+fn render_markdown(prefix: &str, source: &str, state: &State, p: &Palette) -> El {
     let blocks = parse_blocks(source);
     let mut column = col().w_full().gap(8.0);
     for (index, block) in blocks.iter().enumerate() {
         let key = format!("{prefix}-b{index}");
         let element = match block {
             Block::Paragraph(markdown) => inline_text(parse_inline(markdown), BODY, p, p.text),
+            Block::Media { path } => media_card(&key, path, state, p),
             Block::Heading { level, text } => {
                 let style = match level {
                     1 => H1,
@@ -1719,6 +1721,175 @@ fn render_markdown(prefix: &str, source: &str, p: &Palette) -> El {
         column = column.child(text("").font(BODY).color(p.text));
     }
     column
+}
+
+fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
+    let source = media::normalize_source(raw_path);
+    let name = media::display_name(&source);
+    if !media::is_image_path(&source) {
+        return row()
+            .key(format!("{key}-media-file"))
+            .role("group")
+            .label(format!("File {name}"))
+            .w_full()
+            .max_w(520.0)
+            .items_center()
+            .gap(10.0)
+            .px(12.0)
+            .py(10.0)
+            .radius(11.0)
+            .fill(p.tool_bg)
+            .border(1.0, p.border_soft)
+            .child(
+                row()
+                    .size(34.0, 34.0)
+                    .center()
+                    .radius(8.0)
+                    .fill(p.panel_alt)
+                    .border(1.0, p.border)
+                    .child(
+                        text("FILE")
+                            .font(TextStyle::new(9.0, 700.0).lh(12.0))
+                            .color(p.text_muted),
+                    ),
+            )
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text(name.clone())
+                            .w_full()
+                            .truncate()
+                            .font(SMALL_STRONG)
+                            .color(p.text),
+                    )
+                    .child(
+                        text(source.clone())
+                            .w_full()
+                            .truncate()
+                            .font(SMALL)
+                            .color(p.text_faint),
+                    ),
+            )
+            .child(text("file").font(SMALL).color(p.text_faint));
+    }
+
+    let status = state.media.get(&source).map(|entry| &entry.status);
+    match status {
+        Some(MediaStatus::Ready(image)) => {
+            let dims = image
+                .intrinsic_size()
+                .or_else(|| image.size().map(|[w, h]| [w as f32, h as f32]));
+            let Some([width, height]) = dims.filter(|[w, h]| *w > 0.0 && *h > 0.0) else {
+                return media_placeholder(key, &name, "Decoding image…", p, false);
+            };
+            let max_w = 520.0;
+            let max_h = 360.0;
+            let scale = (max_w / width).min(max_h / height).min(1.0);
+            let display_w = (width * scale).max(1.0);
+            let display_h = (height * scale).max(1.0);
+            col()
+                .key(format!("{key}-media-image"))
+                .role("group")
+                .label(format!("Image {name}"))
+                .w_full()
+                .items_start()
+                .gap(5.0)
+                .child(
+                    col()
+                        .padding(4.0)
+                        .radius(14.0)
+                        .fill(p.panel_alt)
+                        .border(1.0, p.border_soft)
+                        .child(
+                            el().key(format!("{key}-img"))
+                                .w(display_w)
+                                .h(display_h)
+                                .radius(10.0)
+                                .clip_rounded(10.0)
+                                .pixels_fit(image.pixels(), SurfaceFit::Fit)
+                                .role("img")
+                                .label(format!("Inline image {name}")),
+                        ),
+                )
+                .child(
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(text(name).font(SMALL_STRONG).color(p.text_muted))
+                        .child(
+                            text(format!(
+                                "{} × {}",
+                                width.round() as i64,
+                                height.round() as i64
+                            ))
+                            .font(SMALL)
+                            .color(p.text_faint),
+                        ),
+                )
+        }
+        Some(MediaStatus::Loading) | None => {
+            media_placeholder(key, &name, "Loading image…", p, false)
+        }
+        Some(MediaStatus::Failed(error)) => media_placeholder(
+            key,
+            &name,
+            &format!("Could not load image: {error}"),
+            p,
+            true,
+        ),
+    }
+}
+
+fn media_placeholder(key: &str, name: &str, message: &str, p: &Palette, failed: bool) -> El {
+    let fg = if failed { p.danger } else { p.text_muted };
+    let bg = if failed { p.danger_bg } else { p.tool_bg };
+    let border = if failed { p.danger } else { p.border_soft };
+    row()
+        .key(format!("{key}-media-placeholder"))
+        .w_full()
+        .max_w(520.0)
+        .items_center()
+        .gap(10.0)
+        .px(12.0)
+        .py(10.0)
+        .radius(11.0)
+        .fill(bg)
+        .border(1.0, border)
+        .child(
+            row()
+                .size(34.0, 34.0)
+                .center()
+                .radius(8.0)
+                .fill(p.panel_alt)
+                .child(
+                    text("IMG")
+                        .font(TextStyle::new(9.0, 700.0).lh(12.0))
+                        .color(fg),
+                ),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(name.to_owned())
+                        .w_full()
+                        .truncate()
+                        .font(SMALL_STRONG)
+                        .color(p.text),
+                )
+                .child(
+                    text(message.to_owned())
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(fg),
+                ),
+        )
 }
 
 fn inline_text(inline: Inline, style: TextStyle, p: &Palette, base_color: Color) -> El {

@@ -1,6 +1,8 @@
 //! Headless Rune interaction tests. They run the real layout and hit-testing path with no window.
 
+use hermes_protocol::{Endpoint, GatewayEvent};
 use rune::{Env, Runtime};
+use serde_json::json;
 
 use crate::state::State;
 use crate::view::view;
@@ -285,6 +287,31 @@ fn choosing_a_model_for_a_new_chat_sets_the_pending_model() {
         rt.state.displayed_model().map(|choice| choice.model),
         Some("claude-opus-4.1".to_owned())
     );
+}
+
+#[test]
+fn media_scene_preloads_the_image_and_sync_marks_unknown_images_loading() {
+    let state = State::demo_scene("media");
+    let image_key = format!("entry-1-{}-b0-media-image", state.timeline.entries()[1].id);
+    let rt = runtime(state, true);
+    assert!(rt.find(&image_key).is_some(), "inline image card missing");
+    assert!(
+        rt.find(&format!(
+            "entry-1-{}-b0-img",
+            rt.state.timeline.entries()[1].id
+        ))
+        .is_some(),
+        "decoded image element missing"
+    );
+
+    let mut live = State::new(Endpoint::default(), None);
+    live.timeline.apply_event(&GatewayEvent::new(
+        "message.complete",
+        None,
+        json!({"text": "MEDIA:/tmp/not-yet-loaded.png\n\nCaption"}),
+    ));
+    live.sync_media();
+    assert!(live.media.contains("/tmp/not-yet-loaded.png"));
 }
 
 #[test]

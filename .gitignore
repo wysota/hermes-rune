@@ -3,3 +3,5 @@
 .DS_Store
 *.png
 !docs/assets/*.png
+
+!fixtures/*.png

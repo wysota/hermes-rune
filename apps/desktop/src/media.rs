@@ -1,0 +1,368 @@
+//! Inline `MEDIA:` delivery: parse media directives out of assistant text, fetch the referenced
+//! gateway-host files, and keep decoded images in a Rune `ImageCache` for the transcript.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use rune::{Image, ImageCache, Waker};
+
+/// Upper bound mirrored by the protocol fetch helper for a single rendered media file.
+pub const IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "svgz", "avif", "ico",
+];
+
+/// Extensions the Hermes `MEDIA:` convention recognises as deliverable files (used to find the
+/// end of an unquoted path that contains spaces).
+const DELIVERABLE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "svgz", "avif", "ico", "pdf", "md",
+    "markdown", "txt", "csv", "tsv", "json", "yaml", "yml", "xml", "html", "docx", "xlsx", "pptx",
+    "zip", "tar", "gz", "mp3", "wav", "ogg", "opus", "flac", "m4a", "mp4", "webm", "mov", "mkv",
+    "avi",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinePart {
+    Text(String),
+    Media(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    File,
+}
+
+pub fn extension(path: &str) -> Option<String> {
+    let without_query = path.split(['?', '#']).next().unwrap_or(path);
+    let name = without_query
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(without_query);
+    let dot = name.rfind('.')?;
+    if dot + 1 >= name.len() {
+        return None;
+    }
+    Some(name[dot + 1..].to_ascii_lowercase())
+}
+
+pub fn media_kind(path: &str) -> MediaKind {
+    match extension(path).as_deref() {
+        Some(ext) if IMAGE_EXTENSIONS.contains(&ext) => MediaKind::Image,
+        _ => MediaKind::File,
+    }
+}
+
+pub fn is_image_path(path: &str) -> bool {
+    media_kind(path) == MediaKind::Image
+}
+
+pub fn display_name(path: &str) -> String {
+    let trimmed = path.trim().trim_matches(['"', '\'', '`']);
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);
+    let name = without_query
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or(without_query);
+    if name.is_empty() {
+        "media file".to_owned()
+    } else {
+        name.to_owned()
+    }
+}
+
+/// Normalise a `MEDIA:` source path for the gateway/local readers.
+pub fn normalize_source(path: &str) -> String {
+    let trimmed = path.trim();
+    if let Some(rest) = trimmed.strip_prefix("file://") {
+        rest.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn has_media_tag(line: &str) -> bool {
+    line.contains("MEDIA:")
+}
+
+fn trim_wrappers(value: &str) -> &str {
+    value.trim_matches(|c: char| matches!(c, ' ' | '\t' | '"' | '\'' | '`' | '*' | '_' | '<' | '>'))
+}
+
+fn is_extension_boundary(rest: &str) -> bool {
+    match rest.chars().next() {
+        None => true,
+        Some(c) => {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '*' | '_'
+                        | '`'
+                        | '"'
+                        | '\''
+                        | '<'
+                        | '>'
+                        | ','
+                        | ';'
+                        | ')'
+                        | ']'
+                        | '}'
+                        | '，'
+                        | '。'
+                        | '）'
+                        | '、'
+                )
+        }
+    }
+}
+
+fn looks_like_media_path(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    trimmed.contains(['/', '\\', '~', '.']) || trimmed.contains("://")
+}
+
+fn parse_unquoted_path(rest: &str) -> (String, &str) {
+    let trimmed = rest.trim_start();
+    // Quoted, backtick-wrapped or angle-wrapped paths keep spaces verbatim.
+    for open in ['"', '`', '<'] {
+        if let Some(body) = trimmed.strip_prefix(open) {
+            let close = if open == '<' { '>' } else { open };
+            if let Some(end) = body.find(close) {
+                let path = body[..end].trim().to_owned();
+                let mut after = &body[end + 1..];
+                after = after.trim_start_matches(['*', '_', '`']);
+                if !path.is_empty() {
+                    return (path, after);
+                }
+            }
+        }
+    }
+
+    // Find the first known deliverable extension followed by a delimiter; this recovers paths
+    // with interior spaces (`MEDIA:/tmp/My Report.pdf — done`) and stops before trailing prose.
+    let mut offset = 0usize;
+    while let Some(dot) = trimmed[offset..].find('.') {
+        let dot_index = offset + dot;
+        let ext_start = dot_index + 1;
+        let Some(ext_end_rel) = trimmed[ext_start..].find(|c: char| !c.is_ascii_alphanumeric())
+        else {
+            let ext = &trimmed[ext_start..];
+            if DELIVERABLE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
+                let path = trim_wrappers(trimmed).to_owned();
+                return (path, "");
+            }
+            break;
+        };
+        let ext_end = ext_start + ext_end_rel;
+        let ext = trimmed[ext_start..ext_end].to_ascii_lowercase();
+        if DELIVERABLE_EXTENSIONS.contains(&ext.as_str())
+            && is_extension_boundary(&trimmed[ext_end..])
+            && dot_index > 0
+        {
+            let path = trim_wrappers(&trimmed[..ext_end]).to_owned();
+            let mut after = &trimmed[ext_end..];
+            after = after.trim_start_matches(['*', '_', '`']);
+            if !path.is_empty() {
+                return (path, after);
+            }
+        }
+        offset = ext_end.max(dot_index + 1);
+        if offset >= trimmed.len() {
+            break;
+        }
+    }
+
+    // Fallback: a whitespace-bounded token without a known extension.
+    let end = trimmed
+        .find(|c: char| c.is_whitespace())
+        .unwrap_or(trimmed.len());
+    let path = trim_wrappers(&trimmed[..end]).to_owned();
+    let mut after = &trimmed[end..];
+    after = after.trim_start_matches(['*', '_', '`']);
+    (path, after)
+}
+
+/// Split one line of assistant text into prose and `MEDIA:` directives. Returns `None` when the
+/// line has no directive.
+pub fn split_media_line(line: &str) -> Option<Vec<LinePart>> {
+    if !has_media_tag(line) {
+        return None;
+    }
+    let mut parts = Vec::new();
+    let mut rest = line;
+    loop {
+        let Some(index) = rest.find("MEDIA:") else {
+            let tail = rest.trim();
+            if !tail.is_empty() {
+                parts.push(LinePart::Text(tail.to_owned()));
+            }
+            break;
+        };
+        let after_colon = &rest[index + 6..];
+        let (path, suffix) = parse_unquoted_path(after_colon);
+        if !looks_like_media_path(&path) {
+            parts.push(LinePart::Text(rest.trim().to_owned()));
+            break;
+        }
+        let prefix = rest[..index].trim_end();
+        let prefix = prefix.trim_end_matches(['*', '_', '`']).trim_end();
+        if !prefix.is_empty() {
+            parts.push(LinePart::Text(prefix.to_owned()));
+        }
+        parts.push(LinePart::Media(normalize_source(&path)));
+        rest = suffix;
+    }
+    if parts.is_empty() { None } else { Some(parts) }
+}
+
+pub enum MediaStatus {
+    Loading,
+    Ready(Image),
+    Failed(String),
+}
+
+pub struct MediaEntry {
+    pub status: MediaStatus,
+}
+
+#[derive(Default)]
+pub struct MediaStore {
+    cache: Option<ImageCache>,
+    items: HashMap<String, MediaEntry>,
+}
+
+impl MediaStore {
+    /// Called once by Rune's app setup; the cache wakes the window when an image finishes
+    /// decoding on its worker thread.
+    pub fn attach_waker(&mut self, waker: Waker) {
+        if self.cache.is_none() {
+            self.cache = Some(ImageCache::new(waker));
+        }
+    }
+
+    fn ensure_cache(&mut self) -> &ImageCache {
+        if self.cache.is_none() {
+            self.cache = Some(ImageCache::new(Arc::new(|| {})));
+        }
+        self.cache.as_ref().expect("cache inserted above")
+    }
+
+    pub fn get(&self, source: &str) -> Option<&MediaEntry> {
+        self.items.get(source)
+    }
+
+    pub fn contains(&self, source: &str) -> bool {
+        self.items.contains_key(source)
+    }
+
+    pub fn mark_loading(&mut self, source: &str) {
+        self.items.entry(source.to_owned()).or_insert(MediaEntry {
+            status: MediaStatus::Loading,
+        });
+    }
+
+    pub fn insert_ready(&mut self, source: &str, bytes: Vec<u8>) {
+        let image = self.ensure_cache().load(bytes);
+        self.items.insert(
+            source.to_owned(),
+            MediaEntry {
+                status: MediaStatus::Ready(image),
+            },
+        );
+    }
+
+    pub fn insert_failed(&mut self, source: &str, message: String) {
+        self.items.insert(
+            source.to_owned(),
+            MediaEntry {
+                status: MediaStatus::Failed(message),
+            },
+        );
+    }
+
+    /// Load inline fixture bytes synchronously for deterministic demo scenes and headless tests.
+    pub fn preload_fixture(&mut self, source: &str, bytes: &[u8]) {
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let image = cache.load(bytes.to_vec());
+        let _ = image.wait();
+        self.cache = Some(cache);
+        self.items.insert(
+            source.to_owned(),
+            MediaEntry {
+                status: MediaStatus::Ready(image),
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_standalone_quoted_and_inline_media_directives() {
+        assert_eq!(
+            split_media_line("MEDIA:/home/wysota/.hermes/cache/scratch/cat.jpg"),
+            Some(vec![LinePart::Media(
+                "/home/wysota/.hermes/cache/scratch/cat.jpg".to_owned()
+            )])
+        );
+        assert_eq!(
+            split_media_line("**MEDIA:/tmp/plot.png**"),
+            Some(vec![LinePart::Media("/tmp/plot.png".to_owned())])
+        );
+        assert_eq!(
+            split_media_line("MEDIA:\"/tmp/generated/demo clip.mp4\""),
+            Some(vec![LinePart::Media(
+                "/tmp/generated/demo clip.mp4".to_owned()
+            )])
+        );
+        assert_eq!(
+            split_media_line("MEDIA:/tmp/My Report.pdf — done"),
+            Some(vec![
+                LinePart::Media("/tmp/My Report.pdf".to_owned()),
+                LinePart::Text("— done".to_owned()),
+            ])
+        );
+        assert_eq!(
+            split_media_line("Here: MEDIA:/tmp/a.png enjoy"),
+            Some(vec![
+                LinePart::Text("Here:".to_owned()),
+                LinePart::Media("/tmp/a.png".to_owned()),
+                LinePart::Text("enjoy".to_owned()),
+            ])
+        );
+        assert_eq!(
+            split_media_line("MEDIA:/tmp/AI Brain/report.pdf"),
+            Some(vec![LinePart::Media("/tmp/AI Brain/report.pdf".to_owned())])
+        );
+        assert_eq!(
+            split_media_line("Workbook ready. MEDIA:C:\\Users\\Example\\report.xlsx"),
+            Some(vec![
+                LinePart::Text("Workbook ready.".to_owned()),
+                LinePart::Media("C:\\Users\\Example\\report.xlsx".to_owned()),
+            ])
+        );
+    }
+
+    #[test]
+    fn leaves_prose_mentions_and_code_examples_alone() {
+        assert_eq!(
+            split_media_line("The MEDIA: tag is explained here"),
+            None.or(Some(vec![LinePart::Text(
+                "The MEDIA: tag is explained here".to_owned()
+            )]))
+        );
+        assert_eq!(split_media_line("no directive here"), None);
+        assert_eq!(
+            split_media_line("`MEDIA:` is a marker"),
+            Some(vec![LinePart::Text("`MEDIA:` is a marker".to_owned())])
+        );
+        assert!(!is_image_path("/tmp/report.pdf"));
+        assert!(is_image_path("/tmp/photo.JPG"));
+        assert_eq!(display_name("/tmp/demo clip.png"), "demo clip.png");
+        assert_eq!(normalize_source("file:///tmp/a.png"), "/tmp/a.png");
+    }
+}

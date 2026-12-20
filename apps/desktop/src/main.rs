@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 mod markdown;
+mod media;
 mod state;
 mod theme;
 #[cfg(test)]
@@ -182,12 +183,14 @@ fn main() {
     });
 
     let mut spec = AppSpec::<State> {
+        setup: Some(|state: &mut State, waker: rune::Waker| state.attach_media_waker(waker)),
         scenes: &[
             ("demo", |s| *s = State::demo_scene("demo")),
             ("light", |s| *s = State::demo_scene("light")),
             ("approval", |s| *s = State::demo_scene("approval")),
             ("models", |s| *s = State::demo_scene("models")),
             ("model-options", |s| *s = State::demo_scene("model-options")),
+            ("media", |s| *s = State::demo_scene("media")),
             ("streaming", |s| *s = State::demo_scene("streaming")),
             ("empty", |s| *s = State::demo_scene("empty")),
             ("signin", |s| *s = State::demo_scene("signin")),

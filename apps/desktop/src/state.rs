@@ -19,7 +19,7 @@ use hermes_protocol::{
     ModelProvider, Notice, PromptSubmitResult, ProtocolError, SessionCreateResult,
     SessionHistoryResult, SessionInfoLite, SessionResumeResult, SessionRow, Timeline,
     flatten_project_sessions, import_hermes_session, list_remote_sessions, probe_remote_auth,
-    resolve_target, sign_in_remote_with_provider,
+    read_gateway_media, resolve_target, sign_in_remote_with_provider,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -227,6 +227,8 @@ pub struct State {
     pub service_tier: String,
     /// A model-option RPC is in flight; option controls wait for it.
     pub model_option_busy: bool,
+    /// Inline media decoded from `MEDIA:` directives in assistant replies.
+    pub media: crate::media::MediaStore,
     pub session_revision: Option<i64>,
     pub error: Option<String>,
     pub note: Option<String>,
@@ -287,6 +289,7 @@ impl State {
             fast_mode: false,
             service_tier: String::new(),
             model_option_busy: false,
+            media: crate::media::MediaStore::default(),
             session_revision: None,
             error: None,
             note: None,
@@ -305,6 +308,56 @@ impl State {
             active_model_seq: 0,
             model_switch_seq: 0,
             model_option_seq: 0,
+        }
+    }
+
+    /// Attach Rune's repaint waker to the inline media image cache (called by app setup).
+    pub fn attach_media_waker(&mut self, waker: rune::Waker) {
+        self.media.attach_waker(waker);
+    }
+
+    /// Start background fetches for image `MEDIA:` directives in the current transcript.
+    pub fn sync_media(&mut self) {
+        let mut paths = Vec::new();
+        for entry in self.timeline.entries() {
+            if entry.role != hermes_protocol::EntryRole::Assistant {
+                continue;
+            }
+            for block in crate::markdown::parse_blocks(&entry.text) {
+                if let crate::markdown::Block::Media { path } = block
+                    && crate::media::is_image_path(&path)
+                    && !paths.contains(&path)
+                {
+                    paths.push(path);
+                }
+            }
+        }
+        for path in paths {
+            if self.media.contains(&path) {
+                continue;
+            }
+            self.media.mark_loading(&path);
+            let Some(handle) = self.handle.clone() else {
+                continue;
+            };
+            let endpoint = self.endpoint.clone();
+            let session_id = self
+                .selected
+                .clone()
+                .or_else(|| self.runtime_session.clone());
+            let source = path.clone();
+            let _ = rune::task::spawn("hermes inline media", move || {
+                let result = read_gateway_media(&endpoint, &source, session_id.as_deref());
+                handle.update(move |s, tx| {
+                    match result {
+                        Ok(bytes) => s.media.insert_ready(&source, bytes),
+                        Err(error) => {
+                            s.media.insert_failed(&source, friendly_error(&error));
+                        }
+                    }
+                    tx.instant();
+                });
+            });
         }
     }
 
@@ -1395,6 +1448,7 @@ impl State {
             self.apply_session_info(&info);
         }
         self.timeline.load_history(&messages);
+        self.sync_media();
         self.loading_history = false;
         self.error = None;
         self.note = None;
@@ -1479,6 +1533,7 @@ impl State {
                 match result {
                     Ok(history) => {
                         s.timeline.load_history(&history.messages);
+                        s.sync_media();
                         s.error = None;
                     }
                     Err(error) => {
@@ -1836,6 +1891,11 @@ impl State {
     }
 
     fn handle_event(&mut self, event: GatewayEvent) {
+        self.handle_event_inner(event);
+        self.sync_media();
+    }
+
+    fn handle_event_inner(&mut self, event: GatewayEvent) {
         let payload_generation = event
             .payload
             .get("execution_generation")
@@ -2149,6 +2209,17 @@ impl State {
                     "Connection closed: gateway socket ended. Retry mints a fresh attach ticket."
                         .to_owned(),
                 );
+            }
+            "media" => {
+                state.selected = Some("demo-rust".to_owned());
+                state.runtime_session = Some("demo-runtime".to_owned());
+                state.title = "Media rendering".to_owned();
+                state.timeline = demo_media_timeline();
+                state.media.preload_fixture(
+                    "/home/wysota/.hermes/cache/scratch/cat.jpg",
+                    include_bytes!("../../../fixtures/demo-cat.png"),
+                );
+                state.draft = TextEdit::new("Show me another picture");
             }
             "light" => {
                 state.selected = Some("demo-rust".to_owned());
@@ -2767,6 +2838,22 @@ Inline `code`, *emphasis* and [links](https://hermes-agent.nousresearch.com/docs
         "message.complete",
         Some("demo-runtime"),
         json!({"text": reply}),
+    ));
+    timeline
+}
+
+fn demo_media_timeline() -> Timeline {
+    let mut timeline = Timeline::new();
+    timeline.add_user_message("Show me a picture of a cat", Some(unix_now() - 120.0));
+    timeline.apply_event(&GatewayEvent::new(
+        "message.start",
+        Some("demo-runtime"),
+        json!({}),
+    ));
+    timeline.apply_event(&GatewayEvent::new(
+        "message.complete",
+        Some("demo-runtime"),
+        json!({"text": "MEDIA:/home/wysota/.hermes/cache/scratch/cat.jpg\n\nA sleepy orange tabby on a bed. Demo fixture loaded from `MEDIA:` — no gateway call."}),
     ));
     timeline
 }

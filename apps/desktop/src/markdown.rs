@@ -7,9 +7,14 @@ use std::cell::RefCell;
 
 use rune_highlights::{Highlighter, Lang, Token};
 
+use crate::media::{LinePart, split_media_line};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
     Paragraph(String),
+    Media {
+        path: String,
+    },
     Heading {
         level: u8,
         text: String,
@@ -109,6 +114,24 @@ pub fn parse_blocks(source: &str) -> Vec<Block> {
             continue;
         }
 
+        // `MEDIA:<path>` directives (whole-line or inline in prose) become media blocks so the
+        // chat view can render the referenced image/file instead of showing the raw path.
+        if let Some(parts) = split_media_line(line) {
+            for part in parts {
+                match part {
+                    LinePart::Text(text) => {
+                        let text = text.trim();
+                        if !text.is_empty() {
+                            blocks.push(Block::Paragraph(text.to_owned()));
+                        }
+                    }
+                    LinePart::Media(path) => blocks.push(Block::Media { path }),
+                }
+            }
+            index += 1;
+            continue;
+        }
+
         if let Some((level, text)) = heading(trimmed) {
             blocks.push(Block::Heading {
                 level,
@@ -160,6 +183,7 @@ pub fn parse_blocks(source: &str) -> Vec<Block> {
             let next_trimmed = next.trim_start();
             if next_trimmed.is_empty()
                 || fence_marker(next_trimmed).is_some()
+                || next_trimmed.contains("MEDIA:")
                 || heading(next_trimmed).is_some()
                 || is_rule(next_trimmed)
                 || next_trimmed.starts_with('>')
@@ -483,6 +507,23 @@ mod tests {
         // Links render as their label only; unstyled text has no span entry.
         assert!(inline.text.ends_with("and link"));
         assert!(!inline.text.contains("https://"));
+    }
+
+    #[test]
+    fn media_directives_become_media_blocks_but_fenced_examples_stay_code() {
+        let blocks = parse_blocks(
+            "MEDIA:/home/wysota/.hermes/cache/scratch/cat.jpg\n\nBrown tabby.\n\n```text\nMEDIA:/tmp/example.png\n```",
+        );
+        assert_eq!(
+            blocks[0],
+            Block::Media {
+                path: "/home/wysota/.hermes/cache/scratch/cat.jpg".to_owned()
+            }
+        );
+        assert_eq!(blocks[1], Block::Paragraph("Brown tabby.".to_owned()));
+        assert!(
+            matches!(&blocks[2], Block::Code { code, .. } if code.contains("MEDIA:/tmp/example.png"))
+        );
     }
 
     #[test]

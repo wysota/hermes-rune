@@ -14,6 +14,7 @@
 //! session-list request. Credentials are never logged, displayed, or written to disk.
 
 use std::fmt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,12 +25,14 @@ use serde::Deserialize;
 use serde_json::json;
 use url::Url;
 
-use crate::attach::GatewayTarget;
+use crate::attach::{Endpoint, GatewayTarget};
 use crate::error::ProtocolError;
 use crate::model::PaginatedSessions;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+/// Upper bound for one media file fetched into memory for inline rendering.
+pub const MAX_MEDIA_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AuthProvider {
@@ -207,6 +210,34 @@ impl RemoteSession {
             let client = self.current_client();
             match list_sessions_with(&client, &self.base_url, None, limit, offset) {
                 Ok(page) => return Ok(page),
+                Err(HttpFailure::Auth) if attempt == 0 && self.login.is_some() => {
+                    self.reauthenticate()?;
+                }
+                Err(HttpFailure::Auth) => return Err(auth_expired()),
+                Err(HttpFailure::Other(error)) => return Err(error),
+            }
+        }
+        Err(auth_expired())
+    }
+
+    /// Read a file from the gateway host as bytes for inline rendering (`/api/fs/read-data-url`).
+    /// Cookies are renewed from the retained in-memory login when the gateway rejects them.
+    pub fn read_media_file(
+        &self,
+        path: &str,
+        session_id: Option<&str>,
+    ) -> Result<Vec<u8>, ProtocolError> {
+        for attempt in 0..2 {
+            let client = self.current_client();
+            match read_data_url_with(
+                &client,
+                &self.base_url,
+                &self.display_host,
+                path,
+                session_id,
+                None,
+            ) {
+                Ok(bytes) => return Ok(bytes),
                 Err(HttpFailure::Auth) if attempt == 0 && self.login.is_some() => {
                     self.reauthenticate()?;
                 }
@@ -785,6 +816,240 @@ fn password_login_with_client(
     Ok(())
 }
 
+/// Fetch one media file for the active endpoint. Remote gateways serve it through the same
+/// authenticated `/api/fs/read-data-url` route Hermes Desktop uses; a local attach reads the
+/// local filesystem directly. Data is returned as raw bytes, never logged.
+pub fn read_gateway_media(
+    endpoint: &Endpoint,
+    path: &str,
+    session_id: Option<&str>,
+) -> Result<Vec<u8>, ProtocolError> {
+    let path = path.trim();
+    if path.is_empty() {
+        return Err(ProtocolError::Config("Media path is empty.".to_owned()));
+    }
+    match endpoint {
+        Endpoint::LocalAttach { .. } => read_local_media_file(path),
+        Endpoint::RemoteSignIn { session } => session.read_media_file(path, session_id),
+        Endpoint::Remote { url, token } => {
+            let (_parsed, base_url, display_host) = http_base(url)?;
+            let client = http_client()?;
+            read_data_url_with(
+                &client,
+                &base_url,
+                &display_host,
+                path,
+                session_id,
+                token.as_deref(),
+            )
+            .map_err(|failure| match failure {
+                HttpFailure::Auth => ProtocolError::Auth(
+                    "Gateway rejected the media request (authentication missing or not allowed)."
+                        .to_owned(),
+                ),
+                HttpFailure::Other(error) => error,
+            })
+        }
+    }
+}
+
+fn read_local_media_file(path: &str) -> Result<Vec<u8>, ProtocolError> {
+    let expanded = if let Some(rest) = path.strip_prefix("~/") {
+        std::env::var_os("HOME")
+            .map(|home| PathBuf::from(home).join(rest))
+            .unwrap_or_else(|| PathBuf::from(path))
+    } else if let Some(rest) = path.strip_prefix("file://") {
+        PathBuf::from(rest)
+    } else {
+        PathBuf::from(path)
+    };
+    let metadata = std::fs::metadata(&expanded).map_err(|error| {
+        ProtocolError::Config(format!(
+            "Could not read media file {}: {error}",
+            expanded
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| expanded.display().to_string())
+        ))
+    })?;
+    if !metadata.is_file() {
+        return Err(ProtocolError::Config(
+            "Media path is not a file.".to_owned(),
+        ));
+    }
+    if metadata.len() > MAX_MEDIA_BYTES as u64 {
+        return Err(ProtocolError::Config(format!(
+            "Media file is too large (limit {} MB).",
+            MAX_MEDIA_BYTES / (1024 * 1024)
+        )));
+    }
+    std::fs::read(&expanded)
+        .map_err(|error| ProtocolError::Config(format!("Could not read media file: {error}")))
+}
+
+fn read_data_url_with(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    display_host: &str,
+    path: &str,
+    session_id: Option<&str>,
+    token: Option<&str>,
+) -> Result<Vec<u8>, HttpFailure> {
+    let mut url = Url::parse(&format!("{base_url}/api/fs/read-data-url")).map_err(|error| {
+        HttpFailure::Other(ProtocolError::Config(format!(
+            "Could not build media URL: {error}"
+        )))
+    })?;
+    {
+        let mut query = url.query_pairs_mut();
+        query.append_pair("path", path);
+        if let Some(session_id) = session_id.map(str::trim).filter(|id| !id.is_empty()) {
+            query.append_pair("session_id", session_id);
+        }
+    }
+    let mut request = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .timeout(Duration::from_secs(30));
+    if let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) {
+        request = request.header("X-Hermes-Session-Token", token);
+    }
+    let response = request.send().map_err(|error| {
+        HttpFailure::Other(ProtocolError::Transport(format!(
+            "Could not reach gateway {display_host} to load media: {}",
+            transport_reason(&error)
+        )))
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let message = error_message(response);
+        return Err(match code {
+            300..=399 | 401 | 403 => HttpFailure::Auth,
+            408 | 429 | 500..=599 => HttpFailure::Other(ProtocolError::Transport(format!(
+                "Gateway media endpoint is temporarily unavailable (HTTP {code}): {message}"
+            ))),
+            _ => HttpFailure::Other(ProtocolError::Rejected(format!(
+                "Could not load media (HTTP {code}): {message}"
+            ))),
+        });
+    }
+    let mut body = Vec::new();
+    response
+        .take(MAX_MEDIA_BYTES as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|error| {
+            HttpFailure::Other(ProtocolError::Transport(format!(
+                "Could not read media response: {}",
+                truncate(&error.to_string(), 200)
+            )))
+        })?;
+    if body.len() > MAX_MEDIA_BYTES {
+        return Err(HttpFailure::Other(ProtocolError::Config(format!(
+            "Media file is too large (limit {} MB).",
+            MAX_MEDIA_BYTES / (1024 * 1024)
+        ))));
+    }
+    let text = String::from_utf8(body).map_err(|_| {
+        HttpFailure::Other(ProtocolError::InvalidFrame(
+            "Media endpoint returned non-UTF-8 data.".to_owned(),
+        ))
+    })?;
+    let text = text.trim();
+    let data_url = match serde_json::from_str::<serde_json::Value>(text) {
+        Ok(serde_json::Value::String(value)) => value,
+        Ok(value) => value
+            .get("data_url")
+            .or_else(|| value.get("dataUrl"))
+            .and_then(|field| field.as_str())
+            .unwrap_or(text)
+            .to_owned(),
+        Err(_) => text.to_owned(),
+    };
+    decode_data_url(&data_url).map_err(HttpFailure::Other)
+}
+
+/// Decode a `data:<mime>;base64,...` URL (or raw base64 payload) into bytes.
+pub fn decode_data_url(data_url: &str) -> Result<Vec<u8>, ProtocolError> {
+    let trimmed = data_url.trim();
+    if let Some(rest) = trimmed.strip_prefix("data:") {
+        let (meta, payload) = rest.split_once(',').ok_or_else(|| {
+            ProtocolError::InvalidFrame("Media data URL has no payload.".to_owned())
+        })?;
+        if meta
+            .split(';')
+            .any(|part| part.eq_ignore_ascii_case("base64"))
+        {
+            decode_base64(payload)
+        } else {
+            decode_percent(payload)
+        }
+    } else {
+        decode_base64(trimmed)
+    }
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, ProtocolError> {
+    fn value(byte: u8) -> Option<u8> {
+        match byte {
+            b'A'..=b'Z' => Some(byte - b'A'),
+            b'a'..=b'z' => Some(byte - b'a' + 26),
+            b'0'..=b'9' => Some(byte - b'0' + 52),
+            b'+' | b'-' => Some(62),
+            b'/' | b'_' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buffer = 0u32;
+    let mut bits = 0u32;
+    for byte in input.bytes() {
+        if byte.is_ascii_whitespace() || byte == b'=' {
+            continue;
+        }
+        let Some(val) = value(byte) else {
+            return Err(ProtocolError::InvalidFrame(
+                "Media payload is not valid base64.".to_owned(),
+            ));
+        };
+        buffer = (buffer << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buffer >> bits) & 0xff) as u8);
+        }
+    }
+    if out.len() > MAX_MEDIA_BYTES {
+        return Err(ProtocolError::Config(format!(
+            "Media file is too large (limit {} MB).",
+            MAX_MEDIA_BYTES / (1024 * 1024)
+        )));
+    }
+    Ok(out)
+}
+
+fn decode_percent(input: &str) -> Result<Vec<u8>, ProtocolError> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).unwrap_or("");
+            let value = u8::from_str_radix(hex, 16).map_err(|_| {
+                ProtocolError::InvalidFrame(
+                    "Media data URL has invalid percent encoding.".to_owned(),
+                )
+            })?;
+            out.push(value);
+            index += 3;
+        } else {
+            out.push(bytes[index]);
+            index += 1;
+        }
+    }
+    Ok(out)
+}
+
 fn error_message(response: reqwest::blocking::Response) -> String {
     let status = response.status();
     let fallback = status
@@ -827,4 +1092,58 @@ fn truncate(text: &str, max_chars: usize) -> String {
         out.push('…');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn data_urls_decode_base64_and_percent_payloads() {
+        assert_eq!(
+            decode_data_url("data:image/png;base64,UE5H").expect("base64 data URL"),
+            b"PNG"
+        );
+        assert_eq!(
+            decode_data_url("data:text/plain,a%20b%2Fc").expect("percent data URL"),
+            b"a b/c"
+        );
+        // Raw base64 is accepted as a fallback for plain-string API answers.
+        assert_eq!(decode_data_url("UE5H").expect("raw base64"), b"PNG");
+        assert!(decode_data_url("data:image/png;base64,***").is_err());
+        assert!(decode_data_url("data:image/png").is_err());
+    }
+
+    #[test]
+    fn local_media_fetch_reads_files_and_reports_missing_or_oversized() {
+        let dir = std::env::temp_dir().join(format!(
+            "hermes-rune-media-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let file = dir.join("picture.png");
+        std::fs::write(&file, b"\x89PNG\r\n\x1a\n").expect("fixture file");
+        let endpoint = Endpoint::LocalAttach { hermes_bin: None };
+        let bytes = read_gateway_media(&endpoint, file.to_str().unwrap(), None).expect("read");
+        assert_eq!(bytes, b"\x89PNG\r\n\x1a\n");
+
+        let missing = dir.join("missing.png");
+        let error = read_gateway_media(&endpoint, missing.to_str().unwrap(), None)
+            .expect_err("missing file refused");
+        assert!(!error.to_string().contains('\n'));
+
+        let big = dir.join("big.png");
+        let handle = std::fs::File::create(&big).expect("big file");
+        handle
+            .set_len(MAX_MEDIA_BYTES as u64 + 1)
+            .expect("sparse file length");
+        let error = read_gateway_media(&endpoint, big.to_str().unwrap(), None)
+            .expect_err("oversized file refused");
+        assert!(error.to_string().contains("too large"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
