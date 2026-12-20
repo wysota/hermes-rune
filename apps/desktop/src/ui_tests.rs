@@ -1,7 +1,7 @@
 //! Headless Rune interaction tests. They run the real layout and hit-testing path with no window.
 
 use hermes_protocol::{Endpoint, GatewayEvent};
-use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use rune::{Cursor, Env, Key, KeyEvent, Mods, Runtime};
 use serde_json::json;
 
 use crate::preferences::ToolActionPreview;
@@ -195,6 +195,66 @@ fn active_session_row_shows_an_animated_working_spinner() {
     let rt = runtime(state, true);
     assert!(rt.find("session-spinner-0").is_none());
     assert!(rt.find("session-spinner-1").is_none());
+}
+
+#[test]
+fn left_sidebar_resizes_by_dragging_its_divider() {
+    let mut rt = runtime(State::demo_scene("demo"), true);
+    let rect_of = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element `{key}`"))
+            .rect
+    };
+    assert!(rt.find("sidebar-resize-handle").is_some());
+    assert!(rt.find_by_role("separator", "Resize sidebar").is_ok());
+    assert_eq!(rt.state.sidebar_width(), 272.0);
+    assert!((rect_of(&rt, "sidebar-shell")[2] - 272.0).abs() < 0.5);
+    assert!((rect_of(&rt, "main")[0] - 272.0).abs() < 0.5);
+
+    let handle = rect_of(&rt, "sidebar-resize-handle");
+    let hx = handle[0] + handle[2] * 0.5;
+    let hy = handle[1] + handle[3] * 0.5;
+    rt.pointer_move(hx, hy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.cursor(), Cursor::ResizeColumn);
+
+    rt.pointer_down(hx, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(hx + 120.0, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(hx + 120.0, hy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.sidebar_width(), 392.0);
+    assert!((rect_of(&rt, "sidebar-shell")[2] - 392.0).abs() < 0.5);
+    assert!((rect_of(&rt, "main")[0] - 392.0).abs() < 0.5);
+
+    // Clamp at the minimum and maximum pane widths while dragging.
+    let handle = rect_of(&rt, "sidebar-resize-handle");
+    let hx = handle[0] + handle[2] * 0.5;
+    let hy = handle[1] + handle[3] * 0.5;
+    rt.pointer_down(hx, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(hx - 1_000.0, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(hx - 1_000.0, hy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.sidebar_width(), crate::state::SIDEBAR_MIN_WIDTH);
+    assert!((rect_of(&rt, "sidebar-shell")[2] - crate::state::SIDEBAR_MIN_WIDTH).abs() < 0.5);
+
+    let handle = rect_of(&rt, "sidebar-resize-handle");
+    let hx = handle[0] + handle[2] * 0.5;
+    let hy = handle[1] + handle[3] * 0.5;
+    rt.pointer_down(hx, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(hx + 2_000.0, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(hx + 2_000.0, hy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.sidebar_width(), crate::state::SIDEBAR_MAX_WIDTH);
+    assert!((rect_of(&rt, "sidebar-shell")[2] - crate::state::SIDEBAR_MAX_WIDTH).abs() < 0.5);
+    assert!((rect_of(&rt, "main")[0] - crate::state::SIDEBAR_MAX_WIDTH).abs() < 0.5);
 }
 
 #[test]

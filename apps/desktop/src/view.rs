@@ -4,9 +4,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_protocol::{Entry, EntryRole, EntryStatus, ProfileRow, SessionRow, ToolGroup};
 use rune::{
-    Align, Color, Curve, Cx, Easing, El, FileDialogOptions, GridTrack, HasPopup, Icon, Link,
-    ScrollSpec, Side, Span, Spring, SurfaceFit, TextEdit, TextStyle, Transition, col, el, icon,
-    memo, rich, row, text, text_input,
+    Align, Color, Cursor, Curve, Cx, Drag, Easing, El, FileDialogOptions, GridTrack, HasPopup,
+    Icon, Link, Phase as DragPhase, ScrollSpec, Side, Span, Spring, SurfaceFit, TextEdit,
+    TextStyle, Transition, col, el, icon, memo, rich, row, text, text_input,
 };
 use rune_kit_core::{Kit, ScrollBar, ScrollBarStyle, Spinner, glyphs};
 
@@ -87,7 +87,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             s.add_attachment_paths(files);
             tx.instant();
         })
-        .child(sidebar(state, &p, dark))
+        .child(sidebar_shell(state, &p, dark))
         .child(main(state, &p, dark));
     if state.model_picker_open
         || state.model_options_open
@@ -116,6 +116,48 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     } else {
         app
     }
+}
+
+const SIDEBAR_HANDLE_WIDTH: f32 = 6.0;
+
+fn sidebar_shell(state: &State, p: &Palette, dark: bool) -> El {
+    row()
+        .key("sidebar-shell")
+        .w(state.sidebar_width())
+        .h_full()
+        .child(sidebar(state, p, dark).grow(1.0).min_w(0.0))
+        .child(sidebar_resize_handle(p))
+}
+
+fn sidebar_resize_handle(p: &Palette) -> El {
+    el().key("sidebar-resize-handle")
+        .role("separator")
+        .label("Resize sidebar")
+        .w(SIDEBAR_HANDLE_WIDTH)
+        .h_full()
+        .hit()
+        .cursor(Cursor::ResizeColumn)
+        .fill(p.sidebar)
+        .border_sides([0.0, 1.0, 0.0, 0.0], p.border_soft)
+        .hover_fill(p.hover)
+        .on_drag(
+            |state: &mut State, drag: &mut Drag, tx: &mut rune::Tx| match drag.phase {
+                DragPhase::Down => {
+                    drag.data = state.sidebar_width();
+                }
+                DragPhase::Move => {
+                    let zoom = if state.zoom.is_finite() && state.zoom > 0.0 {
+                        state.zoom
+                    } else {
+                        1.0
+                    };
+                    if state.set_sidebar_width(drag.data + drag.dx / zoom) {
+                        tx.instant();
+                    }
+                }
+                _ => {}
+            },
+        )
 }
 
 fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
@@ -227,10 +269,10 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
 
     col()
         .key("sidebar")
-        .w(272.0)
+        .grow(1.0)
+        .min_w(0.0)
         .h_full()
         .fill(p.sidebar)
-        .border_sides([0.0, 1.0, 0.0, 0.0], p.border_soft)
         .child(header)
         .child(
             row()

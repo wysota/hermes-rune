@@ -51,6 +51,11 @@ pub const ZOOM_LEVELS: [f32; 17] = [
     0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
 ];
 
+/// Left sidebar resize bounds in logical points (matches Rune's sidebar pane range).
+pub const SIDEBAR_DEFAULT_WIDTH: f32 = 272.0;
+pub const SIDEBAR_MIN_WIDTH: f32 = 200.0;
+pub const SIDEBAR_MAX_WIDTH: f32 = 480.0;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolActionPreviewState {
     pub entry_id: String,
@@ -306,6 +311,8 @@ pub struct State {
     pub appearance: Option<bool>,
     /// Whole-window UI zoom (`1.0` = 100%), applied through `Cx::zoom`.
     pub zoom: f32,
+    /// Left sidebar width in logical points, adjusted by dragging its divider.
+    sidebar_width: f32,
     pub phase: Phase,
     pub host: String,
     pub sessions: Vec<SessionRow>,
@@ -491,6 +498,7 @@ impl State {
             demo: false,
             appearance: None,
             zoom: 1.0,
+            sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             phase: Phase::Connecting,
             host: "Connecting…".to_owned(),
             sessions: Vec::new(),
@@ -1002,6 +1010,29 @@ impl State {
             return false;
         }
         self.zoom = 1.0;
+        true
+    }
+
+    pub fn sidebar_width(&self) -> f32 {
+        if self.sidebar_width.is_finite() {
+            self.sidebar_width
+                .clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH)
+        } else {
+            SIDEBAR_DEFAULT_WIDTH
+        }
+    }
+
+    /// Resize the left sidebar to `width` logical points, clamped to the pane's min/max range.
+    /// Returns whether the stored width changed.
+    pub fn set_sidebar_width(&mut self, width: f32) -> bool {
+        if !width.is_finite() {
+            return false;
+        }
+        let next = width.round().clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH);
+        if (next - self.sidebar_width).abs() < f32::EPSILON {
+            return false;
+        }
+        self.sidebar_width = next;
         true
     }
 
