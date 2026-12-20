@@ -264,6 +264,8 @@ pub struct State {
     pub rename_open: bool,
     pub rename_draft: TextEdit,
     pub confirm_delete: Option<String>,
+    /// Session action (`…`) menu for the selected row.
+    pub session_menu_open: bool,
     // ── model / provider picker ─────────────────────────────────────────────────────────────
     pub model_providers: Vec<ModelProvider>,
     pub model_catalog_loading: bool,
@@ -353,6 +355,7 @@ impl State {
             rename_open: false,
             rename_draft: TextEdit::new(""),
             confirm_delete: None,
+            session_menu_open: false,
             model_providers: Vec::new(),
             model_catalog_loading: false,
             default_model: None,
@@ -499,6 +502,7 @@ impl State {
         self.session_search.clear();
         self.rename_open = false;
         self.confirm_delete = None;
+        self.session_menu_open = false;
         self.sessions.clear();
         self.sessions_total = 0;
         self.auto_selected = false;
@@ -831,6 +835,7 @@ impl State {
         self.model_options_open = false;
         self.model_option_busy = false;
         self.pending_model_confirmation = None;
+        self.session_menu_open = false;
     }
 
     /// Start connecting once the first frame exists. No-op in demo/scene states.
@@ -2018,6 +2023,7 @@ impl State {
         self.reconnect_attempt = 0;
         self.auto_reconnect = false;
         self.loading_more_sessions = false;
+        self.session_menu_open = false;
         self.pending_model = None;
         self.active_model = None;
         self.session_revision = None;
@@ -2100,6 +2106,7 @@ impl State {
         self.model_picker_open = false;
         self.model_options_open = false;
         self.pending_model_confirmation = None;
+        self.session_menu_open = false;
         self.model_search.clear();
         self.title = "New chat".to_owned();
         self.timeline = Timeline::new();
@@ -2117,6 +2124,24 @@ impl State {
                     .to_owned(),
             );
         }
+    }
+
+    pub fn toggle_session_menu(&mut self) {
+        if self.busy || self.selected.is_none() || (self.phase != Phase::Ready && !self.demo) {
+            return;
+        }
+        self.session_menu_open = !self.session_menu_open;
+        if self.session_menu_open {
+            self.profile_picker_open = false;
+            self.model_picker_open = false;
+            self.model_options_open = false;
+            self.rename_open = false;
+            self.confirm_delete = None;
+        }
+    }
+
+    pub fn close_session_menu(&mut self) {
+        self.session_menu_open = false;
     }
 
     pub fn visible_sessions(&self) -> Vec<&SessionRow> {
@@ -2147,6 +2172,7 @@ impl State {
         self.rename_draft = TextEdit::new(row.display_title());
         self.rename_open = true;
         self.confirm_delete = None;
+        self.session_menu_open = false;
         self.error = None;
     }
 
@@ -2223,6 +2249,7 @@ impl State {
         }
         self.confirm_delete = self.selected.clone();
         self.rename_open = false;
+        self.session_menu_open = false;
     }
 
     pub fn cancel_delete_session(&mut self) {
@@ -2297,6 +2324,7 @@ impl State {
         self.attachments.clear();
         self.editing = None;
         self.auto_selected = false;
+        self.session_menu_open = false;
         self.media = crate::media::MediaStore::default();
     }
 
@@ -3583,6 +3611,13 @@ impl State {
         }
         if name == "model-options" {
             state.model_options_open = true;
+        }
+        if name == "session-menu" {
+            state.selected = Some("demo-rust".to_owned());
+            state.title = "Session menu demo".to_owned();
+            state.timeline = demo_timeline();
+            state.draft = TextEdit::new("Explain the approval bridge");
+            state.session_menu_open = true;
         }
         if name == "profiles" {
             state.selected = Some("demo-rust".to_owned());

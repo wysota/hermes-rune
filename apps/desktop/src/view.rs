@@ -59,7 +59,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         })
         .child(sidebar(state, &p))
         .child(main(state, &p));
-    if state.model_picker_open || state.model_options_open || state.profile_picker_open {
+    if state.model_picker_open
+        || state.model_options_open
+        || state.profile_picker_open
+        || state.session_menu_open
+    {
         let mut root = col()
             .key("app-root")
             .w_full()
@@ -74,6 +78,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
         if state.profile_picker_open {
             root = root.child(profile_picker(state, &p));
+        }
+        if state.session_menu_open {
+            root = root.child(session_menu(state, &p));
         }
         root
     } else {
@@ -239,19 +246,16 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette) -
         meta = format!("{} · {}", meta, stamp);
     }
     let fill = if selected { p.selected } else { p.sidebar };
-    let mut row_el = col()
+    let mut main = col()
         .key(format!("session-row-{index}"))
         .role("button")
         .label(format!("Open session {title}"))
         .focusable(true)
         .press_on_return()
-        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
         .gap(3.0)
-        .px(10.0)
         .py(9.0)
-        .radius(9.0)
-        .fill(fill)
-        .border(1.0, if selected { p.border } else { p.sidebar })
         .child(
             text(title.clone())
                 .w_full()
@@ -266,45 +270,142 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette) -
                 .font(SMALL)
                 .color(p.text_faint),
         );
-    if selected && !state.busy {
-        row_el = row_el.child(
+    if enabled {
+        main = main.on_press(move |s: &mut State| s.select_session(&id));
+    } else {
+        main = main.disabled(true);
+    }
+    let mut card = row()
+        .key(format!("session-card-{index}"))
+        .w_full()
+        .items_center()
+        .gap(4.0)
+        .pl(10.0)
+        .pr(5.0)
+        .radius(9.0)
+        .fill(fill)
+        .border(1.0, if selected { p.border } else { p.sidebar })
+        .child(main);
+    if selected && enabled {
+        let open = state.session_menu_open;
+        card = card.child(
             row()
-                .key("session-actions")
-                .w_full()
-                .items_center()
-                .gap(4.0)
-                .pt(4.0)
+                .key("session-menu-button")
+                .role("button")
+                .label(format!("Actions for {title}"))
+                .expanded(open)
+                .has_popup(HasPopup::Dialog)
+                .controls("session-menu-popup")
+                .focusable(true)
+                .press_on_return()
+                .size(28.0, 28.0)
+                .center()
+                .radius(7.0)
+                .fill(if open { p.panel } else { Color::TRANSPARENT })
+                .border(1.0, if open { p.border } else { Color::TRANSPARENT })
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .on_press(|s: &mut State| s.toggle_session_menu())
                 .child(
-                    mini_action_button("session-action-rename", "Rename", p)
-                        .on_press(|s: &mut State| s.begin_rename_session()),
-                )
-                .child(
-                    mini_action_button("session-action-branch", "Branch", p)
-                        .on_press(|s: &mut State| s.branch_current()),
-                )
-                .child(
-                    mini_action_button("session-action-compact", "Compact", p)
-                        .on_press(|s: &mut State| s.compress_current(None)),
-                )
-                .child(
-                    mini_action_button("session-action-archive", "Archive", p)
-                        .on_press(|s: &mut State| s.archive_current()),
-                )
-                .child(
-                    mini_action_button("session-action-delete", "Delete", p)
-                        .on_press(|s: &mut State| s.request_delete_current()),
+                    text("···")
+                        .font(TextStyle::new(15.0, 700.0).lh(16.0))
+                        .color(p.text_muted),
                 ),
         );
     }
-    if enabled {
-        row_el = row_el
+    card
+}
+
+fn session_menu(state: &State, p: &Palette) -> El {
+    let Some(session) = state
+        .selected
+        .as_deref()
+        .and_then(|id| state.sessions.iter().find(|row| row.id == id))
+    else {
+        return el();
+    };
+    let id = session.id.clone();
+    let menu_row = |key: &str, label: &str, danger: bool| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .press_on_return()
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .h(34.0)
+            .px(10.0)
+            .radius(7.0)
+            .fill(Color::TRANSPARENT)
             .hover_fill(p.hover)
             .press_fill(p.selected)
-            .on_press(move |s: &mut State| s.select_session(&id));
-    } else {
-        row_el = row_el.disabled(true);
-    }
-    row_el
+            .child(
+                text(label)
+                    .font(BODY)
+                    .color(if danger { p.danger } else { p.text }),
+            )
+    };
+    col()
+        .key("session-menu-popup")
+        .role("dialog")
+        .label(format!("Actions for {}", session.display_title()))
+        .w(220.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(12.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .shadow(
+            16.0,
+            30.0,
+            Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.42,
+            },
+        )
+        .anchored("session-menu-button", Side::Bottom, Align::End, 6.0)
+        .modal(true, State::close_session_menu)
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_session_menu())
+        .focus_return("session-menu-button")
+        .child(
+            menu_row("session-menu-rename", "Rename…", false).on_press(|s: &mut State| {
+                s.close_session_menu();
+                s.begin_rename_session();
+            }),
+        )
+        .child(
+            menu_row("session-menu-branch", "Branch", false).on_press(|s: &mut State| {
+                s.close_session_menu();
+                s.branch_current();
+            }),
+        )
+        .child(
+            menu_row("session-menu-compact", "Compact", false).on_press(|s: &mut State| {
+                s.close_session_menu();
+                s.compress_current(None);
+            }),
+        )
+        .child(
+            menu_row("session-menu-copy-id", "Copy ID", false)
+                .on_press(move |_: &mut State, tx: &mut rune::Tx| tx.copy(&id)),
+        )
+        .child(el().w_full().h(1.0).fill(p.border_soft).my(4.0))
+        .child(
+            menu_row("session-menu-archive", "Archive", false).on_press(|s: &mut State| {
+                s.close_session_menu();
+                s.archive_current();
+            }),
+        )
+        .child(
+            menu_row("session-menu-delete", "Delete", true).on_press(|s: &mut State| {
+                s.close_session_menu();
+                s.request_delete_current();
+            }),
+        )
 }
 
 fn connection_footer(state: &State, p: &Palette) -> El {

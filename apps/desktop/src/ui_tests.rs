@@ -403,16 +403,27 @@ fn sidebar_search_and_session_actions_are_wired() {
     assert!(rt.find("session-row-1").is_none());
 
     let mut rt = runtime(State::demo_scene("demo"), true);
-    assert!(rt.find("session-action-rename").is_some());
-    assert!(rt.find("session-action-branch").is_some());
-    assert!(rt.find("session-action-compact").is_some());
-    assert!(rt.find("session-action-archive").is_some());
-    assert!(rt.find("session-action-delete").is_some());
-    click(&mut rt, "session-action-rename");
+    assert!(rt.find("session-actions").is_none());
+    assert!(rt.find("session-menu-button").is_some());
+    click(&mut rt, "session-menu-button");
+    assert!(rt.find("session-menu-popup").is_some());
+    for key in [
+        "session-menu-rename",
+        "session-menu-branch",
+        "session-menu-compact",
+        "session-menu-archive",
+        "session-menu-delete",
+        "session-menu-copy-id",
+    ] {
+        assert!(rt.find(key).is_some(), "missing session menu item `{key}`");
+    }
+    click(&mut rt, "session-menu-rename");
+    assert!(!rt.state.session_menu_open);
     assert!(rt.find("session-rename-input").is_some());
     click(&mut rt, "session-rename-cancel");
     assert!(!rt.state.rename_open);
-    click(&mut rt, "session-action-delete");
+    click(&mut rt, "session-menu-button");
+    click(&mut rt, "session-menu-delete");
     assert!(rt.find("session-delete-panel").is_some());
     assert!(rt.find("session-delete-confirm").is_some());
     assert!(rt.find("session-delete-cancel").is_some());
