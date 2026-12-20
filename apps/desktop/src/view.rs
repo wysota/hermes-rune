@@ -273,7 +273,10 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
 
 fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, dark: bool) -> El {
     let selected = state.selected.as_deref() == Some(session.id.as_str());
-    let working = session.running || session.is_active || (state.busy && selected);
+    // Gateway list rows mark any session active in the last 300s via `is_active`; that heuristic
+    // is not a live turn. Only the selected session's in-flight local turn drives the spinner,
+    // so it clears as soon as the turn completes.
+    let working = state.busy && selected;
     let enabled = !state.busy && (state.demo || state.phase == Phase::Ready);
     let renaming = selected && state.rename_open;
     let title = session.display_title().to_owned();

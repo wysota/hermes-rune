@@ -155,7 +155,14 @@ fn approving_from_the_card_removes_it() {
 
 #[test]
 fn active_session_row_shows_an_animated_working_spinner() {
-    let mut rt = runtime(State::demo_scene("streaming"), true);
+    let mut state = State::demo_scene("streaming");
+    state.runtime_session = Some("demo-runtime".to_owned());
+    // Gateway list rows carry `is_active` for any chat active in the last 300s, and some
+    // responses may include a stale `running` flag; neither may keep the spinner alive after
+    // the selected turn finishes.
+    state.sessions[0].is_active = true;
+    state.sessions[0].running = true;
+    let mut rt = runtime(state, true);
     assert!(
         rt.find("session-spinner-0").is_some(),
         "selected working session should show its spinner"
@@ -163,22 +170,31 @@ fn active_session_row_shows_an_animated_working_spinner() {
     assert!(rt.find("session-spinner-1").is_none());
 
     rt.update(|state, tx| {
-        state.busy = false;
-        state.can_stop = false;
+        state.handle_event(GatewayEvent::new(
+            "message.complete",
+            Some("demo-runtime"),
+            json!({"text": "Done"}),
+        ));
+        assert!(!state.busy);
+        assert!(!state.can_stop);
         tx.instant();
     });
     rt.frame(1.0 / 60.0);
-    assert!(rt.find("session-spinner-0").is_none());
+    assert!(
+        rt.find("session-spinner-0").is_none(),
+        "spinner must vanish once the selected turn is done, despite heuristic row flags"
+    );
 
     let idle = runtime(State::demo_scene("demo"), true);
     assert!(idle.find("session-spinner-0").is_none());
 
-    // A background session reported as active by the gateway shows a spinner too.
+    // Recent-activity flags on background rows are not live turns either.
     let mut state = State::demo_scene("empty");
     state.sessions[1].is_active = true;
+    state.sessions[1].running = true;
     let rt = runtime(state, true);
     assert!(rt.find("session-spinner-0").is_none());
-    assert!(rt.find("session-spinner-1").is_some());
+    assert!(rt.find("session-spinner-1").is_none());
 }
 
 #[test]
