@@ -34,17 +34,18 @@ pub use model::{
     ConfigSetReceipt, FileAttachResult, GatewayEvent, ModelCapabilities, ModelMutationReceipt,
     ModelOptionsResult, ModelProvider, PaginatedSessions, ProfileRow, ProfilesListResult,
     ProjectsTreeResult, PromptSubmitResult, SessionCompressResult, SessionCorrectionResult,
-    SessionCreateResult, SessionHistoryResult, SessionInfoLite, SessionListResult,
-    SessionResumeResult, SessionRow, TranscriptMessage, count_tree_sessions,
+    SessionCreateResult, SessionEventsSinceResult, SessionHistoryResult, SessionInfoLite,
+    SessionListResult, SessionResumeResult, SessionRow, TranscriptMessage, count_tree_sessions,
     flatten_project_sessions,
 };
 pub use requests::{
     approval_respond_params, archive_mutate_params, branch_mutate_params, clarify_skip_params,
     compress_mutate_params, create_session_params, create_session_params_with_model,
-    create_session_params_with_selection, fast_config_set_params, file_attach_data_url_params,
-    fresh_id, image_attach_bytes_params, interrupt_params, model_mutate_confirm_params,
-    model_mutate_params, model_options_params, profiles_list_params, reasoning_mutate_params,
-    reattach_session_params, rename_mutate_params, resume_session_params, rewind_mutate_params,
-    scoped_params, session_delete_params, session_list_params, steer_params, submit_prompt_params,
+    create_session_params_with_selection, events_since_params, fast_config_set_params,
+    file_attach_data_url_params, fresh_id, image_attach_bytes_params, interrupt_params,
+    model_mutate_confirm_params, model_mutate_params, model_options_params, profiles_list_params,
+    reasoning_mutate_params, reattach_session_params, rename_mutate_params, resume_session_params,
+    rewind_mutate_params, scoped_params, session_delete_params, session_list_params, steer_params,
+    submit_prompt_params,
 };
 pub use timeline::{Entry, EntryRole, EntryStatus, Timeline};

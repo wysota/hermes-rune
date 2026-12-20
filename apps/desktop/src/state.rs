@@ -3,7 +3,7 @@
 //! Every blocking RPC runs on a `rune::task::spawn` worker and lands back through
 //! `AppHandle::update`. State is only mutated on the UI thread.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -11,22 +11,22 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hermes_protocol::requests::{
     approval_respond_params, archive_mutate_params, branch_mutate_params, clarify_skip_params,
-    compress_mutate_params, create_session_params_with_selection, fast_config_set_params,
-    file_attach_data_url_params, fresh_id, image_attach_bytes_params, interrupt_params,
-    model_mutate_confirm_params, model_mutate_params, model_options_params, profiles_list_params,
-    reasoning_mutate_params, reattach_session_params, rename_mutate_params, resume_session_params,
-    rewind_mutate_params, session_delete_params, session_list_params, steer_params,
-    submit_prompt_params,
+    compress_mutate_params, create_session_params_with_selection, events_since_params,
+    fast_config_set_params, file_attach_data_url_params, fresh_id, image_attach_bytes_params,
+    interrupt_params, model_mutate_confirm_params, model_mutate_params, model_options_params,
+    profiles_list_params, reasoning_mutate_params, reattach_session_params, rename_mutate_params,
+    resume_session_params, rewind_mutate_params, session_delete_params, session_list_params,
+    steer_params, submit_prompt_params,
 };
 use hermes_protocol::{
     ApprovalRequest, AttachedImageResult, AuthProvider, ClientIdentity, ConfigSetReceipt,
     Connection, Endpoint, FileAttachResult, GatewayClient, GatewayEvent, ModelCapabilities,
     ModelMutationReceipt, ModelOptionsResult, ModelProvider, Notice, ProfileRow,
     ProfilesListResult, PromptSubmitResult, ProtocolError, SessionCompressResult,
-    SessionCorrectionResult, SessionCreateResult, SessionHistoryResult, SessionInfoLite,
-    SessionListResult, SessionResumeResult, SessionRow, Timeline, base64_data_url, encode_base64,
-    flatten_project_sessions, import_hermes_session, list_remote_sessions, probe_remote_auth,
-    read_gateway_media_for, resolve_target, sign_in_remote_with_provider,
+    SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult, SessionHistoryResult,
+    SessionInfoLite, SessionListResult, SessionResumeResult, SessionRow, Timeline, base64_data_url,
+    encode_base64, flatten_project_sessions, import_hermes_session, list_remote_sessions,
+    probe_remote_auth, read_gateway_media_for, resolve_target, sign_in_remote_with_provider,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -266,6 +266,9 @@ pub struct State {
     pub confirm_delete: Option<String>,
     /// Session action (`…`) menu for the selected row.
     pub session_menu_open: bool,
+    pub settings_open: bool,
+    /// Local gateway HTTP origin when `gateway attach` reported one (for REST session listing).
+    pub api_origin: Option<String>,
     // ── model / provider picker ─────────────────────────────────────────────────────────────
     pub model_providers: Vec<ModelProvider>,
     pub model_catalog_loading: bool,
@@ -301,6 +304,14 @@ pub struct State {
     pub editing: Option<EditingMessage>,
     /// True while a file drag hovers the window.
     pub drop_hover: bool,
+    last_event_seq: Option<i64>,
+    replay_epoch: Option<String>,
+    replay_seq: u64,
+    /// While a reconnect resume/replay is in flight, hold live frames instead of applying them
+    /// to a transcript the snapshot is about to replace. Draining them after the replay with the
+    /// monotonic seq watermark deduplicates the overlap without skipping a gap.
+    buffering_events: bool,
+    buffered_events: VecDeque<GatewayEvent>,
     pub session_revision: Option<i64>,
     pub error: Option<String>,
     pub note: Option<String>,
@@ -356,6 +367,8 @@ impl State {
             rename_draft: TextEdit::new(""),
             confirm_delete: None,
             session_menu_open: false,
+            settings_open: false,
+            api_origin: None,
             model_providers: Vec::new(),
             model_catalog_loading: false,
             default_model: None,
@@ -376,6 +389,11 @@ impl State {
             attachments: Vec::new(),
             editing: None,
             drop_hover: false,
+            last_event_seq: None,
+            replay_epoch: None,
+            replay_seq: 0,
+            buffering_events: false,
+            buffered_events: VecDeque::new(),
             session_revision: None,
             error: None,
             note: None,
@@ -503,6 +521,7 @@ impl State {
         self.rename_open = false;
         self.confirm_delete = None;
         self.session_menu_open = false;
+        self.reset_event_replay();
         self.sessions.clear();
         self.sessions_total = 0;
         self.auto_selected = false;
@@ -541,6 +560,7 @@ impl State {
     }
 
     pub fn apply_preferences(&mut self, prefs: crate::preferences::Preferences) {
+        self.appearance = prefs.appearance;
         if let Some(profile) = prefs.active_profile
             && !profile.trim().is_empty()
         {
@@ -566,13 +586,75 @@ impl State {
     }
 
     fn persist_preferences(&self) {
+        // Demo fixtures never touch the user's real preferences file.
+        if self.demo {
+            return;
+        }
         let prefs = crate::preferences::Preferences::from_state(
             &self.profile,
+            self.appearance,
             self.preferred_model.as_ref(),
             &self.reasoning_effort,
             self.fast_mode,
         );
         let _ = crate::preferences::save(&prefs);
+    }
+
+    pub fn toggle_settings(&mut self) {
+        if self.busy && !self.settings_open {
+            return;
+        }
+        self.settings_open = !self.settings_open;
+        if self.settings_open {
+            self.profile_picker_open = false;
+            self.model_picker_open = false;
+            self.model_options_open = false;
+            self.session_menu_open = false;
+        }
+    }
+
+    pub fn close_settings(&mut self) {
+        self.settings_open = false;
+    }
+
+    pub fn set_appearance(&mut self, appearance: Option<bool>) {
+        self.appearance = appearance;
+        self.persist_preferences();
+    }
+
+    pub fn clear_model_preferences(&mut self) {
+        self.preferred_model = None;
+        self.pending_model = None;
+        self.reasoning_effort.clear();
+        self.reasoning_effort_wire.clear();
+        self.fast_mode = false;
+        self.service_tier.clear();
+        self.persist_preferences();
+        self.note = Some("Model preferences cleared; using profile defaults.".to_owned());
+    }
+
+    pub fn clear_media_cache(&mut self) {
+        let items = self.media.len();
+        self.media = crate::media::MediaStore::default();
+        self.note = Some(format!("Cleared {items} cached media item(s)."));
+    }
+
+    pub fn reset_saved_preferences(&mut self) {
+        if !self.demo {
+            let _ = crate::preferences::clear();
+        }
+        self.preferred_model = None;
+        self.reasoning_effort.clear();
+        self.reasoning_effort_wire.clear();
+        self.fast_mode = false;
+        self.service_tier.clear();
+        self.appearance = None;
+        self.note = Some("Saved preferences cleared.".to_owned());
+    }
+
+    pub fn refresh_profiles_from_settings(&mut self) {
+        self.fetch_profiles();
+        self.note = Some("Refreshing gateway profiles…".to_owned());
     }
 
     pub fn attachments_ready(&self) -> bool {
@@ -827,6 +909,14 @@ impl State {
         }
     }
 
+    fn reset_event_replay(&mut self) {
+        self.last_event_seq = None;
+        self.replay_epoch = None;
+        self.replay_seq = self.replay_seq.wrapping_add(1);
+        self.buffering_events = false;
+        self.buffered_events.clear();
+    }
+
     fn reset_session_policy_state(&mut self) {
         self.reasoning_effort.clear();
         self.reasoning_effort_wire.clear();
@@ -836,6 +926,7 @@ impl State {
         self.model_option_busy = false;
         self.pending_model_confirmation = None;
         self.session_menu_open = false;
+        self.reset_event_replay();
     }
 
     /// Start connecting once the first frame exists. No-op in demo/scene states.
@@ -981,11 +1072,16 @@ impl State {
                 }
             }
 
+            let mut target_origin = None;
             let connected = if let Some(target) = imported_target.take() {
+                target_origin = target.origin.clone();
                 GatewayClient::connect(target, ClientIdentity::default())
             } else {
                 match resolve_target(&endpoint) {
-                    Ok(target) => GatewayClient::connect(target, ClientIdentity::default()),
+                    Ok(target) => {
+                        target_origin = target.origin.clone();
+                        GatewayClient::connect(target, ClientIdentity::default())
+                    }
                     Err(error) => Err(error),
                 }
             };
@@ -1038,6 +1134,7 @@ impl State {
                 }
                 s.connection = Some(connection);
                 s.client = Some(client);
+                s.api_origin = target_origin;
                 s.phase = Phase::Ready;
                 s.host = host;
                 s.error = None;
@@ -1102,6 +1199,8 @@ impl State {
         self.loading_history = false;
         self.loading_more_sessions = false;
         self.pending_approval = None;
+        self.buffering_events = false;
+        self.buffered_events.clear();
         self.timeline.finalize_streaming();
         if is_auto
             && self.reconnect_attempt < MAX_RECONNECT_ATTEMPTS
@@ -1804,6 +1903,7 @@ impl State {
             return;
         };
         let endpoint = self.endpoint.clone();
+        let api_origin = self.api_origin.clone();
         let profile = self.profile.clone();
         self.sessions_seq += 1;
         let seq = self.sessions_seq;
@@ -1827,7 +1927,9 @@ impl State {
                     // Signed-in and token remotes use the authoritative REST list (all rows, paging).
                     // Local attach falls back to the WebSocket project tree preview.
                     let rest = match &endpoint {
-                        Endpoint::LocalAttach { .. } => None,
+                        Endpoint::LocalAttach { .. } => api_origin
+                            .as_deref()
+                            .map(|origin| list_remote_sessions(origin, None, limit, offset)),
                         Endpoint::Remote { url, token } => {
                             Some(list_remote_sessions(url, token.as_deref(), limit, offset))
                         }
@@ -1920,6 +2022,8 @@ impl State {
         self.pending_resume = false;
         self.loading_history = true;
         self.loading_more_sessions = false;
+        self.buffering_events = true;
+        self.buffered_events.clear();
         self.runtime_session = None;
         self.execution_generation = None;
         self.pending_approval = None;
@@ -1951,6 +2055,7 @@ impl State {
                             "Reconnected, but the session could not be reattached: {}",
                             friendly_error(&error)
                         ));
+                        s.drain_buffered_events();
                     }
                 }
                 tx.instant();
@@ -1968,8 +2073,17 @@ impl State {
             prompts,
             revision,
             info,
+            last_sequence,
+            replay_epoch,
             ..
         } = snapshot;
+        if let Some(epoch) = replay_epoch
+            .as_deref()
+            .filter(|epoch| !epoch.trim().is_empty())
+        {
+            self.replay_epoch = Some(epoch.to_owned());
+        }
+        self.last_event_seq = last_sequence;
         self.runtime_session = Some(session_id.clone());
         self.selected = Some(
             stored_session_id
@@ -2009,6 +2123,115 @@ impl State {
                 payload: prompt,
                 ..GatewayEvent::default()
             };
+            self.handle_event_inner(event);
+            self.sync_media();
+        }
+        self.replay_events_since(session_id, last_sequence, replay_epoch);
+    }
+
+    /// Ask the gateway to replay session events published after the snapshot watermark, so a
+    /// reconnect does not lose deltas or tool/approval updates that raced the resume snapshot.
+    fn replay_events_since(
+        &mut self,
+        runtime_session_id: String,
+        last_seen: Option<i64>,
+        replay_epoch: Option<String>,
+    ) {
+        let Some(last_seen) = last_seen else {
+            self.drain_buffered_events();
+            return;
+        };
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            self.drain_buffered_events();
+            return;
+        };
+        self.replay_seq = self.replay_seq.wrapping_add(1);
+        let seq = self.replay_seq;
+        let generation = self.connect_gen;
+        let expected_runtime = runtime_session_id.clone();
+        let expected_selected = self.selected.clone();
+        let params = events_since_params(
+            &runtime_session_id,
+            Some(last_seen),
+            replay_epoch.as_deref(),
+        );
+        let spawned = rune::task::spawn("hermes session events replay", move || {
+            let result = client
+                .request("session.events.since", params)
+                .and_then(|value| {
+                    parse_value::<SessionEventsSinceResult>(value, "session.events.since")
+                });
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.replay_seq != seq {
+                    return;
+                }
+                if s.selected != expected_selected
+                    && s.runtime_session.as_deref() != Some(expected_runtime.as_str())
+                {
+                    s.drain_buffered_events();
+                    return;
+                }
+                s.finish_event_replay(result);
+                tx.instant();
+            });
+        });
+        if spawned.is_err() {
+            self.note = Some("Reconnect event replay could not start.".to_owned());
+            self.drain_buffered_events();
+        }
+    }
+
+    fn drain_buffered_events(&mut self) {
+        self.buffering_events = false;
+        let buffered: Vec<GatewayEvent> = self.buffered_events.drain(..).collect();
+        for event in buffered {
+            self.handle_event(event);
+        }
+    }
+
+    /// Apply a `session.events.since` answer, then live frames that arrived while the replay was
+    /// in flight. The replay is ordered and capped at the answer's `latest_seq`; the monotonic
+    /// sequence watermark drops duplicates between the two streams without creating a gap.
+    fn finish_event_replay(&mut self, result: Result<SessionEventsSinceResult, ProtocolError>) {
+        self.buffering_events = false;
+        let buffered: Vec<GatewayEvent> = self.buffered_events.drain(..).collect();
+        match result {
+            Ok(replay) => {
+                let actual_epoch = replay.epoch.trim();
+                if !actual_epoch.is_empty() && self.replay_epoch.as_deref() != Some(actual_epoch) {
+                    // A different server epoch means old sequence numbers are not comparable.
+                    self.last_event_seq = None;
+                    self.replay_epoch = Some(actual_epoch.to_owned());
+                }
+                if replay.truncated {
+                    self.note = Some(
+                        "Reconnect replay was truncated; some events may be missing. Reopen the session to refresh."
+                            .to_owned(),
+                    );
+                } else {
+                    let mut count = 0usize;
+                    for raw in replay.events {
+                        if let Ok(event) = serde_json::from_value::<GatewayEvent>(raw) {
+                            self.handle_event(event);
+                            count += 1;
+                        }
+                    }
+                    if replay.latest_seq > self.last_event_seq.unwrap_or(0) {
+                        self.last_event_seq = Some(replay.latest_seq);
+                    }
+                    if count > 0 && self.error.is_none() {
+                        self.note = Some(format!("Replayed {count} missed event(s)."));
+                    }
+                }
+            }
+            Err(error) => {
+                self.note = Some(format!(
+                    "Reconnect event replay unavailable: {}",
+                    friendly_error(&error)
+                ));
+            }
+        }
+        for event in buffered {
             self.handle_event(event);
         }
     }
@@ -2107,6 +2330,7 @@ impl State {
         self.model_options_open = false;
         self.pending_model_confirmation = None;
         self.session_menu_open = false;
+        self.reset_event_replay();
         self.model_search.clear();
         self.title = "New chat".to_owned();
         self.timeline = Timeline::new();
@@ -2325,6 +2549,7 @@ impl State {
         self.editing = None;
         self.auto_selected = false;
         self.session_menu_open = false;
+        self.reset_event_replay();
         self.media = crate::media::MediaStore::default();
     }
 
@@ -3232,6 +3457,33 @@ impl State {
     }
 
     fn handle_event(&mut self, event: GatewayEvent) {
+        if self.buffering_events {
+            if self.buffered_events.len() >= 1024 {
+                self.buffered_events.pop_front();
+            }
+            self.buffered_events.push_back(event);
+            return;
+        }
+        if let Some(seq) = event.seq {
+            let seq = seq as i64;
+            let same_epoch = match (&event.replay_epoch, &self.replay_epoch) {
+                (Some(event_epoch), Some(current)) => event_epoch == current,
+                _ => true,
+            };
+            if !same_epoch {
+                self.last_event_seq = None;
+                self.replay_epoch = event.replay_epoch.clone();
+            }
+            if self.last_event_seq.is_some_and(|last| seq <= last) {
+                return;
+            }
+            self.last_event_seq = Some(seq);
+        }
+        if let Some(epoch) = &event.replay_epoch
+            && self.replay_epoch.as_deref() != Some(epoch.as_str())
+        {
+            self.replay_epoch = Some(epoch.clone());
+        }
         self.handle_event_inner(event);
         self.sync_media();
     }
@@ -3611,6 +3863,13 @@ impl State {
         }
         if name == "model-options" {
             state.model_options_open = true;
+        }
+        if name == "settings" {
+            state.selected = Some("demo-rust".to_owned());
+            state.title = "Settings demo".to_owned();
+            state.timeline = demo_timeline();
+            state.draft = TextEdit::new("Explain the approval bridge");
+            state.settings_open = true;
         }
         if name == "session-menu" {
             state.selected = Some("demo-rust".to_owned());
@@ -4746,6 +5005,7 @@ mod tests {
         let mut state = State::demo_scene("empty");
         state.apply_preferences(crate::preferences::Preferences {
             active_profile: None,
+            appearance: Some(true),
             preferred_model: Some(crate::preferences::PreferenceModel {
                 provider: "opencode-go".to_owned(),
                 provider_label: "OpenCode Go".to_owned(),
@@ -4762,6 +5022,7 @@ mod tests {
             Some("deepseek-v4-flash")
         );
         assert_eq!(state.displayed_model().unwrap().model, "deepseek-v4-flash");
+        assert_eq!(state.appearance, Some(true));
         assert_eq!(state.reasoning_effort, "high");
         assert!(state.fast_mode);
         assert_eq!(state.service_tier, "priority");
@@ -5207,5 +5468,172 @@ mod tests {
         });
         assert!(state.timeline.is_empty());
         assert_eq!(state.execution_generation, Some(1));
+    }
+
+    #[test]
+    fn reconnect_replay_applies_missed_events_and_dedupes_buffered_overlap() {
+        let mut state = live_state("rt-1", 2);
+        state.selected = Some("stored-1".to_owned());
+        state.replay_epoch = Some("epoch-1".to_owned());
+        state.last_event_seq = Some(10);
+        state.buffering_events = true;
+        let delta = |seq: u64, text: &str| GatewayEvent {
+            kind: "message.delta".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(2),
+            seq: Some(seq),
+            replay_epoch: Some("epoch-1".to_owned()),
+            payload: json!({"text": text}),
+            ..GatewayEvent::default()
+        };
+        // Live frames arriving while the replay request is in flight are held, not applied to
+        // a transcript the snapshot/replay owns.
+        state.handle_event(delta(12, "B"));
+        state.handle_event(delta(13, "C"));
+        assert!(state.timeline.is_empty());
+
+        let replay: SessionEventsSinceResult = serde_json::from_value(json!({
+            "events": [
+                {
+                    "type": "message.delta",
+                    "session_id": "rt-1",
+                    "execution_generation": 2,
+                    "seq": 11,
+                    "replay_epoch": "epoch-1",
+                    "payload": {"text": "A"}
+                },
+                {
+                    "type": "message.delta",
+                    "session_id": "rt-1",
+                    "execution_generation": 2,
+                    "seq": 12,
+                    "replay_epoch": "epoch-1",
+                    "payload": {"text": "B"}
+                }
+            ],
+            "latest_seq": 12,
+            "truncated": false,
+            "epoch": "epoch-1"
+        }))
+        .expect("replay parses");
+        state.finish_event_replay(Ok(replay));
+        assert!(!state.buffering_events);
+        let text: String = state
+            .timeline
+            .entries()
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect();
+        assert_eq!(
+            text, "ABC",
+            "replay fills the gap and buffered overlap dedupes"
+        );
+        assert_eq!(state.last_event_seq, Some(13));
+        assert!(state.note.as_deref().unwrap_or("").contains("Replayed 2"));
+    }
+
+    #[test]
+    fn truncated_reconnect_replay_warns_and_still_applies_live_frames() {
+        let mut state = live_state("rt-1", 2);
+        state.selected = Some("stored-1".to_owned());
+        state.replay_epoch = Some("epoch-1".to_owned());
+        state.last_event_seq = Some(10);
+        state.buffering_events = true;
+        state.handle_event(GatewayEvent {
+            kind: "message.delta".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(2),
+            seq: Some(12),
+            replay_epoch: Some("epoch-1".to_owned()),
+            payload: json!({"text": "live"}),
+            ..GatewayEvent::default()
+        });
+        let replay: SessionEventsSinceResult = serde_json::from_value(json!({
+            "events": [{
+                "type": "message.delta",
+                "session_id": "rt-1",
+                "execution_generation": 2,
+                "seq": 11,
+                "replay_epoch": "epoch-1",
+                "payload": {"text": "missed"}
+            }],
+            "latest_seq": 20,
+            "truncated": true,
+            "epoch": "epoch-1"
+        }))
+        .unwrap();
+        state.finish_event_replay(Ok(replay));
+        assert_eq!(state.timeline.entries()[0].text, "live");
+        assert_eq!(state.last_event_seq, Some(12));
+        assert!(state.note.as_deref().unwrap_or("").contains("truncated"));
+    }
+
+    #[test]
+    fn replay_epoch_change_resets_the_watermark_and_flushes_buffered_frames() {
+        let mut state = live_state("rt-1", 2);
+        state.selected = Some("stored-1".to_owned());
+        state.replay_epoch = Some("old-epoch".to_owned());
+        state.last_event_seq = Some(50);
+        state.buffering_events = true;
+        state.handle_event(GatewayEvent {
+            kind: "message.delta".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(2),
+            seq: Some(3),
+            replay_epoch: Some("new-epoch".to_owned()),
+            payload: json!({"text": "fresh"}),
+            ..GatewayEvent::default()
+        });
+        let replay: SessionEventsSinceResult = serde_json::from_value(json!({
+            "events": [],
+            "latest_seq": 2,
+            "truncated": false,
+            "epoch": "new-epoch"
+        }))
+        .unwrap();
+        state.finish_event_replay(Ok(replay));
+        assert_eq!(state.replay_epoch.as_deref(), Some("new-epoch"));
+        assert_eq!(state.timeline.entries()[0].text, "fresh");
+        assert_eq!(state.last_event_seq, Some(3));
+    }
+
+    #[test]
+    fn failed_replay_reports_the_error_and_flushes_held_events() {
+        let mut state = live_state("rt-1", 2);
+        state.selected = Some("stored-1".to_owned());
+        state.last_event_seq = Some(1);
+        state.buffering_events = true;
+        state.handle_event(GatewayEvent {
+            kind: "message.delta".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(2),
+            seq: Some(2),
+            payload: json!({"text": "kept"}),
+            ..GatewayEvent::default()
+        });
+        state.finish_event_replay(Err(ProtocolError::InvalidFrame("boom".to_owned())));
+        assert_eq!(state.timeline.entries()[0].text, "kept");
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("replay unavailable")
+        );
+    }
+
+    #[test]
+    fn new_chat_clears_reconnect_event_buffering() {
+        let mut state = State::new(Endpoint::default(), None);
+        state.phase = Phase::Ready;
+        state.buffering_events = true;
+        state.buffered_events.push_back(GatewayEvent::new(
+            "message.delta",
+            Some("rt-1"),
+            json!({"text": "stale"}),
+        ));
+        state.new_chat();
+        assert!(!state.buffering_events);
+        assert!(state.buffered_events.is_empty());
     }
 }

@@ -52,11 +52,11 @@ impl Cli {
         } else {
             State::new(self.endpoint(), handle)
         };
-        if let Some(appearance) = self.appearance {
-            state.appearance = Some(appearance);
-        }
         if !self.demo {
             state.load_preferences();
+        }
+        if let Some(appearance) = self.appearance {
+            state.appearance = Some(appearance);
         }
         state
     }
@@ -156,7 +156,7 @@ fn print_help() {
          CONNECTION:\n  With no destination flag, the client follows Hermes Desktop's saved selection in\n  $HERMES_HOME/gateway-connections.json (normally ~/.hermes): the remote gateway named by\n  that registry is used directly, and a local selection falls back to running\n  `hermes gateway attach --json` against the local gateway. --url overrides the registry;\n  --local forces the local attach path. It never installs or starts the Hermes runtime.\n\n\
          REMOTE:\n  --url URL alone probes the gateway first: open gateways connect directly, a readable\n  Hermes Desktop cookie session is reused when present, and otherwise a username/password\n  gateway shows a sign-in card. Pass --token / --token-env only for a remote configured\n  with a deployment session token.\n\n\
          ENVIRONMENT:\n  HERMES_RUNE_URL, HERMES_RUNE_TOKEN, HERMES_BIN, HERMES_HOME\n\n\
-         RUNE HEADLESS FLAGS:\n  --scene demo|light|approval|streaming|empty|signin|disconnected\n  --snap out.png --size 1240x800 --tree out.json --script events.json\n\n\
+         RUNE HEADLESS FLAGS:\n  --scene demo|light|approval|streaming|empty|signin|disconnected|settings\n  --snap out.png --size 1240x800 --tree out.json --script events.json\n\n\
          Remote tokens passed on the command line are visible in the process list; prefer\n\
          --token-env or HERMES_RUNE_TOKEN.",
         version = env!("CARGO_PKG_VERSION")
@@ -194,6 +194,7 @@ fn main() {
             ("approval", |s| *s = State::demo_scene("approval")),
             ("models", |s| *s = State::demo_scene("models")),
             ("model-options", |s| *s = State::demo_scene("model-options")),
+            ("settings", |s| *s = State::demo_scene("settings")),
             ("session-menu", |s| *s = State::demo_scene("session-menu")),
             ("profiles", |s| *s = State::demo_scene("profiles")),
             ("attachments", |s| *s = State::demo_scene("attachments")),

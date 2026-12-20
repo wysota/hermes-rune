@@ -22,6 +22,9 @@ pub struct PreferenceModel {
 pub struct Preferences {
     #[serde(default)]
     pub active_profile: Option<String>,
+    /// `Some(true)` dark, `Some(false)` light, `None` follow the system.
+    #[serde(default)]
+    pub appearance: Option<bool>,
     #[serde(default)]
     pub preferred_model: Option<PreferenceModel>,
     #[serde(default)]
@@ -33,12 +36,14 @@ pub struct Preferences {
 impl Preferences {
     pub fn from_state(
         profile: &str,
+        appearance: Option<bool>,
         choice: Option<&ModelChoice>,
         effort: &str,
         fast: bool,
     ) -> Self {
         Self {
             active_profile: Some(profile.trim().to_owned()).filter(|profile| !profile.is_empty()),
+            appearance,
             preferred_model: choice.map(|choice| PreferenceModel {
                 provider: choice.provider.clone(),
                 provider_label: choice.provider_label.clone(),
@@ -90,6 +95,18 @@ pub fn load_from(path: &Path) -> Preferences {
         .unwrap_or_default()
 }
 
+/// Remove the saved preferences file (no-op when absent).
+pub fn clear() -> Result<(), String> {
+    let Some(path) = default_path() else {
+        return Ok(());
+    };
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
 pub fn save(preferences: &Preferences) -> Result<(), String> {
     let path = default_path().ok_or_else(|| "no config directory is available".to_owned())?;
     save_to(&path, preferences)
@@ -124,6 +141,7 @@ mod tests {
         let path = dir.join("nested").join("preferences.json");
         let prefs = Preferences {
             active_profile: Some("karolina".to_owned()),
+            appearance: Some(true),
             preferred_model: Some(PreferenceModel {
                 provider: "anthropic".to_owned(),
                 provider_label: "Anthropic".to_owned(),
@@ -138,6 +156,7 @@ mod tests {
         assert!(!raw.contains("password"));
         assert!(!raw.contains("cookie"));
         assert!(!raw.contains("ticket"));
+        assert!(raw.contains("appearance"));
         // Corrupt files fall back to defaults rather than blocking startup.
         fs::write(&path, "{not json").expect("corrupt");
         assert_eq!(load_from(&path), Preferences::default());

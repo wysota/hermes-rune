@@ -180,6 +180,25 @@ pub fn profiles_list_params(include_sessions: bool) -> Value {
     json!({"include_sessions": include_sessions})
 }
 
+/// `session.events.since` replay request after reconnect (profile scope is added by the client).
+pub fn events_since_params(
+    runtime_session_id: &str,
+    last_seen: Option<i64>,
+    replay_epoch: Option<&str>,
+) -> Value {
+    let mut params = json!({"session_id": runtime_session_id});
+    if let Some(last_seen) = last_seen {
+        params["last_seen"] = json!(last_seen);
+    }
+    if let Some(epoch) = replay_epoch
+        .map(str::trim)
+        .filter(|epoch| !epoch.is_empty())
+    {
+        params["replay_epoch"] = json!(epoch);
+    }
+    params
+}
+
 pub fn session_list_params(limit: usize) -> Value {
     json!({"limit": limit})
 }
@@ -647,6 +666,10 @@ mod tests {
         assert_eq!(
             model_mutate_confirm_params("rt", 2, 1, "anthropic", "opus", "tok", "r5")["payload"],
             json!({"provider": "anthropic", "model": "opus", "confirm": "tok"})
+        );
+        assert_eq!(
+            events_since_params("rt-1", Some(17), Some("epoch-1")),
+            json!({"session_id": "rt-1", "last_seen": 17, "replay_epoch": "epoch-1"})
         );
     }
 }

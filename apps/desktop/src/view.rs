@@ -63,6 +63,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         || state.model_options_open
         || state.profile_picker_open
         || state.session_menu_open
+        || state.settings_open
     {
         let mut root = col()
             .key("app-root")
@@ -81,6 +82,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
         if state.session_menu_open {
             root = root.child(session_menu(state, &p));
+        }
+        if state.settings_open {
+            root = root.child(settings_popup(state, &p));
         }
         root
     } else {
@@ -427,6 +431,17 @@ fn connection_footer(state: &State, p: &Palette) -> El {
         .px(14.0)
         .py(12.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
+        .child(
+            button(
+                "settings-button",
+                "Settings",
+                p,
+                ButtonKind::Secondary,
+                !state.busy,
+                |s| s.toggle_settings(),
+            )
+            .w_full(),
+        )
         .child(
             row()
                 .w_full()
@@ -2891,6 +2906,256 @@ fn model_confirm_card(state: &State, p: &Palette) -> El {
                 .child(
                     mini_action_button("model-confirm-no", "Cancel", p)
                         .on_press(|s: &mut State| s.cancel_model_confirmation()),
+                ),
+        )
+}
+
+fn settings_choice_button(
+    key: &str,
+    label: &str,
+    selected: bool,
+    p: &Palette,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .checked(selected)
+        .focusable(true)
+        .press_on_return()
+        .h(30.0)
+        .px(11.0)
+        .center()
+        .radius(8.0)
+        .fill(if selected { p.accent_soft } else { p.panel_alt })
+        .border(1.0, if selected { p.accent } else { p.border_soft })
+        .hover_fill(p.hover)
+        .press_fill(p.selected)
+        .on_press(move |s: &mut State| on_press(s))
+        .child(
+            text(label)
+                .font(SMALL_STRONG)
+                .color(if selected { p.accent } else { p.text_muted }),
+        )
+}
+
+fn settings_popup(state: &State, p: &Palette) -> El {
+    let dark = state.appearance;
+    let appearance = row()
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .child(settings_choice_button(
+            "settings-theme-system",
+            "System",
+            dark.is_none(),
+            p,
+            |s: &mut State| s.set_appearance(None),
+        ))
+        .child(settings_choice_button(
+            "settings-theme-light",
+            "Light",
+            dark == Some(false),
+            p,
+            |s: &mut State| s.set_appearance(Some(false)),
+        ))
+        .child(settings_choice_button(
+            "settings-theme-dark",
+            "Dark",
+            dark == Some(true),
+            p,
+            |s: &mut State| s.set_appearance(Some(true)),
+        ));
+
+    let model_line = state
+        .preferred_model
+        .as_ref()
+        .map(|model| model.label())
+        .unwrap_or_else(|| "Follow the profile default".to_owned());
+    let effort_line = format!(
+        "Effort {} · Fast {}",
+        effort_short_label(&resolved_effort(&state.reasoning_effort)),
+        if state.fast_mode { "on" } else { "off" }
+    );
+    let prefs_path = crate::preferences::default_path()
+        .map(|path| clip(&path.display().to_string(), 52))
+        .unwrap_or_else(|| "(config directory unavailable)".to_owned());
+    let local_api = if state.demo {
+        "Demo fixtures".to_owned()
+    } else if state.api_origin.is_some() {
+        "REST session list available".to_owned()
+    } else {
+        "Preview list fallback".to_owned()
+    };
+    let refresh_enabled = !state.demo && state.phase == Phase::Ready && !state.busy;
+
+    col()
+        .key("settings-popup")
+        .role("dialog")
+        .labelled_by("settings-title")
+        .w(380.0)
+        .padding(14.0)
+        .gap(10.0)
+        .radius(14.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .shadow(
+            16.0,
+            32.0,
+            Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.42,
+            },
+        )
+        .anchored("settings-button", Side::Top, Align::Start, 8.0)
+        .modal(true, State::close_settings)
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_settings())
+        .focus_return("settings-button")
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text("Settings")
+                        .key("settings-title")
+                        .font(TITLE)
+                        .color(p.text),
+                )
+                .child(el().grow(1.0))
+                .child(text("Esc").font(SMALL).color(p.text_faint)),
+        )
+        .child(el().w_full().h(1.0).fill(p.border_soft))
+        .child(text("Appearance").font(SMALL_STRONG).color(p.text_muted))
+        .child(appearance)
+        .child(el().w_full().h(1.0).fill(p.border_soft))
+        .child(
+            text("Connection & profile")
+                .font(SMALL_STRONG)
+                .color(p.text_muted),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(
+                    text(format!("Host: {}", state.host))
+                        .w_full()
+                        .truncate()
+                        .font(SMALL)
+                        .color(p.text_muted),
+                )
+                .child(
+                    text(format!(
+                        "Profile / bot: {} ({}) · {}",
+                        state.profile_label(),
+                        state.profile,
+                        state.phase.label()
+                    ))
+                    .w_full()
+                    .truncate()
+                    .font(SMALL)
+                    .color(p.text_muted),
+                )
+                .child(
+                    text(format!("Session list: {local_api}"))
+                        .w_full()
+                        .truncate()
+                        .font(SMALL)
+                        .color(p.text_faint),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    mini_action_button("settings-refresh-profiles", "Refresh profiles", p)
+                        .on_press(|s: &mut State| s.refresh_profiles_from_settings()),
+                )
+                .child(
+                    text(if refresh_enabled {
+                        ""
+                    } else if state.demo {
+                        "demo"
+                    } else {
+                        "idle only"
+                    })
+                    .font(SMALL)
+                    .color(p.text_faint),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(p.border_soft))
+        .child(
+            text("Model preferences")
+                .font(SMALL_STRONG)
+                .color(p.text_muted),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(
+                    text(model_line)
+                        .w_full()
+                        .truncate()
+                        .font(SMALL)
+                        .color(p.text_muted),
+                )
+                .child(text(effort_line).font(SMALL).color(p.text_faint)),
+        )
+        .child(
+            mini_action_button("settings-clear-model", "Clear model preferences", p)
+                .on_press(|s: &mut State| s.clear_model_preferences()),
+        )
+        .child(el().w_full().h(1.0).fill(p.border_soft))
+        .child(
+            text("Local data & privacy")
+                .font(SMALL_STRONG)
+                .color(p.text_muted),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(2.0)
+                .child(
+                    text(format!("Preferences file: {prefs_path}"))
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text_faint),
+                )
+                .child(
+                    text(format!("Media cache: {} item(s)", state.media.len()))
+                        .font(SMALL)
+                        .color(p.text_faint),
+                )
+                .child(
+                    text(
+                        "Passwords, cookies, tickets and tokens are never written to preferences.",
+                    )
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.text_faint),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    mini_action_button("settings-clear-media", "Clear media cache", p)
+                        .on_press(|s: &mut State| s.clear_media_cache()),
+                )
+                .child(
+                    mini_action_button("settings-reset-preferences", "Reset saved preferences", p)
+                        .on_press(|s: &mut State| s.reset_saved_preferences()),
                 ),
         )
 }

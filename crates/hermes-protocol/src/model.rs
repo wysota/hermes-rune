@@ -390,6 +390,19 @@ pub struct SessionListResult {
     pub sessions: Vec<SessionRow>,
 }
 
+/// Answer of `session.events.since`: recorded event frames after the last seen seq on reconnect.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionEventsSinceResult {
+    #[serde(default)]
+    pub events: Vec<Value>,
+    #[serde(default)]
+    pub latest_seq: i64,
+    #[serde(default)]
+    pub truncated: bool,
+    #[serde(default, deserialize_with = "string_default")]
+    pub epoch: String,
+}
+
 /// Receipts for session management mutations/results.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SessionCompressResult {

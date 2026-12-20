@@ -485,6 +485,33 @@ fn signin_submit_without_runtime_reports_a_preview_error() {
 }
 
 #[test]
+fn settings_popup_exposes_appearance_connection_and_privacy_controls() {
+    let mut rt = runtime(State::demo_scene("demo"), true);
+    assert!(rt.find("settings-button").is_some());
+    assert!(rt.find("settings-popup").is_none());
+    click(&mut rt, "settings-button");
+    assert!(rt.find("settings-popup").is_some());
+    for key in [
+        "settings-theme-system",
+        "settings-theme-light",
+        "settings-theme-dark",
+        "settings-refresh-profiles",
+        "settings-clear-model",
+        "settings-clear-media",
+        "settings-reset-preferences",
+    ] {
+        assert!(rt.find(key).is_some(), "missing settings control `{key}`");
+    }
+    click(&mut rt, "settings-theme-light");
+    assert_eq!(rt.state.appearance, Some(false));
+    click(&mut rt, "settings-theme-system");
+    assert_eq!(rt.state.appearance, None);
+    click(&mut rt, "settings-button");
+    assert!(!rt.state.settings_open);
+    assert!(rt.find("settings-popup").is_none());
+}
+
+#[test]
 fn load_more_button_appears_when_the_remote_reports_more_rows() {
     let mut state = State::demo_scene("demo");
     state.demo = false;

@@ -257,6 +257,10 @@ impl MediaStore {
         self.items.contains_key(source)
     }
 
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
     pub fn mark_loading(&mut self, source: &str) {
         self.items.entry(source.to_owned()).or_insert(MediaEntry {
             status: MediaStatus::Loading,

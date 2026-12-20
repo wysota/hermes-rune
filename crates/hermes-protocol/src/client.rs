@@ -430,6 +430,7 @@ fn apply_profile(method: &str, params: Value, profile: Option<&str>) -> Value {
             | "session.resume"
             | "session.history"
             | "session.list"
+            | "session.events.since"
             | "session.info"
             | "session.delete"
             | "session.title"
@@ -791,6 +792,38 @@ mod tests {
             }
             other => panic!("expected server request, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn active_profile_is_injected_only_for_profile_scoped_methods() {
+        assert_eq!(
+            apply_profile("session.list", json!({"limit": 5}), Some("karolina")),
+            json!({"limit": 5, "profile": "karolina"})
+        );
+        assert_eq!(
+            apply_profile(
+                "model.options",
+                json!({"profile": "stale", "fresh": true}),
+                Some("scribe")
+            ),
+            json!({"profile": "scribe", "fresh": true})
+        );
+        assert_eq!(
+            apply_profile(
+                "clarify.respond",
+                json!({"prompt_id": "p"}),
+                Some("karolina")
+            ),
+            json!({"prompt_id": "p"})
+        );
+        assert_eq!(
+            apply_profile("session.list", json!({"limit": 5}), None),
+            json!({"limit": 5})
+        );
+        assert_eq!(
+            apply_profile("session.list", json!({"limit": 5}), Some("   ")),
+            json!({"limit": 5})
+        );
     }
 
     #[test]
