@@ -329,6 +329,8 @@ pub struct State {
     pub expanded_tool_groups: HashSet<String>,
     /// Individual tool actions the user expanded to show their content (epoch + entry id).
     pub expanded_tool_actions: HashSet<String>,
+    /// Explicit thought disclosure overrides (epoch + entry id) -> open; unset follows live state.
+    thought_expansion: HashMap<String, bool>,
     /// How new live tool actions are previewed while their group is collapsed.
     pub tool_action_preview_mode: ToolActionPreview,
     /// Transient preview of the newest live action in a collapsed group.
@@ -511,6 +513,7 @@ impl State {
             timeline: Timeline::new(),
             expanded_tool_groups: HashSet::new(),
             expanded_tool_actions: HashSet::new(),
+            thought_expansion: HashMap::new(),
             tool_action_preview_mode: ToolActionPreview::default(),
             tool_action_preview: None,
             draft: TextEdit::new(""),
@@ -785,6 +788,7 @@ impl State {
         self.pending_agent_model_confirmation = None;
         self.expanded_tool_groups.clear();
         self.expanded_tool_actions.clear();
+        self.thought_expansion.clear();
         self.clear_tool_action_preview();
         self.reset_event_replay();
         self.sessions.clear();
@@ -3999,6 +4003,20 @@ impl State {
         }
     }
 
+    /// Thought rows stay open while streaming unless the user toggled them; settled thoughts
+    /// start collapsed and remember an explicit expansion.
+    pub fn thought_expanded(&self, thought_id: &str, default_open: bool) -> bool {
+        self.thought_expansion
+            .get(thought_id)
+            .copied()
+            .unwrap_or(default_open)
+    }
+
+    pub fn toggle_thought(&mut self, thought_id: &str, default_open: bool) {
+        let next = !self.thought_expanded(thought_id, default_open);
+        self.thought_expansion.insert(thought_id.to_owned(), next);
+    }
+
     pub fn clear_tool_action_preview(&mut self) {
         if self.tool_action_preview.take().is_some() {
             self.tool_action_preview_seq = self.tool_action_preview_seq.wrapping_add(1);
@@ -4330,7 +4348,11 @@ impl State {
                     Notice::Event(event)
                         if matches!(
                             event.kind.as_str(),
-                            "tool.start" | "tool.progress" | "tool.complete"
+                            "tool.start"
+                                | "tool.progress"
+                                | "tool.complete"
+                                | "reasoning.delta"
+                                | "reasoning.available"
                         )
                 );
                 bridge.update(move |s, tx| {
@@ -5490,6 +5512,7 @@ impl State {
         let row = self.sessions.iter().find(|row| row.id == id).cloned();
         self.expanded_tool_groups.clear();
         self.expanded_tool_actions.clear();
+        self.thought_expansion.clear();
         self.clear_tool_action_preview();
         if self.demo {
             self.selected = Some(id.to_owned());
@@ -5576,6 +5599,7 @@ impl State {
         self.timeline = Timeline::new();
         self.expanded_tool_groups.clear();
         self.expanded_tool_actions.clear();
+        self.thought_expansion.clear();
         self.clear_tool_action_preview();
         self.draft.clear();
         self.pending_approval = None;
@@ -6810,8 +6834,15 @@ impl State {
                         .to_owned(),
                 );
             }
-            "message.start" | "message.delta" | "message.complete" | "tool.start"
-            | "tool.progress" | "tool.complete" | "error" => {
+            "message.start"
+            | "message.delta"
+            | "reasoning.delta"
+            | "reasoning.available"
+            | "message.complete"
+            | "tool.start"
+            | "tool.progress"
+            | "tool.complete"
+            | "error" => {
                 if let Some(sid) = event.session_id.as_deref() {
                     if self.runtime_session.as_deref() != Some(sid) {
                         return;
@@ -8366,11 +8397,20 @@ fn demo_timeline() -> Timeline {
         ),
         Some(tool_start + 281.0),
     );
-    timeline.apply_event(&GatewayEvent::new(
-        "message.start",
-        Some("demo-runtime"),
-        json!({}),
-    ));
+    timeline.apply_event_at(
+        &GatewayEvent::new("message.start", Some("demo-runtime"), json!({})),
+        Some(now - 4.0),
+    );
+    timeline.apply_event_at(
+        &GatewayEvent::new(
+            "reasoning.delta",
+            Some("demo-runtime"),
+            json!({
+                "text": "The contract already covers tool events, so I'll summarize the main turn flow and call out the approval round-trip."
+            }),
+        ),
+        Some(now - 4.0),
+    );
     let reply = r#"The spike keeps the **existing Hermes gateway** as the source of truth. The Rune process only renders state and sends RPCs.
 
 ## One turn
@@ -8392,11 +8432,14 @@ Inline `code`, *emphasis* and [links](https://hermes-agent.nousresearch.com/docs
 - Markdown blocks and fenced code
 - Streaming deltas and tool rows
 - Approval cards and reconnect handling"#;
-    timeline.apply_event(&GatewayEvent::new(
-        "message.complete",
-        Some("demo-runtime"),
-        json!({"text": reply}),
-    ));
+    timeline.apply_event_at(
+        &GatewayEvent::new(
+            "message.complete",
+            Some("demo-runtime"),
+            json!({"text": reply}),
+        ),
+        Some(now - 1.0),
+    );
     timeline
 }
 
@@ -8828,6 +8871,43 @@ mod tests {
         state.execution_generation = Some(generation);
         state.busy = true;
         state
+    }
+
+    #[test]
+    fn reasoning_events_reach_the_timeline_and_respect_generation() {
+        let mut state = live_state("rt-1", 2);
+        state.handle_event(GatewayEvent {
+            kind: "reasoning.delta".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(2),
+            payload: json!({"text": "First thought chunk."}),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(state.timeline.entries().len(), 1);
+        assert_eq!(
+            state.timeline.entries()[0].role,
+            hermes_protocol::EntryRole::Reasoning
+        );
+        assert!(state.timeline.entries()[0].streaming);
+
+        state.handle_event(GatewayEvent {
+            kind: "reasoning.delta".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(1),
+            payload: json!({"text": "stale"}),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(state.timeline.entries()[0].text, "First thought chunk.");
+
+        state.handle_event(GatewayEvent {
+            kind: "message.complete".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(2),
+            payload: json!({"text": "Final answer."}),
+            ..GatewayEvent::default()
+        });
+        assert!(!state.timeline.entries()[0].streaming);
+        assert!(!state.busy);
     }
 
     #[test]

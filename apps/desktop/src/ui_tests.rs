@@ -1524,6 +1524,150 @@ fn tool_action_groups_collapse_and_expand_with_animation() {
     assert!(rt.find(toggle_key).is_some());
 }
 
+#[test]
+fn live_reasoning_renders_a_shimmering_thinking_row_and_folds_into_a_thought() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.runtime_session = Some("live-runtime".to_owned());
+    state.timeline.apply_event_at(
+        &GatewayEvent::new(
+            "reasoning.delta",
+            Some("live-runtime"),
+            json!({"text": "<think>First inspect the files.\nSecond check the parser.</think>"}),
+        ),
+        Some(10.0),
+    );
+    let id = state.timeline.entries()[0].id.clone();
+    let action_key = format!("{}:{id}", state.transcript_epoch());
+    let toggle = format!("entry-0-{id}-toggle");
+    let mut rt = runtime(state, true);
+    assert!(
+        rt.find_by_role("button", "Thinking. Hide thought details")
+            .is_ok()
+    );
+    assert!(
+        rt.find(&format!("entry-0-{id}-title-sheen")).is_some(),
+        "live thought label should use the shimmer sheen"
+    );
+    assert!(rt.find(&format!("entry-0-{id}-snippet")).is_none());
+    assert!(rt.elements().iter().any(|element| {
+        element
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("First inspect the files."))
+    }));
+
+    click(&mut rt, &toggle);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.thought_expanded(&action_key, true));
+    assert!(
+        rt.find_by_role("button", "Thinking. Show thought details")
+            .is_ok()
+    );
+    let collapsed_body = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(&format!("entry-0-{id}-body-slot")))
+        .expect("thought body slot");
+    assert!(
+        collapsed_body.rect[3] < 0.5,
+        "collapsed thought body should occupy no height, got {}",
+        collapsed_body.rect[3]
+    );
+    let snippet = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(&format!("entry-0-{id}-snippet")))
+            .and_then(|element| element.text)
+    };
+    assert_eq!(snippet(&rt).as_deref(), Some("Second check the parser."));
+
+    rt.update(|state, tx| {
+        state.timeline.apply_event_at(
+            &GatewayEvent::new(
+                "message.delta",
+                Some("live-runtime"),
+                json!({"text": "The parser is ready."}),
+            ),
+            Some(13.0),
+        );
+        state.timeline.apply_event_at(
+            &GatewayEvent::new(
+                "message.complete",
+                Some("live-runtime"),
+                json!({"text": "The parser is ready."}),
+            ),
+            Some(13.0),
+        );
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find_by_role("button", "Thought for 3s. Show thought details")
+            .is_ok()
+    );
+    assert!(
+        rt.find(&format!("entry-0-{id}-title-sheen")).is_none(),
+        "settled thought should stop shimmering"
+    );
+    assert_eq!(snippet(&rt).as_deref(), Some("First inspect the files."));
+
+    click(&mut rt, &toggle);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.thought_expanded(&action_key, false));
+    assert!(
+        rt.find_by_role("button", "Thought for 3s. Hide thought details")
+            .is_ok()
+    );
+    assert!(rt.find(&format!("entry-0-{id}-body-slot")).is_some());
+    assert!(rt.elements().iter().any(|element| {
+        element
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("First inspect the files."))
+    }));
+}
+
+#[test]
+fn history_reasoning_renders_as_an_expandable_thought() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.timeline.load_history(&[
+        serde_json::from_value(json!({
+            "role": "assistant",
+            "text": "",
+            "reasoning_content": "I should check the stored transcript before answering."
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "role": "assistant",
+            "text": "Here is the stored answer."
+        }))
+        .unwrap(),
+    ]);
+    let id = state.timeline.entries()[0].id.clone();
+    let toggle = format!("entry-0-{id}-toggle");
+    let mut rt = runtime(state, true);
+    assert!(
+        rt.find_by_role("button", "Thought. Show thought details")
+            .is_ok()
+    );
+    click(&mut rt, &toggle);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find_by_role("button", "Thought. Hide thought details")
+            .is_ok()
+    );
+    assert!(rt.elements().iter().any(|element| {
+        element.text.as_deref().is_some_and(|text| {
+            text.contains("I should check the stored transcript before answering.")
+        })
+    }));
+}
+
 fn state_with_terminal_tool_complete() -> State {
     let mut state = State::demo_scene("empty");
     state.selected = Some("demo-rust".to_owned());

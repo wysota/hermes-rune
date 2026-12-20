@@ -9,6 +9,7 @@ use crate::model::{GatewayEvent, TranscriptMessage};
 pub enum EntryRole {
     User,
     Assistant,
+    Reasoning,
     Tool,
     System,
 }
@@ -90,6 +91,7 @@ pub struct ToolGroup {
 pub struct Timeline {
     entries: Vec<Entry>,
     streaming_index: Option<usize>,
+    reasoning_index: Option<usize>,
     next_local_id: u64,
 }
 
@@ -135,9 +137,9 @@ impl Timeline {
             started_at.is_some_and(|start| finished_at.is_none_or(|finish| finish <= start));
         if group.iter().all(|entry| entry.finished_at.is_none())
             && reached_end
-            && let Some(next) = self
-                .entries
-                .get(end)
+            && let Some(next) = self.entries[end..]
+                .iter()
+                .find(|entry| entry.role != EntryRole::Reasoning)
                 .filter(|entry| entry.role == EntryRole::Assistant)
                 .and_then(|entry| entry.finished_at.or(entry.timestamp))
             && finished_at.is_none_or(|current| next > current)
@@ -176,11 +178,13 @@ impl Timeline {
         groups
     }
 
-    /// Replace the timeline with a durable transcript. Empty assistant rows (reasoning-only
-    /// records) are skipped; tool rows become compact tool entries.
+    /// Replace the timeline with a durable transcript. Assistant rows keep their reasoning as
+    /// separate thought entries and empty assistant rows are skipped; tool rows become compact
+    /// tool entries.
     pub fn load_history(&mut self, messages: &[TranscriptMessage]) {
         self.entries.clear();
         self.streaming_index = None;
+        self.reasoning_index = None;
         for message in messages {
             let role = message.role.as_str();
             let text = transcript_text(message);
@@ -192,6 +196,28 @@ impl Timeline {
                     }
                 }
                 "assistant" => {
+                    let reasoning = transcript_reasoning_text(message);
+                    if !reasoning.trim().is_empty() {
+                        let id = format!("history-{:03}", self.entries.len());
+                        self.entries.push(Entry {
+                            id,
+                            role: EntryRole::Reasoning,
+                            text: reasoning,
+                            title: None,
+                            detail: None,
+                            tool_name: None,
+                            args: None,
+                            tool_call_id: None,
+                            result: None,
+                            error: None,
+                            status: EntryStatus::Done,
+                            streaming: false,
+                            timestamp: message.timestamp,
+                            finished_at: None,
+                            row_id: None,
+                            attachments: Vec::new(),
+                        });
+                    }
                     if !text.trim().is_empty() {
                         let id = self.push_message(EntryRole::Assistant, text, message.timestamp);
                         self.set_entry_row_id(&id, message.row_id);
@@ -315,7 +341,8 @@ impl Timeline {
     /// Drop every entry from `index` onward (used after a committed rewind).
     pub fn truncate_from(&mut self, index: usize) {
         self.entries.truncate(index);
-        self.reindex_streaming(index);
+        self.streaming_index = self.streaming_index.filter(|&entry| entry < index);
+        self.reasoning_index = self.reasoning_index.filter(|&entry| entry < index);
     }
 
     pub fn remove_entry(&mut self, id: &str) {
@@ -354,17 +381,47 @@ impl Timeline {
         });
     }
 
-    /// Close the open assistant segment, if any. A later delta opens a new segment.
+    /// Close any open assistant or reasoning segment. A later delta opens a new segment.
     pub fn finalize_streaming(&mut self) {
-        if let Some(index) = self.streaming_index.take()
-            && let Some(entry) = self.entries.get_mut(index)
-        {
-            entry.streaming = false;
-            if entry.text.trim().is_empty() {
+        self.finalize_assistant(None);
+        self.finalize_reasoning(None);
+    }
+
+    fn finalize_assistant(&mut self, now: Option<f64>) {
+        let Some(index) = self.streaming_index.take() else {
+            return;
+        };
+        let remove = match self.entries.get_mut(index) {
+            Some(entry) => {
+                entry.streaming = false;
+                entry.finished_at = entry.finished_at.or(now);
                 // A turn that produced no text (only tool calls, or a cancelled reply) leaves
                 // no empty bubble behind.
-                self.entries.remove(index);
+                entry.text.trim().is_empty()
             }
+            None => return,
+        };
+        if remove {
+            self.entries.remove(index);
+            self.reindex_streaming(index);
+        }
+    }
+
+    fn finalize_reasoning(&mut self, now: Option<f64>) {
+        let Some(index) = self.reasoning_index.take() else {
+            return;
+        };
+        let remove = match self.entries.get_mut(index) {
+            Some(entry) => {
+                entry.streaming = false;
+                entry.finished_at = entry.finished_at.or(now);
+                entry.text.trim().is_empty()
+            }
+            None => return,
+        };
+        if remove {
+            self.entries.remove(index);
+            self.reindex_streaming(index);
         }
     }
 
@@ -381,7 +438,8 @@ impl Timeline {
         match event.kind.as_str() {
             "message.start" => {
                 // A new segment begins. Any unclosed previous segment must not absorb new text.
-                self.finalize_streaming();
+                self.finalize_assistant(now);
+                self.finalize_reasoning(now);
             }
             "message.delta" => {
                 if let Some(text) = payload.get("text").and_then(Value::as_str)
@@ -390,7 +448,25 @@ impl Timeline {
                     self.append_delta(text, now);
                 }
             }
+            "reasoning.delta" => {
+                if let Some(text) = payload.get("text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    self.append_reasoning_delta(text, now);
+                }
+            }
+            "reasoning.available" => {
+                if let Some(text) = payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    self.set_reasoning_summary(text, now);
+                }
+            }
             "message.complete" => {
+                self.finalize_reasoning(now);
                 let final_text = payload
                     .get("text")
                     .and_then(Value::as_str)
@@ -401,16 +477,17 @@ impl Timeline {
                             entry.text = text.to_owned();
                             entry.finished_at = now;
                         }
-                        self.finalize_streaming();
+                        self.finalize_assistant(now);
                     } else {
                         let _ = self.push_message(EntryRole::Assistant, text.to_owned(), now);
                     }
                 } else {
-                    self.finalize_streaming();
+                    self.finalize_assistant(now);
                 }
             }
             "tool.start" => {
-                self.finalize_streaming();
+                self.finalize_assistant(now);
+                self.finalize_reasoning(now);
                 let tool_id = str_field(payload, "tool_id")
                     .or_else(|| str_field(payload, "tool_call_id"))
                     .unwrap_or_else(|| self.next_id("tool"));
@@ -562,7 +639,8 @@ impl Timeline {
                 }
             }
             "error" => {
-                self.finalize_streaming();
+                self.finalize_assistant(now);
+                self.finalize_reasoning(now);
                 let text = str_field(payload, "message")
                     .or_else(|| str_field(payload, "error"))
                     .unwrap_or_else(|| "Hermes reported an error.".to_owned());
@@ -573,6 +651,7 @@ impl Timeline {
     }
 
     fn append_delta(&mut self, delta: &str, now: Option<f64>) {
+        self.finalize_reasoning(now);
         if let Some(index) = self.streaming_index
             && let Some(entry) = self.entries.get_mut(index)
         {
@@ -601,10 +680,83 @@ impl Timeline {
         self.streaming_index = Some(self.entries.len() - 1);
     }
 
+    fn append_reasoning_delta(&mut self, delta: &str, now: Option<f64>) {
+        if let Some(index) = self.reasoning_index
+            && let Some(entry) = self.entries.get_mut(index)
+        {
+            entry.text.push_str(delta);
+            if entry.timestamp.is_none() {
+                entry.timestamp = now;
+            }
+            return;
+        }
+        self.finalize_assistant(now);
+        let id = self.next_id("reasoning");
+        self.entries.push(Entry {
+            id,
+            role: EntryRole::Reasoning,
+            text: delta.to_owned(),
+            title: None,
+            detail: None,
+            tool_name: None,
+            args: None,
+            tool_call_id: None,
+            result: None,
+            error: None,
+            status: EntryStatus::Done,
+            streaming: true,
+            timestamp: now,
+            finished_at: None,
+            row_id: None,
+            attachments: Vec::new(),
+        });
+        self.reasoning_index = Some(self.entries.len() - 1);
+    }
+
+    fn set_reasoning_summary(&mut self, text: &str, now: Option<f64>) {
+        if let Some(index) = self.reasoning_index {
+            if let Some(entry) = self.entries.get_mut(index) {
+                entry.text = text.to_owned();
+                entry.timestamp = entry.timestamp.or(now);
+            }
+            return;
+        }
+        // A late replacement summary must not paint after answer text already started.
+        if self
+            .entries
+            .last()
+            .is_some_and(|entry| entry.role == EntryRole::Assistant && entry.streaming)
+        {
+            return;
+        }
+        self.finalize_assistant(now);
+        let id = self.next_id("reasoning");
+        self.entries.push(Entry {
+            id,
+            role: EntryRole::Reasoning,
+            text: text.to_owned(),
+            title: None,
+            detail: None,
+            tool_name: None,
+            args: None,
+            tool_call_id: None,
+            result: None,
+            error: None,
+            status: EntryStatus::Done,
+            streaming: true,
+            timestamp: now,
+            finished_at: None,
+            row_id: None,
+            attachments: Vec::new(),
+        });
+        self.reasoning_index = Some(self.entries.len() - 1);
+    }
+
     fn push_message(&mut self, role: EntryRole, text: String, timestamp: Option<f64>) -> String {
         let prefix = match role {
             EntryRole::User => "user",
             EntryRole::Assistant => "assistant",
+            EntryRole::Reasoning => "reasoning",
             EntryRole::Tool => "tool",
             EntryRole::System => "system",
         };
@@ -621,6 +773,10 @@ impl Timeline {
 
     fn reindex_streaming(&mut self, removed_index: usize) {
         self.streaming_index = match self.streaming_index {
+            Some(index) if index >= removed_index => index.checked_sub(1),
+            other => other,
+        };
+        self.reasoning_index = match self.reasoning_index {
             Some(index) if index >= removed_index => index.checked_sub(1),
             other => other,
         };
@@ -685,6 +841,137 @@ fn transcript_text(message: &TranscriptMessage) -> String {
     }
 }
 
+fn transcript_reasoning_text(message: &TranscriptMessage) -> String {
+    if let Some(display) = message.display_reasoning.as_ref() {
+        return reasoning_plain_value(display);
+    }
+    for value in [
+        message.reasoning.as_ref(),
+        message.reasoning_content.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let text = reasoning_plain_value(value);
+        if !text.trim().is_empty() {
+            return text;
+        }
+    }
+    reasoning_details_text(message.reasoning_details.as_ref())
+}
+
+fn reasoning_plain_value(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.trim().to_owned(),
+        Value::Array(items) => {
+            let mut parts: Vec<String> = Vec::new();
+            for item in items {
+                let part = reasoning_plain_value(item);
+                if !part.is_empty() && !parts.contains(&part) {
+                    parts.push(part);
+                }
+            }
+            parts.join("\n\n")
+        }
+        Value::Object(map) => {
+            for key in ["summary", "thinking", "content", "text"] {
+                if let Some(text) = map
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                {
+                    return text.to_owned();
+                }
+            }
+            String::new()
+        }
+        _ => String::new(),
+    }
+}
+
+fn reasoning_details_text(details: Option<&Value>) -> String {
+    let Some(details) = details else {
+        return String::new();
+    };
+    let parsed;
+    let blocks = match details {
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.starts_with('[') || trimmed.starts_with('{') {
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(value) => {
+                        parsed = Some(value);
+                        parsed.as_ref().unwrap_or(&Value::Null)
+                    }
+                    Err(_) => return String::new(),
+                }
+            } else {
+                return trimmed.to_owned();
+            }
+        }
+        other => other,
+    };
+    let mut parts = Vec::new();
+    collect_reasoning_details(blocks, &mut parts, false);
+    parts.join("\n\n")
+}
+
+fn collect_reasoning_details(node: &Value, parts: &mut Vec<String>, nested: bool) {
+    match node {
+        Value::Array(items) => {
+            for item in items {
+                collect_reasoning_details(item, parts, nested);
+            }
+        }
+        Value::String(text) if !nested => {
+            push_reasoning_part(parts, text);
+        }
+        Value::Object(map) => {
+            let kind = map.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind == "reasoning.summary" {
+                if let Some(text) = map.get("summary").and_then(Value::as_str) {
+                    push_reasoning_part(parts, text);
+                }
+            } else if kind == "reasoning.text" {
+                if let Some(text) = map.get("text").and_then(Value::as_str) {
+                    push_reasoning_part(parts, text);
+                }
+            } else if nested {
+                if let Some(text) = map.get("thinking").and_then(Value::as_str) {
+                    push_reasoning_part(parts, text);
+                }
+            } else {
+                for key in ["summary", "thinking", "content", "text"] {
+                    if let Some(text) = map.get(key).and_then(Value::as_str)
+                        && push_reasoning_part(parts, text)
+                    {
+                        break;
+                    }
+                }
+            }
+            for (key, value) in map {
+                if matches!(key.as_str(), "signature" | "projection" | "data" | "type") {
+                    continue;
+                }
+                if value.is_array() || value.is_object() {
+                    collect_reasoning_details(value, parts, true);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_reasoning_part(parts: &mut Vec<String>, text: &str) -> bool {
+    let text = text.trim();
+    if text.is_empty() || parts.iter().any(|part| part == text) {
+        return false;
+    }
+    parts.push(text.to_owned());
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -705,16 +992,161 @@ mod tests {
     }
 
     #[test]
-    fn history_skips_empty_assistant_rows_and_summarizes_tools() {
+    fn history_keeps_reasoning_as_thoughts_and_summarizes_tools() {
         let mut timeline = Timeline::new();
         timeline.load_history(&history());
         let entries = timeline.entries();
-        assert_eq!(entries.len(), 3);
+        assert_eq!(entries.len(), 4);
         assert_eq!(entries[0].role, EntryRole::User);
-        assert_eq!(entries[1].role, EntryRole::Tool);
-        assert_eq!(entries[1].title.as_deref(), Some("Read · README"));
-        assert_eq!(entries[2].role, EntryRole::Assistant);
-        assert!(entries[2].text.starts_with("## Answer"));
+        assert_eq!(entries[1].role, EntryRole::Reasoning);
+        assert_eq!(entries[1].text, "thinking");
+        assert!(!entries[1].streaming);
+        assert_eq!(entries[2].role, EntryRole::Tool);
+        assert_eq!(entries[2].title.as_deref(), Some("Read · README"));
+        assert_eq!(entries[3].role, EntryRole::Assistant);
+        assert!(entries[3].text.starts_with("## Answer"));
+    }
+
+    #[test]
+    fn reasoning_deltas_stream_thoughts_around_tools_and_answers() {
+        let mut timeline = Timeline::new();
+        timeline.apply_event_at(&event("message.start", json!({})), Some(1.0));
+        timeline.apply_event_at(
+            &event("reasoning.delta", json!({"text": "I should "})),
+            Some(2.0),
+        );
+        timeline.apply_event_at(
+            &event("reasoning.delta", json!({"text": "check the files."})),
+            Some(2.5),
+        );
+        let thought = &timeline.entries()[0];
+        assert_eq!(thought.role, EntryRole::Reasoning);
+        assert_eq!(thought.text, "I should check the files.");
+        assert!(thought.streaming);
+        assert_eq!(thought.timestamp, Some(2.0));
+
+        timeline.apply_event_at(
+            &event(
+                "tool.start",
+                json!({"tool_id": "t1", "name": "terminal", "context": "Inspect"}),
+            ),
+            Some(3.0),
+        );
+        assert!(!timeline.entries()[0].streaming);
+        assert_eq!(timeline.entries()[0].finished_at, Some(3.0));
+        timeline.apply_event_at(
+            &event("tool.complete", json!({"tool_id": "t1", "summary": "ok"})),
+            Some(4.0),
+        );
+        timeline.apply_event_at(
+            &event("reasoning.delta", json!({"text": "Now I can answer."})),
+            Some(5.0),
+        );
+        timeline.apply_event_at(&event("message.delta", json!({"text": "Done."})), Some(6.0));
+        timeline.apply_event_at(
+            &event("message.complete", json!({"text": "Done."})),
+            Some(7.0),
+        );
+        let entries = timeline.entries();
+        let roles: Vec<EntryRole> = entries.iter().map(|entry| entry.role).collect();
+        assert_eq!(
+            roles,
+            [
+                EntryRole::Reasoning,
+                EntryRole::Tool,
+                EntryRole::Reasoning,
+                EntryRole::Assistant,
+            ]
+        );
+        assert_eq!(entries[2].text, "Now I can answer.");
+        assert!(!entries[2].streaming);
+        assert_eq!(entries[2].finished_at, Some(6.0));
+        assert_eq!(entries[3].text, "Done.");
+        assert!(!entries[3].streaming);
+        assert_eq!(entries[3].finished_at, Some(7.0));
+    }
+
+    #[test]
+    fn reasoning_available_replaces_the_streamed_thought_once() {
+        let mut timeline = Timeline::new();
+        timeline.apply_event_at(
+            &event("reasoning.delta", json!({"text": "draft thought"})),
+            Some(1.0),
+        );
+        timeline.apply_event_at(
+            &event(
+                "reasoning.available",
+                json!({"text": "Final summary thought."}),
+            ),
+            Some(2.0),
+        );
+        assert_eq!(timeline.entries().len(), 1);
+        assert_eq!(timeline.entries()[0].text, "Final summary thought.");
+        assert!(timeline.entries()[0].streaming);
+        timeline.apply_event_at(
+            &event("message.delta", json!({"text": "Answer."})),
+            Some(3.0),
+        );
+        let roles: Vec<EntryRole> = timeline.entries().iter().map(|entry| entry.role).collect();
+        assert_eq!(roles, [EntryRole::Reasoning, EntryRole::Assistant]);
+        assert_eq!(timeline.entries()[0].text, "Final summary thought.");
+        assert!(!timeline.entries()[0].streaming);
+        assert_eq!(timeline.entries()[0].finished_at, Some(3.0));
+
+        // A late replacement summary after answer text started must not add a second block.
+        timeline.apply_event_at(
+            &event(
+                "reasoning.available",
+                json!({"text": "Late duplicate summary."}),
+            ),
+            Some(3.5),
+        );
+        let roles: Vec<EntryRole> = timeline.entries().iter().map(|entry| entry.role).collect();
+        assert_eq!(roles, [EntryRole::Reasoning, EntryRole::Assistant]);
+        assert_eq!(timeline.entries()[1].text, "Answer.");
+    }
+
+    #[test]
+    fn history_extracts_reasoning_content_details_and_display_projection() {
+        let mut timeline = Timeline::new();
+        timeline.load_history(&[
+            serde_json::from_value(json!({
+                "role": "assistant",
+                "text": "",
+                "reasoning_content": "From reasoning_content"
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "role": "assistant",
+                "text": "Structured reply",
+                "reasoning_details": "[{\"type\":\"thinking\",\"thinking\":\"Structured thought.\",\"signature\":\"opaque\"}]"
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "role": "assistant",
+                "text": "Projected reply",
+                "reasoning": "raw thought",
+                "display_reasoning": "projected thought"
+            }))
+            .unwrap(),
+        ]);
+        let entries = timeline.entries();
+        let roles: Vec<EntryRole> = entries.iter().map(|entry| entry.role).collect();
+        assert_eq!(
+            roles,
+            [
+                EntryRole::Reasoning,
+                EntryRole::Reasoning,
+                EntryRole::Assistant,
+                EntryRole::Reasoning,
+                EntryRole::Assistant,
+            ]
+        );
+        assert_eq!(entries[0].text, "From reasoning_content");
+        assert_eq!(entries[1].text, "Structured thought.");
+        assert_eq!(entries[2].text, "Structured reply");
+        assert_eq!(entries[3].text, "projected thought");
+        assert_eq!(entries[4].text, "Projected reply");
     }
 
     #[test]
@@ -988,12 +1420,15 @@ mod tests {
         assert_eq!(groups.len(), 1);
         assert_eq!(groups[0].duration_seconds, Some(12.0));
 
-        // A single history tool row can end at the following assistant row's timestamp.
+        // A single history tool row can end at the following assistant row's timestamp, even when
+        // that row projects its reasoning before the reply.
         let mut single = Timeline::new();
         single.load_history(&[
             serde_json::from_value(json!({"role":"tool","name":"a","timestamp":100.0})).unwrap(),
-            serde_json::from_value(json!({"role":"assistant","text":"Done","timestamp":104.0}))
-                .unwrap(),
+            serde_json::from_value(
+                json!({"role":"assistant","text":"Done","reasoning":"thought","timestamp":104.0}),
+            )
+            .unwrap(),
         ]);
         assert_eq!(single.tool_groups()[0].duration_seconds, Some(4.0));
     }

@@ -31,6 +31,8 @@ const BODY_STRONG: TextStyle = TextStyle::new(14.0, 600.0).lh(21.5);
 const SMALL: TextStyle = TextStyle::new(12.0, 500.0).lh(17.0);
 const SMALL_REGULAR: TextStyle = TextStyle::new(12.0, 400.0).lh(17.0);
 const SMALL_STRONG: TextStyle = TextStyle::new(12.0, 600.0).lh(17.0);
+const THOUGHT: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0);
+const THOUGHT_STRONG: TextStyle = TextStyle::new(13.0, 600.0).lh(20.0);
 const TITLE: TextStyle = TextStyle::new(15.5, 600.0).lh(21.0);
 const BRAND: TextStyle = TextStyle::new(15.0, 700.0).lh(20.0);
 const CODE: TextStyle = TextStyle::new(12.5, 400.0).lh(19.0).mono();
@@ -1999,6 +2001,11 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
             }
             let show_edit = last_user == Some(index) && !state.busy;
             let show_regenerate = last_user.is_some_and(|user| index > user) && !state.busy;
+            let thought_open = entry.role == EntryRole::Reasoning
+                && state.thought_expanded(
+                    &format!("{}:{}", state.transcript_epoch(), entry.id),
+                    entry.streaming,
+                );
             // Unchanged entries reuse their built Rune subtree instead of re-parsing Markdown,
             // re-highlighting code and recreating widgets on every keystroke or token delta.
             let version = (
@@ -2010,8 +2017,7 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
                 entry.title.as_deref(),
                 entry.detail.as_deref(),
                 entry.attachments.as_slice(),
-                show_edit,
-                show_regenerate,
+                (show_edit, show_regenerate, thought_open),
                 media_generation,
                 avatar_version,
             );
@@ -2259,6 +2265,21 @@ fn render_entry(
                 .child(avatar)
                 .child(bubbles)
         }
+        EntryRole::Reasoning => {
+            let action_key = format!("{}:{}", state.transcript_epoch(), entry.id);
+            let default_open = entry.streaming;
+            let expanded = state.thought_expanded(&action_key, default_open);
+            thought_row(
+                key,
+                action_key,
+                expanded,
+                default_open,
+                entry,
+                state,
+                p,
+                reduced_motion,
+            )
+        }
         EntryRole::Tool => {
             let action_key = format!("{}:{}", state.transcript_epoch(), entry.id);
             let expanded = state.tool_action_expanded(&action_key);
@@ -2292,6 +2313,308 @@ fn render_entry(
                 ),
         ),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn thought_row(
+    key: String,
+    action_state_key: String,
+    expanded: bool,
+    default_open: bool,
+    entry: &Entry,
+    state: &State,
+    p: &Palette,
+    reduced_motion: bool,
+) -> El {
+    let live = entry.streaming;
+    let label = thought_label(entry);
+    let display = reasoning_display_text(&entry.text);
+    let snippet = thought_snippet(&entry.text, live);
+    let label_el = if live && !reduced_motion {
+        shimmer_tool_title(&format!("{key}-title"), label.clone(), SMALL, p)
+    } else {
+        text(label.clone())
+            .key(format!("{key}-title"))
+            .font(SMALL)
+            .color(p.text_muted)
+    };
+    let mut header = row()
+        .key(format!("{key}-toggle"))
+        .role("button")
+        .label(format!(
+            "{label}. {} thought details",
+            if expanded { "Hide" } else { "Show" }
+        ))
+        .expanded(expanded)
+        .focusable(true)
+        .press_on_return()
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .h(28.0)
+        .px(4.0)
+        .radius(6.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(p.hover)
+        .press_fill(p.selected)
+        .on_press(move |s: &mut State| s.toggle_thought(&action_state_key, default_open))
+        .child(
+            icon(&glyphs::CHEVRON_DOWN, 12.0)
+                .key(format!("{key}-caret"))
+                .color(p.text_faint)
+                .icon_rotation(if expanded {
+                    0.0
+                } else {
+                    -std::f32::consts::FRAC_PI_2
+                })
+                .motion(Spring::new(0.18, 0.0))
+                .a11y_hidden(),
+        )
+        .child(label_el);
+    if !expanded && !snippet.is_empty() {
+        header = header.child(
+            text(snippet)
+                .key(format!("{key}-snippet"))
+                .font(SMALL)
+                .color(p.text_faint)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+    }
+    let mut row_el = col()
+        .key(key.clone())
+        .w_full()
+        .gap(if expanded { 4.0 } else { 0.0 })
+        .child(header);
+    if !display.trim().is_empty() {
+        let content = col()
+            .key(format!("{key}-body"))
+            .w_full()
+            .min_w(0.0)
+            .pl(22.0)
+            .pr(8.0)
+            .pb(6.0)
+            .selection_group(true)
+            .freeze_while_selected(true)
+            .child(thought_markdown(
+                &format!("{key}-thought"),
+                &display,
+                state,
+                p,
+            ));
+        let body = col()
+            .key(format!("{key}-body-slot"))
+            .w_full()
+            .min_w(0.0)
+            .child(content)
+            .animated_height_auto(expanded, Curve::tween_proportional(0.20, Easing::EASE_OUT));
+        row_el = row_el.child(body);
+    }
+    row_el
+}
+
+fn thought_label(entry: &Entry) -> String {
+    if entry.streaming {
+        return "Thinking".to_owned();
+    }
+    let Some(seconds) = entry
+        .timestamp
+        .zip(entry.finished_at)
+        .filter(|(start, finish)| finish >= start)
+        .map(|(start, finish)| finish - start)
+    else {
+        return "Thought".to_owned();
+    };
+    if seconds < 1.0 {
+        "Thought briefly".to_owned()
+    } else {
+        format!("Thought for {}", format_work_duration(seconds))
+    }
+}
+
+const REASONING_TAGS: [&str; 7] = [
+    "think",
+    "thinking",
+    "reasoning",
+    "thought",
+    "reasoning_scratchpad",
+    "scratchpad",
+    "analysis",
+];
+
+/// Unwrap provider `<think>`-style tags so the thought body and its snippet show readable text.
+fn reasoning_display_text(raw: &str) -> String {
+    let text = strip_closed_reasoning_tags(raw);
+    let mut lines = Vec::new();
+    for line in text.lines() {
+        let trimmed_start = line.trim_start();
+        let leading = &line[..line.len() - trimmed_start.len()];
+        let lower = trimmed_start.to_ascii_lowercase();
+        let mut body = trimmed_start;
+        for tag in REASONING_TAGS {
+            let open = format!("<{tag}>");
+            if lower.starts_with(&open) {
+                body = &trimmed_start[open.len()..];
+                break;
+            }
+        }
+        let trimmed_end = body.trim_end();
+        let trailing = &body[trimmed_end.len()..];
+        let lower_end = trimmed_end.to_ascii_lowercase();
+        let mut body_end = trimmed_end;
+        for tag in REASONING_TAGS {
+            let close = format!("</{tag}>");
+            if lower_end.ends_with(&close) {
+                body_end = &trimmed_end[..trimmed_end.len() - close.len()];
+                break;
+            }
+        }
+        lines.push(format!("{leading}{body_end}{trailing}"));
+    }
+    lines.join("\n")
+}
+
+fn strip_closed_reasoning_tags(raw: &str) -> String {
+    let mut text = raw.to_owned();
+    loop {
+        let lower = text.to_ascii_lowercase();
+        let mut replaced = None;
+        for tag in REASONING_TAGS {
+            let open = format!("<{tag}>");
+            let Some(start) = lower.find(&open) else {
+                continue;
+            };
+            let inner_start = start + open.len();
+            let close = format!("</{tag}>");
+            let Some(offset) = lower[inner_start..].find(&close) else {
+                continue;
+            };
+            let end = inner_start + offset;
+            let mut next = String::with_capacity(text.len() - open.len() - close.len());
+            next.push_str(&text[..start]);
+            next.push_str(&text[inner_start..end]);
+            next.push_str(&text[end + close.len()..]);
+            replaced = Some(next);
+            break;
+        }
+        match replaced {
+            Some(next) => text = next,
+            None => break,
+        }
+    }
+    text
+}
+
+fn thought_snippet(text: &str, live: bool) -> String {
+    const SNIPPET_MAX_CHARS: usize = 160;
+    let display = reasoning_display_text(text);
+    let lines: Vec<String> = display
+        .lines()
+        .map(|line| {
+            let line = line.trim_start_matches(|c: char| {
+                c.is_whitespace() || matches!(c, '#' | '>' | '*' | '-' | '•')
+            });
+            line.chars()
+                .filter(|c| !matches!(c, '*' | '_' | '`'))
+                .collect::<String>()
+                .trim()
+                .to_owned()
+        })
+        .filter(|line| !line.is_empty())
+        .collect();
+    let Some(line) = (if live { lines.last() } else { lines.first() }) else {
+        return String::new();
+    };
+    if line.chars().count() > SNIPPET_MAX_CHARS {
+        let mut clipped: String = line.chars().take(SNIPPET_MAX_CHARS).collect();
+        clipped.push('…');
+        clipped
+    } else {
+        line.clone()
+    }
+}
+
+fn thought_markdown(prefix: &str, source: &str, state: &State, p: &Palette) -> El {
+    let blocks = parse_blocks(source);
+    let mut column = col().key(prefix.to_owned()).w_full().min_w(0.0).gap(6.0);
+    for (index, block) in blocks.iter().enumerate() {
+        let key = format!("{prefix}-b{index}");
+        let element = match block {
+            Block::Paragraph(markdown) => {
+                inline_text(parse_inline(markdown), THOUGHT, p, p.text_muted)
+                    .key(format!("{key}-text"))
+            }
+            Block::Media { path } => media_card(&key, path, state, p),
+            Block::Heading { text, .. } => {
+                inline_text(parse_inline(text), THOUGHT_STRONG, p, p.text_muted)
+                    .key(format!("{key}-text"))
+            }
+            Block::Code { lang, code } => code_block(&key, lang, code, p),
+            Block::ListItem {
+                marker,
+                indent,
+                text: content,
+            } => row()
+                .key(key)
+                .w_full()
+                .items_start()
+                .gap(6.0)
+                .pl(4.0 + *indent as f32)
+                .child(
+                    text(
+                        if marker.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                            marker.clone()
+                        } else {
+                            "•".to_owned()
+                        },
+                    )
+                    .font(THOUGHT)
+                    .color(p.text_faint)
+                    .w(18.0),
+                )
+                .child(col().grow(1.0).min_w(0.0).child(inline_text(
+                    parse_inline(content),
+                    THOUGHT,
+                    p,
+                    p.text_muted,
+                ))),
+            Block::Quote(text) => row()
+                .key(key)
+                .w_full()
+                .gap(0.0)
+                .child(el().w(2.0).radius(1.0).fill(p.border))
+                .child(col().grow(1.0).min_w(0.0).pl(8.0).child(inline_text(
+                    parse_inline(text),
+                    TextStyle::new(13.0, 400.0).lh(20.0).italic(),
+                    p,
+                    p.text_muted,
+                ))),
+            Block::Table {
+                headers,
+                alignments,
+                rows,
+            } => table_view(&key, headers, alignments, rows, p),
+            Block::Rule => el()
+                .key(key)
+                .w_full()
+                .h(1.0)
+                .fill(p.border_soft)
+                .mt(2.0)
+                .mb(2.0),
+        };
+        column = column.child(element);
+    }
+    if blocks.is_empty() {
+        column = column.child(
+            text(source.to_owned())
+                .font(THOUGHT)
+                .color(p.text_muted)
+                .w_full()
+                .wrap(),
+        );
+    }
+    column
 }
 
 fn entry_action_button(key: String, label: &str, p: &Palette) -> El {

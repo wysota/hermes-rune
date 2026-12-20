@@ -790,6 +790,16 @@ pub struct TranscriptMessage {
     pub text: Option<String>,
     #[serde(default)]
     pub content: Option<Value>,
+    /// Model reasoning persisted on an assistant row (`reasoning`, `reasoning_content` or
+    /// structured `reasoning_details`); `display_reasoning` wins when the gateway projects it.
+    #[serde(default)]
+    pub reasoning: Option<Value>,
+    #[serde(default)]
+    pub reasoning_content: Option<Value>,
+    #[serde(default)]
+    pub reasoning_details: Option<Value>,
+    #[serde(default)]
+    pub display_reasoning: Option<Value>,
     #[serde(default)]
     pub tool_call_id: Option<String>,
     #[serde(default)]
