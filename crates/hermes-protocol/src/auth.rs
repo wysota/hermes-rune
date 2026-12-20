@@ -7,11 +7,14 @@
 //! 4. `POST {base}/api/webapp/socket-ticket?socket=gateway` (cookie-authenticated) → one-use ticket.
 //! 5. Dial `ws(s)://{base}/api/ws?native_dial=browser&ticket=…`.
 //!
-//! The password is exchanged for cookies inside one HTTP client and is never stored on
-//! [`RemoteSession`], logged, or written to disk. The session can mint fresh tickets for
-//! reconnects until the remote expires the session cookie.
+//! Basic-auth gateways sign session cookies with a per-process secret unless the operator sets
+//! `HERMES_DASHBOARD_BASIC_AUTH_SECRET`, so restarting the gateway invalidates the cookie jar.
+//! [`RemoteSession`] therefore keeps the login (provider, username, password) in memory for this
+//! process only and transparently signs in again on a 401/403 before retrying a ticket mint or a
+//! session-list request. Credentials are never logged, displayed, or written to disk.
 
 use std::fmt;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -100,12 +103,32 @@ struct TicketBody {
     ticket: String,
 }
 
-/// A signed-in remote gateway holding only the session cookie jar and HTTP client. It can mint a
-/// fresh one-use WebSocket ticket for every dial without retaining the user's password.
+/// Login retained in process memory so a restarted gateway (or an expired cookie) can be
+/// re-authenticated without showing the sign-in card again. Its `Debug` output is redacted.
+#[derive(Clone)]
+struct StoredLogin {
+    provider: String,
+    username: String,
+    password: String,
+}
+
+impl fmt::Debug for StoredLogin {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StoredLogin")
+            .field("provider", &self.provider)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .finish()
+    }
+}
+
+/// A signed-in remote gateway: cookie-jar HTTP client plus in-memory login for transparent
+/// re-authentication. Every dial mints a fresh one-use WebSocket ticket.
 pub struct RemoteSession {
     base_url: String,
     display_host: String,
-    client: reqwest::blocking::Client,
+    client: Mutex<reqwest::blocking::Client>,
+    login: Option<StoredLogin>,
 }
 
 impl fmt::Debug for RemoteSession {
@@ -114,8 +137,16 @@ impl fmt::Debug for RemoteSession {
             .field("base_url", &self.base_url)
             .field("display_host", &self.display_host)
             .field("client", &"<cookie session>")
+            .field("login", &self.login)
             .finish()
     }
+}
+
+/// Internal HTTP failure classification: only `Auth` is allowed to trigger a re-login or reset
+/// the UI back to the sign-in card. Network errors and 5xx/429 answers stay retryable `Other`.
+enum HttpFailure {
+    Auth,
+    Other(ProtocolError),
 }
 
 impl RemoteSession {
@@ -128,52 +159,81 @@ impl RemoteSession {
         &self.display_host
     }
 
-    /// Read one page of the authoritative session list through the signed-in HTTP session.
+    fn current_client(&self) -> reqwest::blocking::Client {
+        self.client
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn install_client(&self, client: reqwest::blocking::Client) {
+        *self
+            .client
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = client;
+    }
+
+    /// Sign in again with the in-memory login and replace the cookie jar. Returns `Auth` only when
+    /// the gateway actually rejects the credentials; transport/5xx failures stay retryable.
+    fn reauthenticate(&self) -> Result<(), ProtocolError> {
+        let Some(login) = &self.login else {
+            return Err(ProtocolError::Auth(
+                "Remote sign-in expired or was rejected. Sign in again.".to_owned(),
+            ));
+        };
+        let client = http_client()?;
+        password_login_with_client(
+            &client,
+            &self.base_url,
+            &self.display_host,
+            &login.provider,
+            &login.username,
+            &login.password,
+        )?;
+        self.install_client(client);
+        Ok(())
+    }
+
+    /// Read one page of the authoritative session list. A cookie rejected by a restarted gateway
+    /// is renewed once from the in-memory login before giving up.
     pub fn list_sessions(
         &self,
         limit: usize,
         offset: usize,
     ) -> Result<PaginatedSessions, ProtocolError> {
-        list_sessions_with(&self.client, &self.base_url, None, limit, offset)
+        for attempt in 0..2 {
+            let client = self.current_client();
+            match list_sessions_with(&client, &self.base_url, None, limit, offset) {
+                Ok(page) => return Ok(page),
+                Err(HttpFailure::Auth) if attempt == 0 && self.login.is_some() => {
+                    self.reauthenticate()?;
+                }
+                Err(HttpFailure::Auth) => return Err(auth_expired()),
+                Err(HttpFailure::Other(error)) => return Err(error),
+            }
+        }
+        Err(auth_expired())
     }
 
     /// Mint a fresh one-use gateway socket ticket and return the browser-compatible dial target.
+    /// If the cookie was invalidated (typically by a gateway restart), signs in again with the
+    /// retained in-memory login and mints a new ticket without asking the user.
     pub fn gateway_target(&self) -> Result<GatewayTarget, ProtocolError> {
-        let ticket_url = format!("{}/api/webapp/socket-ticket?socket=gateway", self.base_url);
-        let response = self
-            .client
-            .post(&ticket_url)
-            .header(reqwest::header::ACCEPT, "application/json")
-            .send()
-            .map_err(|error| {
-                ProtocolError::Auth(format!(
-                    "Could not request a gateway socket ticket: {}",
-                    transport_reason(&error)
-                ))
-            })?;
-        let status = response.status();
-        if !status.is_success() {
-            let message = error_message(response);
-            return Err(ProtocolError::Auth(match status.as_u16() {
-                401 | 403 => "Remote sign-in expired or was rejected. Sign in again.".to_owned(),
-                _ => format!(
-                    "Gateway refused the socket ticket (HTTP {}): {message}",
-                    status.as_u16()
-                ),
-            }));
+        for attempt in 0..2 {
+            let client = self.current_client();
+            match request_ticket(&client, &self.base_url, &self.display_host) {
+                Ok(ticket) => return self.target_from_ticket(&ticket),
+                Err(HttpFailure::Auth) if attempt == 0 && self.login.is_some() => {
+                    self.reauthenticate()?;
+                }
+                Err(HttpFailure::Auth) => return Err(auth_expired()),
+                Err(HttpFailure::Other(error)) => return Err(error),
+            }
         }
-        let body: TicketBody = response.json().map_err(|error| {
-            ProtocolError::Auth(format!(
-                "Gateway returned an invalid socket ticket: {error}"
-            ))
-        })?;
-        let ticket = body.ticket.trim();
-        if ticket.is_empty() {
-            return Err(ProtocolError::Auth(
-                "Gateway returned an empty socket ticket.".to_owned(),
-            ));
-        }
+        Err(auth_expired())
+    }
 
+    fn target_from_ticket(&self, ticket: &str) -> Result<GatewayTarget, ProtocolError> {
         let mut ws_url = Url::parse(&format!("{}/api/ws", self.base_url)).map_err(|error| {
             ProtocolError::Config(format!(
                 "Could not build the gateway WebSocket URL: {error}"
@@ -206,6 +266,56 @@ impl RemoteSession {
             protocol: None,
         })
     }
+}
+
+fn auth_expired() -> ProtocolError {
+    ProtocolError::Auth("Remote sign-in expired or was rejected. Sign in again.".to_owned())
+}
+
+fn request_ticket(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    display_host: &str,
+) -> Result<String, HttpFailure> {
+    let ticket_url = format!("{base_url}/api/webapp/socket-ticket?socket=gateway");
+    let response = client
+        .post(&ticket_url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .send()
+        .map_err(|error| {
+            HttpFailure::Other(ProtocolError::Transport(format!(
+                "Could not reach gateway {display_host} to request a socket ticket: {}",
+                transport_reason(&error)
+            )))
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let message = error_message(response);
+        return Err(match code {
+            // A gated gateway answers 401, while some proxies redirect an expired cookie to /login.
+            300..=399 | 401 | 403 => HttpFailure::Auth,
+            // A restarting gateway/proxy can answer 429/5xx briefly; keep those retryable.
+            408 | 429 | 500..=599 => HttpFailure::Other(ProtocolError::Transport(format!(
+                "Gateway is not ready for a socket ticket (HTTP {code}): {message}"
+            ))),
+            _ => HttpFailure::Other(ProtocolError::Auth(format!(
+                "Gateway refused the socket ticket (HTTP {code}): {message}"
+            ))),
+        });
+    }
+    let body: TicketBody = response.json().map_err(|error| {
+        HttpFailure::Other(ProtocolError::Transport(format!(
+            "Gateway returned an invalid socket ticket: {error}"
+        )))
+    })?;
+    let ticket = body.ticket.trim();
+    if ticket.is_empty() {
+        return Err(HttpFailure::Other(ProtocolError::Auth(
+            "Gateway returned an empty socket ticket.".to_owned(),
+        )));
+    }
+    Ok(ticket.to_owned())
 }
 
 /// Normalise an HTTP(S) or WS(S) remote URL into the HTTP(S) base used for auth calls: no query,
@@ -263,7 +373,7 @@ fn http_client() -> Result<reqwest::blocking::Client, ProtocolError> {
         .user_agent(format!("hermes-rune/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|error| {
-            ProtocolError::Auth(format!("Could not initialize the HTTP client: {error}"))
+            ProtocolError::Transport(format!("Could not initialize the HTTP client: {error}"))
         })
 }
 
@@ -278,7 +388,13 @@ pub fn list_remote_sessions(
 ) -> Result<PaginatedSessions, ProtocolError> {
     let (_parsed, base_url, _host) = http_base(url)?;
     let client = http_client()?;
-    list_sessions_with(&client, &base_url, token, limit, offset)
+    list_sessions_with(&client, &base_url, token, limit, offset).map_err(|failure| match failure {
+        HttpFailure::Auth => ProtocolError::Auth(
+            "Remote session list was rejected (authentication missing, expired, or not allowed)."
+                .to_owned(),
+        ),
+        HttpFailure::Other(error) => error,
+    })
 }
 
 fn list_sessions_with(
@@ -287,7 +403,7 @@ fn list_sessions_with(
     token: Option<&str>,
     limit: usize,
     offset: usize,
-) -> Result<PaginatedSessions, ProtocolError> {
+) -> Result<PaginatedSessions, HttpFailure> {
     let url = format!(
         "{base_url}/api/sessions?limit={limit}&offset={offset}&min_messages=0&archived=exclude&order=recent&exclude_sources=cron"
     );
@@ -299,23 +415,29 @@ fn list_sessions_with(
         request = request.header("X-Hermes-Session-Token", token);
     }
     let response = request.send().map_err(|error| {
-        ProtocolError::Auth(format!(
+        HttpFailure::Other(ProtocolError::Transport(format!(
             "Could not list remote sessions: {}",
             transport_reason(&error)
-        ))
+        )))
     })?;
     let status = response.status();
     if !status.is_success() {
-        return Err(ProtocolError::Auth(format!(
-            "Remote session list failed (HTTP {}): {}",
-            status.as_u16(),
-            error_message(response)
-        )));
+        let code = status.as_u16();
+        let message = error_message(response);
+        return Err(match code {
+            300..=399 | 401 | 403 => HttpFailure::Auth,
+            408 | 429 | 500..=599 => HttpFailure::Other(ProtocolError::Transport(format!(
+                "Remote session list is temporarily unavailable (HTTP {code}): {message}"
+            ))),
+            _ => HttpFailure::Other(ProtocolError::Auth(format!(
+                "Remote session list failed (HTTP {code}): {message}"
+            ))),
+        });
     }
     response.json::<PaginatedSessions>().map_err(|error| {
-        ProtocolError::Auth(format!(
+        HttpFailure::Other(ProtocolError::Transport(format!(
             "Remote gateway returned an invalid session list: {error}"
-        ))
+        )))
     })
 }
 
@@ -331,21 +453,30 @@ pub fn probe_remote_auth(url: &str) -> Result<RemoteAuthInfo, ProtocolError> {
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .map_err(|error| {
-            ProtocolError::Auth(format!(
+            ProtocolError::Transport(format!(
                 "Could not reach remote gateway {base_url}: {}",
                 transport_reason(&error)
             ))
         })?;
     let status_code = response.status();
     if !status_code.is_success() {
-        return Err(ProtocolError::Auth(format!(
-            "Remote gateway status check failed (HTTP {}): {}",
-            status_code.as_u16(),
-            error_message(response)
-        )));
+        let message = error_message(response);
+        return Err(
+            if status_code.as_u16() >= 500 || status_code.as_u16() == 429 {
+                ProtocolError::Transport(format!(
+                    "Remote gateway status check failed (HTTP {}): {message}",
+                    status_code.as_u16()
+                ))
+            } else {
+                ProtocolError::Auth(format!(
+                    "Remote gateway status check failed (HTTP {}): {message}",
+                    status_code.as_u16()
+                ))
+            },
+        );
     }
     let status: StatusBody = response.json().map_err(|error| {
-        ProtocolError::Auth(format!(
+        ProtocolError::Transport(format!(
             "Remote gateway returned an invalid status response: {error}"
         ))
     })?;
@@ -364,21 +495,28 @@ pub fn probe_remote_auth(url: &str) -> Result<RemoteAuthInfo, ProtocolError> {
         .header(reqwest::header::ACCEPT, "application/json")
         .send()
         .map_err(|error| {
-            ProtocolError::Auth(format!(
+            ProtocolError::Transport(format!(
                 "Remote gateway requires sign-in, but its provider list is unreachable: {}",
                 transport_reason(&error)
             ))
         })?;
     let code = response.status();
     if !code.is_success() {
-        return Err(ProtocolError::Auth(format!(
-            "Remote gateway requires sign-in, but did not advertise an interactive provider (HTTP {}): {}",
-            code.as_u16(),
-            error_message(response)
-        )));
+        let message = error_message(response);
+        return Err(if code.as_u16() >= 500 || code.as_u16() == 429 {
+            ProtocolError::Transport(format!(
+                "Remote gateway requires sign-in, but its provider list is unavailable (HTTP {}): {message}",
+                code.as_u16()
+            ))
+        } else {
+            ProtocolError::Auth(format!(
+                "Remote gateway requires sign-in, but did not advertise an interactive provider (HTTP {}): {message}",
+                code.as_u16()
+            ))
+        });
     }
     let body: ProvidersBody = response.json().map_err(|error| {
-        ProtocolError::Auth(format!(
+        ProtocolError::Transport(format!(
             "Remote gateway returned an invalid provider list: {error}"
         ))
     })?;
@@ -412,6 +550,7 @@ pub fn sign_in_remote(
 }
 
 /// Sign in with an explicit provider name (e.g. `basic`), without re-probing the status endpoint.
+/// The returned session retains the login in memory for transparent re-authentication.
 pub fn sign_in_remote_with_provider(
     url: &str,
     provider: &str,
@@ -425,6 +564,35 @@ pub fn sign_in_remote_with_provider(
     }
     let (_parsed, base_url, display_host) = http_base(url)?;
     let client = http_client()?;
+    password_login_with_client(
+        &client,
+        &base_url,
+        &display_host,
+        provider,
+        username,
+        password,
+    )?;
+
+    Ok(RemoteSession {
+        base_url,
+        display_host,
+        client: Mutex::new(client),
+        login: Some(StoredLogin {
+            provider: provider.to_owned(),
+            username: username.trim().to_owned(),
+            password: password.to_owned(),
+        }),
+    })
+}
+
+fn password_login_with_client(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    display_host: &str,
+    provider: &str,
+    username: &str,
+    password: &str,
+) -> Result<(), ProtocolError> {
     let login_url = format!("{base_url}/auth/password-login");
     let response = client
         .post(&login_url)
@@ -437,30 +605,41 @@ pub fn sign_in_remote_with_provider(
         }))
         .send()
         .map_err(|error| {
-            ProtocolError::Auth(format!(
+            ProtocolError::Transport(format!(
                 "Could not reach the sign-in endpoint on {display_host}: {}",
                 transport_reason(&error)
             ))
         })?;
     let code = response.status();
     if !code.is_success() {
+        let status = code.as_u16();
         let message = error_message(response);
-        let friendly = match code.as_u16() {
-            401 => "Invalid username or password.".to_owned(),
-            404 => "This gateway no longer offers that sign-in method. Reopen the sign-in screen and try again.".to_owned(),
-            429 => "Too many sign-in attempts. Wait a moment and try again.".to_owned(),
-            503 => "The gateway's sign-in service is temporarily unavailable.".to_owned(),
-            403 => format!("The gateway refused the sign-in request: {message}"),
-            other => format!("Sign-in failed (HTTP {other}): {message}"),
+        let (friendly, retryable) = match status {
+            401 => ("Invalid username or password.".to_owned(), false),
+            404 => (
+                "This gateway no longer offers that sign-in method. Reopen the sign-in screen and try again."
+                    .to_owned(),
+                false,
+            ),
+            // A restarting gateway may briefly rate-limit or answer from a proxy; keep retrying.
+            429 => (
+                format!("Too many sign-in attempts: {message}"),
+                true,
+            ),
+            502..=504 => (
+                format!("The gateway's sign-in service is temporarily unavailable (HTTP {status}): {message}"),
+                true,
+            ),
+            403 => (format!("The gateway refused the sign-in request: {message}"), false),
+            _ => (format!("Sign-in failed (HTTP {status}): {message}"), false),
         };
-        return Err(ProtocolError::Auth(friendly));
+        return Err(if retryable {
+            ProtocolError::Transport(friendly)
+        } else {
+            ProtocolError::Auth(friendly)
+        });
     }
-
-    Ok(RemoteSession {
-        base_url,
-        display_host,
-        client,
-    })
+    Ok(())
 }
 
 fn error_message(response: reqwest::blocking::Response) -> String {

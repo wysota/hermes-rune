@@ -37,22 +37,22 @@ The Python Hermes agent/gateway is a separate process and is not included in tho
 | Metric | Value | Notes |
 |---|---:|---|
 | Release binary size | **73 MB** | single ELF; release + Rune `tooling` feature, with the HTTP client for remote sign-in |
-| Headless render, wall time | **0.50 s median** (0.48–0.57 s) | `--scene demo --snap … --size 1240x800`, five warm runs |
-| Headless render, peak RSS | **~368 MB** (376,424 KB) | `/usr/bin/time -v`; offscreen renderer initialises GPU/text/highlighter tables, so this is not window idle memory |
-| Demo window, PSS | **118 MB** | 8 s dwell under Wayland |
-| Demo window, RSS | **227 MB** | same run |
+| Headless render, wall time | **0.55 s median** (0.53–0.61 s) | `--scene demo --snap … --size 1240x800`, five warm runs; occasional system load can push a run higher |
+| Headless render, peak RSS | **~367 MB** (376,176 KB) | `/usr/bin/time -v`; offscreen renderer initialises GPU/text/highlighter tables, so this is not window idle memory |
+| Demo window, PSS | **112 MB** | 8 s dwell under Wayland |
+| Demo window, RSS | **217 MB** | same run |
 | Live-attached window, PSS | **108 MB** | 10 s dwell, release build; one established WS connection to `127.0.0.1:37291`, session state loaded |
 | Live-attached window, RSS | **213 MB** | same run |
 | Remote sign-in window, PSS | **108 MB** | 10 s dwell, release build, `--url http://192.168.1.146:9119` after the probe (waiting on the sign-in card, no WS yet) |
 | Remote sign-in window, RSS | **213 MB** | same run |
-| Threads | **22** (demo) / **25** (live-attached) / **23** (sign-in) | `/proc/<pid>/status` after dwell |
+| Threads | **11** (demo final run) / **25** (live-attached) / **23** (sign-in) | `/proc/<pid>/status` after dwell; Rune thread-pool threads are spawned/retired lazily, so demo samples ranged 11–22 |
 | One Rune application process | yes | no Chromium/Node helper processes |
 
 Rune's release build does not print the first-frame timing line (debug builds do). The debug build measured earlier on the same machine showed a first frame around 270–370 ms while launching a window; that is **not** a release figure and is not used in the table.
 
 ### Interpretation
 
-- The Rune slice settles at roughly **108–118 MB PSS** as one process with 22–25 threads on this machine, versus **~830 MB PSS across 12 processes** for the running Electron app. That is roughly a seventh of the PSS and 1 process instead of 12, **for this slice**.
+- The Rune slice settles at roughly **108–118 MB PSS** in one process (with 11–25 OS threads depending on lazy runtime pools) on this machine, versus **~830 MB PSS across 12 processes** for the running Electron app. That is roughly a seventh of the PSS and 1 process instead of 12, **for this slice**.
 - Headless `--snap` is about a half-second process launch, but peak RSS (~368 MB) is higher than the window's PSS because the one-shot offscreen path sets up rendering/text/highlighting and exits without the idle trimming a resting window gets. Do not quote the headless peak as a live footprint.
 - The largest Rune cost is the Rust/Rune binary and its runtime libraries (73 MB on disk with tooling and remote sign-in support included); the Electron runtime directory is ~341 MB before Python payload. Packaging, signing and compression will change the on-disk comparison.
 - None of this proves the full Hermes feature set would stay at this footprint. Adding a terminal, CEF sidecar, Office previews, voice or protocol-heavy surfaces will raise it. The number to take forward is the **PSS ratio and single-core-process shape**, not a claim that a complete replacement is 7× lighter.
@@ -63,19 +63,19 @@ Rune's release build does not print the first-frame timing line (debug builds do
 
 ```text
 == binary ==
--rwxrwxr-x 2 wysota wysota 73M Dec 20 11:18 target/release/hermes-rune
+-rwxrwxr-x 2 wysota wysota 73M Dec 20 11:27 target/release/hermes-rune
 ELF 64-bit LSB pie executable, x86-64, ... dynamically linked ...
 == headless render (demo scene, 1240x800), five runs ==
-run 1: real 0,569 s  user 0,210 s  sys 0,279 s
-run 2: real 0,490 s  user 0,183 s  sys 0,237 s
-run 3: real 0,499 s  user 0,180 s  sys 0,246 s
-run 4: real 0,506 s  user 0,206 s  sys 0,228 s
-run 5: real 0,483 s  user 0,198 s  sys 0,220 s
-  Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.49
-  Maximum resident set size (kbytes): 376424
+run 1: real 0,553 s  user 0,189 s  sys 0,274 s
+run 2: real 0,588 s  user 0,203 s  sys 0,260 s
+run 3: real 0,540 s  user 0,212 s  sys 0,242 s
+run 4: real 0,525 s  user 0,203 s  sys 0,239 s
+run 5: real 0,608 s  user 0,225 s  sys 0,247 s
+  Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.54
+  Maximum resident set size (kbytes): 376176
   File system inputs: 0
 == live demo window (8s dwell) ==
-  pid=96505  VmRSS=227 MB  PSS=118 MB  Threads=22
+  pid=109466  VmRSS=217 MB  PSS=112 MB  Threads=11
 ```
 
 (Locale decimal commas in `time` output are preserved.)

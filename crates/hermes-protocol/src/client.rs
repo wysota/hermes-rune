@@ -25,9 +25,10 @@ use crate::model::{CapabilitiesResult, ClientIdentity, GatewayEvent};
 
 /// Time a dial may spend on TCP, TLS, WebSocket upgrade and the initial handshake.
 const CONNECT_DEADLINE: Duration = Duration::from_secs(20);
-/// The gateway advertises a heartbeat; ping at this cadence and drop a silent socket.
-const PING_EVERY: Duration = Duration::from_secs(20);
-const SILENCE_DEADLINE: Duration = Duration::from_secs(65);
+/// The gateway advertises a heartbeat; ping at this cadence and drop a silent socket. A restarted
+/// gateway normally closes the TCP socket immediately; this catches the half-open case sooner.
+const PING_EVERY: Duration = Duration::from_secs(10);
+const SILENCE_DEADLINE: Duration = Duration::from_secs(40);
 /// User-facing default for ordinary RPCs.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// Server requests this client can actually answer. Anything else receives JSON-RPC -32601.

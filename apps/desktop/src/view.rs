@@ -80,7 +80,7 @@ fn sidebar(state: &State, p: &Palette) -> El {
             "+  New chat",
             p,
             ButtonKind::Secondary,
-            !state.busy && state.phase != Phase::SignInRequired,
+            !state.busy && !matches!(state.phase, Phase::SignInRequired | Phase::Connecting),
             |s| s.new_chat(),
         )
         .w_full(),
@@ -298,7 +298,16 @@ fn main(state: &State, p: &Palette) -> El {
             state.phase == Phase::Disconnected && !state.demo,
         ));
     } else if let Some(note) = &state.note {
-        content = content.child(banner("note-banner", note, p.text_muted, p.panel, p, false));
+        // While waiting on a reconnect backoff the user can cut the wait short and retry now.
+        let retrying = state.is_waiting_to_reconnect();
+        content = content.child(banner(
+            "note-banner",
+            note,
+            p.text_muted,
+            p.panel,
+            p,
+            retrying,
+        ));
     }
     content = content
         .child(transcript(state, p))
@@ -611,7 +620,7 @@ fn sign_in_view(sign_in: &SignInState, p: &Palette) -> El {
         )
         .child(
             row().w_full().items_center().gap(10.0).child(submit).child(
-                text("Session stays in memory for this run only.")
+                text("Sign-in is kept in memory for this run so reconnects can reuse it.")
                     .font(SMALL)
                     .color(p.text_faint)
                     .grow(1.0)

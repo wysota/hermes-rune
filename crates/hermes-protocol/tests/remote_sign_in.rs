@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -243,6 +244,100 @@ fn probe_then_password_sign_in_then_ticket_with_proxy_prefix() {
     let debug = format!("{session:?}");
     assert!(!debug.contains("correct horse"));
     assert!(!debug.contains("test-access"));
+}
+
+#[test]
+fn expired_cookie_is_renewed_with_the_retained_login() {
+    let login_calls = Arc::new(AtomicUsize::new(0));
+    let ticket_calls = Arc::new(AtomicUsize::new(0));
+    let lc = login_calls.clone();
+    let tc = ticket_calls.clone();
+    let (base, _requests, server) = spawn_mock(5, move |request| {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/auth/password-login") => {
+                let cookie = request.headers.get("cookie").cloned();
+                // The first login has no cookie; the renewal after 401 may still carry the old
+                // (now rejected) cookie. Both are fine.
+                let _ = cookie;
+                let n = lc.fetch_add(1, Ordering::SeqCst);
+                MockResponse::json(200, r#"{"ok":true,"next":"/"}"#).cookie(&format!(
+                    "hermes_session_at=session-{n}; Path=/; HttpOnly; SameSite=Lax"
+                ))
+            }
+            ("POST", "/api/webapp/socket-ticket?socket=gateway") => {
+                let n = tc.fetch_add(1, Ordering::SeqCst);
+                let cookie = request.headers.get("cookie").cloned().unwrap_or_default();
+                match n {
+                    0 => {
+                        assert!(cookie.contains("hermes_session_at=session-0"));
+                        MockResponse::json(200, r#"{"ticket":"ticket-1","ttl_seconds":30}"#)
+                    }
+                    1 => {
+                        // Simulate the gateway having restarted with a new signing secret.
+                        assert!(cookie.contains("hermes_session_at=session-0"));
+                        MockResponse::json(401, r#"{"detail":"Unauthorized"}"#)
+                    }
+                    _ => {
+                        assert!(
+                            cookie.contains("hermes_session_at=session-1"),
+                            "renewed ticket must use the new cookie, got {cookie:?}"
+                        );
+                        MockResponse::json(200, r#"{"ticket":"ticket-2","ttl_seconds":30}"#)
+                    }
+                }
+            }
+            other => MockResponse::json(500, &format!("unexpected route {other:?}")),
+        }
+    });
+
+    let session = sign_in_remote_with_provider(&base, "basic", "alice", "correct horse")
+        .expect("initial sign-in");
+    let first = session.gateway_target().expect("first ticket");
+    assert!(first.url.ends_with("ticket=ticket-1"), "url {}", first.url);
+
+    // The second dial finds the cookie rejected and transparently signs in again.
+    let second = session.gateway_target().expect("renewed ticket");
+    assert!(
+        second.url.ends_with("ticket=ticket-2"),
+        "url {}",
+        second.url
+    );
+    assert_eq!(login_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(ticket_calls.load(Ordering::SeqCst), 3);
+
+    let debug = format!("{session:?}");
+    assert!(!debug.contains("correct horse"));
+    assert!(!debug.contains("session-1"));
+
+    server.join().expect("mock server");
+}
+
+#[test]
+fn transient_ticket_failures_are_not_classified_as_auth_failures() {
+    let (base, _requests, server) = spawn_mock(2, |request| match request.path.as_str() {
+        "/auth/password-login" => {
+            MockResponse::json(200, r#"{"ok":true}"#).cookie("hermes_session_at=s; Path=/")
+        }
+        "/api/webapp/socket-ticket?socket=gateway" => {
+            MockResponse::json(503, r#"{"detail":"gateway restarting"}"#)
+        }
+        other => MockResponse::json(500, &format!("unexpected route {other}")),
+    });
+    let session = sign_in_remote_with_provider(&base, "basic", "alice", "secret")
+        .expect("initial sign-in succeeds");
+    let error = session
+        .gateway_target()
+        .expect_err("503 must fail the current attempt");
+    match error {
+        ProtocolError::Transport(message) => {
+            assert!(message.contains("503"), "message was {message}");
+        }
+        other => panic!("expected retryable transport error, got {other:?}"),
+    }
+    // The retained login was not treated as rejected.
+    let debug = format!("{session:?}");
+    assert!(debug.contains("StoredLogin"));
+    server.join().expect("mock server");
 }
 
 #[test]

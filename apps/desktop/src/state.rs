@@ -199,6 +199,11 @@ impl State {
         self.history_seq
     }
 
+    /// True while waiting between automatic reconnect attempts for a previously selected session.
+    pub fn is_waiting_to_reconnect(&self) -> bool {
+        self.phase == Phase::Connecting && self.pending_resume && !self.demo
+    }
+
     pub fn start_connect(&mut self) {
         if self.demo {
             return;
@@ -397,9 +402,10 @@ impl State {
     }
 
     /// A failed initial or automatic connect attempt. Automatic reconnect attempts are retried
-    /// with bounded backoff; a first manual attempt surfaces the error immediately.
+    /// with capped backoff for about a minute (gateways can take a while to restart); a first
+    /// manual attempt surfaces the error immediately.
     fn fail_connect_attempt(&mut self, is_auto: bool, message: String) {
-        const MAX_RECONNECT_ATTEMPTS: u32 = 3;
+        const MAX_RECONNECT_ATTEMPTS: u32 = 10;
         self.client = None;
         self.busy = false;
         self.can_stop = false;
@@ -414,11 +420,25 @@ impl State {
         {
             self.reconnect_attempt += 1;
             let attempt = self.reconnect_attempt;
-            let delay = Duration::from_millis(500 << (attempt - 1));
+            let delay_ms: u64 = match attempt {
+                1 => 500,
+                2 => 1_000,
+                3 => 2_000,
+                4 => 3_000,
+                5 => 5_000,
+                6 => 8_000,
+                _ => 10_000,
+            };
+            let delay = Duration::from_millis(delay_ms);
+            let wait = if delay_ms < 1_000 {
+                format!("{delay_ms} ms")
+            } else {
+                format!("{} s", delay_ms / 1_000)
+            };
             self.phase = Phase::Connecting;
             self.error = None;
             self.note = Some(format!(
-                "{message} Retrying ({attempt}/{MAX_RECONNECT_ATTEMPTS})…"
+                "{message} Retrying in {wait} ({attempt}/{MAX_RECONNECT_ATTEMPTS})…"
             ));
             let generation = self.connect_gen;
             if let Some(handle) = self.handle.clone() {
@@ -730,7 +750,7 @@ impl State {
     /// Open a stored session's durable transcript. Does not build a live agent; that happens on
     /// the first send through `session.resume`.
     pub fn select_session(&mut self, id: &str) {
-        if self.busy || self.phase == Phase::SignInRequired {
+        if self.busy || matches!(self.phase, Phase::SignInRequired | Phase::Connecting) {
             return;
         }
         self.pending_resume = false;
@@ -793,7 +813,9 @@ impl State {
     }
 
     pub fn new_chat(&mut self) {
-        if self.busy || self.phase == Phase::SignInRequired {
+        // Not while an automatic reconnect timer owns the attempt counter: starting a fresh draft
+        // can wait until the connection is back (or explicitly fail/retry).
+        if self.busy || matches!(self.phase, Phase::SignInRequired | Phase::Connecting) {
             return;
         }
         self.pending_resume = false;
@@ -1918,6 +1940,21 @@ mod tests {
                 .unwrap_or("")
                 .contains("Connection lost")
         );
+    }
+
+    #[test]
+    fn new_chat_cannot_cancel_an_auto_reconnect_wait() {
+        let mut state = State::new(Endpoint::default(), None);
+        state.phase = Phase::Connecting;
+        state.selected = Some("stored-1".to_owned());
+        state.pending_resume = true;
+        state.reconnect_attempt = 2;
+        assert!(state.is_waiting_to_reconnect());
+        state.new_chat();
+        assert_eq!(state.selected.as_deref(), Some("stored-1"));
+        assert!(state.pending_resume);
+        assert_eq!(state.reconnect_attempt, 2);
+        assert!(state.timeline.is_empty());
     }
 
     #[test]
