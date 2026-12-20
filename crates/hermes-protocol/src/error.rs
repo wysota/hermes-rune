@@ -1,0 +1,51 @@
+use serde_json::Value;
+use thiserror::Error;
+
+/// Errors surfaced by endpoint resolution, the gateway transport and JSON-RPC calls.
+#[derive(Debug, Clone, Error)]
+pub enum ProtocolError {
+    #[error("bad configuration: {0}")]
+    Config(String),
+    #[error("could not run `{command}`: {message}")]
+    AttachSpawn { command: String, message: String },
+    #[error("`{command}` failed: {message}")]
+    AttachFailed { command: String, message: String },
+    #[error("Hermes gateway is not ready ({state}): {detail}")]
+    AttachNotReady { state: String, detail: String },
+    #[error("gateway handshake failed: {0}")]
+    Handshake(String),
+    #[error("gateway handshake timed out")]
+    HandshakeTimeout,
+    #[error("gateway transport failed: {0}")]
+    Transport(String),
+    #[error("gateway connection is closed: {0}")]
+    Disconnected(String),
+    #[error("gateway request timed out")]
+    Timeout,
+    #[error("gateway RPC error {code}: {message}")]
+    Rpc {
+        code: i64,
+        message: String,
+        data: Option<Value>,
+    },
+    #[error("invalid gateway frame: {0}")]
+    InvalidFrame(String),
+}
+
+impl ProtocolError {
+    pub fn rpc(code: i64, message: impl Into<String>, data: Option<Value>) -> Self {
+        Self::Rpc {
+            code,
+            message: message.into(),
+            data,
+        }
+    }
+
+    /// Whether retrying the same logical request could succeed.
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            Self::Timeout | Self::Transport(_) | Self::Disconnected(_)
+        )
+    }
+}

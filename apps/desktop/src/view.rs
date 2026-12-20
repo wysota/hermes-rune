@@ -1,0 +1,1121 @@
+//! All Rune views for the Phase 0 Hermes client.
+
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use hermes_protocol::{Entry, EntryRole, EntryStatus, SessionRow};
+use rune::{
+    Align, Color, Cx, El, ScrollSpec, Span, TextEdit, TextStyle, col, el, rich, row, text,
+    text_input,
+};
+
+use crate::markdown::{
+    Block, Inline, SyntaxClass, SyntaxSpan, highlight_code, parse_blocks, parse_inline,
+};
+use crate::state::{Phase, State, clip};
+use crate::theme::{Palette, palette};
+
+const BODY: TextStyle = TextStyle::new(14.0, 400.0).lh(21.5);
+const BODY_STRONG: TextStyle = TextStyle::new(14.0, 600.0).lh(21.5);
+const SMALL: TextStyle = TextStyle::new(12.0, 500.0).lh(17.0);
+const SMALL_STRONG: TextStyle = TextStyle::new(12.0, 600.0).lh(17.0);
+const TITLE: TextStyle = TextStyle::new(15.5, 600.0).lh(21.0);
+const BRAND: TextStyle = TextStyle::new(15.0, 700.0).lh(20.0);
+const CODE: TextStyle = TextStyle::new(12.5, 400.0).lh(19.0).mono();
+const CODE_LABEL: TextStyle = TextStyle::new(11.0, 600.0).lh(15.0).mono();
+const H1: TextStyle = TextStyle::new(20.0, 700.0).lh(27.0);
+const H2: TextStyle = TextStyle::new(17.0, 650.0).lh(24.0);
+const H3: TextStyle = TextStyle::new(15.0, 600.0).lh(21.5);
+const BULLET: TextStyle = TextStyle::new(13.5, 600.0).lh(21.5);
+
+pub fn view(state: &State, cx: &mut Cx<State>) -> El {
+    let dark = state.appearance.unwrap_or_else(|| cx.system_dark());
+    let p = palette(dark);
+    let [top, right, bottom, left] = cx.safe_area();
+    row()
+        .key("app")
+        .w_full()
+        .h_full()
+        .fill(p.bg)
+        .pt(top)
+        .pr(right)
+        .pb(bottom)
+        .pl(left)
+        .child(sidebar(state, &p))
+        .child(main(state, &p))
+}
+
+fn sidebar(state: &State, p: &Palette) -> El {
+    let header = row()
+        .key("sidebar-header")
+        .w_full()
+        .items_center()
+        .gap(10.0)
+        .px(16.0)
+        .pt(16.0)
+        .pb(12.0)
+        .child(
+            el().size(32.0, 32.0)
+                .radius(9.0)
+                .fill(p.accent)
+                .center()
+                .child(text("H").font(BRAND).color(p.accent_text)),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(text("Hermes").font(BRAND).color(p.text))
+                .child(text("Rune spike").font(SMALL).color(p.text_faint)),
+        )
+        .child(if state.demo {
+            badge("DEMO", p)
+        } else {
+            el().size(0.0, 0.0)
+        });
+
+    let new_chat = row().w_full().px(12.0).child(
+        button(
+            "new-chat",
+            "+  New chat",
+            p,
+            ButtonKind::Secondary,
+            !state.busy,
+            |s| s.new_chat(),
+        )
+        .w_full(),
+    );
+
+    let mut list = col().key("session-list").w_full().gap(3.0).px(10.0).py(4.0);
+    if state.sessions.is_empty() {
+        list = list.child(
+            text(if state.phase == Phase::Ready {
+                "No sessions yet. Start a new chat."
+            } else {
+                "Sessions appear after Hermes connects."
+            })
+            .font(SMALL)
+            .color(p.text_faint)
+            .w_full()
+            .px(8.0)
+            .py(10.0)
+            .wrap(),
+        );
+    } else {
+        for (index, session) in state.sessions.iter().enumerate() {
+            list = list.child(session_row(index, session, state, p));
+        }
+    }
+    let list = col()
+        .key("session-scroll")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(list);
+
+    let footer = connection_footer(state, p);
+
+    col()
+        .key("sidebar")
+        .w(272.0)
+        .h_full()
+        .fill(p.sidebar)
+        .border_sides([0.0, 1.0, 0.0, 0.0], p.border_soft)
+        .child(header)
+        .child(new_chat)
+        .child(
+            row().w_full().px(18.0).pt(14.0).pb(6.0).child(
+                text("SESSIONS")
+                    .font(TextStyle::new(10.5, 700.0).lh(14.0))
+                    .color(p.text_faint),
+            ),
+        )
+        .child(list)
+        .child(footer)
+}
+
+fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette) -> El {
+    let selected = state.selected.as_deref() == Some(session.id.as_str());
+    let enabled = !state.busy && (state.demo || state.phase == Phase::Ready);
+    let title = session.display_title().to_owned();
+    let id = session.id.clone();
+    let mut meta = format!("{} messages", session.message_count);
+    if !session.source.is_empty() {
+        meta = format!("{} · {}", session.source, meta);
+    }
+    let stamp = relative_time(session.recency());
+    if !stamp.is_empty() {
+        meta = format!("{} · {}", meta, stamp);
+    }
+    let fill = if selected { p.selected } else { p.sidebar };
+    let mut row_el = col()
+        .key(format!("session-row-{index}"))
+        .role("button")
+        .label(format!("Open session {title}"))
+        .focusable(true)
+        .press_on_return()
+        .w_full()
+        .gap(3.0)
+        .px(10.0)
+        .py(9.0)
+        .radius(9.0)
+        .fill(fill)
+        .border(1.0, if selected { p.border } else { p.sidebar })
+        .child(
+            text(title.clone())
+                .w_full()
+                .truncate()
+                .font(if selected { BODY_STRONG } else { BODY })
+                .color(if selected { p.text } else { p.text_muted }),
+        )
+        .child(
+            text(meta)
+                .w_full()
+                .truncate()
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+    if enabled {
+        row_el = row_el
+            .hover_fill(p.hover)
+            .press_fill(p.selected)
+            .on_press(move |s: &mut State| s.select_session(&id));
+    } else {
+        row_el = row_el.disabled(true);
+    }
+    row_el
+}
+
+fn connection_footer(state: &State, p: &Palette) -> El {
+    let (dot, phase_color) = match state.phase {
+        Phase::Ready => (p.success, p.text_muted),
+        Phase::Connecting => (p.warning, p.text_muted),
+        Phase::Disconnected => (p.danger, p.danger),
+    };
+    let host = if state.host.is_empty() {
+        "Not connected".to_owned()
+    } else {
+        state.host.clone()
+    };
+    let mut footer = col()
+        .key("connection")
+        .w_full()
+        .gap(8.0)
+        .px(14.0)
+        .py(12.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(host)
+                                .w_full()
+                                .truncate()
+                                .font(SMALL_STRONG)
+                                .color(p.text),
+                        )
+                        .child(
+                            text(if state.demo {
+                                "Demo fixtures · no gateway".to_owned()
+                            } else {
+                                state.phase.label().to_owned()
+                            })
+                            .font(SMALL)
+                            .color(phase_color),
+                        ),
+                ),
+        );
+    if state.phase == Phase::Disconnected {
+        // In demo scenes the press is a no-op: `start_connect` refuses to dial while `demo` is set.
+        footer = footer.child(button(
+            "retry-connect",
+            "Retry connection",
+            p,
+            ButtonKind::Primary,
+            true,
+            |s| s.start_connect(),
+        ));
+    }
+    footer
+}
+
+fn main(state: &State, p: &Palette) -> El {
+    let header = chat_header(state, p);
+    // Grow into the height left by the fixed header; `h_full` here would add a second full-window
+    // height and push the composer below the bottom edge.
+    let mut content = col().w_full().grow(1.0).min_h(0.0).fill(p.bg);
+    if let Some(error) = &state.error {
+        content = content.child(banner(
+            "error-banner",
+            error,
+            p.danger,
+            p.danger_bg,
+            p,
+            state.phase == Phase::Disconnected && !state.demo,
+        ));
+    } else if let Some(note) = &state.note {
+        content = content.child(banner("note-banner", note, p.text_muted, p.panel, p, false));
+    }
+    content = content
+        .child(transcript(state, p))
+        .child(composer(state, p));
+    col()
+        .key("main")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .fill(p.bg)
+        .child(header)
+        .child(content)
+}
+
+fn chat_header(state: &State, p: &Palette) -> El {
+    let subtitle = if state.demo {
+        "Demo fixtures — no gateway connected".to_owned()
+    } else if state.selected.is_some() {
+        format!("{} · {}", state.phase.label(), state.host)
+    } else if state.phase == Phase::Ready {
+        "New conversation".to_owned()
+    } else {
+        format!("{} · {}", state.phase.label(), state.host)
+    };
+    row()
+        .key("chat-header")
+        .w_full()
+        .h(64.0)
+        .items_center()
+        .gap(12.0)
+        .px(24.0)
+        .fill(p.bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border_soft)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(clip(&state.title, 110))
+                        .w_full()
+                        .truncate()
+                        .font(TITLE)
+                        .color(p.text),
+                )
+                .child(
+                    text(subtitle)
+                        .w_full()
+                        .truncate()
+                        .font(SMALL)
+                        .color(p.text_faint),
+                ),
+        )
+        .child(status_pill(state, p))
+}
+
+fn status_pill(state: &State, p: &Palette) -> El {
+    let (dot, label, fg) = if state.busy {
+        (
+            p.accent,
+            if state.can_stop {
+                "Streaming"
+            } else {
+                "Starting…"
+            },
+            p.accent,
+        )
+    } else {
+        match state.phase {
+            Phase::Ready => (
+                p.success,
+                if state.demo { "Demo" } else { "Ready" },
+                p.text_muted,
+            ),
+            Phase::Connecting => (p.warning, "Connecting…", p.text_muted),
+            Phase::Disconnected => (p.danger, "Offline", p.danger),
+        }
+    };
+    row()
+        .key("status-pill")
+        .items_center()
+        .gap(6.0)
+        .px(10.0)
+        .py(6.0)
+        .radius(999.0)
+        .fill(if state.busy { p.accent_soft } else { p.panel })
+        .border(1.0, if state.busy { p.accent } else { p.border_soft })
+        .child(el().size(7.0, 7.0).radius(3.5).fill(dot))
+        .child(text(label).font(SMALL_STRONG).color(fg))
+}
+
+fn banner(key: &str, message: &str, fg: Color, bg: Color, p: &Palette, show_retry: bool) -> El {
+    let mut content = row()
+        .w_full()
+        .items_center()
+        .gap(12.0)
+        .px(24.0)
+        .py(9.0)
+        .fill(bg)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border_soft)
+        .child(
+            text(message.to_owned())
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap()
+                .font(SMALL)
+                .color(fg),
+        );
+    if show_retry {
+        content = content.child(button(
+            "banner-retry",
+            "Retry",
+            p,
+            ButtonKind::Secondary,
+            true,
+            |s| s.start_connect(),
+        ));
+    }
+    col().key(key).w_full().child(content)
+}
+
+fn transcript(state: &State, p: &Palette) -> El {
+    let mut column = col()
+        .key("transcript-column")
+        .w_full()
+        .max_w(880.0)
+        .self_center()
+        .gap(14.0);
+
+    if state.loading_history {
+        column = column.child(
+            text("Loading transcript…")
+                .font(BODY)
+                .color(p.text_faint)
+                .py(24.0),
+        );
+    } else if state.timeline.is_empty() {
+        column = column.child(welcome(state, p));
+    } else {
+        for (index, entry) in state.timeline.entries().iter().enumerate() {
+            column = column.child(render_entry(index, entry, p));
+        }
+    }
+
+    if let Some(pending) = &state.pending_approval {
+        column = column.child(approval_card(pending, p));
+    }
+
+    let transcript_key = format!(
+        "transcript-{}-{}",
+        state.selected.as_deref().unwrap_or("new"),
+        state.transcript_epoch()
+    );
+    col()
+        .key(transcript_key)
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::stick_bottom())
+        .scroll_edge_fade(18.0)
+        .px(24.0)
+        .py(22.0)
+        .fill(p.bg)
+        .child(column)
+}
+
+fn welcome(state: &State, p: &Palette) -> El {
+    let hints: [(&str, &str); 3] = [
+        (
+            "Explain this repository",
+            "Give me a tour of the codebase and where the main entry points live.",
+        ),
+        (
+            "Summarize today's sessions",
+            "List what I worked on today and the open threads I should pick up.",
+        ),
+        (
+            "Draft a migration plan",
+            "Outline how to port a feature from the Electron app to the Rune client.",
+        ),
+    ];
+    let mut suggestions = col().w_full().gap(8.0).pt(8.0);
+    for (index, (title, prompt)) in hints.into_iter().enumerate() {
+        let prompt = prompt.to_owned();
+        let prompt_for_input = prompt.clone();
+        let enabled = state.phase == Phase::Ready || state.demo;
+        suggestions = suggestions.child(
+            col()
+                .key(format!("suggestion-{index}"))
+                .role("button")
+                .label(title)
+                .focusable(true)
+                .press_on_return()
+                .w_full()
+                .gap(2.0)
+                .px(14.0)
+                .py(11.0)
+                .radius(11.0)
+                .fill(p.panel)
+                .border(1.0, p.border_soft)
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .disabled(!enabled)
+                .on_press(move |s: &mut State| {
+                    s.draft = TextEdit::new(prompt_for_input.clone());
+                    s.note = Some(
+                        "Prompt placed in the composer — review it before sending.".to_owned(),
+                    );
+                })
+                .child(text(title).font(BODY_STRONG).color(p.text))
+                .child(text(prompt).font(SMALL).color(p.text_muted).w_full().wrap()),
+        );
+    }
+
+    col()
+        .key("welcome")
+        .w_full()
+        .max_w(600.0)
+        .self_center()
+        .items_center()
+        .gap(10.0)
+        .pt(54.0)
+        .child(
+            el()
+                .size(48.0, 48.0)
+                .radius(14.0)
+                .fill(p.accent_soft)
+                .border(1.0, p.accent)
+                .center()
+                .child(text("H").font(TextStyle::new(22.0, 700.0).lh(28.0)).color(p.accent)),
+        )
+        .child(text("Where should we start?").font(H2).color(p.text).pt(4.0))
+        .child(
+            text(if state.phase == Phase::Disconnected {
+                "Hermes is offline. Retry the connection, then pick up where you left off."
+            } else if state.demo {
+                "This is the built-in demo scene. Nothing you type here leaves the process."
+            } else {
+                "Ask Hermes anything. The composer accepts multi-line prompts; the gateway keeps the session history."
+            })
+            .font(BODY)
+            .color(p.text_muted)
+            .w_full()
+            .wrap()
+            .align(Align::Center),
+        )
+        .child(suggestions)
+}
+
+fn render_entry(index: usize, entry: &Entry, p: &Palette) -> El {
+    let key = format!("entry-{index}-{}", entry.id);
+    match entry.role {
+        EntryRole::User => row().key(key).w_full().justify_end().child(
+            col()
+                .max_w(640.0)
+                .px(14.0)
+                .py(10.0)
+                .radius(15.0)
+                .fill(p.user_bubble)
+                .border(1.0, p.border_soft)
+                .child(
+                    text(entry.text.clone())
+                        .font(BODY)
+                        .color(p.text)
+                        .w_full()
+                        .wrap()
+                        .selectable(true),
+                ),
+        ),
+        EntryRole::Assistant => {
+            let avatar = el()
+                .size(28.0, 28.0)
+                .radius(14.0)
+                .fill(p.accent_soft)
+                .border(1.0, p.accent)
+                .center()
+                .child(text("H").font(SMALL_STRONG).color(p.accent));
+            let mut bubbles = col().grow(1.0).min_w(0.0).gap(7.0).child(
+                col()
+                    .key(format!("{key}-body"))
+                    .w_full()
+                    .px(16.0)
+                    .py(13.0)
+                    .radius(14.0)
+                    .fill(p.panel)
+                    .border(1.0, p.border_soft)
+                    .child(render_markdown(&key, &entry.text, p)),
+            );
+            if entry.streaming {
+                bubbles = bubbles.child(
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .pl(4.0)
+                        .child(el().size(6.0, 6.0).radius(3.0).fill(p.accent))
+                        .child(text("Streaming…").font(SMALL).color(p.accent)),
+                );
+            }
+            row()
+                .key(key)
+                .w_full()
+                .items_start()
+                .gap(10.0)
+                .child(avatar)
+                .child(bubbles)
+        }
+        EntryRole::Tool => {
+            let (dot, status_label, status_color) = match entry.status {
+                EntryStatus::Running => (p.accent, "running", p.accent),
+                EntryStatus::Done => (p.success, "done", p.text_faint),
+                EntryStatus::Failed => (p.danger, "failed", p.danger),
+            };
+            let mut card = col()
+                .key(key)
+                .w_full()
+                .gap(5.0)
+                .px(12.0)
+                .py(9.0)
+                .radius(10.0)
+                .fill(p.tool_bg)
+                .border(1.0, p.border_soft)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(8.0)
+                        .child(el().size(7.0, 7.0).radius(3.5).fill(dot))
+                        .child(
+                            text(entry.title.clone().unwrap_or_else(|| "Tool".to_owned()))
+                                .font(SMALL_STRONG)
+                                .color(p.text)
+                                .truncate(),
+                        )
+                        .child(
+                            text(entry.detail.clone().unwrap_or_default())
+                                .font(SMALL)
+                                .color(p.text_muted)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate(),
+                        )
+                        .child(text(status_label).font(SMALL).color(status_color)),
+                );
+            if !entry.text.trim().is_empty() {
+                card = card.child(
+                    text(entry.text.clone())
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text_muted)
+                        .selectable(true),
+                );
+            }
+            card
+        }
+        EntryRole::System => row().key(key).w_full().justify_center().child(
+            col()
+                .max_w(680.0)
+                .px(12.0)
+                .py(8.0)
+                .radius(9.0)
+                .fill(p.panel)
+                .border(1.0, p.border_soft)
+                .child(
+                    text(entry.text.clone())
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text_muted)
+                        .selectable(true),
+                ),
+        ),
+    }
+}
+
+fn render_markdown(prefix: &str, source: &str, p: &Palette) -> El {
+    let blocks = parse_blocks(source);
+    let mut column = col().w_full().gap(8.0);
+    for (index, block) in blocks.iter().enumerate() {
+        let key = format!("{prefix}-b{index}");
+        let element = match block {
+            Block::Paragraph(markdown) => inline_text(parse_inline(markdown), BODY, p, p.text),
+            Block::Heading { level, text } => {
+                let style = match level {
+                    1 => H1,
+                    2 => H2,
+                    3 => H3,
+                    _ => TextStyle::new(14.5, 600.0).lh(21.0),
+                };
+                inline_text(parse_inline(text), style, p, p.text)
+            }
+            Block::Code { lang, code } => code_block(&key, lang, code, p),
+            Block::ListItem {
+                marker,
+                indent,
+                text: content,
+            } => row()
+                .key(key)
+                .w_full()
+                .items_start()
+                .gap(8.0)
+                .pl(8.0 + *indent as f32)
+                .child(
+                    text(
+                        if marker.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                            marker.clone()
+                        } else {
+                            "•".to_owned()
+                        },
+                    )
+                    .font(BULLET)
+                    .color(p.text_muted)
+                    .w(24.0),
+                )
+                .child(col().grow(1.0).min_w(0.0).child(inline_text(
+                    parse_inline(content),
+                    BODY,
+                    p,
+                    p.text,
+                ))),
+            Block::Quote(text) => row()
+                .key(key)
+                .w_full()
+                .gap(0.0)
+                .child(el().w(3.0).radius(1.5).fill(p.border))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(11.0)
+                        .py(7.0)
+                        .radius(8.0)
+                        .fill(p.panel_alt)
+                        .child(inline_text(
+                            parse_inline(text),
+                            TextStyle::new(14.0, 400.0).lh(21.5).italic(),
+                            p,
+                            p.text_muted,
+                        )),
+                ),
+            Block::Rule => el()
+                .key(key)
+                .w_full()
+                .h(1.0)
+                .fill(p.border_soft)
+                .mt(3.0)
+                .mb(3.0),
+        };
+        column = column.child(element);
+    }
+    if blocks.is_empty() {
+        column = column.child(text("").font(BODY).color(p.text));
+    }
+    column
+}
+
+fn inline_text(inline: Inline, style: TextStyle, p: &Palette, base_color: Color) -> El {
+    let spans: Vec<Span> = inline
+        .spans
+        .iter()
+        .map(|span| {
+            let mut run = Span::new(span.start, span.end);
+            if span.style.bold {
+                run = run.weight((style.weight + 200.0).min(700.0));
+            }
+            if span.style.italic {
+                run = run.italic();
+            }
+            if span.style.code {
+                run = run
+                    .mono()
+                    .size((style.size - 1.0).max(11.0))
+                    .color(p.text)
+                    .bg(p.code_bg, 3.0);
+            }
+            run
+        })
+        .collect();
+    rich(inline.text, spans)
+        .w_full()
+        .wrap()
+        .selectable(true)
+        .font(style)
+        .color(base_color)
+}
+
+fn code_block(key: &str, lang: &str, code: &str, p: &Palette) -> El {
+    let code = code.trim_end_matches('\n');
+    let label = if lang.trim().is_empty() {
+        "code".to_owned()
+    } else {
+        lang.trim().to_owned()
+    };
+    let syntax = highlight_code(&label, code);
+    let body: El = if syntax.is_empty() {
+        text(code.to_owned())
+            .w_full()
+            .wrap()
+            .selectable(true)
+            .font(CODE)
+            .color(p.text)
+    } else {
+        rich(code.to_owned(), syntax_spans(&syntax, p))
+            .w_full()
+            .wrap()
+            .selectable(true)
+            .font(CODE)
+            .color(p.text)
+    };
+    col()
+        .key(key)
+        .w_full()
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .fill(p.code_bg)
+        .border(1.0, p.border_soft)
+        .child(
+            row()
+                .w_full()
+                .h(30.0)
+                .items_center()
+                .px(12.0)
+                .fill(p.code_header)
+                .child(
+                    text(label.to_lowercase())
+                        .font(CODE_LABEL)
+                        .color(p.text_faint),
+                ),
+        )
+        .child(col().w_full().px(12.0).py(10.0).child(body))
+}
+
+fn syntax_spans(spans: &[SyntaxSpan], p: &Palette) -> Vec<Span> {
+    spans
+        .iter()
+        .map(|span| {
+            let color = match span.class {
+                SyntaxClass::Keyword => p.syn_keyword,
+                SyntaxClass::String => p.syn_string,
+                SyntaxClass::Comment => p.syn_comment,
+                SyntaxClass::Number => p.syn_number,
+                SyntaxClass::Function => p.syn_function,
+                SyntaxClass::Type => p.syn_type,
+                SyntaxClass::Property => p.syn_property,
+                SyntaxClass::Punctuation => p.syn_punct,
+                SyntaxClass::Variable => p.syn_variable,
+            };
+            let mut run = Span::new(span.start, span.end).color(color);
+            if span.class == SyntaxClass::Comment {
+                run = run.italic();
+            }
+            run
+        })
+        .collect()
+}
+
+fn approval_card(pending: &crate::state::PendingApproval, p: &Palette) -> El {
+    let request = &pending.request;
+    let mut card = col()
+        .key("approval-card")
+        .role("alert")
+        .w_full()
+        .gap(10.0)
+        .px(16.0)
+        .py(14.0)
+        .radius(13.0)
+        .fill(p.panel)
+        .border(1.0, p.warning)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(el().size(8.0, 8.0).radius(4.0).fill(p.warning))
+                .child(
+                    text("APPROVAL REQUIRED")
+                        .font(TextStyle::new(11.0, 700.0).lh(15.0))
+                        .color(p.warning),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    text(if request.tool_name.is_empty() {
+                        "gateway request"
+                    } else {
+                        request.tool_name.as_str()
+                    })
+                    .font(CODE_LABEL)
+                    .color(p.text_faint),
+                ),
+        );
+
+    let subject = request.subject();
+    if !subject.is_empty() {
+        card = card.child(
+            col()
+                .w_full()
+                .px(12.0)
+                .py(9.0)
+                .radius(9.0)
+                .fill(p.code_bg)
+                .border(1.0, p.border_soft)
+                .child(
+                    text(subject.clone())
+                        .w_full()
+                        .wrap()
+                        .selectable(true)
+                        .font(CODE)
+                        .color(p.text),
+                ),
+        );
+    }
+    if !request.description.trim().is_empty() {
+        card = card.child(
+            text(request.description.trim().to_owned())
+                .w_full()
+                .wrap()
+                .font(BODY)
+                .color(p.text_muted),
+        );
+    }
+    if !request.risk.trim().is_empty() {
+        card = card.child(
+            text(format!("Risk: {}", request.risk.trim()))
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.warning),
+        );
+    }
+
+    let mut choices = row().w_full().gap(8.0).flex_wrap();
+    for choice in request.offered_choices() {
+        let (label, kind) = match choice.as_str() {
+            "once" => ("Allow once", ButtonKind::Primary),
+            "session" => ("Allow for session", ButtonKind::Secondary),
+            "always" => ("Always allow", ButtonKind::Secondary),
+            "deny" => ("Deny", ButtonKind::Danger),
+            other => (other, ButtonKind::Secondary),
+        };
+        let response = choice.clone();
+        choices = choices.child(
+            el().key(format!("approval-{choice}"))
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .press_on_return()
+                .px(14.0)
+                .py(8.0)
+                .radius(9.0)
+                .fill(match kind {
+                    ButtonKind::Primary => p.accent,
+                    ButtonKind::Secondary => p.panel_alt,
+                    ButtonKind::Danger => p.danger_bg,
+                })
+                .border(
+                    1.0,
+                    match kind {
+                        ButtonKind::Danger => p.danger,
+                        ButtonKind::Primary => p.accent,
+                        ButtonKind::Secondary => p.border,
+                    },
+                )
+                .hover_fill(match kind {
+                    ButtonKind::Primary => p.accent,
+                    _ => p.hover,
+                })
+                .on_press(move |s: &mut State| s.respond_approval(&response))
+                .child(text(label).font(SMALL_STRONG).color(match kind {
+                    ButtonKind::Primary => p.accent_text,
+                    ButtonKind::Danger => p.danger,
+                    ButtonKind::Secondary => p.text,
+                })),
+        );
+    }
+    card.child(choices)
+}
+
+fn composer(state: &State, p: &Palette) -> El {
+    let input_enabled = !state.busy && (state.phase == Phase::Ready || state.demo);
+    let field = text_input(&state.draft, TextStyle::new(14.0, 400.0).lh(21.5))
+        .key("composer")
+        .label("Message Hermes")
+        .placeholder("Message Hermes…", p.text_faint)
+        .color(p.text)
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(44.0)
+        .max_h(150.0)
+        .px(8.0)
+        .py(7.0)
+        .disabled(!input_enabled)
+        .autofocus()
+        .return_inserts_newline(true)
+        .on_edit(|s: &mut State| &mut s.draft)
+        .on_submit(|s: &mut State, _| s.send());
+
+    let action = if state.busy && state.can_stop {
+        button("stop", "Stop", p, ButtonKind::Danger, true, |s| s.stop())
+    } else {
+        button(
+            "send",
+            "Send",
+            p,
+            ButtonKind::Primary,
+            state.can_send(),
+            |s| s.send(),
+        )
+    };
+
+    let shell = row()
+        .key("composer-shell")
+        .w_full()
+        .items_end()
+        .gap(8.0)
+        .pl(8.0)
+        .pr(8.0)
+        .py(8.0)
+        .radius(15.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .child(field)
+        .child(action);
+
+    let hint = row()
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .px(4.0)
+        .child(
+            text("Enter = newline  ·  Cmd/Ctrl + Enter = send")
+                .font(SMALL)
+                .color(p.text_faint),
+        )
+        .child(el().grow(1.0))
+        .child(
+            text(if state.busy {
+                if state.can_stop {
+                    "Turn in progress"
+                } else {
+                    "Starting turn…"
+                }
+            } else if state.demo {
+                "Demo mode"
+            } else {
+                ""
+            })
+            .font(SMALL)
+            .color(if state.busy { p.accent } else { p.text_faint }),
+        );
+
+    col()
+        .key("composer-area")
+        .w_full()
+        .items_center()
+        .px(24.0)
+        .pt(10.0)
+        .pb(12.0)
+        .fill(p.bg)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
+        .child(
+            col()
+                .w_full()
+                .max_w(880.0)
+                .gap(7.0)
+                .child(shell)
+                .child(hint),
+        )
+}
+
+#[derive(Clone, Copy)]
+enum ButtonKind {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+fn button(
+    key: &str,
+    label: &str,
+    p: &Palette,
+    kind: ButtonKind,
+    enabled: bool,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let (fill, hover, fg, border) = if !enabled {
+        (p.panel_alt, p.panel_alt, p.text_faint, p.border_soft)
+    } else {
+        match kind {
+            ButtonKind::Primary => (p.accent, p.accent, p.accent_text, p.accent),
+            ButtonKind::Secondary => (p.panel, p.hover, p.text, p.border),
+            ButtonKind::Danger => (p.danger_bg, p.danger_bg, p.danger, p.danger),
+        }
+    };
+    let mut element = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(enabled)
+        .press_on_return()
+        .h(40.0)
+        .px(14.0)
+        .center()
+        .radius(10.0)
+        .fill(fill)
+        .border(1.0, border)
+        .child(text(label).font(SMALL_STRONG).color(fg));
+    if enabled {
+        element = element
+            .hover_fill(hover)
+            .on_press(move |s: &mut State| on_press(s));
+    } else {
+        element = element.disabled(true);
+    }
+    element
+}
+
+fn badge(label: &str, p: &Palette) -> El {
+    row()
+        .px(7.0)
+        .py(3.0)
+        .radius(6.0)
+        .fill(p.accent_soft)
+        .border(1.0, p.accent)
+        .child(
+            text(label)
+                .font(TextStyle::new(9.5, 700.0).lh(13.0))
+                .color(p.accent),
+        )
+}
+
+fn relative_time(timestamp: f64) -> String {
+    if timestamp <= 0.0 {
+        return String::new();
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0);
+    let seconds = (now - timestamp).max(0.0);
+    if seconds < 60.0 {
+        "now".to_owned()
+    } else if seconds < 3_600.0 {
+        format!("{}m", (seconds / 60.0) as u64)
+    } else if seconds < 86_400.0 {
+        format!("{}h", (seconds / 3_600.0) as u64)
+    } else if seconds < 86_400.0 * 30.0 {
+        format!("{}d", (seconds / 86_400.0) as u64)
+    } else if seconds < 86_400.0 * 365.0 {
+        format!("{}mo", (seconds / (86_400.0 * 30.0)) as u64)
+    } else {
+        format!("{}y", (seconds / (86_400.0 * 365.0)) as u64)
+    }
+}

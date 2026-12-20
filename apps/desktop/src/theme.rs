@@ -1,0 +1,115 @@
+//! Hermes-flavoured palette for the Rune views. Tokens are intentionally small and local to this
+//! spike; the Electron design system in `DESIGN.md` remains the reference for a full port.
+
+use rune::Color;
+
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub bg: Color,
+    pub sidebar: Color,
+    pub panel: Color,
+    pub panel_alt: Color,
+    pub hover: Color,
+    pub selected: Color,
+    pub border: Color,
+    pub border_soft: Color,
+    pub text: Color,
+    pub text_muted: Color,
+    pub text_faint: Color,
+    pub accent: Color,
+    pub accent_text: Color,
+    pub accent_soft: Color,
+    pub user_bubble: Color,
+    pub success: Color,
+    pub warning: Color,
+    pub danger: Color,
+    pub danger_bg: Color,
+    pub code_bg: Color,
+    pub code_header: Color,
+    pub tool_bg: Color,
+    pub syn_keyword: Color,
+    pub syn_string: Color,
+    pub syn_comment: Color,
+    pub syn_number: Color,
+    pub syn_function: Color,
+    pub syn_type: Color,
+    pub syn_property: Color,
+    pub syn_punct: Color,
+    pub syn_variable: Color,
+}
+
+fn color(hex: &str) -> Color {
+    rune::hex(hex).unwrap_or(Color::BLACK)
+}
+
+pub fn palette(dark: bool) -> Palette {
+    if dark {
+        Palette {
+            bg: color("#0E0F11"),
+            sidebar: color("#131418"),
+            panel: color("#181A1F"),
+            panel_alt: color("#1E2127"),
+            hover: color("#22262E"),
+            selected: color("#282C35"),
+            border: color("#2C3038"),
+            border_soft: color("#20232A"),
+            text: color("#F2F0EA"),
+            text_muted: color("#A1A4AD"),
+            text_faint: color("#70747E"),
+            accent: color("#FFBF00"),
+            accent_text: color("#1B1500"),
+            accent_soft: color("#302812"),
+            user_bubble: color("#2A2518"),
+            success: color("#6FCF8B"),
+            warning: color("#F0B56B"),
+            danger: color("#FF7A70"),
+            danger_bg: color("#361D1D"),
+            code_bg: color("#0B0D10"),
+            code_header: color("#15181D"),
+            tool_bg: color("#14171C"),
+            syn_keyword: color("#F08BB4"),
+            syn_string: color("#A8D48A"),
+            syn_comment: color("#717987"),
+            syn_number: color("#F0B56B"),
+            syn_function: color("#7FC6FF"),
+            syn_type: color("#67D6D0"),
+            syn_property: color("#C9B3FF"),
+            syn_punct: color("#9AA1AE"),
+            syn_variable: color("#E6E8ED"),
+        }
+    } else {
+        Palette {
+            bg: color("#FBFAF7"),
+            sidebar: color("#F3F1EC"),
+            panel: color("#FFFFFF"),
+            panel_alt: color("#F6F4EF"),
+            hover: color("#EAE7DF"),
+            selected: color("#E1DDD3"),
+            border: color("#DCD7CD"),
+            border_soft: color("#E8E4DC"),
+            text: color("#1D1E22"),
+            text_muted: color("#666A73"),
+            text_faint: color("#90939B"),
+            accent: color("#A66A00"),
+            accent_text: color("#FFFFFF"),
+            accent_soft: color("#F7EBCB"),
+            user_bubble: color("#F1E4C2"),
+            success: color("#2E7D4B"),
+            warning: color("#A45B00"),
+            danger: color("#B4261C"),
+            danger_bg: color("#FBE7E4"),
+            code_bg: color("#F6F5F2"),
+            code_header: color("#ECEAE4"),
+            tool_bg: color("#F4F2ED"),
+            syn_keyword: color("#A23B72"),
+            syn_string: color("#3E7539"),
+            syn_comment: color("#7B8290"),
+            syn_number: color("#A45B00"),
+            syn_function: color("#1B6BB0"),
+            syn_type: color("#0B7470"),
+            syn_property: color("#6842B8"),
+            syn_punct: color("#626874"),
+            syn_variable: color("#1D1E22"),
+        }
+    }
+}

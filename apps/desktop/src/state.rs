@@ -1,0 +1,1338 @@
+//! UI-thread state and the bridge to the background gateway client.
+//!
+//! Every blocking RPC runs on a `rune::task::spawn` worker and lands back through
+//! `AppHandle::update`. State is only mutated on the UI thread.
+
+use std::ops::ControlFlow;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use hermes_protocol::requests::{
+    approval_respond_params, clarify_skip_params, create_session_params, fresh_id,
+    interrupt_params, resume_session_params, submit_prompt_params,
+};
+use hermes_protocol::{
+    ApprovalRequest, ClientIdentity, Connection, Endpoint, GatewayClient, GatewayEvent, Notice,
+    PromptSubmitResult, ProtocolError, SessionCreateResult, SessionHistoryResult,
+    SessionResumeResult, SessionRow, Timeline, flatten_project_sessions, resolve_target,
+};
+use rune::{AppHandle, TextEdit};
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Connecting,
+    Ready,
+    Disconnected,
+}
+
+impl Phase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Connecting => "Connecting",
+            Self::Ready => "Connected",
+            Self::Disconnected => "Disconnected",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum ApprovalReply {
+    /// Fixture card; answering only updates local state.
+    Demo,
+    /// Legacy gateway: a server→client JSON-RPC request that this client answers directly.
+    ServerRequest(Value),
+    /// Canonical gateway: an `approval.request` event answered with the `approval.respond` RPC
+    /// using the prompt id and execution generation the owner fenced it on.
+    Canonical {
+        prompt_id: String,
+        execution_generation: i64,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingApproval {
+    pub reply: ApprovalReply,
+    pub request: ApprovalRequest,
+}
+
+pub struct State {
+    pub endpoint: Endpoint,
+    pub demo: bool,
+    /// `Some(true)` forces the dark palette, `Some(false)` the light palette; `None` follows the OS.
+    pub appearance: Option<bool>,
+    pub phase: Phase,
+    pub host: String,
+    pub sessions: Vec<SessionRow>,
+    pub selected: Option<String>,
+    /// Runtime id the gateway uses in events; differs from the durable session id.
+    pub runtime_session: Option<String>,
+    /// Canonical owner's execution generation; required to interrupt a turn or answer a prompt.
+    pub execution_generation: Option<i64>,
+    pub title: String,
+    pub timeline: Timeline,
+    pub draft: TextEdit,
+    /// A send/resume/turn is in flight; session switching and another send wait for it.
+    pub busy: bool,
+    /// The prompt has been admitted and `session.interrupt` can stop it.
+    pub can_stop: bool,
+    pub loading_history: bool,
+    pub pending_approval: Option<PendingApproval>,
+    pub error: Option<String>,
+    pub note: Option<String>,
+    pub handle: Option<AppHandle<State>>,
+    pub client: Option<GatewayClient>,
+    pub connection: Option<Connection>,
+    connect_gen: u64,
+    sessions_seq: u64,
+    history_seq: u64,
+    send_seq: u64,
+    auto_selected: bool,
+}
+
+impl State {
+    pub fn new(endpoint: Endpoint, handle: Option<AppHandle<State>>) -> Self {
+        Self {
+            endpoint,
+            demo: false,
+            appearance: None,
+            phase: Phase::Connecting,
+            host: "Connecting…".to_owned(),
+            sessions: Vec::new(),
+            selected: None,
+            runtime_session: None,
+            execution_generation: None,
+            title: "Hermes".to_owned(),
+            timeline: Timeline::new(),
+            draft: TextEdit::new(""),
+            busy: false,
+            can_stop: false,
+            loading_history: false,
+            pending_approval: None,
+            error: None,
+            note: None,
+            handle,
+            client: None,
+            connection: None,
+            connect_gen: 0,
+            sessions_seq: 0,
+            history_seq: 0,
+            send_seq: 0,
+            auto_selected: false,
+        }
+    }
+
+    /// Start connecting once the first frame exists. No-op in demo/scene states.
+    pub fn begin(&mut self) {
+        if !self.demo && self.phase != Phase::Ready {
+            self.start_connect();
+        }
+    }
+
+    /// Monotonic epoch for the displayed transcript. It changes when the user switches session or
+    /// starts a new chat, so the view remounts the scroll viewport at the bottom.
+    pub fn transcript_epoch(&self) -> u64 {
+        self.history_seq
+    }
+
+    pub fn start_connect(&mut self) {
+        if self.demo {
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        self.connect_gen += 1;
+        let generation = self.connect_gen;
+        // Invalidate all in-flight work from the previous connection.
+        self.sessions_seq += 1;
+        self.history_seq += 1;
+        self.send_seq += 1;
+        if let Some(old) = self.connection.take() {
+            old.client.close();
+        }
+        self.client = None;
+        self.phase = Phase::Connecting;
+        self.host = "Connecting…".to_owned();
+        self.error = None;
+        self.note = None;
+        self.busy = false;
+        self.can_stop = false;
+        self.loading_history = false;
+        self.pending_approval = None;
+        self.runtime_session = None;
+        self.execution_generation = None;
+        self.timeline.finalize_streaming();
+
+        let endpoint = self.endpoint.clone();
+        let task = rune::task::spawn("hermes gateway connect", move || {
+            let connected = match resolve_target(&endpoint) {
+                Ok(target) => GatewayClient::connect(target, ClientIdentity::default()),
+                Err(error) => Err(error),
+            };
+            let mut connection = match connected {
+                Ok(connection) => connection,
+                Err(error) => {
+                    let message = friendly_error(&error);
+                    handle.update(move |s, tx| {
+                        if s.connect_gen != generation {
+                            return;
+                        }
+                        s.phase = Phase::Disconnected;
+                        s.host = "Not connected".to_owned();
+                        s.error = Some(message);
+                        tx.instant();
+                    });
+                    return;
+                }
+            };
+            let notices = connection.take_notices();
+            let client = connection.client.clone();
+            let host = connection.target.display_host.clone();
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation {
+                    return;
+                }
+                s.connection = Some(connection);
+                s.client = Some(client);
+                s.phase = Phase::Ready;
+                s.host = host;
+                s.error = None;
+                s.runtime_session = None;
+                s.execution_generation = None;
+                s.busy = false;
+                s.can_stop = false;
+                s.loading_history = false;
+                s.pending_approval = None;
+                s.refresh_sessions();
+                tx.instant();
+            });
+
+            let Some(notices) = notices else { return };
+            let bridge = handle.clone();
+            let _ = rune::task::serve("hermes gateway notices", notices, move |notice| {
+                let bridge = bridge.clone();
+                bridge.update(move |s, tx| {
+                    if s.connect_gen != generation {
+                        return;
+                    }
+                    s.handle_notice(notice);
+                    tx.instant();
+                });
+                ControlFlow::Continue(())
+            });
+        });
+        if let Err(error) = task {
+            self.phase = Phase::Disconnected;
+            self.error = Some(format!("Could not start connection task: {error}"));
+        }
+    }
+
+    fn refresh_sessions(&mut self) {
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
+        self.sessions_seq += 1;
+        let seq = self.sessions_seq;
+        let generation = self.connect_gen;
+        let _ = rune::task::spawn("hermes projects.tree", move || {
+            let result = client
+                .request("projects.tree", json!({}))
+                .and_then(|value| {
+                    parse_value::<hermes_protocol::ProjectsTreeResult>(value, "projects.tree")
+                });
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.sessions_seq != seq {
+                    return;
+                }
+                match result {
+                    Ok(tree) => {
+                        s.sessions = flatten_project_sessions(&tree, 80);
+                        if !s.auto_selected {
+                            s.auto_selected = true;
+                            if s.selected.is_none() && !s.busy {
+                                let next = s
+                                    .sessions
+                                    .iter()
+                                    .find(|row| row.source != "cron" && !row.archived)
+                                    .or_else(|| s.sessions.first())
+                                    .map(|row| row.id.clone());
+                                if let Some(id) = next {
+                                    s.select_session(&id);
+                                }
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        s.error = Some(format!(
+                            "Could not list sessions: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    /// Open a stored session's durable transcript. Does not build a live agent; that happens on
+    /// the first send through `session.resume`.
+    pub fn select_session(&mut self, id: &str) {
+        if self.busy {
+            return;
+        }
+        let row = self.sessions.iter().find(|row| row.id == id).cloned();
+        if self.demo {
+            self.selected = Some(id.to_owned());
+            self.title = row
+                .map(|row| row.display_title().to_owned())
+                .unwrap_or_else(|| "Session".to_owned());
+            return;
+        }
+        let Some(row) = row else { return };
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
+        self.selected = Some(id.to_owned());
+        self.runtime_session = None;
+        self.execution_generation = None;
+        self.title = row.display_title().to_owned();
+        self.timeline = Timeline::new();
+        self.pending_approval = None;
+        self.error = None;
+        self.note = None;
+        self.loading_history = true;
+        self.history_seq += 1;
+        let seq = self.history_seq;
+        let generation = self.connect_gen;
+        let requested = id.to_owned();
+        let _ = rune::task::spawn("hermes session.history", move || {
+            let result = client
+                .request("session.history", json!({"session_id": requested}))
+                .and_then(|value| parse_value::<SessionHistoryResult>(value, "session.history"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.history_seq != seq
+                    || s.selected.as_deref() != Some(requested.as_str())
+                {
+                    return;
+                }
+                s.loading_history = false;
+                match result {
+                    Ok(history) => {
+                        s.timeline.load_history(&history.messages);
+                        s.error = None;
+                    }
+                    Err(error) => {
+                        s.timeline = Timeline::new();
+                        s.error = Some(format!(
+                            "Could not load this transcript: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn new_chat(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.selected = None;
+        self.runtime_session = None;
+        self.execution_generation = None;
+        self.title = "New chat".to_owned();
+        self.timeline = Timeline::new();
+        self.draft.clear();
+        self.pending_approval = None;
+        self.error = None;
+        self.note = None;
+        self.loading_history = false;
+        self.can_stop = false;
+        self.history_seq += 1;
+        if self.demo {
+            self.auto_selected = true;
+            self.note = Some(
+                "New chat draft. Type a prompt; in live mode the session is created on first send."
+                    .to_owned(),
+            );
+        }
+    }
+
+    pub fn can_send(&self) -> bool {
+        !self.busy
+            && !self.draft.text.trim().is_empty()
+            && (self.demo || (self.phase == Phase::Ready && self.client.is_some()))
+    }
+
+    pub fn send(&mut self) {
+        if !self.can_send() {
+            return;
+        }
+        let prompt = self.draft.text.trim().to_owned();
+        self.draft.clear();
+        self.error = None;
+
+        if self.demo {
+            self.demo_send(&prompt);
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
+        self.send_seq += 1;
+        let seq = self.send_seq;
+        let generation = self.connect_gen;
+        let selected = self.selected.clone();
+        let runtime = self.runtime_session.clone();
+        let user_entry = self.timeline.add_user_message(&prompt, Some(unix_now()));
+        self.busy = true;
+        self.can_stop = false;
+        self.pending_approval = None;
+        self.note = Some("Starting Hermes…".to_owned());
+
+        let _ = rune::task::spawn("hermes prompt.submit", move || {
+            let outcome = submit_turn(
+                &client, &handle, generation, seq, selected, runtime, &prompt,
+            );
+            let prompt_for_ui = prompt.clone();
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.send_seq != seq {
+                    return;
+                }
+                match outcome {
+                    Ok(receipt_generation) => {
+                        s.note_generation(receipt_generation);
+                        if s.busy {
+                            s.can_stop = true;
+                            s.note = None;
+                        }
+                        // The new session now has a durable row; refresh the sidebar.
+                        s.refresh_sessions();
+                    }
+                    Err(error) => {
+                        s.busy = false;
+                        s.can_stop = false;
+                        s.note = None;
+                        s.timeline.finalize_streaming();
+                        s.timeline.mark_entry_failed(&user_entry);
+                        if s.draft.text.is_empty() {
+                            s.draft = TextEdit::new(prompt_for_ui);
+                        }
+                        s.error = Some(friendly_error(&error));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    /// Stop the admitted turn. Disabled until `prompt.submit` has acknowledged admission.
+    pub fn stop(&mut self) {
+        if self.demo {
+            if self.busy {
+                self.busy = false;
+                self.can_stop = false;
+                self.timeline.finalize_streaming();
+                self.note = Some("Stopped.".to_owned());
+            }
+            return;
+        }
+        if !self.can_stop {
+            return;
+        }
+        let (Some(client), Some(handle), Some(runtime)) = (
+            self.client.clone(),
+            self.handle.clone(),
+            self.runtime_session.clone(),
+        ) else {
+            return;
+        };
+        self.can_stop = false;
+        self.note = Some("Stopping…".to_owned());
+        let generation = self.connect_gen;
+        let params = interrupt_params(&runtime, self.execution_generation);
+        let _ = rune::task::spawn("hermes session.interrupt", move || {
+            let result = client.request("session.interrupt", params);
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation {
+                    return;
+                }
+                match result {
+                    Ok(_) => {
+                        s.busy = false;
+                        s.can_stop = false;
+                        s.note = Some("Stopped.".to_owned());
+                        s.pending_approval = None;
+                        s.timeline.finalize_streaming();
+                    }
+                    Err(error) => {
+                        s.note = None;
+                        s.error = Some(format!("Stop failed: {}", friendly_error(&error)));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn respond_approval(&mut self, choice: &str) {
+        let Some(pending) = self.pending_approval.take() else {
+            return;
+        };
+        if self.demo || matches!(pending.reply, ApprovalReply::Demo) {
+            self.note = Some(format!("Demo: answered `{choice}` (nothing was sent)."));
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.pending_approval = Some(pending);
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            self.pending_approval = Some(pending);
+            return;
+        };
+        let connection_generation = self.connect_gen;
+        let choice = choice.to_owned();
+        match pending.reply.clone() {
+            ApprovalReply::ServerRequest(server_id) => {
+                let _ = rune::task::spawn("hermes approval response", move || {
+                    let result = client.respond(server_id, json!({"choice": choice}));
+                    handle.update(move |s, tx| {
+                        if s.connect_gen != connection_generation {
+                            return;
+                        }
+                        match result {
+                            Ok(()) => {
+                                s.note = None;
+                                s.error = None;
+                            }
+                            Err(error) => {
+                                s.error = Some(format!(
+                                    "Approval answer was not delivered: {}",
+                                    friendly_error(&error)
+                                ));
+                            }
+                        }
+                        tx.instant();
+                    });
+                });
+            }
+            ApprovalReply::Canonical {
+                prompt_id,
+                execution_generation,
+            } => {
+                let Some(runtime) = self.runtime_session.clone() else {
+                    self.pending_approval = Some(pending);
+                    return;
+                };
+                let params =
+                    approval_respond_params(&runtime, execution_generation, &prompt_id, &choice);
+                let _ = rune::task::spawn("hermes approval.respond", move || {
+                    let result = client.request("approval.respond", params);
+                    handle.update(move |s, tx| {
+                        if s.connect_gen != connection_generation {
+                            return;
+                        }
+                        match result {
+                            Ok(_) => {
+                                s.note = None;
+                                s.error = None;
+                            }
+                            Err(error) => {
+                                s.error = Some(format!(
+                                    "Approval answer was not delivered: {}",
+                                    friendly_error(&error)
+                                ));
+                            }
+                        }
+                        tx.instant();
+                    });
+                });
+            }
+            ApprovalReply::Demo => unreachable!("handled above"),
+        }
+    }
+
+    fn handle_notice(&mut self, notice: Notice) {
+        match notice {
+            Notice::Event(event) => self.handle_event(event),
+            Notice::ServerRequest { id, method, params } => {
+                if method == "approval" {
+                    match ApprovalRequest::from_params(&params) {
+                        Ok(request) => {
+                            let active = self.runtime_session.as_deref();
+                            if active != Some(request.session_id.as_str()) {
+                                self.decline_server_request(
+                                    id,
+                                    "approval request is not for the active session",
+                                );
+                                self.note = Some(
+                                    "Declined an approval request for a session that is not active."
+                                        .to_owned(),
+                                );
+                            } else if self.pending_approval.is_some() {
+                                self.decline_server_request(id, "another approval is already open");
+                                self.note = Some(
+                                    "Declined a second approval while one is already awaiting an answer."
+                                        .to_owned(),
+                                );
+                            } else {
+                                self.pending_approval = Some(PendingApproval {
+                                    reply: ApprovalReply::ServerRequest(id),
+                                    request,
+                                });
+                                self.note = None;
+                            }
+                        }
+                        Err(error) => {
+                            self.decline_server_request(id, "approval request was malformed");
+                            self.note =
+                                Some(format!("Declined a malformed approval request ({error})."));
+                        }
+                    }
+                }
+            }
+            Notice::UnsupportedServerRequest { method } => {
+                self.note = Some(format!(
+                    "Gateway asked for unsupported request `{method}`; the spike declined it."
+                ));
+            }
+            Notice::Closed { reason } => {
+                self.phase = Phase::Disconnected;
+                self.client = None;
+                self.busy = false;
+                self.can_stop = false;
+                self.loading_history = false;
+                self.pending_approval = None;
+                self.note = None;
+                self.timeline.finalize_streaming();
+                self.error = Some(format!("Connection closed: {}", clip(&reason, 180)));
+            }
+        }
+    }
+
+    fn decline_server_request(&mut self, id: Value, reason: &str) {
+        if let Some(client) = self.client.clone() {
+            let message = format!("hermes-rune-spike declined the request: {reason}");
+            let _ = rune::task::spawn("hermes decline request", move || {
+                let _ = client.respond_error(id, -32000, &message);
+            });
+        }
+    }
+
+    fn note_generation(&mut self, generation: Option<i64>) {
+        if let Some(generation) = generation
+            && self
+                .execution_generation
+                .is_none_or(|current| generation > current)
+        {
+            self.execution_generation = Some(generation);
+        }
+    }
+
+    fn handle_event(&mut self, event: GatewayEvent) {
+        let payload_generation = event
+            .payload
+            .get("execution_generation")
+            .and_then(Value::as_i64);
+        let event_generation = event.execution_generation.or(payload_generation);
+
+        match event.kind.as_str() {
+            "approval.request" => {
+                self.on_canonical_approval_request(&event, event_generation);
+            }
+            "approval.settled" => {
+                let prompt_id = event.payload.get("prompt_id").and_then(Value::as_str);
+                if let (Some(prompt_id), Some(pending)) =
+                    (prompt_id, self.pending_approval.as_ref())
+                    && matches!(
+                        &pending.reply,
+                        ApprovalReply::Canonical { prompt_id: open, .. } if open == prompt_id
+                    )
+                {
+                    self.pending_approval = None;
+                }
+            }
+            "clarify.request" => {
+                self.skip_canonical_clarify(&event, event_generation);
+            }
+            "session.title" => {
+                if let Some(sid) = event.session_id.as_deref()
+                    && self.runtime_session.as_deref() == Some(sid)
+                {
+                    self.note_generation(event_generation);
+                }
+                let sid = event
+                    .payload
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .or(event.session_id.as_deref());
+                let title = event.payload.get("title").and_then(Value::as_str);
+                if let (Some(sid), Some(title)) = (sid, title) {
+                    if self.runtime_session.as_deref() == Some(sid) {
+                        self.title = title.to_owned();
+                    }
+                    if let Some(selected) = self.selected.as_deref()
+                        && let Some(row) = self.sessions.iter_mut().find(|row| row.id == selected)
+                    {
+                        row.title = title.to_owned();
+                    }
+                }
+            }
+            "sessions.changed" | "projects.changed" => {
+                if !self.busy {
+                    self.refresh_sessions();
+                }
+            }
+            "session.replay_gap" => {
+                self.note = Some(
+                    "The gateway could not replay every missed event; reopen the session to refresh."
+                        .to_owned(),
+                );
+            }
+            "message.start" | "message.delta" | "message.complete" | "tool.start"
+            | "tool.progress" | "tool.complete" | "error" => {
+                if let Some(sid) = event.session_id.as_deref() {
+                    if self.runtime_session.as_deref() != Some(sid) {
+                        return;
+                    }
+                } else if self.runtime_session.is_none() {
+                    return;
+                }
+                // Replay or in-flight events from an older execution generation must not append
+                // to the current turn's transcript.
+                if let (Some(generation), Some(current)) =
+                    (event_generation, self.execution_generation)
+                    && generation < current
+                {
+                    return;
+                }
+                self.note_generation(event_generation);
+                let completes = event.kind == "message.complete";
+                self.timeline.apply_event(&event);
+                if completes {
+                    self.busy = false;
+                    self.can_stop = false;
+                    self.note = None;
+                    self.pending_approval = None;
+                }
+            }
+            _ => {
+                if let Some(sid) = event.session_id.as_deref()
+                    && self.runtime_session.as_deref() == Some(sid)
+                {
+                    self.note_generation(event_generation);
+                }
+            }
+        }
+    }
+
+    fn on_canonical_approval_request(
+        &mut self,
+        event: &GatewayEvent,
+        event_generation: Option<i64>,
+    ) {
+        let Some(runtime) = self.runtime_session.clone() else {
+            return;
+        };
+        if event.session_id.as_deref() != Some(runtime.as_str()) {
+            return;
+        }
+        let Some(prompt_id) = event
+            .payload
+            .get("prompt_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+        else {
+            self.note = Some("Ignored a malformed approval prompt (no prompt_id).".to_owned());
+            return;
+        };
+        let Some(generation) = event
+            .payload
+            .get("execution_generation")
+            .and_then(Value::as_i64)
+            .or(event_generation)
+        else {
+            self.note =
+                Some("Ignored a malformed approval prompt (no execution_generation).".to_owned());
+            return;
+        };
+
+        let current = self.execution_generation;
+        self.note_generation(Some(generation));
+
+        // A prompt from a superseded generation, or a second concurrent prompt, is denied so the
+        // owner is never left waiting on a card this single-card UI cannot show.
+        if current.is_some_and(|current| generation < current) {
+            self.send_canonical_approval(&runtime, generation, &prompt_id, "deny");
+            self.note =
+                Some("Declined an approval from an earlier execution generation.".to_owned());
+            return;
+        }
+        if self.pending_approval.is_some() {
+            self.send_canonical_approval(&runtime, generation, &prompt_id, "deny");
+            self.note = Some(
+                "Declined a second approval while another is already awaiting an answer."
+                    .to_owned(),
+            );
+            return;
+        }
+
+        match ApprovalRequest::from_params(&event.payload) {
+            Ok(mut request) => {
+                request.request_id = prompt_id.clone();
+                self.pending_approval = Some(PendingApproval {
+                    reply: ApprovalReply::Canonical {
+                        prompt_id,
+                        execution_generation: generation,
+                    },
+                    request,
+                });
+                self.note = None;
+            }
+            Err(error) => {
+                self.send_canonical_approval(&runtime, generation, &prompt_id, "deny");
+                self.note = Some(format!("Declined a malformed approval prompt ({error})."));
+            }
+        }
+    }
+
+    fn skip_canonical_clarify(&mut self, event: &GatewayEvent, event_generation: Option<i64>) {
+        let Some(runtime) = self.runtime_session.clone() else {
+            return;
+        };
+        if event.session_id.as_deref() != Some(runtime.as_str()) {
+            return;
+        }
+        let prompt_id = event
+            .payload
+            .get("prompt_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let generation = event
+            .payload
+            .get("execution_generation")
+            .and_then(Value::as_i64)
+            .or(event_generation);
+        let (Some(prompt_id), Some(generation), Some(client)) =
+            (prompt_id, generation, self.client.clone())
+        else {
+            return;
+        };
+        let params = clarify_skip_params(&runtime, generation, &prompt_id);
+        let _ = rune::task::spawn("hermes clarify.respond", move || {
+            let _ = client.request("clarify.respond", params);
+        });
+        self.note = Some(
+            "Skipped a clarify question: the Phase 0 spike has no clarify UI. The agent was told the answer is empty."
+                .to_owned(),
+        );
+    }
+
+    fn send_canonical_approval(
+        &self,
+        runtime: &str,
+        generation: i64,
+        prompt_id: &str,
+        choice: &str,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let params = approval_respond_params(runtime, generation, prompt_id, choice);
+        let _ = rune::task::spawn("hermes approval auto-response", move || {
+            let _ = client.request("approval.respond", params);
+        });
+    }
+
+    // ── Demo scenes (no network) ────────────────────────────────────────────────────────────
+
+    pub fn demo_scene(name: &str) -> Self {
+        let mut state = Self::new(Endpoint::default(), None);
+        state.demo = true;
+        state.appearance = Some(name != "light");
+        state.phase = Phase::Ready;
+        state.host = "demo fixtures".to_owned();
+        state.auto_selected = true;
+        state.sessions = demo_sessions();
+        match name {
+            "empty" => {
+                state.title = "New chat".to_owned();
+            }
+            "approval" => {
+                state.selected = Some("demo-rust".to_owned());
+                state.title = "Porting the Hermes UI to Rune".to_owned();
+                state.timeline = demo_timeline();
+                state.busy = true;
+                state.can_stop = true;
+                state.pending_approval = Some(PendingApproval {
+                    reply: ApprovalReply::Demo,
+                    request: demo_approval(),
+                });
+            }
+            "streaming" => {
+                state.selected = Some("demo-rust".to_owned());
+                state.title = "Porting the Hermes UI to Rune".to_owned();
+                state.timeline = demo_timeline();
+                state.timeline.apply_event(&GatewayEvent::new(
+                    "message.delta",
+                    Some("demo-runtime"),
+                    json!({"text": "\n\n**Checking** the live stream: `message.delta` events are arriving and this "}),
+                ));
+                state.busy = true;
+                state.can_stop = true;
+            }
+            "disconnected" => {
+                state.selected = Some("demo-rust".to_owned());
+                state.title = "Porting the Hermes UI to Rune".to_owned();
+                state.timeline = demo_timeline();
+                state.phase = Phase::Disconnected;
+                state.error = Some(
+                    "Connection closed: gateway socket ended. Retry mints a fresh attach ticket."
+                        .to_owned(),
+                );
+            }
+            "light" => {
+                state.selected = Some("demo-rust".to_owned());
+                state.title = "Porting the Hermes UI to Rune".to_owned();
+                state.timeline = demo_timeline();
+                state.draft = TextEdit::new("Explain the approval bridge");
+            }
+            // "demo" and any unknown scene name.
+            _ => {
+                state.selected = Some("demo-rust".to_owned());
+                state.title = "Porting the Hermes UI to Rune".to_owned();
+                state.timeline = demo_timeline();
+                state.runtime_session = Some("demo-runtime".to_owned());
+                state.draft = TextEdit::new("Explain the approval bridge");
+            }
+        }
+        state
+    }
+
+    fn demo_send(&mut self, prompt: &str) {
+        self.timeline.add_user_message(prompt, Some(unix_now()));
+        let reply = format!(
+            "This is a **demo reply** — no model was called.\n\nYou wrote:\n\n> {}\n\n```rust\nfn main() {{\n    println!(\"Rune renders natively\");\n}}\n```\n\n- The real client streams `message.delta` events.\n- Tool calls appear as compact rows.",
+            clip(prompt, 200)
+        );
+        self.timeline
+            .apply_event(&GatewayEvent::new("message.start", None, json!({})));
+        self.timeline.apply_event(&GatewayEvent::new(
+            "message.complete",
+            None,
+            json!({"text": reply}),
+        ));
+        self.note =
+            Some("Demo mode: the reply was generated locally and nothing was sent.".to_owned());
+    }
+}
+
+fn parse_value<T: DeserializeOwned>(value: Value, what: &str) -> Result<T, ProtocolError> {
+    serde_json::from_value(value)
+        .map_err(|error| ProtocolError::InvalidFrame(format!("{what} result: {error}")))
+}
+
+/// Ensure a live runtime session exists and submit the prompt. Publishes the runtime id to state
+/// before submitting so events emitted immediately after admission can be routed.
+fn submit_turn(
+    client: &GatewayClient,
+    handle: &AppHandle<State>,
+    generation: u64,
+    seq: u64,
+    selected: Option<String>,
+    runtime: Option<String>,
+    prompt: &str,
+) -> Result<Option<i64>, ProtocolError> {
+    let (runtime_id, stored_id, session_generation) = if let Some(runtime) = runtime {
+        (runtime, selected, None)
+    } else if let Some(stored) = selected {
+        // Canonical resume contract only: legacy-only keys (`lazy`, `inline_images`, ...) are
+        // refused by the canonical dispatcher with `4001 invalid_params`.
+        let result = client.request("session.resume", resume_session_params(&stored))?;
+        let resumed: SessionResumeResult = parse_value(result, "session.resume")?;
+        (
+            resumed.session_id,
+            resumed.stored_session_id.or(Some(stored)),
+            resumed.execution_generation,
+        )
+    } else {
+        let result =
+            client.request("session.create", create_session_params(&fresh_id("create")))?;
+        let created: SessionCreateResult = parse_value(result, "session.create")?;
+        (
+            created.session_id,
+            Some(created.stored_session_id),
+            created.execution_generation,
+        )
+    };
+    let runtime_for_ui = runtime_id.clone();
+    let stored_for_ui = stored_id.clone();
+    let handle_for_publish = handle.clone();
+    let prompt_for_ui = prompt.to_owned();
+    handle_for_publish.update(move |s, tx| {
+        if s.connect_gen != generation || s.send_seq != seq {
+            return;
+        }
+        s.runtime_session = Some(runtime_for_ui);
+        s.note_generation(session_generation);
+        if let Some(stored) = stored_for_ui.filter(|stored| !stored.is_empty())
+            && s.selected.is_none()
+        {
+            s.selected = Some(stored);
+        }
+        if s.title == "Hermes" || s.title == "New chat" {
+            s.title = preview_title(&prompt_for_ui);
+        }
+        tx.instant();
+    });
+
+    let result = client.request(
+        "prompt.submit",
+        submit_prompt_params(&runtime_id, prompt, &fresh_id("sub")),
+    )?;
+    // The canonical receipt carries the admission's execution generation; older gateways omit it.
+    let receipt: PromptSubmitResult = parse_value(result, "prompt.submit")?;
+    Ok(receipt.execution_generation.or(session_generation))
+}
+
+pub fn friendly_error(error: &ProtocolError) -> String {
+    clip(&error.to_string(), 320)
+}
+
+pub fn clip(text: &str, max_chars: usize) -> String {
+    let text = text.trim();
+    let mut out: String = text.chars().take(max_chars).collect();
+    if text.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+fn preview_title(prompt: &str) -> String {
+    clip(prompt.lines().next().unwrap_or(prompt), 48)
+}
+
+fn unix_now() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+pub fn demo_sessions() -> Vec<SessionRow> {
+    vec![
+        SessionRow {
+            id: "demo-rust".to_owned(),
+            title: "Porting the Hermes UI to Rune".to_owned(),
+            preview: "Streaming chat, Markdown and approvals without Chromium".to_owned(),
+            source: "desktop".to_owned(),
+            model: "demo-model".to_owned(),
+            message_count: 12,
+            last_active: Some(unix_now() - 180.0),
+            started_at: unix_now() - 900.0,
+            ..SessionRow::default()
+        },
+        SessionRow {
+            id: "demo-audit".to_owned(),
+            title: "Audit the gateway reconnect path".to_owned(),
+            preview: "What happens when the socket drops mid-turn?".to_owned(),
+            source: "desktop".to_owned(),
+            model: "demo-model".to_owned(),
+            message_count: 8,
+            last_active: Some(unix_now() - 7_200.0),
+            started_at: unix_now() - 8_000.0,
+            ..SessionRow::default()
+        },
+        SessionRow {
+            id: "demo-cron".to_owned(),
+            title: "Morning repository digest".to_owned(),
+            preview: "Scheduled summary".to_owned(),
+            source: "cron".to_owned(),
+            model: "demo-model".to_owned(),
+            message_count: 4,
+            last_active: Some(unix_now() - 86_400.0),
+            started_at: unix_now() - 86_500.0,
+            ..SessionRow::default()
+        },
+    ]
+}
+
+fn demo_approval() -> ApprovalRequest {
+    serde_json::from_value(json!({
+        "session_id": "demo-runtime",
+        "request_id": "demo-request",
+        "command": "rm -rf target/debug && cargo test -p hermes-protocol",
+        "description": "The agent wants to clear the build cache before running the protocol tests.",
+        "tool_name": "terminal",
+        "choices": ["once", "session", "always", "deny"],
+        "allow_session": true,
+        "allow_permanent": true,
+        "risk": "Deletes files under target/debug only."
+    }))
+    .unwrap_or_default()
+}
+
+fn demo_timeline() -> Timeline {
+    let mut timeline = Timeline::new();
+    timeline.add_user_message(
+        "Can you sketch how the Rune client should stream a reply and still show approvals?",
+        Some(unix_now() - 600.0),
+    );
+    timeline.apply_event(&GatewayEvent::new(
+        "tool.start",
+        Some("demo-runtime"),
+        json!({
+            "tool_id": "demo-tool-1",
+            "name": "read_file",
+            "context": "Read gateway-contract.openrpc.json",
+            "preview": "session.resume → prompt.submit → message.delta"
+        }),
+    ));
+    timeline.apply_event(&GatewayEvent::new(
+        "tool.complete",
+        Some("demo-runtime"),
+        json!({
+            "tool_id": "demo-tool-1",
+            "name": "read_file",
+            "summary": "Found message.delta, tool.start/complete and the approval server request."
+        }),
+    ));
+    timeline.apply_event(&GatewayEvent::new(
+        "message.start",
+        Some("demo-runtime"),
+        json!({}),
+    ));
+    let reply = r#"The spike keeps the **existing Hermes gateway** as the source of truth. The Rune process only renders state and sends RPCs.
+
+## One turn
+
+1. `session.resume` lazily builds the agent for a stored session.
+2. `prompt.submit` admits the prompt; the reply arrives as `message.delta` events.
+3. Tool activity arrives as `tool.start`, `tool.progress` and `tool.complete`.
+4. A dangerous command arrives as an `approval` **server request**; the client answers with `{ "choice": "once" }`.
+
+```rust
+let target = resolve_target(&Endpoint::LocalAttach { hermes_bin: None })?;
+let mut connection = GatewayClient::connect(target, ClientIdentity::default())?;
+```
+
+Inline `code`, *emphasis* and [links](https://hermes-agent.nousresearch.com/docs/) are rendered natively, with no DOM and no Chromium in the core window.
+
+> Phase 0 is a vertical slice: prove the protocol and the feel before porting the long tail.
+
+- Markdown blocks and fenced code
+- Streaming deltas and tool rows
+- Approval cards and reconnect handling"#;
+    timeline.apply_event(&GatewayEvent::new(
+        "message.complete",
+        Some("demo-runtime"),
+        json!({"text": reply}),
+    ));
+    timeline
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_scenes_are_self_contained_and_never_need_a_gateway() {
+        let demo = State::demo_scene("demo");
+        assert!(demo.demo);
+        assert_eq!(demo.phase, Phase::Ready);
+        assert!(demo.sessions.len() >= 3);
+        assert!(!demo.timeline.entries().is_empty());
+        assert!(!demo.timeline.is_streaming());
+        assert!(demo.can_send());
+
+        let approval = State::demo_scene("approval");
+        assert!(approval.pending_approval.is_some());
+        assert!(approval.busy && approval.can_stop);
+
+        let streaming = State::demo_scene("streaming");
+        assert!(streaming.timeline.is_streaming());
+        assert!(streaming.can_stop);
+    }
+
+    #[test]
+    fn new_chat_clears_a_finished_conversation_without_network() {
+        let mut state = State::demo_scene("demo");
+        state.new_chat();
+        assert!(state.selected.is_none());
+        assert!(state.timeline.is_empty());
+        assert_eq!(state.title, "New chat");
+        assert!(state.draft.text.is_empty());
+    }
+
+    #[test]
+    fn demo_send_adds_a_user_turn_and_a_local_reply_then_clears_the_draft() {
+        let mut state = State::demo_scene("empty");
+        state.draft = TextEdit::new("Hello **Rune**");
+        state.send();
+        assert!(state.draft.text.is_empty());
+        let roles: Vec<hermes_protocol::EntryRole> =
+            state.timeline.entries().iter().map(|e| e.role).collect();
+        assert_eq!(
+            roles,
+            [
+                hermes_protocol::EntryRole::User,
+                hermes_protocol::EntryRole::Assistant
+            ]
+        );
+        assert!(state.timeline.entries()[1].text.contains("demo reply"));
+    }
+
+    #[test]
+    fn approval_response_consumes_the_card_in_demo_mode() {
+        let mut state = State::demo_scene("approval");
+        state.respond_approval("once");
+        assert!(state.pending_approval.is_none());
+        assert!(state.note.as_deref().unwrap_or("").contains("once"));
+    }
+
+    #[test]
+    fn demo_send_is_blocked_while_busy() {
+        let mut state = State::demo_scene("streaming");
+        state.draft = TextEdit::new("ignored");
+        assert!(!state.can_send());
+        state.send();
+        assert!(state.draft.text == "ignored");
+    }
+
+    fn live_state(runtime: &str, generation: i64) -> State {
+        let mut state = State::new(Endpoint::default(), None);
+        state.phase = Phase::Ready;
+        state.runtime_session = Some(runtime.to_owned());
+        state.execution_generation = Some(generation);
+        state.busy = true;
+        state
+    }
+
+    #[test]
+    fn canonical_approval_event_opens_a_fenced_card_and_settled_clears_it() {
+        let mut state = live_state("rt-1", 2);
+        state.handle_event(GatewayEvent {
+            kind: "approval.request".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(2),
+            payload: json!({
+                "kind": "approval",
+                "prompt_id": "prompt-7",
+                "execution_generation": 2,
+                "command": "rm -rf build",
+                "description": "Remove build output",
+                "choices": ["once", "session", "deny"]
+            }),
+            ..GatewayEvent::default()
+        });
+        let pending = state
+            .pending_approval
+            .as_ref()
+            .expect("approval card opens");
+        assert!(matches!(
+            &pending.reply,
+            ApprovalReply::Canonical { prompt_id, execution_generation }
+                if prompt_id == "prompt-7" && *execution_generation == 2
+        ));
+        assert_eq!(pending.request.command, "rm -rf build");
+        assert_eq!(
+            pending.request.offered_choices(),
+            ["once", "session", "deny"]
+        );
+
+        state.handle_event(GatewayEvent {
+            kind: "approval.settled".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            payload: json!({"prompt_id": "prompt-7", "kind": "approval"}),
+            ..GatewayEvent::default()
+        });
+        assert!(
+            state.pending_approval.is_none(),
+            "settled prompt closes the card"
+        );
+    }
+
+    #[test]
+    fn a_second_canonical_approval_does_not_replace_the_open_card() {
+        let mut state = live_state("rt-1", 3);
+        let approval = |prompt_id: &str| GatewayEvent {
+            kind: "approval.request".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            payload: json!({
+                "kind": "approval",
+                "prompt_id": prompt_id,
+                "execution_generation": 3,
+                "command": "echo one",
+                "choices": ["once", "deny"]
+            }),
+            ..GatewayEvent::default()
+        };
+        state.handle_event(approval("first"));
+        state.handle_event(approval("second"));
+        let pending = state.pending_approval.as_ref().expect("first card remains");
+        assert!(matches!(
+            &pending.reply,
+            ApprovalReply::Canonical { prompt_id, .. } if prompt_id == "first"
+        ));
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("second approval")
+        );
+    }
+
+    #[test]
+    fn stale_generation_events_do_not_append_and_events_advance_the_generation() {
+        let mut state = live_state("rt-1", 5);
+        state.handle_event(GatewayEvent {
+            kind: "message.delta".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(4),
+            payload: json!({"text": "stale"}),
+            ..GatewayEvent::default()
+        });
+        assert!(state.timeline.is_empty());
+
+        state.handle_event(GatewayEvent {
+            kind: "message.delta".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(6),
+            payload: json!({"text": "fresh"}),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(state.execution_generation, Some(6));
+        assert_eq!(state.timeline.entries().len(), 1);
+        assert_eq!(state.timeline.entries()[0].text, "fresh");
+
+        state.handle_event(GatewayEvent {
+            kind: "message.complete".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(6),
+            payload: json!({"text": "fresh"}),
+            ..GatewayEvent::default()
+        });
+        assert!(!state.busy, "completion ends the turn");
+        assert!(!state.can_stop);
+    }
+
+    #[test]
+    fn events_for_another_session_are_ignored() {
+        let mut state = live_state("rt-1", 1);
+        state.handle_event(GatewayEvent {
+            kind: "message.delta".to_owned(),
+            session_id: Some("rt-other".to_owned()),
+            execution_generation: Some(99),
+            payload: json!({"text": "not ours"}),
+            ..GatewayEvent::default()
+        });
+        assert!(state.timeline.is_empty());
+        assert_eq!(state.execution_generation, Some(1));
+    }
+}

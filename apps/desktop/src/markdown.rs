@@ -1,0 +1,528 @@
+//! Small Markdown reader for the Rune transcript: headings, paragraphs, lists, quotes and fenced
+//! code (including an unterminated fence while a reply is still streaming), plus inline
+//! emphasis/code spans. It is deliberately block-level and side-effect free so it can be tested
+//! without Rune.
+
+use std::cell::RefCell;
+
+use rune_highlights::{Highlighter, Lang, Token};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Block {
+    Paragraph(String),
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Code {
+        lang: String,
+        code: String,
+    },
+    ListItem {
+        marker: String,
+        indent: usize,
+        text: String,
+    },
+    Quote(String),
+    Rule,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct InlineStyle {
+    pub bold: bool,
+    pub italic: bool,
+    pub code: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InlineSpan {
+    pub start: usize,
+    pub end: usize,
+    pub style: InlineStyle,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Inline {
+    pub text: String,
+    pub spans: Vec<InlineSpan>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyntaxClass {
+    Keyword,
+    String,
+    Comment,
+    Number,
+    Function,
+    Type,
+    Property,
+    Punctuation,
+    Variable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SyntaxSpan {
+    pub start: usize,
+    pub end: usize,
+    pub class: SyntaxClass,
+}
+
+/// Split a Markdown document into renderable blocks.
+pub fn parse_blocks(source: &str) -> Vec<Block> {
+    let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    let mut blocks = Vec::new();
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        let trimmed = line.trim_start();
+        let indent = line.len() - trimmed.len();
+
+        // Fenced code, including an unterminated fence during streaming.
+        if let Some(fence) = fence_marker(trimmed) {
+            let marker = &trimmed[..fence];
+            let lang = trimmed[fence..]
+                .split_whitespace()
+                .next()
+                .unwrap_or("")
+                .to_owned();
+            let mut code = String::new();
+            index += 1;
+            while index < lines.len() {
+                let candidate = lines[index].trim_start();
+                if candidate.starts_with(marker) && candidate[marker.len()..].trim().is_empty() {
+                    index += 1;
+                    break;
+                }
+                if !code.is_empty() {
+                    code.push('\n');
+                }
+                code.push_str(lines[index]);
+                index += 1;
+            }
+            blocks.push(Block::Code { lang, code });
+            continue;
+        }
+
+        if trimmed.is_empty() {
+            index += 1;
+            continue;
+        }
+
+        if let Some((level, text)) = heading(trimmed) {
+            blocks.push(Block::Heading {
+                level,
+                text: text.to_owned(),
+            });
+            index += 1;
+            continue;
+        }
+
+        if is_rule(trimmed) {
+            blocks.push(Block::Rule);
+            index += 1;
+            continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix('>') {
+            let mut quote = rest.trim_start().to_owned();
+            index += 1;
+            while index < lines.len() {
+                let next = lines[index].trim_start();
+                let Some(more) = next.strip_prefix('>') else {
+                    break;
+                };
+                if !quote.is_empty() {
+                    quote.push(' ');
+                }
+                quote.push_str(more.trim_start());
+                index += 1;
+            }
+            blocks.push(Block::Quote(quote));
+            continue;
+        }
+
+        if let Some((marker, text)) = list_item(trimmed) {
+            blocks.push(Block::ListItem {
+                marker: marker.to_owned(),
+                indent: indent.min(12),
+                text: text.to_owned(),
+            });
+            index += 1;
+            continue;
+        }
+
+        // Paragraph: join soft-wrapped lines with spaces until a blank line or another block.
+        let mut paragraph = trimmed.trim_end().to_owned();
+        index += 1;
+        while index < lines.len() {
+            let next = lines[index];
+            let next_trimmed = next.trim_start();
+            if next_trimmed.is_empty()
+                || fence_marker(next_trimmed).is_some()
+                || heading(next_trimmed).is_some()
+                || is_rule(next_trimmed)
+                || next_trimmed.starts_with('>')
+                || list_item(next_trimmed).is_some()
+            {
+                break;
+            }
+            paragraph.push(' ');
+            paragraph.push_str(next_trimmed.trim_end());
+            index += 1;
+        }
+        blocks.push(Block::Paragraph(paragraph));
+    }
+    blocks
+}
+
+fn fence_marker(trimmed: &str) -> Option<usize> {
+    for marker in ["```", "~~~"] {
+        if let Some(rest) = trimmed.strip_prefix(marker) {
+            // Info strings may follow, but a longer run is still the fence.
+            let run = rest
+                .chars()
+                .take_while(|c| *c == marker.chars().next().unwrap())
+                .count();
+            return Some(marker.len() + run);
+        }
+    }
+    None
+}
+
+fn heading(trimmed: &str) -> Option<(u8, &str)> {
+    let hashes = trimmed.chars().take_while(|c| *c == '#').count();
+    if !(1..=6).contains(&hashes) {
+        return None;
+    }
+    let rest = &trimmed[hashes..];
+    if !rest.starts_with(' ') && !rest.starts_with('\t') {
+        return None;
+    }
+    let text = rest.trim().trim_end_matches('#').trim_end();
+    Some((hashes as u8, text))
+}
+
+fn is_rule(trimmed: &str) -> bool {
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.len() >= 3 && {
+        let first = compact.chars().next().unwrap_or(' ');
+        matches!(first, '-' | '*' | '_') && compact.chars().all(|c| c == first)
+    }
+}
+
+fn list_item(trimmed: &str) -> Option<(&str, &str)> {
+    for marker in ["- ", "* ", "+ "] {
+        if let Some(text) = trimmed.strip_prefix(marker) {
+            return Some((&marker[..1], text));
+        }
+    }
+    let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
+    if digits > 0 && digits <= 3 {
+        let rest = &trimmed[digits..];
+        if let Some(text) = rest.strip_prefix(". ").or_else(|| rest.strip_prefix(") ")) {
+            return Some((&trimmed[..digits + 1], text));
+        }
+    }
+    None
+}
+
+/// Parse inline emphasis, code and links into plain text plus styled byte ranges. The returned
+/// ranges are UTF-8 byte offsets into `Inline::text` (what Rune's `rich` takes).
+pub fn parse_inline(source: &str) -> Inline {
+    let mut out = Inline::default();
+    parse_inline_segment(source, InlineStyle::default(), &mut out);
+    out
+}
+
+fn parse_inline_segment(source: &str, style: InlineStyle, out: &mut Inline) {
+    let mut rest = source;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('`')
+            && let Some(end) = after.find('`')
+        {
+            let mut code_style = style;
+            code_style.code = true;
+            push_styled(out, &after[..end], code_style);
+            rest = &after[end + 1..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix("**")
+            && let Some(end) = after.find("**")
+        {
+            let inner = &after[..end];
+            if !inner.trim().is_empty() {
+                let mut bold = style;
+                bold.bold = true;
+                parse_inline_segment(inner, bold, out);
+                rest = &after[end + 2..];
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix("~~")
+            && let Some(end) = after.find("~~")
+            && !after[..end].trim().is_empty()
+        {
+            // Rune spans have no strike flag in this spike; keep the text and drop markers.
+            push_styled(out, &after[..end], style);
+            rest = &after[end + 2..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('*')
+            && let Some(end) = after.find('*')
+        {
+            let inner = &after[..end];
+            if !inner.trim().is_empty() && !inner.starts_with('*') {
+                let mut italic = style;
+                italic.italic = true;
+                parse_inline_segment(inner, italic, out);
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        if let Some(after) = rest.strip_prefix('[')
+            && let Some(label_end) = after.find("](")
+        {
+            let link_rest = &after[label_end + 2..];
+            if let Some(url_end) = link_rest.find(')') {
+                let label = &after[..label_end];
+                if !label.is_empty() {
+                    parse_inline_segment(label, style, out);
+                    rest = &link_rest[url_end + 1..];
+                    continue;
+                }
+            }
+        }
+        // Plain text up to the next Markdown punctuation, so the common path is one push.
+        let next = rest
+            .char_indices()
+            .skip(1)
+            .find(|(_, c)| matches!(c, '`' | '*' | '~' | '['))
+            .map(|(offset, _)| offset)
+            .unwrap_or(rest.len());
+        push_styled(out, &rest[..next], style);
+        rest = &rest[next..];
+    }
+}
+
+fn push_styled(out: &mut Inline, text: &str, style: InlineStyle) {
+    if text.is_empty() {
+        return;
+    }
+    let start = out.text.len();
+    out.text.push_str(text);
+    let end = out.text.len();
+    if style == InlineStyle::default() {
+        return;
+    }
+    if let Some(last) = out.spans.last_mut()
+        && last.style == style
+        && last.end == start
+    {
+        last.end = end;
+        return;
+    }
+    out.spans.push(InlineSpan { start, end, style });
+}
+
+thread_local! {
+    static HIGHLIGHTER: RefCell<Highlighter> = RefCell::new(Highlighter::new());
+}
+
+/// Token spans for a fenced code block. Unknown/empty languages return no spans. Colours are
+/// applied by the view from the returned semantic classes.
+pub fn highlight_code(lang: &str, code: &str) -> Vec<SyntaxSpan> {
+    let language = match lang.trim() {
+        "" => return Vec::new(),
+        name => match Lang::from_name(name) {
+            Some(lang) if lang != Lang::PLAIN => lang,
+            _ => return Vec::new(),
+        },
+    };
+    HIGHLIGHTER.with(|cell| {
+        let mut highlighter = cell.borrow_mut();
+        let tokens: Vec<(std::ops::Range<usize>, Token)> = highlighter.highlight(language, code);
+        let mut spans: Vec<SyntaxSpan> = tokens
+            .into_iter()
+            .filter_map(|(range, token)| {
+                let class = syntax_class(token.name())?;
+                let start = range.start.min(code.len());
+                let end = range.end.min(code.len());
+                (start < end).then_some(SyntaxSpan { start, end, class })
+            })
+            .collect();
+        // Highlights may emit adjacent captures of the same class; merge to keep span counts low.
+        let mut merged: Vec<SyntaxSpan> = Vec::with_capacity(spans.len());
+        for span in spans.drain(..) {
+            if let Some(last) = merged.last_mut()
+                && last.class == span.class
+                && last.end == span.start
+            {
+                last.end = span.end;
+                continue;
+            }
+            merged.push(span);
+        }
+        merged
+    })
+}
+
+fn syntax_class(name: &str) -> Option<SyntaxClass> {
+    let root = name.split('.').next().unwrap_or(name);
+    Some(match root {
+        "keyword" | "tag" => SyntaxClass::Keyword,
+        "string" => SyntaxClass::String,
+        "comment" => SyntaxClass::Comment,
+        "number" | "constant" | "boolean" => SyntaxClass::Number,
+        "function" | "method" | "macro" => SyntaxClass::Function,
+        "type" | "constructor" | "class" | "namespace" | "module" => SyntaxClass::Type,
+        "property" | "attribute" | "field" => SyntaxClass::Property,
+        "operator" | "punctuation" | "delimiter" => SyntaxClass::Punctuation,
+        "variable" | "parameter" | "label" => SyntaxClass::Variable,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_headings_lists_quotes_rules_and_paragraphs() {
+        let blocks = parse_blocks(
+            "# Title\n\nHello **world**\nsecond line\n\n- one\n- two\n3. three\n\n> quoted\n> words\n\n---\n",
+        );
+        assert_eq!(
+            blocks,
+            vec![
+                Block::Heading {
+                    level: 1,
+                    text: "Title".to_owned()
+                },
+                Block::Paragraph("Hello **world** second line".to_owned()),
+                Block::ListItem {
+                    marker: "-".to_owned(),
+                    indent: 0,
+                    text: "one".to_owned()
+                },
+                Block::ListItem {
+                    marker: "-".to_owned(),
+                    indent: 0,
+                    text: "two".to_owned()
+                },
+                Block::ListItem {
+                    marker: "3.".to_owned(),
+                    indent: 0,
+                    text: "three".to_owned()
+                },
+                Block::Quote("quoted words".to_owned()),
+                Block::Rule,
+            ]
+        );
+    }
+
+    #[test]
+    fn unclosed_fence_renders_remaining_text_as_code_while_streaming() {
+        let blocks = parse_blocks("Before\n\n```rust\nfn main() {\n    println!(\"hi\");\n");
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0], Block::Paragraph("Before".to_owned()));
+        match &blocks[1] {
+            Block::Code { lang, code } => {
+                assert_eq!(lang, "rust");
+                assert_eq!(code, "fn main() {\n    println!(\"hi\");");
+            }
+            other => panic!("expected code block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn closed_fence_does_not_consume_following_paragraph() {
+        let blocks = parse_blocks("```python\nprint('x')\n```\nAfter");
+        assert_eq!(
+            blocks,
+            vec![
+                Block::Code {
+                    lang: "python".to_owned(),
+                    code: "print('x')".to_owned()
+                },
+                Block::Paragraph("After".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_markers_are_stripped_and_spans_use_byte_offsets() {
+        let inline = parse_inline("Hi **bold** and `code` plus *it* and [link](https://x)");
+        assert_eq!(inline.text, "Hi bold and code plus it and link");
+        let styled: Vec<(String, InlineStyle)> = inline
+            .spans
+            .iter()
+            .map(|span| (inline.text[span.start..span.end].to_owned(), span.style))
+            .collect();
+        assert!(styled.contains(&(
+            "bold".to_owned(),
+            InlineStyle {
+                bold: true,
+                ..Default::default()
+            }
+        )));
+        assert!(styled.contains(&(
+            "code".to_owned(),
+            InlineStyle {
+                code: true,
+                ..Default::default()
+            }
+        )));
+        assert!(styled.contains(&(
+            "it".to_owned(),
+            InlineStyle {
+                italic: true,
+                ..Default::default()
+            }
+        )));
+        // Links render as their label only; unstyled text has no span entry.
+        assert!(inline.text.ends_with("and link"));
+        assert!(!inline.text.contains("https://"));
+    }
+
+    #[test]
+    fn inline_handles_unicode_offsets_and_unmatched_markers_literally() {
+        let inline = parse_inline("Zażółć **gęślą** `jaźń` *x");
+        assert_eq!(inline.text, "Zażółć gęślą jaźń *x");
+        for span in &inline.spans {
+            assert!(inline.text.is_char_boundary(span.start));
+            assert!(inline.text.is_char_boundary(span.end));
+        }
+        let bold = inline.spans.iter().find(|s| s.style.bold).unwrap();
+        assert_eq!(&inline.text[bold.start..bold.end], "gęślą");
+    }
+
+    #[test]
+    fn nested_emphasis_merges_styles() {
+        let inline = parse_inline("**bold with `code` inside**");
+        assert_eq!(inline.text, "bold with code inside");
+        let code = inline.spans.iter().find(|s| s.style.code).unwrap();
+        assert!(code.style.bold);
+        assert_eq!(&inline.text[code.start..code.end], "code");
+    }
+
+    #[test]
+    fn syntax_spans_cover_valid_ranges_and_skip_plain_or_unknown() {
+        assert!(highlight_code("", "fn main() {}").is_empty());
+        assert!(highlight_code("definitely-not-a-language", "x = 1").is_empty());
+        let code = "fn main() {\n    let x = \"hello\";\n    // note\n}";
+        let spans = highlight_code("rust", code);
+        assert!(!spans.is_empty());
+        assert!(spans.iter().any(|span| span.class == SyntaxClass::Keyword));
+        assert!(spans.iter().any(|span| span.class == SyntaxClass::String));
+        assert!(spans.iter().any(|span| span.class == SyntaxClass::Comment));
+        let mut offset = 0;
+        for span in &spans {
+            assert!(span.start >= offset);
+            assert!(span.end > span.start);
+            assert!(span.end <= code.len());
+            assert!(code.is_char_boundary(span.start) && code.is_char_boundary(span.end));
+            offset = span.end;
+        }
+    }
+}

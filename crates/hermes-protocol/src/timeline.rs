@@ -1,0 +1,520 @@
+//! Pure transcript model for the Rune client. The UI renders [`Entry`] values; gateway events and
+//! durable history are reduced here so the behaviour can be tested without a window or network.
+
+use serde_json::Value;
+
+use crate::model::{GatewayEvent, TranscriptMessage};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryRole {
+    User,
+    Assistant,
+    Tool,
+    System,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryStatus {
+    Done,
+    Running,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub id: String,
+    pub role: EntryRole,
+    pub text: String,
+    /// Tool display name or a notice heading. `None` for chat turns.
+    pub title: Option<String>,
+    /// Secondary tool line (context, arguments preview, completion summary).
+    pub detail: Option<String>,
+    pub status: EntryStatus,
+    pub streaming: bool,
+    pub timestamp: Option<f64>,
+}
+
+impl Entry {
+    fn chat(id: String, role: EntryRole, text: String, timestamp: Option<f64>) -> Self {
+        Self {
+            id,
+            role,
+            text,
+            title: None,
+            detail: None,
+            status: EntryStatus::Done,
+            streaming: false,
+            timestamp,
+        }
+    }
+}
+
+/// One conversation's rendered timeline plus the delivery cursor for the in-flight reply.
+#[derive(Debug, Clone, Default)]
+pub struct Timeline {
+    entries: Vec<Entry>,
+    streaming_index: Option<usize>,
+    next_local_id: u64,
+}
+
+impl Timeline {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn is_streaming(&self) -> bool {
+        self.streaming_index.is_some()
+    }
+
+    /// Replace the timeline with a durable transcript. Empty assistant rows (reasoning-only
+    /// records) are skipped; tool rows become compact tool entries.
+    pub fn load_history(&mut self, messages: &[TranscriptMessage]) {
+        self.entries.clear();
+        self.streaming_index = None;
+        for message in messages {
+            let role = message.role.as_str();
+            let text = transcript_text(message);
+            match role {
+                "user" => {
+                    if !text.trim().is_empty() {
+                        self.push_message(EntryRole::User, text, message.timestamp);
+                    }
+                }
+                "assistant" => {
+                    if !text.trim().is_empty() {
+                        self.push_message(EntryRole::Assistant, text, message.timestamp);
+                    }
+                }
+                "tool" => {
+                    let title = message
+                        .labels
+                        .iter()
+                        .find_map(|label| non_empty(Some(label.text.as_str())))
+                        .or_else(|| non_empty(message.context.as_deref()))
+                        .or_else(|| non_empty(message.name.as_deref()))
+                        .unwrap_or_else(|| "Tool".to_owned());
+                    let title_text = title.clone();
+                    let detail = non_empty(message.context.as_deref())
+                        .filter(|context| context.as_str() != title_text.as_str())
+                        .or_else(|| non_empty(message.name.as_deref()));
+                    let mut entry = Entry {
+                        id: format!("history-{:03}", self.entries.len()),
+                        role: EntryRole::Tool,
+                        text: String::new(),
+                        title: Some(title),
+                        detail,
+                        status: EntryStatus::Done,
+                        streaming: false,
+                        timestamp: message.timestamp,
+                    };
+                    // Some backends put a short preview in the row text itself.
+                    if !text.trim().is_empty()
+                        && text.chars().count() <= 180
+                        && !text.contains('\n')
+                    {
+                        entry.text = text;
+                    }
+                    self.entries.push(entry);
+                }
+                "system" if !text.trim().is_empty() => {
+                    self.push_message(EntryRole::System, text, message.timestamp);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Show a user turn immediately after the composer accepts it. Returns the entry id so the UI
+    /// can mark it failed or remove it when admission reports an error.
+    pub fn add_user_message(&mut self, text: &str, timestamp: Option<f64>) -> String {
+        self.push_message(EntryRole::User, text.to_owned(), timestamp)
+    }
+
+    pub fn remove_entry(&mut self, id: &str) {
+        if let Some(index) = self.entries.iter().position(|entry| entry.id == id) {
+            self.entries.remove(index);
+            self.reindex_streaming(index);
+        }
+    }
+
+    pub fn mark_entry_failed(&mut self, id: &str) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            entry.status = EntryStatus::Failed;
+        }
+    }
+
+    /// Add a local notice (connection loss, unsupported request, ...). Not part of durable history.
+    pub fn push_notice(&mut self, text: impl Into<String>) {
+        let id = self.next_id("notice");
+        self.entries.push(Entry {
+            id,
+            role: EntryRole::System,
+            text: text.into(),
+            title: None,
+            detail: None,
+            status: EntryStatus::Done,
+            streaming: false,
+            timestamp: None,
+        });
+    }
+
+    /// Close the open assistant segment, if any. A later delta opens a new segment.
+    pub fn finalize_streaming(&mut self) {
+        if let Some(index) = self.streaming_index.take()
+            && let Some(entry) = self.entries.get_mut(index)
+        {
+            entry.streaming = false;
+            if entry.text.trim().is_empty() {
+                // A turn that produced no text (only tool calls, or a cancelled reply) leaves
+                // no empty bubble behind.
+                self.entries.remove(index);
+            }
+        }
+    }
+
+    /// Reduce one gateway event. The caller is responsible for checking that the event belongs
+    /// to the currently displayed session before calling this.
+    pub fn apply_event(&mut self, event: &GatewayEvent) {
+        let payload = &event.payload;
+        match event.kind.as_str() {
+            "message.start" => {
+                // A new segment begins. Any unclosed previous segment must not absorb new text.
+                self.finalize_streaming();
+            }
+            "message.delta" => {
+                if let Some(text) = payload.get("text").and_then(Value::as_str)
+                    && !text.is_empty()
+                {
+                    self.append_delta(text);
+                }
+            }
+            "message.complete" => {
+                let final_text = payload
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|text| !text.is_empty());
+                if let Some(text) = final_text {
+                    if let Some(index) = self.streaming_index {
+                        if let Some(entry) = self.entries.get_mut(index) {
+                            entry.text = text.to_owned();
+                        }
+                        self.finalize_streaming();
+                    } else {
+                        self.push_message(EntryRole::Assistant, text.to_owned(), None);
+                    }
+                } else {
+                    self.finalize_streaming();
+                }
+            }
+            "tool.start" => {
+                self.finalize_streaming();
+                let tool_id = str_field(payload, "tool_id").unwrap_or_else(|| self.next_id("tool"));
+                let name = str_field(payload, "name").unwrap_or_else(|| "tool".to_owned());
+                let title = str_field(payload, "context")
+                    .or_else(|| {
+                        payload
+                            .get("labels")
+                            .and_then(Value::as_array)
+                            .and_then(|labels| {
+                                labels.iter().find_map(|label| {
+                                    non_empty(label.get("text").and_then(Value::as_str))
+                                })
+                            })
+                    })
+                    .unwrap_or_else(|| name.clone());
+                let detail = non_empty(payload.get("preview").and_then(Value::as_str))
+                    .or_else(|| str_field(payload, "args_text"))
+                    .or_else(|| (title != name).then_some(name.clone()));
+                if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == tool_id) {
+                    entry.title = Some(title);
+                    entry.detail = detail;
+                    entry.status = EntryStatus::Running;
+                } else {
+                    self.entries.push(Entry {
+                        id: tool_id.clone(),
+                        role: EntryRole::Tool,
+                        text: String::new(),
+                        title: Some(title),
+                        detail,
+                        status: EntryStatus::Running,
+                        streaming: false,
+                        timestamp: None,
+                    });
+                }
+            }
+            "tool.progress" => {
+                let Some(tool_id) = str_field(payload, "tool_id") else {
+                    return;
+                };
+                if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == tool_id) {
+                    if let Some(message) = str_field(payload, "message") {
+                        entry.detail = Some(message);
+                    } else if let Some(percent) = payload.get("percent").and_then(Value::as_i64) {
+                        entry.detail = Some(format!("{percent}%"));
+                    }
+                    entry.status = EntryStatus::Running;
+                }
+            }
+            "tool.complete" => {
+                let Some(tool_id) = str_field(payload, "tool_id") else {
+                    return;
+                };
+                let status = if payload.get("error").is_some_and(|value| !value.is_null()) {
+                    EntryStatus::Failed
+                } else {
+                    EntryStatus::Done
+                };
+                let summary = str_field(payload, "summary")
+                    .or_else(|| str_field(payload, "result_text").map(|text| clip(&text, 280)))
+                    .or_else(|| str_field(payload, "context"));
+                if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == tool_id) {
+                    entry.status = status;
+                    if let Some(summary) = summary
+                        && !summary.trim().is_empty()
+                    {
+                        entry.text = summary;
+                    }
+                } else {
+                    let name = str_field(payload, "name").unwrap_or_else(|| "Tool".to_owned());
+                    self.entries.push(Entry {
+                        id: tool_id,
+                        role: EntryRole::Tool,
+                        text: summary.unwrap_or_default(),
+                        title: Some(name),
+                        detail: None,
+                        status,
+                        streaming: false,
+                        timestamp: None,
+                    });
+                }
+            }
+            "error" => {
+                self.finalize_streaming();
+                let text = str_field(payload, "message")
+                    .or_else(|| str_field(payload, "error"))
+                    .unwrap_or_else(|| "Hermes reported an error.".to_owned());
+                self.push_notice(text);
+            }
+            _ => {}
+        }
+    }
+
+    fn append_delta(&mut self, delta: &str) {
+        if let Some(index) = self.streaming_index
+            && let Some(entry) = self.entries.get_mut(index)
+        {
+            entry.text.push_str(delta);
+            return;
+        }
+        let id = self.next_id("assistant");
+        self.entries.push(Entry {
+            id,
+            role: EntryRole::Assistant,
+            text: delta.to_owned(),
+            title: None,
+            detail: None,
+            status: EntryStatus::Done,
+            streaming: true,
+            timestamp: None,
+        });
+        self.streaming_index = Some(self.entries.len() - 1);
+    }
+
+    fn push_message(&mut self, role: EntryRole, text: String, timestamp: Option<f64>) -> String {
+        let prefix = match role {
+            EntryRole::User => "user",
+            EntryRole::Assistant => "assistant",
+            EntryRole::Tool => "tool",
+            EntryRole::System => "system",
+        };
+        let id = self.next_id(prefix);
+        self.entries
+            .push(Entry::chat(id.clone(), role, text, timestamp));
+        id
+    }
+
+    fn next_id(&mut self, prefix: &str) -> String {
+        self.next_local_id += 1;
+        format!("{prefix}-local-{}", self.next_local_id)
+    }
+
+    fn reindex_streaming(&mut self, removed_index: usize) {
+        self.streaming_index = match self.streaming_index {
+            Some(index) if index >= removed_index => index.checked_sub(1),
+            other => other,
+        };
+    }
+}
+
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+}
+
+fn str_field(value: &Value, field: &str) -> Option<String> {
+    non_empty(value.get(field).and_then(Value::as_str))
+}
+
+fn clip(text: &str, max_chars: usize) -> String {
+    let cleaned = text.trim();
+    let mut out: String = cleaned.chars().take(max_chars).collect();
+    if cleaned.chars().count() > max_chars {
+        out.push('…');
+    }
+    out
+}
+
+/// Text for a transcript row: `text` first, then common `content` encodings.
+fn transcript_text(message: &TranscriptMessage) -> String {
+    if let Some(text) = message.text.as_deref()
+        && !text.trim().is_empty()
+    {
+        return text.to_owned();
+    }
+    let Some(content) = &message.content else {
+        return String::new();
+    };
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => {
+            let mut out = String::new();
+            for part in parts {
+                match part {
+                    Value::String(text) => out.push_str(text),
+                    Value::Object(map) => {
+                        if let Some(text) = map.get("text").and_then(Value::as_str) {
+                            out.push_str(text);
+                        } else if let Some(text) = map.get("content").and_then(Value::as_str) {
+                            out.push_str(text);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            out
+        }
+        Value::Object(map) => map
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned(),
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn event(kind: &str, payload: Value) -> GatewayEvent {
+        GatewayEvent::new(kind, Some("s1"), payload)
+    }
+
+    fn history() -> Vec<TranscriptMessage> {
+        vec![
+            serde_json::from_value(json!({"role":"user","text":"Hello","timestamp":1.0})).unwrap(),
+            // Reasoning-only assistant rows carry no visible reply.
+            serde_json::from_value(json!({"role":"assistant","text":"","reasoning":"thinking"})).unwrap(),
+            serde_json::from_value(json!({"role":"tool","name":"read_file","context":"Read README","labels":[{"text":"Read · README"}]})).unwrap(),
+            serde_json::from_value(json!({"role":"assistant","text":"## Answer\n\nIt works.","timestamp":2.0})).unwrap(),
+        ]
+    }
+
+    #[test]
+    fn history_skips_empty_assistant_rows_and_summarizes_tools() {
+        let mut timeline = Timeline::new();
+        timeline.load_history(&history());
+        let entries = timeline.entries();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].role, EntryRole::User);
+        assert_eq!(entries[1].role, EntryRole::Tool);
+        assert_eq!(entries[1].title.as_deref(), Some("Read · README"));
+        assert_eq!(entries[2].role, EntryRole::Assistant);
+        assert!(entries[2].text.starts_with("## Answer"));
+    }
+
+    #[test]
+    fn streaming_deltas_open_one_segment_and_completion_uses_final_text() {
+        let mut timeline = Timeline::new();
+        timeline.apply_event(&event("message.start", json!({})));
+        timeline.apply_event(&event("message.delta", json!({"text":"Hel"})));
+        timeline.apply_event(&event("message.delta", json!({"text":"lo"})));
+        assert_eq!(timeline.entries().len(), 1);
+        assert!(timeline.entries()[0].streaming);
+        assert_eq!(timeline.entries()[0].text, "Hello");
+        timeline.apply_event(&event("message.complete", json!({"text":"Hello final"})));
+        assert!(!timeline.is_streaming());
+        assert_eq!(timeline.entries()[0].text, "Hello final");
+        assert!(!timeline.entries()[0].streaming);
+    }
+
+    #[test]
+    fn tool_events_close_the_text_segment_and_update_the_same_tool_row() {
+        let mut timeline = Timeline::new();
+        timeline.apply_event(&event("message.delta", json!({"text":"Checking."})));
+        timeline.apply_event(&event(
+            "tool.start",
+            json!({"tool_id":"t1","name":"terminal","context":"Run tests","preview":"cargo test"}),
+        ));
+        assert!(!timeline.is_streaming());
+        timeline.apply_event(&event(
+            "tool.progress",
+            json!({"tool_id":"t1","message":"50%","percent":50}),
+        ));
+        timeline.apply_event(&event(
+            "tool.complete",
+            json!({"tool_id":"t1","name":"terminal","summary":"All tests passed"}),
+        ));
+        timeline.apply_event(&event("message.delta", json!({"text":"Done."})));
+        let kinds: Vec<EntryRole> = timeline.entries().iter().map(|e| e.role).collect();
+        assert_eq!(
+            kinds,
+            [EntryRole::Assistant, EntryRole::Tool, EntryRole::Assistant]
+        );
+        let tool = &timeline.entries()[1];
+        assert_eq!(tool.id, "t1");
+        assert_eq!(tool.status, EntryStatus::Done);
+        assert_eq!(tool.text, "All tests passed");
+        assert_eq!(timeline.entries()[2].text, "Done.");
+    }
+
+    #[test]
+    fn empty_completed_assistant_segment_is_removed() {
+        let mut timeline = Timeline::new();
+        timeline.apply_event(&event("message.delta", json!({"text":"partial"})));
+        timeline.apply_event(&event("message.complete", json!({"text":""})));
+        assert_eq!(timeline.entries().len(), 1);
+        // `text` absent/empty finalizes using the accumulated deltas rather than deleting them.
+        assert_eq!(timeline.entries()[0].text, "partial");
+    }
+
+    #[test]
+    fn delta_without_text_or_unknown_event_is_ignored() {
+        let mut timeline = Timeline::new();
+        timeline.apply_event(&event("message.delta", json!({"text":null})));
+        timeline.apply_event(&event("session.title", json!({"title":"x"})));
+        assert!(timeline.entries().is_empty());
+    }
+
+    #[test]
+    fn optimistic_user_message_can_be_marked_failed_or_removed() {
+        let mut timeline = Timeline::new();
+        let id = timeline.add_user_message("  question  ", Some(5.0));
+        assert_eq!(timeline.entries().len(), 1);
+        timeline.mark_entry_failed(&id);
+        assert_eq!(timeline.entries()[0].status, EntryStatus::Failed);
+        timeline.remove_entry(&id);
+        assert!(timeline.entries().is_empty());
+    }
+}

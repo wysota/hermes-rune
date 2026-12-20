@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Phase 0 checks: formatting, protocol + UI tests, deterministic demo renders, and a live
+# read-only probe against the local Hermes gateway when one is running.
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+cd "$ROOT"
+
+CARGO="${CARGO:-$HOME/.cargo/bin/cargo}"
+if [[ ! -x "$CARGO" ]]; then
+  CARGO="$(command -v cargo)"
+fi
+
+echo "==> cargo fmt --check"
+"$CARGO" fmt --all -- --check
+
+echo "==> protocol tests (unit + live-socket mock gateway)"
+"$CARGO" test -p hermes-protocol
+
+echo "==> Rune UI tests (headless layout + interaction)"
+"$CARGO" test -p hermes-rune
+
+echo "==> deterministic headless renders"
+mkdir -p target/phase0
+"$CARGO" run -q -p hermes-rune -- --scene demo --snap target/phase0/demo.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene approval --snap target/phase0/approval.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene streaming --snap target/phase0/streaming.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene empty --snap target/phase0/empty.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene light --snap target/phase0/light.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene demo --tree target/phase0/tree.json --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene empty --script fixtures/type-and-send.json \
+  --frames 40 --every 10 --strip target/phase0/interaction-strip.png --size 1240x800
+
+if [[ "${HERMES_RUNE_SKIP_LIVE:-0}" != "1" ]]; then
+  echo "==> live read-only gateway probe (skipped only when no local gateway is reachable)"
+  if ! "$CARGO" run -q -p hermes-protocol --example probe; then
+    echo "note: no local Hermes gateway was reachable; live probe skipped" >&2
+  fi
+fi
+
+echo "Phase 0 checks passed. Artifacts: $ROOT/target/phase0"

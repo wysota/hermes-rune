@@ -1,0 +1,18 @@
+[package]
+name = "hermes-rune"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Phase 0 Rune spike for a native Hermes Agent desktop client"
+
+[[bin]]
+name = "hermes-rune"
+path = "src/main.rs"
+
+[dependencies]
+rune.workspace = true
+rune-highlights.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hermes-protocol = { path = "../../crates/hermes-protocol" }

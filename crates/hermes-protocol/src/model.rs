@@ -1,0 +1,517 @@
+//! Serde models for the subset of the Hermes gateway OpenRPC contract used by Phase 0.
+//!
+//! Hermes adds fields in minor releases, so response models ignore unknown keys and default
+//! optional fields. Wire names match the OpenRPC contract in
+//! `hermes-agent/apps/shared/src/gateway-contract.openrpc.json`.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+fn string_default<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// Events arrive as a JSON-RPC notification whose params carry this envelope.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct GatewayEvent {
+    #[serde(rename = "type")]
+    pub kind: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub payload: Value,
+    #[serde(default)]
+    pub seq: Option<u64>,
+    #[serde(default)]
+    pub replay_epoch: Option<String>,
+    /// Canonical owner stamp on session events; `session.interrupt` and `approval.respond` are
+    /// fenced on this generation.
+    #[serde(default)]
+    pub execution_generation: Option<i64>,
+    #[serde(default)]
+    pub authority_epoch: Option<i64>,
+    #[serde(default)]
+    pub admission_id: Option<String>,
+    #[serde(default)]
+    pub replayed: bool,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl GatewayEvent {
+    pub fn new(kind: &str, session_id: Option<&str>, payload: Value) -> Self {
+        Self {
+            kind: kind.to_owned(),
+            session_id: session_id.map(str::to_owned),
+            payload,
+            ..Self::default()
+        }
+    }
+}
+
+/// A client metadata block accepted by `client.capabilities` and `session.create`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ClientIdentity {
+    pub name: String,
+    pub version: String,
+    pub kind: String,
+}
+
+impl Default for ClientIdentity {
+    fn default() -> Self {
+        Self {
+            name: "hermes-rune-spike".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            kind: "desktop".to_owned(),
+        }
+    }
+}
+
+/// Result of `client.capabilities`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CapabilitiesResult {
+    #[serde(default)]
+    pub server_requests: Vec<String>,
+    #[serde(default)]
+    pub declines_not_shown: bool,
+    #[serde(default)]
+    pub canonical_clarify_batch: bool,
+}
+
+/// Parsed `hermes gateway attach --json` output. The ticket and protocols are credentials and
+/// must not be logged.
+#[derive(Clone, Default, Deserialize)]
+pub struct AttachInfo {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub ticket: Option<String>,
+    #[serde(default)]
+    pub protocols: Vec<String>,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    pub reason_code: Option<String>,
+    #[serde(default)]
+    pub endpoint: Option<AttachEndpoint>,
+}
+
+impl std::fmt::Debug for AttachInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AttachInfo")
+            .field("url", &self.url)
+            .field("ticket", &self.ticket.as_ref().map(|_| "<redacted>"))
+            .field(
+                "protocols",
+                &format_args!("<{} values>", self.protocols.len()),
+            )
+            .field("protocol", &self.protocol)
+            .field("state", &self.state)
+            .field("detail", &self.detail)
+            .field("reason_code", &self.reason_code)
+            .field("endpoint", &self.endpoint)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AttachEndpoint {
+    #[serde(default)]
+    pub api_origin: Option<String>,
+    #[serde(default)]
+    pub instance_id: Option<String>,
+    #[serde(default)]
+    pub profile_id: Option<String>,
+    #[serde(default)]
+    pub runtime_protocol: Option<u32>,
+}
+
+/// One sidebar row. The REST API and the `projects.tree` gateways share this shape. The gateway
+/// spells the identifier both `id` and `session_id` depending on the method, so both are read.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+pub struct SessionRow {
+    #[serde(default)]
+    pub id: String,
+    /// Some gateway methods spell the identifier `session_id` instead of `id`.
+    #[serde(default, rename = "session_id")]
+    pub gateway_session_id: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub preview: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub source: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub model: String,
+    #[serde(default)]
+    pub message_count: i64,
+    #[serde(default)]
+    pub started_at: f64,
+    #[serde(default)]
+    pub ended_at: Option<f64>,
+    #[serde(default)]
+    pub last_active: Option<f64>,
+    #[serde(default)]
+    pub is_active: bool,
+    #[serde(default)]
+    pub running: bool,
+    #[serde(default)]
+    pub archived: bool,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub cwd: Option<String>,
+}
+
+impl SessionRow {
+    /// The durable identifier regardless of which spelling the gateway used.
+    pub fn key(&self) -> &str {
+        if !self.id.is_empty() {
+            &self.id
+        } else {
+            &self.gateway_session_id
+        }
+    }
+
+    /// Recency timestamp used for ordering; servers disagree on which field is populated.
+    pub fn recency(&self) -> f64 {
+        self.last_active
+            .or(self.ended_at)
+            .filter(|v| *v > 0.0)
+            .unwrap_or(self.started_at)
+    }
+
+    pub fn display_title(&self) -> &str {
+        if self.title.trim().is_empty() {
+            "Untitled session"
+        } else {
+            self.title.trim()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProjectsTreeResult {
+    #[serde(default)]
+    pub projects: Vec<ProjectNode>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProjectNode {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub label: String,
+    #[serde(default, rename = "previewSessions")]
+    pub preview_sessions: Vec<SessionRow>,
+    #[serde(default, rename = "shelfSessions")]
+    pub shelf_sessions: Vec<SessionRow>,
+    #[serde(default)]
+    pub repos: Vec<ProjectRepo>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProjectRepo {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub label: String,
+    #[serde(default)]
+    pub groups: Vec<ProjectLane>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProjectLane {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub label: String,
+    #[serde(default)]
+    pub sessions: Vec<SessionRow>,
+}
+
+/// Flatten the projects tree into one deduplicated, most-recent-first session list. Sessions with
+/// no identifier are dropped. Cron/archived rows remain (the caller may filter them).
+pub fn flatten_project_sessions(tree: &ProjectsTreeResult, limit: usize) -> Vec<SessionRow> {
+    let mut rows: Vec<SessionRow> = Vec::new();
+    let mut push = |session: &SessionRow| {
+        let key = session.key();
+        if key.is_empty() {
+            return;
+        }
+        if let Some(existing) = rows.iter_mut().find(|row| row.id == key) {
+            // Prefer the richer copy when duplicate rows appear in preview and lane lists.
+            if existing.title.trim().is_empty() && !session.title.trim().is_empty() {
+                *existing = session.clone();
+                existing.id = key.to_owned();
+            }
+            return;
+        }
+        let mut normalized = session.clone();
+        normalized.id = key.to_owned();
+        rows.push(normalized);
+    };
+    for project in &tree.projects {
+        for session in &project.preview_sessions {
+            push(session);
+        }
+        for session in &project.shelf_sessions {
+            push(session);
+        }
+        for repo in &project.repos {
+            for lane in &repo.groups {
+                for session in &lane.sessions {
+                    push(session);
+                }
+            }
+        }
+    }
+    rows.sort_by(|a, b| {
+        b.recency()
+            .partial_cmp(&a.recency())
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    rows.truncate(limit);
+    rows
+}
+
+/// `projects.tree` is paged and a project node may omit sessions it has not loaded. This helper
+/// reports how many distinct sessions the response actually carried.
+pub fn count_tree_sessions(tree: &ProjectsTreeResult) -> usize {
+    flatten_project_sessions(tree, usize::MAX).len()
+}
+
+/// A row of the durable transcript, as returned by `session.history` / `session.resume`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TranscriptMessage {
+    #[serde(default, deserialize_with = "string_default")]
+    pub role: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub content: Option<Value>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub timestamp: Option<f64>,
+    #[serde(default)]
+    pub row_id: Option<i64>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub context: Option<String>,
+    #[serde(default)]
+    pub args: Option<Value>,
+    #[serde(default)]
+    pub labels: Vec<ToolLabel>,
+    #[serde(default)]
+    pub display_kind: Option<String>,
+    #[serde(default)]
+    pub display_metadata: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ToolLabel {
+    #[serde(default, deserialize_with = "string_default")]
+    pub text: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub action: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub app: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub preview: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub emoji: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionHistoryResult {
+    #[serde(default)]
+    pub count: i64,
+    #[serde(default)]
+    pub messages: Vec<TranscriptMessage>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionCreateResult {
+    #[serde(default, deserialize_with = "string_default")]
+    pub session_id: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub stored_session_id: String,
+    #[serde(default)]
+    pub messages: Vec<TranscriptMessage>,
+    #[serde(default)]
+    pub execution_generation: Option<i64>,
+    #[serde(default)]
+    pub running: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionResumeResult {
+    #[serde(default, deserialize_with = "string_default")]
+    pub session_id: String,
+    #[serde(default)]
+    pub stored_session_id: Option<String>,
+    #[serde(default)]
+    pub messages: Vec<TranscriptMessage>,
+    #[serde(default)]
+    pub running: Option<bool>,
+    #[serde(default)]
+    pub messages_omitted: Option<bool>,
+    #[serde(default)]
+    pub pending_approval: Option<Value>,
+    #[serde(default)]
+    pub execution_generation: Option<i64>,
+}
+
+/// Result of `prompt.submit`; only the fields Phase 0 acts on are typed.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PromptSubmitResult {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub user_row_id: Option<i64>,
+    #[serde(default)]
+    pub queued: Option<bool>,
+    #[serde(default)]
+    pub admission_id: Option<String>,
+    #[serde(default)]
+    pub execution_generation: Option<i64>,
+}
+
+/// Parameters for the `approval` server request. `extra` keeps kind-specific fields
+/// (`kind`, `path`, `host`, `access`) available for the card.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ApprovalRequest {
+    #[serde(default, deserialize_with = "string_default")]
+    pub session_id: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub request_id: String,
+    /// Canonical approval prompts are identified by `prompt_id`; legacy server requests use
+    /// `request_id`.
+    #[serde(default)]
+    pub prompt_id: Option<String>,
+    #[serde(default)]
+    pub execution_generation: Option<i64>,
+    #[serde(default, deserialize_with = "string_default")]
+    pub command: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub description: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub tool_name: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub reason: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub risk: String,
+    #[serde(default)]
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub allow_session: Option<bool>,
+    #[serde(default)]
+    pub allow_permanent: Option<bool>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl ApprovalRequest {
+    pub fn from_params(params: &Value) -> Result<Self, serde_json::Error> {
+        serde_json::from_value(params.clone())
+    }
+
+    /// The choices to show, in the server's order. Falls back to the safe pair when an older
+    /// backend omitted the list.
+    pub fn offered_choices(&self) -> Vec<String> {
+        if !self.choices.is_empty() {
+            return self.choices.clone();
+        }
+        vec!["once".to_owned(), "deny".to_owned()]
+    }
+
+    /// A short human-readable subject for the card.
+    pub fn subject(&self) -> String {
+        if !self.command.trim().is_empty() {
+            return self.command.trim().to_owned();
+        }
+        if let Some(path) = self.path.as_deref().filter(|p| !p.trim().is_empty()) {
+            return path.trim().to_owned();
+        }
+        if let Some(host) = self.host.as_deref().filter(|h| !h.trim().is_empty()) {
+            return host.trim().to_owned();
+        }
+        self.description.trim().to_owned()
+    }
+}
+
+pub fn string_list(values: &[&str]) -> Vec<String> {
+    values.iter().map(|value| (*value).to_owned()).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unknown_fields_and_null_strings_do_not_break_session_rows() {
+        let row: SessionRow = serde_json::from_str(
+            r#"{"id":"abc","session_id":"ignored-alias","title":null,"preview":null,"source":null,"model":null,"message_count":3,"last_active":10.0,"future_field":{"x":1}}"#,
+        )
+        .expect("row parses");
+        assert_eq!(row.id, "abc");
+        assert_eq!(row.gateway_session_id, "ignored-alias");
+        assert_eq!(row.key(), "abc");
+        assert_eq!(row.title, "");
+        assert_eq!(row.display_title(), "Untitled session");
+        assert_eq!(row.recency(), 10.0);
+    }
+
+    #[test]
+    fn tree_flattening_deduplicates_and_orders_by_recency() {
+        let tree: ProjectsTreeResult = serde_json::from_str(
+            r#"{
+              "projects": [{
+                "id": "p", "label": "Home",
+                "previewSessions": [
+                  {"id":"old","title":"Old","last_active":1.0},
+                  {"id":"new","title":"New","started_at":5.0},
+                  {"id":"new","title":"New","last_active":9.0}
+                ],
+                "repos": [{"id":"r","label":"repo","groups":[{"id":"g","label":"main","sessions":[
+                  {"id":"lane","title":"Lane","started_at":3.0},
+                  {"id":"","title":"No id"}
+                ]}]}]
+              }]
+            }"#,
+        )
+        .expect("tree parses");
+        let rows = flatten_project_sessions(&tree, 10);
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(ids, ["new", "lane", "old"]);
+        assert_eq!(count_tree_sessions(&tree), 3);
+    }
+
+    #[test]
+    fn approval_defaults_to_once_and_deny_and_extracts_subject() {
+        let request: ApprovalRequest = serde_json::from_str(
+            r#"{"session_id":"s","request_id":"r","path":"/tmp/x","kind":"access","access":"read"}"#,
+        )
+        .expect("approval parses");
+        assert_eq!(request.offered_choices(), ["once", "deny"]);
+        assert_eq!(request.subject(), "/tmp/x");
+        assert_eq!(request.extra["access"], "read");
+    }
+}

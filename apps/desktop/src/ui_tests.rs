@@ -1,0 +1,117 @@
+//! Headless Rune interaction tests. They run the real layout and hit-testing path with no window.
+
+use rune::{Env, Runtime};
+
+use crate::state::State;
+use crate::view::view;
+
+fn runtime(state: State, dark: bool) -> Runtime<State> {
+    let mut rt = Runtime::new(
+        state,
+        view,
+        (1240.0, 800.0),
+        Env {
+            scale: 1.0,
+            system_dark: dark,
+        },
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt
+}
+
+fn click(rt: &mut Runtime<State>, key: &str) {
+    let (x, y) = rt
+        .find(key)
+        .unwrap_or_else(|| panic!("element `{key}` was not found"));
+    rt.pointer_down(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn demo_scene_exposes_the_primary_controls() {
+    let rt = runtime(State::demo_scene("demo"), true);
+    for key in [
+        "composer",
+        "send",
+        "new-chat",
+        "session-row-0",
+        "session-row-1",
+        "status-pill",
+    ] {
+        assert!(rt.find(key).is_some(), "missing accessible control `{key}`");
+    }
+    // The transcript is scrolled to the bottom: the composer stays visible.
+    let (_, y) = rt.find("composer").unwrap();
+    assert!(
+        y > 600.0,
+        "composer should sit at the bottom of an 800pt window, got y={y}"
+    );
+}
+
+#[test]
+fn typing_a_suggestion_updates_the_composer() {
+    let mut rt = runtime(State::demo_scene("empty"), true);
+    assert!(rt.state.draft.text.is_empty());
+    click(&mut rt, "suggestion-0");
+    assert!(rt.state.draft.text.contains("tour of the codebase"));
+    assert!(rt.state.timeline.is_empty());
+}
+
+#[test]
+fn clicking_send_creates_a_user_turn_and_a_demo_reply() {
+    let mut state = State::demo_scene("empty");
+    state.draft = rune::TextEdit::new("Hello Rune");
+    let mut rt = runtime(state, true);
+    click(&mut rt, "send");
+    let entries = rt.state.timeline.entries();
+    assert_eq!(entries.len(), 2);
+    assert!(entries[0].text.contains("Hello Rune"));
+    assert!(entries[1].text.contains("demo reply"));
+    assert!(rt.state.draft.text.is_empty());
+    // A generated reply renders a fenced code block with a stable key.
+    assert!(rt.find("entry-1-assistant-local-2-b3").is_some());
+}
+
+#[test]
+fn approving_from_the_card_removes_it() {
+    let mut rt = runtime(State::demo_scene("approval"), true);
+    assert!(rt.find("approval-card").is_some());
+    assert!(rt.state.pending_approval.is_some());
+    click(&mut rt, "approval-once");
+    assert!(rt.state.pending_approval.is_none());
+    assert!(rt.find("approval-card").is_none());
+    assert!(rt.state.note.as_deref().unwrap_or("").contains("once"));
+}
+
+#[test]
+fn new_chat_clears_the_transcript_and_shows_the_welcome_state() {
+    let mut rt = runtime(State::demo_scene("demo"), true);
+    assert!(rt.find("welcome").is_none());
+    click(&mut rt, "new-chat");
+    assert!(rt.state.selected.is_none());
+    assert!(rt.state.timeline.is_empty());
+    assert!(rt.find("welcome").is_some());
+}
+
+#[test]
+fn disconnected_scene_offers_retry_without_starting_network_from_a_demo_scene() {
+    let mut rt = runtime(State::demo_scene("disconnected"), false);
+    assert!(rt.find("error-banner").is_some());
+    let retry = rt.find("retry-connect");
+    assert!(retry.is_some(), "sidebar retry button must be present");
+    click(&mut rt, "retry-connect");
+    // Demo scenes never dial, so the disconnected banner remains.
+    assert!(rt.find("error-banner").is_some());
+    assert!(rt.state.demo);
+}
+
+#[test]
+fn light_scene_uses_the_light_palette() {
+    let rt = runtime(State::demo_scene("light"), false);
+    assert_eq!(rt.state.appearance, Some(false));
+    assert!(rt.find("composer").is_some());
+}

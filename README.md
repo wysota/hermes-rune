@@ -1,0 +1,175 @@
+# Hermes Rune — Phase 0 spike
+
+A native Rust desktop client for **Hermes Agent**, built on [Rune](https://github.com/anomalyco/rune) — the same native UI framework behind OpenCode's Rune desktop client. It lives outside the Electron app and talks to the unchanged Hermes gateway.
+
+> **Phase 0 only.** This proves the transport, the rendering model and the feel of the core chat loop. It is not a feature-complete replacement for Hermes Desktop. See [Scope and known gaps](#scope-and-known-gaps).
+
+![Demo scene](docs/assets/demo.png)
+
+## What the spike does
+
+- Attaches to the local Hermes host gateway by running `hermes gateway attach --json` and dials the one-use ticket over the WebSocket subprotocol the CLI returns. It never installs, starts or replaces the Hermes runtime.
+- Can also dial an explicit remote gateway (`--url` + token), including reverse-proxy path prefixes and `wss://`.
+- Speaks the gateway's current **canonical session-authority contract**: `gateway.ready`, `client.capabilities`, heartbeat ping/pong, request/response correlation, notifications, and execution-generation-fenced prompts. The exact request shapes are centralised in `crates/hermes-protocol/src/requests.rs` and tested, because the canonical dispatcher rejects unknown keys with `4001 invalid_params`.
+- Lists stored sessions, loads a durable transcript with `session.history`, and creates/resumes a live session lazily only when you send the first prompt.
+- Streams an assistant reply from `message.delta` / `message.complete`, renders Markdown natively (headings, paragraphs, emphasis, inline code, lists, quotes, fenced code with syntax highlighting) and shows tool activity as compact `tool.start` / `tool.progress` / `tool.complete` rows.
+- Handles approvals in both gateway dialects: the canonical `approval.request` event is answered with `approval.respond` using its `prompt_id` and `execution_generation`; a legacy `approval` server request is answered on its JSON-RPC id. Unsupported prompts that could otherwise hang the owner are answered safely (canonical clarify questions are skipped with an empty answer; unsupported server requests get `-32601`; stale/duplicate canonical approvals are denied).
+- Stops an admitted turn with generation-fenced `session.interrupt`.
+- Shows connection errors, session errors up to a 320-character message, and a manual **Retry** that mints a fresh attach ticket. A dropped socket never leaves a spinner claiming to be connected.
+- Ships deterministic demo scenes and headless tests (PNG snapshots, element tree, scripted clicks, accessibility-key lookups).
+
+## Quick start
+
+Prerequisites:
+
+- Rust **1.99.1** (pinned in `rust-toolchain.toml`); install with rustup if needed.
+- Linux runtime libraries for Rune: `libxkbcommon0`, `libwayland-client0`, and a Vulkan driver for GPU rendering. Headless `--snap` needs no display server.
+- For live mode, a running Hermes host gateway and a working `hermes gateway attach --json`.
+- Network access on the first build: Rune is pinned by git revision (currently `0e61c4de061e8d85c019e6d0dadb157b7c6bf359`, on Rune's `dev` branch).
+
+```sh
+cd /home/wysota/Dokumenty/projekty/hermes-rune
+
+# Offline demo: fixtures only, no gateway, no model calls
+cargo run -p hermes-rune -- --demo
+
+# Live: attach to the local host gateway (mints a fresh one-use ticket)
+cargo run -p hermes-rune
+
+# Live with an explicit Hermes CLI path
+cargo run -p hermes-rune -- --hermes-bin /home/wysota/.local/bin/hermes
+
+# Remote gateway. Prefer the environment variable or --token-env so the token is not in argv.
+HERMES_RUNE_URL=https://hermes.example.com/hermes \
+HERMES_RUNE_TOKEN=... \
+cargo run -p hermes-rune
+```
+
+Useful flags: `--theme dark|light|system`, `--token-env VAR`, `--help`. `HERMES_RUNE_URL`, `HERMES_RUNE_TOKEN`, and `HERMES_BIN` are honoured. A token passed as `--token` is visible in the process list; use only for throwaway testing.
+
+### Headless checks and screenshots
+
+Rune's tooling runs the real layout and renderer without opening a window:
+
+```sh
+# Deterministic demo scenes (no network; scenes force their own fixture state)
+for scene in demo approval streaming empty light disconnected; do
+  cargo run -q -p hermes-rune -- --scene "$scene" \
+    --snap "docs/assets/$scene.png" --size 1240x800
+done
+
+# Accessibility/element tree and scripted clicks
+cargo run -q -p hermes-rune -- --scene demo --tree target/tree.json --size 1240x800
+cargo run -q -p hermes-rune -- --scene empty \
+  --script fixtures/type-and-send.json --frames 40 --every 10 \
+  --strip target/interaction-strip.png --size 1240x800
+
+# Read-only live connectivity probe (no prompts sent)
+cargo run -q -p hermes-protocol --example probe
+
+# Everything, with generated artifacts under target/phase0
+./scripts/phase0-check.sh
+```
+
+The scenes are `demo` (dark, rich Markdown + tool rows), `light`, `approval` (open approval card), `streaming` (open delta segment with Stop available), `empty` (new-chat welcome), and `disconnected` (offline state with Retry).
+
+## Architecture
+
+```text
+apps/desktop  (binary: hermes-rune)
+  Rune views, widget composition, palette, Markdown blocks, syntax spans
+  UI-thread state + actions; background RPCs land via AppHandle::update
+        │
+        ▼
+crates/hermes-protocol  (no Rune dependency)
+  attach.rs   hermes gateway attach / remote URL + token resolution
+  client.rs   Tokio task on a dedicated thread; JSON-RPC over WebSocket; notices
+  model.rs    serde models for the contract subset used by Phase 0
+  timeline.rs pure history + event reducer (tested without UI or network)
+        │
+        ▼
+Hermes host gateway (unchanged)  ──  hermes serve / gateway process
+```
+
+- **One Rune process.** The core UI has no Chromium, no Node, no DOM and no WebView. The only extra OS processes in live mode are the ones Hermes already runs (the gateway) and, briefly, the `hermes gateway attach` CLI that mints the ticket.
+- **Double boundary retained.** Renderer/UI state owns presentation; the Hermes gateway owns sessions, transcripts, tools and model calls. The Rune client caches and reduces events, it does not reimplement agent behaviour.
+- **Single use of an approved connection.** Local attach returns `url` + `protocols` (protocol name and one-use ticket) from the CLI. The protocol crate puts those protocols in `Sec-WebSocket-Protocol`, never in the URL. For remote gateways the token is a `?token=` query over `ws(s)://…/api/ws`. URL logs and UI always use the redacted form.
+- **Thread model.** `GatewayClient::connect` blocks only through the handshake. A dedicated thread owns a Tokio current-thread runtime and the socket; `request()` sends work there and waits on a bounded reply channel. Notifications and server requests arrive on a channel consumed by a `rune::task::serve` bridge, which calls `AppHandle::update`. Blocking RPCs never run on the UI thread.
+- **Turn flow (canonical contract).**
+  1. Selecting a session calls `session.history` only — read-only, no agent build.
+  2. Sending calls `session.resume {source:"gui", defer_history:true, omit_messages:true}` for an existing session or `session.create {source:"gui", request_id}` for a new chat, then `prompt.submit {session_id, text, submission_id}` under a session/connection generation guard. All three request shapes are canonical-owner shapes; legacy-only keys such as `lazy`, `inline_images` or `source:"desktop"` are deliberately absent.
+  3. The resume/create snapshot and event envelope supply `execution_generation`; stale-generation events are discarded and `message.complete` closes the turn.
+  4. A `message.delta` opens one assistant segment; `tool.start` closes it so later text becomes a new segment after the tool row.
+  5. A canonical `approval.request` event becomes a card and is answered with `approval.respond {session_id, execution_generation, prompt_id, choice}`. A legacy `approval` server request is answered on its JSON-RPC id instead. Stale or overlapping canonical approvals are denied automatically so the owner never waits on a card that is not shown.
+  6. `session.interrupt` carries the current `execution_generation`. The Stop button only becomes available after `prompt.submit` has acknowledged admission.
+- **No Rune fork.** Rune and `rune-highlights` are pinned together to one immutable `dev` revision. No Rune source is vendored or patched.
+
+## Verification
+
+| Check | How | Result |
+|---|---|---|
+| Protocol, canonical param + transcript unit tests | `cargo test -p hermes-protocol` | 23 tests: endpoint resolution/redaction, canonical request shapes, DTO tolerance, tree flattening, transcript reduction, streaming/tool/approval parsing |
+| Live-socket mock gateway | `crates/hermes-protocol/tests/gateway_roundtrip.rs` | 3 tests: full handshake → event → RPC while streaming → legacy server `approval` request answered → close; unsupported request auto-refusal; close before ready |
+| Markdown/highlighter + state + Rune layout tests | `cargo test -p hermes-rune` | 23 tests: 7 Markdown/highlighter, 9 state/reducer (canonical approval event, stale generation, duplicate prompt, turn completion), 7 headless Rune interaction tests |
+| Live local attach | `cargo run -p hermes-protocol --example probe` | verified against the running gateway on this machine; 20 server-request capabilities, 5 rows from `projects.tree` |
+| Live canonical turn | `cargo run -p hermes-protocol --example live_smoke -- --confirm` | verified: hidden session created through `session.create`, one prompt admitted (`queued`), 16 events received, `message.complete` arrived, hidden row pruned (`deleted=1`). The configured provider rejected the request with **HTTP 401 (expired API key)**, so the completed message was the provider error, not a model answer. |
+| Live app window | release/debug binary launched under the session's Wayland display, for both demo and live attach | process stayed alive; the live window showed an established TCP connection to the gateway; no error output. Visual states were checked through headless renders, not by GUI automation. |
+| Remote transport | unit tests for URL/scheme/token handling + the same mock WebSocket path | transport verified against a local mock; no hosted remote gateway was available for a live check |
+| Visual states | `--snap` for every scene; see `docs/assets/` | reviewed: dark demo, light, approval card, streaming, empty, disconnected, plus an interaction strip |
+| Performance smoke | `docs/phase0-benchmark.md` and `scripts/bench.sh` | measured, small sample; not a controlled benchmark |
+
+The benchmark note records headless-render cost and window footprint samples, clearly labelled; it does not compare a feature-complete Electron app against a vertical slice as if they were equivalent. Headline numbers on this machine: 70 MB release binary, 0.51 s median for a headless 1240×800 demo render, and **112–117 MB PSS / 22–25 threads in one process** for the demo and live-attached windows (the running Electron app measured ~830 MB PSS across 12 processes).
+
+## Scope and known gaps
+
+This is deliberately narrower than Hermes Desktop:
+
+- **No web content.** No artifact/browser previews, Office previews, remote desktop, or CEF sidecar. Those need a separate embedded-browser design (OpenCode Rune uses a lazily fetched CEF sidecar).
+- **No terminal, file browser, editor, diff view, settings/provider management, onboarding, profiles, multi-connection aggregation, bots/groups, cron/routines, voice, HUD/pet overlays, billing, plugins, themes/skins or localization.** Only the chat vertical slice is implemented.
+- **No runtime lifecycle management.** Local install, bootstrap, repair, update, packaging and service supervision are out of scope; the spike requires an already reachable gateway.
+- **Session list is `projects.tree`,** flattened and capped at 80 rows. On the live gateway here, `session.list` returned live sessions only, and `projects.tree` exposed project preview rows. Some preview rows can be stale or absent from `session.history`; the client shows an error banner rather than inventing a transcript. The REST `/api/sessions` endpoint is the authoritative paged list and is the next transport addition.
+- **One active turn at a time.** Session switching is disabled while a send or turn is in flight, to avoid cross-session event races. Prompt queue/steer/redirect, edits, regenerate, branching, revert, attachments and inline images are not exposed.
+- **Reconnect is manual.** The client closes stale state, shows an error banner and offers Retry (or Cmd/Ctrl+R after a drop); it does not loop reconnects or replay `session.events.since` yet.
+- **Markdown is a useful subset,** not CommonMark: headings, paragraphs, soft line joins, emphasis/strong, inline code, links (rendered as their label, not clickable), blockquotes, lists, horizontal rules and fenced code. Nested lists, tables, images, task lists, footnotes, HTML, math, Mermaid and clickable links are absent. Code wraps rather than scrolling horizontally.
+- **Accessibility and keyboard coverage are partial.** The composer, buttons, session rows, suggestions and approval choices have roles/labels and focus handling; a full screen-reader pass and full shortcut map are Phase 1 work. Plain Enter inserts a newline; Cmd/Ctrl+Enter submits (the field uses Rune's `return_inserts_newline` + primary-Return submit).
+- **Rune is pre-release.** Its API moves between `dev` revisions. Bumping Rune means bumping both git pins and re-running the headless checks. Desktop native menus and embedded native views have Linux gaps upstream; this spike does not depend on them.
+- **Canonical gateway first.** The client sends the canonical session-authority shapes (`source:"gui"`, `request_id`, `submission_id`, generation-fenced interrupt/approval). There is no legacy-owner fallback negotiated from `gateway.ready` yet, so an older gateway that rejects these keys with `4001` would need the legacy shape. The live-socket mock still covers a legacy server-request approval.
+- **Live coverage caveat.** The real gateway path was exercised live for attach, session history/resume, canonical `session.create` + `prompt.submit`, event delivery through `message.complete`, and `session.prune` cleanup. The user's configured model provider rejected that smoke prompt with an expired API key (HTTP 401), so actual streamed model output, a live tool call, a live interrupt and a live approval card were **not** observed. Those paths are covered by the reducer/state tests, the mock gateway and the rendered fixtures; run the live smoke again with a working provider before treating them as field-proven.
+
+## Project layout
+
+```text
+Cargo.toml / Cargo.lock            pinned Rune dependencies and workspace
+rust-toolchain.toml                 Rust 1.99.1
+.cargo/config.toml                  git-fetch-with-cli for reproducible Rune pin
+apps/desktop/
+  Cargo.toml                        binary: hermes-rune
+  src/main.rs                       CLI, app wiring, scenes, global shortcuts
+  src/state.rs                      UI-thread state, async bridge, event reduction
+  src/view.rs                       sidebar, header, transcript, Markdown, composer, approval card
+  src/markdown.rs                   block/inline parser + rune-highlights spans
+  src/theme.rs                      Hermes-flavoured dark/light palette
+  src/ui_tests.rs                   headless Runtime interaction tests
+crates/hermes-protocol/
+  src/attach.rs                      local attach + remote URL resolution, redaction
+  src/client.rs                      WebSocket/JSON-RPC transport and heartbeat
+  src/model.rs                       contract subset DTOs and tree flattening
+  src/requests.rs                    canonical create/resume/submit/interrupt/approval param builders
+  src/timeline.rs                    pure transcript reducer
+  examples/probe.rs                  read-only live connectivity check
+  examples/live_smoke.rs             opt-in one-prompt canonical live smoke + cleanup
+  tests/gateway_roundtrip.rs         mock-gateway integration tests
+fixtures/type-and-send.json          scripted headless interaction
+scripts/phase0-check.sh              full check entry point
+scripts/bench.sh                     footprint and render timing sample
+docs/phase0-benchmark.md             measured notes and method
+docs/assets/                         deterministic snapshots from demo scenes and interaction strip
+```
+
+## Recommended next steps after this spike
+
+1. Replace the `projects.tree` session discovery with the REST session list + pagination/archival filters, keeping `session.history` as the transcript reader.
+2. Run a live turn + interrupt + approval smoke in a throwaway session; add reconnect with `session.events.since` replay and `client.hello` capabilities.
+3. Add an approval question and permission fixture to the live-socket tests, including an answer arriving after a slow tool.
+4. Decide the Phase 1 scope: settings + provider/model selection + attachments first, or terminal/file/preview sidecars first. Each is larger than this entire Phase 0 slice.
+5. Only after that evaluate packaging (Linux/macOS/Windows), runtime bootstrap/update reuse, and the CEF sidecar boundary.

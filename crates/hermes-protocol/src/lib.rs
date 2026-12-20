@@ -1,0 +1,31 @@
+//! Hermes gateway protocol client, endpoint discovery and transcript reduction.
+//!
+//! This crate contains no UI code. It speaks the gateway's JSON-RPC-over-WebSocket protocol,
+//! resolves local attach tickets and remote endpoints, and reduces gateway events/history into a
+//! plain timeline that the Rune app renders.
+
+#![forbid(unsafe_code)]
+
+pub mod attach;
+pub mod client;
+pub mod error;
+pub mod model;
+pub mod requests;
+pub mod timeline;
+
+pub use attach::{
+    Endpoint, GatewayTarget, attach_local, redact_url, resolve_remote, resolve_target,
+};
+pub use client::{Connection, DEFAULT_REQUEST_TIMEOUT, GatewayClient, Notice};
+pub use error::ProtocolError;
+pub use model::{
+    ApprovalRequest, AttachInfo, CapabilitiesResult, ClientIdentity, GatewayEvent,
+    ProjectsTreeResult, PromptSubmitResult, SessionCreateResult, SessionHistoryResult,
+    SessionResumeResult, SessionRow, TranscriptMessage, count_tree_sessions,
+    flatten_project_sessions,
+};
+pub use requests::{
+    approval_respond_params, clarify_skip_params, create_session_params, fresh_id,
+    interrupt_params, resume_session_params, submit_prompt_params,
+};
+pub use timeline::{Entry, EntryRole, EntryStatus, Timeline};
