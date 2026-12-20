@@ -5,8 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use hermes_protocol::{Entry, EntryRole, EntryStatus, ProfileRow, SessionRow, ToolGroup};
 use rune::{
     Align, Color, Curve, Cx, Easing, El, FileDialogOptions, GridTrack, HasPopup, ScrollSpec, Side,
-    Span, Spring, SurfaceFit, TextEdit, TextStyle, col, el, icon, memo, rich, row, text,
-    text_input,
+    Span, Spring, SurfaceFit, TextEdit, TextStyle, Transition, col, el, icon, memo, rich, row,
+    text, text_input,
 };
 use rune_kit_core::{ScrollBar, ScrollBarStyle, glyphs};
 
@@ -32,6 +32,7 @@ const TITLE: TextStyle = TextStyle::new(15.5, 600.0).lh(21.0);
 const BRAND: TextStyle = TextStyle::new(15.0, 700.0).lh(20.0);
 const CODE: TextStyle = TextStyle::new(12.5, 400.0).lh(19.0).mono();
 const CODE_LABEL: TextStyle = TextStyle::new(11.0, 600.0).lh(15.0).mono();
+const PAGE_TITLE: TextStyle = TextStyle::new(23.0, 700.0).lh(30.0);
 const H1: TextStyle = TextStyle::new(20.0, 700.0).lh(27.0);
 const H2: TextStyle = TextStyle::new(17.0, 650.0).lh(24.0);
 const H3: TextStyle = TextStyle::new(15.0, 600.0).lh(21.5);
@@ -43,6 +44,20 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let dark = state.appearance.unwrap_or_else(|| cx.system_dark());
     let p = palette(dark);
     let [top, right, bottom, left] = cx.safe_area();
+    if state.agents_open {
+        return agents_panel(state, &p)
+            .pt(top)
+            .pr(right)
+            .pb(bottom)
+            .pl(left);
+    }
+    if state.settings_open {
+        return settings_popup(state, &p)
+            .pt(top)
+            .pr(right)
+            .pb(bottom)
+            .pl(left);
+    }
     let app = row()
         .key("app")
         .w_full()
@@ -70,8 +85,6 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         || state.model_options_open
         || state.profile_picker_open
         || state.session_menu_open
-        || state.settings_open
-        || state.agents_open
     {
         let mut root = col()
             .key("app-root")
@@ -90,12 +103,6 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
         if state.session_menu_open {
             root = root.child(session_menu(state, &p));
-        }
-        if state.settings_open {
-            root = root.child(settings_popup(state, &p));
-        }
-        if state.agents_open {
-            root = root.child(agents_panel(state, &p));
         }
         root
     } else {
@@ -2213,7 +2220,8 @@ fn tool_group(
                 .color(p.text_faint)
                 .grow(1.0)
                 .min_w(0.0)
-                .truncate(),
+                .truncate()
+                .transition(Transition::opacity()),
         );
     }
     let mut body = col()
@@ -2324,7 +2332,7 @@ fn tool_row(key: String, entry: &Entry, p: &Palette) -> El {
                 .selectable(true),
         );
     }
-    card
+    card.transition(Transition::opacity())
 }
 
 fn tool_group_summary(group: ToolGroup) -> String {
@@ -3342,23 +3350,137 @@ fn agent_toggle_button(
     button
 }
 
-fn agents_panel(state: &State, p: &Palette) -> El {
-    let mut directory = col().key("agent-directory-list").w_full().gap(4.0);
-    if state.profiles.is_empty() {
-        directory = directory.child(
-            text("No agent roster was reported by this gateway.")
-                .w_full()
-                .wrap()
-                .font(SMALL)
-                .color(p.text_muted)
-                .padding(8.0),
-        );
+fn full_page_back_button(
+    key: &str,
+    enabled: bool,
+    p: &Palette,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut button = row()
+        .key(key)
+        .role("button")
+        .label("Back to application")
+        .focusable(enabled)
+        .press_on_return()
+        .w_full()
+        .items_center()
+        .gap(10.0)
+        .h(38.0)
+        .px(8.0)
+        .radius(8.0)
+        .fill(Color::TRANSPARENT)
+        .child(
+            icon(&glyphs::CHEVRON_LEFT, 15.0)
+                .color(if enabled { p.text_muted } else { p.text_faint })
+                .a11y_hidden(),
+        )
+        .child(text("Back to application").font(BODY).color(if enabled {
+            p.text
+        } else {
+            p.text_faint
+        }));
+    if enabled {
+        button = button
+            .hover_fill(p.hover)
+            .press_fill(p.selected)
+            .on_press(move |s: &mut State| on_press(s));
+    } else {
+        button = button.disabled(true);
     }
+    button
+}
+
+fn full_page_nav_item(
+    key: &str,
+    label: &str,
+    glyph: &'static rune::Icon,
+    selected: bool,
+    enabled: bool,
+    p: &Palette,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut item = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .checked(selected)
+        .focusable(enabled)
+        .press_on_return()
+        .w_full()
+        .items_center()
+        .gap(10.0)
+        .h(38.0)
+        .px(10.0)
+        .radius(8.0)
+        .fill(if selected {
+            p.selected
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(
+            1.0,
+            if selected {
+                p.border
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .child(
+            icon(glyph, 15.0)
+                .color(if selected {
+                    p.text
+                } else if enabled {
+                    p.text_muted
+                } else {
+                    p.text_faint
+                })
+                .a11y_hidden(),
+        )
+        .child(
+            text(label)
+                .font(if selected { SMALL_STRONG } else { BODY })
+                .color(if selected {
+                    p.text
+                } else if enabled {
+                    p.text_muted
+                } else {
+                    p.text_faint
+                }),
+        );
+    if enabled {
+        item = item
+            .hover_fill(p.hover)
+            .press_fill(p.selected)
+            .on_press(move |s: &mut State| on_press(s));
+    } else {
+        item = item.disabled(true);
+    }
+    item
+}
+
+fn agent_matches_search(profile: &ProfileRow, label: &str, description: &str, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    label.to_lowercase().contains(query)
+        || profile.name.to_lowercase().contains(query)
+        || profile.description.to_lowercase().contains(query)
+        || description.to_lowercase().contains(query)
+}
+
+fn agents_panel(state: &State, p: &Palette) -> El {
+    let query = state.agent_search.text.trim().to_lowercase();
+    let mut directory = col().key("agent-directory-list").w_full().gap(3.0);
+    let mut visible_agents = 0usize;
     for (index, profile) in state.profiles.iter().enumerate() {
         let selected = state.agent_settings_profile.as_deref() == Some(profile.name.as_str());
         let name = profile.name.clone();
         let label = profile_label_for(profile);
         let description = agent_avatar::profile_description(profile);
+        if !agent_matches_search(profile, &label, &description, &query) {
+            continue;
+        }
+        visible_agents += 1;
         let mut row_el = row()
             .key(format!("agent-row-{index}"))
             .role("button")
@@ -3368,12 +3490,23 @@ fn agents_panel(state: &State, p: &Palette) -> El {
             .press_on_return()
             .w_full()
             .items_center()
-            .gap(8.0)
-            .px(8.0)
-            .py(7.0)
+            .gap(9.0)
+            .px(9.0)
+            .py(8.0)
             .radius(9.0)
-            .fill(if selected { p.accent_soft } else { p.panel })
-            .border(1.0, if selected { p.accent } else { p.border_soft })
+            .fill(if selected {
+                p.selected
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                1.0,
+                if selected {
+                    p.border
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
             .hover_fill(p.hover)
             .press_fill(p.selected)
             .child(agent_avatar(state, profile, 30.0, p))
@@ -3387,7 +3520,7 @@ fn agents_panel(state: &State, p: &Palette) -> El {
                             .w_full()
                             .truncate()
                             .font(if selected { SMALL_STRONG } else { BODY })
-                            .color(p.text),
+                            .color(if selected { p.text } else { p.text_muted }),
                     )
                     .child(
                         text(if description.is_empty() {
@@ -3398,7 +3531,7 @@ fn agents_panel(state: &State, p: &Palette) -> El {
                         .w_full()
                         .truncate()
                         .font(SMALL)
-                        .color(p.text_muted),
+                        .color(p.text_faint),
                     ),
             );
         if state.agent_busy {
@@ -3408,13 +3541,36 @@ fn agents_panel(state: &State, p: &Palette) -> El {
         }
         directory = directory.child(row_el);
     }
+    if state.profiles.is_empty() {
+        directory = directory.child(
+            text("No agent roster was reported by this gateway.")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted)
+                .padding(8.0),
+        );
+    } else if visible_agents == 0 {
+        directory = directory.child(
+            text(format!(
+                "No agents match \"{}\".",
+                state.agent_search.text.trim()
+            ))
+            .key("agent-search-empty")
+            .w_full()
+            .wrap()
+            .font(SMALL)
+            .color(p.text_muted)
+            .padding(8.0),
+        );
+    }
 
     let directory_pane = col()
         .key("agent-directory")
-        .w(238.0)
-        .h_full()
+        .w_full()
+        .grow(1.0)
         .min_h(0.0)
-        .gap(6.0)
+        .gap(8.0)
         .child(
             row()
                 .w_full()
@@ -3447,7 +3603,136 @@ fn agents_panel(state: &State, p: &Palette) -> El {
                 .scroll_bar_styled(avatar_scroll_bar(p)),
         );
 
-    let mut detail = col().key("agent-detail").w_full().gap(12.0).pr(10.0);
+    let can_back = !state.agent_busy
+        && !state.agent_manage_busy
+        && !state.agent_soul_busy
+        && !state.agent_model_busy;
+    let search = row()
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .h(36.0)
+        .px(9.0)
+        .radius(8.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .child(
+            icon(&glyphs::SEARCH, 14.0)
+                .color(p.text_faint)
+                .a11y_hidden(),
+        )
+        .child(
+            text_input(&state.agent_search, TextStyle::new(13.0, 400.0).lh(18.0))
+                .key("agent-search")
+                .label("Search agents")
+                .placeholder("Search agents", p.text_faint)
+                .single_line()
+                .color(p.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(26.0)
+                .px(0.0)
+                .fill(Color::TRANSPARENT)
+                .border(0.0, Color::TRANSPARENT)
+                .focus_border(p.accent)
+                .on_edit(|s: &mut State| &mut s.agent_search),
+        );
+
+    let sidebar = col()
+        .key("agent-sidebar")
+        .w(312.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(p.sidebar)
+        .border_sides([0.0, 1.0, 0.0, 0.0], p.border_soft)
+        .px(18.0)
+        .py(20.0)
+        .gap(14.0)
+        .child(full_page_back_button(
+            "agents-back-to-app",
+            can_back,
+            p,
+            |s| s.close_agents_panel(),
+        ))
+        .child(search)
+        .child(directory_pane)
+        .child(
+            row()
+                .w_full()
+                .px(6.0)
+                .child(el().grow(1.0).h(1.0).fill(p.border_soft)),
+        )
+        .child(agent_section_tabs(state, p))
+        .child(
+            text("Profiles, SOUL.md and model pins are stored on the gateway.")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+
+    let subtitle = match state.agent_dialog {
+        crate::state::AgentDialog::Create => {
+            "Create a new agent or duplicate an existing one with its own folder.".to_owned()
+        }
+        crate::state::AgentDialog::Rename => {
+            "Rename the selected agent or edit the builtin default's display name.".to_owned()
+        }
+        crate::state::AgentDialog::Delete => {
+            "Review the deletion before removing the agent from the gateway.".to_owned()
+        }
+        crate::state::AgentDialog::None => state
+            .agent_profile()
+            .map(|profile| {
+                format!(
+                    "Configure {} ({}) — identity, instructions, model and appearance.",
+                    profile_label_for(profile),
+                    profile.name
+                )
+            })
+            .unwrap_or_else(|| {
+                "Create or select an agent to configure its identity, instructions and model."
+                    .to_owned()
+            }),
+    };
+    let header = row()
+        .w_full()
+        .items_start()
+        .gap(16.0)
+        .px(40.0)
+        .pt(28.0)
+        .pb(20.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    text("Agent configuration")
+                        .key("agents-title")
+                        .font(PAGE_TITLE)
+                        .color(p.text),
+                )
+                .child(
+                    text(subtitle)
+                        .w_full()
+                        .wrap()
+                        .font(BODY)
+                        .color(p.text_muted),
+                ),
+        )
+        .child(if state.agent_busy {
+            text("Saving…")
+                .key("agent-saving")
+                .font(SMALL)
+                .color(p.accent)
+        } else {
+            text("Esc returns to application")
+                .font(SMALL)
+                .color(p.text_faint)
+        });
+
+    let mut detail = col().key("agent-detail").w_full().max_w(900.0).gap(12.0);
     if let Some(error) = &state.agent_error {
         detail = detail.child(
             text(error.clone())
@@ -3456,37 +3741,56 @@ fn agents_panel(state: &State, p: &Palette) -> El {
                 .wrap()
                 .font(SMALL)
                 .color(p.danger)
-                .px(10.0)
-                .py(8.0)
-                .radius(8.0)
+                .px(12.0)
+                .py(9.0)
+                .radius(9.0)
                 .fill(p.danger_bg)
                 .border(1.0, p.danger),
         );
     }
     match state.agent_dialog {
         crate::state::AgentDialog::Create => {
-            detail = detail.child(agent_create_dialog(state, p));
+            detail = detail.child(
+                col()
+                    .w_full()
+                    .max_w(680.0)
+                    .child(agent_create_dialog(state, p)),
+            );
         }
         crate::state::AgentDialog::Rename => {
-            detail = detail.child(agent_rename_dialog(state, p));
+            detail = detail.child(
+                col()
+                    .w_full()
+                    .max_w(680.0)
+                    .child(agent_rename_dialog(state, p)),
+            );
         }
         crate::state::AgentDialog::Delete => {
-            detail = detail.child(agent_delete_dialog(state, p));
+            detail = detail.child(
+                col()
+                    .w_full()
+                    .max_w(680.0)
+                    .child(agent_delete_dialog(state, p)),
+            );
         }
         crate::state::AgentDialog::None => {
             if let Some(profile) = state.agent_profile() {
-                detail = detail.child(agent_section_tabs(state, p));
-                detail = match state.agent_section {
-                    crate::state::AgentSection::General => {
-                        detail.child(agent_identity_editor(state, profile, p))
-                    }
-                    crate::state::AgentSection::Instructions => {
-                        detail.child(agent_instructions_editor(state, p))
-                    }
-                    crate::state::AgentSection::Model => {
-                        detail.child(agent_model_editor(state, profile, p))
-                    }
+                let body = match state.agent_section {
+                    crate::state::AgentSection::General => agent_identity_editor(state, profile, p),
+                    crate::state::AgentSection::Instructions => agent_instructions_editor(state, p),
+                    crate::state::AgentSection::Model => agent_model_editor(state, profile, p),
                 };
+                detail = detail.child(
+                    col()
+                        .key("agent-section-card")
+                        .w_full()
+                        .px(20.0)
+                        .py(18.0)
+                        .radius(13.0)
+                        .fill(p.panel)
+                        .border(1.0, p.border)
+                        .child(body),
+                );
             } else {
                 detail = detail.child(
                     col()
@@ -3494,9 +3798,9 @@ fn agents_panel(state: &State, p: &Palette) -> El {
                         .w_full()
                         .items_center()
                         .justify_center()
-                        .py(60.0)
+                        .py(80.0)
                         .child(
-                            text("Select an agent to edit its instructions, model and appearance.")
+                            text("Create or select an agent to edit its instructions, model and appearance.")
                                 .font(BODY)
                                 .color(p.text_muted),
                         ),
@@ -3504,81 +3808,47 @@ fn agents_panel(state: &State, p: &Palette) -> El {
             }
         }
     }
-    let detail: El = detail;
 
-    let body = row()
-        .w_full()
-        .h(452.0)
+    let main = col()
+        .key("agent-main")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
         .min_h(0.0)
-        .gap(14.0)
-        .child(directory_pane)
+        .fill(p.bg)
+        .child(header)
         .child(
             col()
                 .key("agent-detail-scroll")
+                .w_full()
                 .grow(1.0)
-                .min_w(0.0)
-                .h_full()
                 .min_h(0.0)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
-                .child(detail)
+                .child(
+                    col()
+                        .key("agent-content")
+                        .w_full()
+                        .max_w(1040.0)
+                        .px(36.0)
+                        .pb(32.0)
+                        .child(detail),
+                )
                 .scroll_bar_styled(avatar_scroll_bar(p)),
         );
 
-    col()
+    row()
         .key("agents-panel")
         .role("dialog")
         .labelled_by("agents-title")
-        .w(840.0)
-        .padding(14.0)
-        .gap(10.0)
-        .radius(14.0)
-        .fill(p.panel)
-        .border(1.0, p.border)
-        .shadow(
-            16.0,
-            32.0,
-            Color {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.42,
-            },
-        )
-        .anchored("profile-pill", Side::Bottom, Align::Start, 6.0)
+        .w_full()
+        .h_full()
+        .fill(p.bg)
         .modal(true, State::close_agents_panel)
         .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_agents_panel())
-        .focus_return("profile-pill")
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(8.0)
-                .child(
-                    text("Agents & bots")
-                        .key("agents-title")
-                        .font(TITLE)
-                        .color(p.text),
-                )
-                .child(el().grow(1.0))
-                .child(if state.agent_busy {
-                    text("Saving…")
-                        .key("agent-saving")
-                        .font(SMALL)
-                        .color(p.accent)
-                } else {
-                    text("Esc").font(SMALL).color(p.text_faint)
-                }),
-        )
-        .child(body)
-        .child(
-            text("Agent settings are stored on the gateway: appearance in profile.yaml, instructions in SOUL.md and the default model in the profile configuration.")
-                .w_full()
-                .wrap()
-                .font(SMALL)
-                .color(p.text_faint),
-        )
+        .child(sidebar)
+        .child(main)
 }
 
 fn agent_identity_editor(state: &State, profile: &ProfileRow, p: &Palette) -> El {
@@ -3921,51 +4191,45 @@ fn agent_section_tabs(state: &State, p: &Palette) -> El {
             crate::state::AgentSection::General,
             "General",
             "agent-tab-general",
+            &glyphs::CURSOR_TEXT,
         ),
         (
             crate::state::AgentSection::Instructions,
             "Instructions",
             "agent-tab-instructions",
+            &glyphs::FILE_TEXT,
         ),
         (
             crate::state::AgentSection::Model,
             "Model",
             "agent-tab-model",
+            &glyphs::SPARKLE,
         ),
     ];
-    let mut tabs = row().key("agent-tabs").w_full().items_center().gap(6.0);
-    for (section, label, key) in sections {
-        let selected = state.agent_section == section;
-        tabs = tabs.child(
-            row()
-                .key(key)
-                .role("button")
-                .label(label)
-                .checked(selected)
-                .focusable(!state.agent_manage_busy)
-                .press_on_return()
-                .h(32.0)
-                .px(12.0)
-                .center()
-                .radius(8.0)
-                .fill(if selected { p.accent_soft } else { p.panel_alt })
-                .border(1.0, if selected { p.accent } else { p.border_soft })
-                .hover_fill(p.hover)
-                .press_fill(p.selected)
-                .on_press(move |s: &mut State| s.set_agent_section(section))
-                .child(text(label).font(SMALL_STRONG).color(if selected {
-                    p.accent
-                } else {
-                    p.text_muted
-                })),
-        );
+    let mut tabs = col().key("agent-tabs").w_full().gap(3.0).child(
+        text("CONFIGURATION")
+            .font(TextStyle::new(10.5, 700.0).lh(14.0))
+            .color(p.text_faint)
+            .px(10.0)
+            .pb(2.0),
+    );
+    for (section, label, key, glyph) in sections {
+        let selected =
+            state.agent_section == section && state.agent_dialog == crate::state::AgentDialog::None;
+        let enabled = !state.agent_manage_busy
+            && state.agent_dialog == crate::state::AgentDialog::None
+            && state.agent_profile().is_some();
+        tabs = tabs.child(full_page_nav_item(
+            key,
+            label,
+            glyph,
+            selected,
+            enabled,
+            p,
+            move |s| s.set_agent_section(section),
+        ));
     }
-    col()
-        .key("agent-tabs-shell")
-        .w_full()
-        .gap(8.0)
-        .child(tabs)
-        .child(el().w_full().h(1.0).fill(p.border_soft))
+    tabs
 }
 
 fn agent_dialog_card(key: &str, title: &str, subtitle: &str, p: &Palette) -> El {
@@ -4524,7 +4788,7 @@ fn agent_model_editor(state: &State, profile: &ProfileRow, p: &Palette) -> El {
             .px(10.0)
             .py(9.0)
             .radius(10.0)
-            .fill(p.panel)
+            .fill(p.panel_alt)
             .border(1.0, p.border_soft)
             .child(
                 row()
@@ -4675,106 +4939,242 @@ fn settings_choice_button(
         )
 }
 
-fn settings_popup(state: &State, p: &Palette) -> El {
-    let dark = state.appearance;
-    let appearance = row()
+fn settings_nav_meta(
+    section: crate::state::SettingsSection,
+) -> (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static rune::Icon,
+) {
+    use crate::state::SettingsSection;
+    match section {
+        SettingsSection::Preferences => (
+            "settings-nav-preferences",
+            "Preferences",
+            "preferences general appearance theme light dark system agent actions preview separate inline tool",
+            &glyphs::STAR,
+        ),
+        SettingsSection::Connection => (
+            "settings-nav-connection",
+            "Connection",
+            "connection host profile bot sessions refresh gateway",
+            &glyphs::INFO,
+        ),
+        SettingsSection::Models => (
+            "settings-nav-models",
+            "Models",
+            "models model preference reasoning effort fast reset clear",
+            &glyphs::SPARKLE,
+        ),
+        SettingsSection::Privacy => (
+            "settings-nav-privacy",
+            "Privacy & data",
+            "privacy data cache media reset preferences file secrets tokens",
+            &glyphs::LOCK,
+        ),
+    }
+}
+
+fn settings_row(title: &str, description: &str, control: El, p: &Palette) -> El {
+    row()
         .w_full()
         .items_center()
-        .gap(6.0)
-        .child(settings_choice_button(
-            "settings-theme-system",
-            "System",
-            dark.is_none(),
-            p,
-            |s: &mut State| s.set_appearance(None),
-        ))
-        .child(settings_choice_button(
-            "settings-theme-light",
-            "Light",
-            dark == Some(false),
-            p,
-            |s: &mut State| s.set_appearance(Some(false)),
-        ))
-        .child(settings_choice_button(
-            "settings-theme-dark",
-            "Dark",
-            dark == Some(true),
-            p,
-            |s: &mut State| s.set_appearance(Some(true)),
-        ));
-
-    let model_line = state
-        .preferred_model
-        .as_ref()
-        .map(|model| model.label())
-        .unwrap_or_else(|| "Follow the profile default".to_owned());
-    let effort_line = format!(
-        "Effort {} · Fast {}",
-        effort_short_label(&resolved_effort(&state.reasoning_effort)),
-        if state.fast_mode { "on" } else { "off" }
-    );
-    let prefs_path = crate::preferences::default_path()
-        .map(|path| clip(&path.display().to_string(), 52))
-        .unwrap_or_else(|| "(config directory unavailable)".to_owned());
-    let local_api = if state.demo {
-        "Demo fixtures".to_owned()
-    } else if state.api_origin.is_some() {
-        "REST session list available".to_owned()
-    } else {
-        "Preview list fallback".to_owned()
-    };
-    let refresh_enabled = !state.demo && state.phase == Phase::Ready && !state.busy;
-
-    col()
-        .key("settings-popup")
-        .role("dialog")
-        .labelled_by("settings-title")
-        .w(380.0)
-        .padding(14.0)
-        .gap(10.0)
-        .radius(14.0)
-        .fill(p.panel)
-        .border(1.0, p.border)
-        .shadow(
-            16.0,
-            32.0,
-            Color {
-                r: 0.0,
-                g: 0.0,
-                b: 0.0,
-                a: 0.42,
-            },
-        )
-        .anchored("settings-button", Side::Top, Align::Start, 8.0)
-        .modal(true, State::close_settings)
-        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_settings())
-        .focus_return("settings-button")
+        .gap(28.0)
+        .px(18.0)
+        .py(16.0)
         .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(8.0)
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(text(title).font(BODY_STRONG).color(p.text))
                 .child(
-                    text("Settings")
-                        .key("settings-title")
-                        .font(TITLE)
-                        .color(p.text),
-                )
-                .child(el().grow(1.0))
-                .child(text("Esc").font(SMALL).color(p.text_faint)),
+                    text(description)
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text_muted),
+                ),
         )
-        .child(el().w_full().h(1.0).fill(p.border_soft))
-        .child(text("Appearance").font(SMALL_STRONG).color(p.text_muted))
-        .child(appearance)
-        .child(el().w_full().h(1.0).fill(p.border_soft))
+        .child(control)
+}
+
+fn settings_divider(p: &Palette) -> El {
+    row()
+        .w_full()
+        .px(18.0)
+        .child(el().grow(1.0).h(1.0).fill(p.border_soft))
+}
+
+fn settings_value(value: String, p: &Palette) -> El {
+    col()
+        .max_w(360.0)
+        .items_end()
+        .child(text(value).w_full().wrap().font(SMALL).color(p.text_muted))
+}
+
+fn settings_card(key: &str, heading: &str, rows: Vec<El>, p: &Palette) -> El {
+    let mut list = col()
+        .key(key)
+        .w_full()
+        .radius(13.0)
+        .fill(p.panel)
+        .border(1.0, p.border);
+    for (index, row_el) in rows.into_iter().enumerate() {
+        if index > 0 {
+            list = list.child(settings_divider(p));
+        }
+        list = list.child(row_el);
+    }
+    col()
+        .w_full()
+        .gap(10.0)
         .child(
-            text("Agent actions")
-                .font(SMALL_STRONG)
+            text(heading)
+                .font(TextStyle::new(13.0, 600.0).lh(18.0))
                 .color(p.text_muted),
         )
-        .child(
-            row()
+        .child(list)
+}
+
+fn settings_popup(state: &State, p: &Palette) -> El {
+    use crate::state::SettingsSection;
+    let dark = state.appearance;
+    let query = state.settings_search.text.trim().to_lowercase();
+
+    let mut nav = col().key("settings-navigation").w_full().gap(3.0);
+    let mut visible_sections = 0usize;
+    for section in [
+        SettingsSection::Preferences,
+        SettingsSection::Connection,
+        SettingsSection::Models,
+        SettingsSection::Privacy,
+    ] {
+        let (key, label, keywords, glyph) = settings_nav_meta(section);
+        if !query.is_empty() && !label.to_lowercase().contains(&query) && !keywords.contains(&query)
+        {
+            continue;
+        }
+        visible_sections += 1;
+        let selected = state.settings_section == section;
+        nav = nav.child(full_page_nav_item(
+            key,
+            label,
+            glyph,
+            selected,
+            true,
+            p,
+            move |s| s.set_settings_section(section),
+        ));
+    }
+    if visible_sections == 0 {
+        nav = nav.child(
+            text("No matching sections")
+                .key("settings-search-empty")
                 .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted)
+                .px(10.0)
+                .py(8.0),
+        );
+    }
+
+    let search = row()
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .h(36.0)
+        .px(9.0)
+        .radius(8.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .child(
+            icon(&glyphs::SEARCH, 14.0)
+                .color(p.text_faint)
+                .a11y_hidden(),
+        )
+        .child(
+            text_input(&state.settings_search, TextStyle::new(13.0, 400.0).lh(18.0))
+                .key("settings-search")
+                .label("Search settings")
+                .placeholder("Search settings", p.text_faint)
+                .single_line()
+                .color(p.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(26.0)
+                .px(0.0)
+                .fill(Color::TRANSPARENT)
+                .border(0.0, Color::TRANSPARENT)
+                .focus_border(p.accent)
+                .on_edit(|s: &mut State| &mut s.settings_search),
+        );
+
+    let sidebar = col()
+        .key("settings-sidebar")
+        .w(300.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(p.sidebar)
+        .border_sides([0.0, 1.0, 0.0, 0.0], p.border_soft)
+        .px(18.0)
+        .py(20.0)
+        .gap(14.0)
+        .child(full_page_back_button(
+            "settings-back-to-app",
+            true,
+            p,
+            |s| s.close_settings(),
+        ))
+        .child(search)
+        .child(
+            col()
+                .key("settings-navigation-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(nav)
+                .scroll_bar_styled(avatar_scroll_bar(p)),
+        )
+        .child(
+            text("Esc returns to the application")
+                .w_full()
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+
+    let content = match state.settings_section {
+        SettingsSection::Preferences => {
+            let appearance = row()
+                .items_center()
+                .gap(6.0)
+                .child(settings_choice_button(
+                    "settings-theme-system",
+                    "System",
+                    dark.is_none(),
+                    p,
+                    |s: &mut State| s.set_appearance(None),
+                ))
+                .child(settings_choice_button(
+                    "settings-theme-light",
+                    "Light",
+                    dark == Some(false),
+                    p,
+                    |s: &mut State| s.set_appearance(Some(false)),
+                ))
+                .child(settings_choice_button(
+                    "settings-theme-dark",
+                    "Dark",
+                    dark == Some(true),
+                    p,
+                    |s: &mut State| s.set_appearance(Some(true)),
+                ));
+            let preview = row()
                 .items_center()
                 .gap(6.0)
                 .child(settings_choice_button(
@@ -4782,9 +5182,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                     "Separate",
                     state.tool_action_preview_mode == ToolActionPreview::Separate,
                     p,
-                    |s: &mut State| {
-                        s.set_tool_action_preview_mode(ToolActionPreview::Separate)
-                    },
+                    |s: &mut State| s.set_tool_action_preview_mode(ToolActionPreview::Separate),
                 ))
                 .child(settings_choice_button(
                     "settings-action-preview-inline",
@@ -4792,63 +5190,46 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                     state.tool_action_preview_mode == ToolActionPreview::Inline,
                     p,
                     |s: &mut State| s.set_tool_action_preview_mode(ToolActionPreview::Inline),
-                )),
-        )
-        .child(
-            text(
-                "Action groups start collapsed. New live actions briefly appear as a separate row or inline after the header.",
+                ));
+            settings_card(
+                "settings-card-preferences",
+                "General",
+                vec![
+                    settings_row(
+                        "Appearance",
+                        "Choose a theme for the whole application. System follows your desktop setting.",
+                        appearance,
+                        p,
+                    ),
+                    settings_row(
+                        "New action preview",
+                        "Collapsed tool groups briefly show the newest live action as a separate row or inline after the header.",
+                        preview,
+                        p,
+                    ),
+                ],
+                p,
             )
-            .w_full()
-            .wrap()
-            .font(SMALL)
-            .color(p.text_faint),
-        )
-        .child(el().w_full().h(1.0).fill(p.border_soft))
-        .child(
-            text("Connection & profile")
-                .font(SMALL_STRONG)
-                .color(p.text_muted),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(2.0)
-                .child(
-                    text(format!("Host: {}", state.host))
-                        .w_full()
-                        .truncate()
-                        .font(SMALL)
-                        .color(p.text_muted),
-                )
-                .child(
-                    text(format!(
-                        "Profile / bot: {} ({}) · {}",
-                        state.profile_label(),
-                        state.profile,
-                        state.phase.label()
-                    ))
-                    .w_full()
-                    .truncate()
-                    .font(SMALL)
-                    .color(p.text_muted),
-                )
-                .child(
-                    text(format!("Session list: {local_api}"))
-                        .w_full()
-                        .truncate()
-                        .font(SMALL)
-                        .color(p.text_faint),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
+        }
+        SettingsSection::Connection => {
+            let local_api = if state.demo {
+                "Demo fixtures".to_owned()
+            } else if state.api_origin.is_some() {
+                "REST session list available".to_owned()
+            } else {
+                "Preview list fallback".to_owned()
+            };
+            let refresh_enabled = !state.demo && state.phase == Phase::Ready && !state.busy;
+            let refresh_control = row()
                 .items_center()
                 .gap(8.0)
-                .child(
-                    mini_action_button("settings-refresh-profiles", "Refresh profiles", p)
-                        .on_press(|s: &mut State| s.refresh_profiles_from_settings()),
-                )
+                .child(agent_action_button(
+                    "settings-refresh-profiles",
+                    "Refresh profiles",
+                    refresh_enabled,
+                    p,
+                    |s| s.refresh_profiles_from_settings(),
+                ))
                 .child(
                     text(if refresh_enabled {
                         ""
@@ -4859,77 +5240,221 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                     })
                     .font(SMALL)
                     .color(p.text_faint),
-                ),
-        )
-        .child(el().w_full().h(1.0).fill(p.border_soft))
-        .child(
-            text("Model preferences")
-                .font(SMALL_STRONG)
-                .color(p.text_muted),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(2.0)
-                .child(
-                    text(model_line)
-                        .w_full()
-                        .truncate()
-                        .font(SMALL)
-                        .color(p.text_muted),
-                )
-                .child(text(effort_line).font(SMALL).color(p.text_faint)),
-        )
-        .child(
-            mini_action_button("settings-clear-model", "Clear model preferences", p)
-                .on_press(|s: &mut State| s.clear_model_preferences()),
-        )
-        .child(el().w_full().h(1.0).fill(p.border_soft))
-        .child(
-            text("Local data & privacy")
-                .font(SMALL_STRONG)
-                .color(p.text_muted),
-        )
-        .child(
-            col()
-                .w_full()
-                .gap(2.0)
-                .child(
-                    text(format!("Preferences file: {prefs_path}"))
-                        .w_full()
-                        .wrap()
-                        .font(SMALL)
-                        .color(p.text_faint),
-                )
-                .child(
-                    text(format!("Media cache: {} item(s)", state.media.len()))
-                        .font(SMALL)
-                        .color(p.text_faint),
-                )
-                .child(
-                    text(
-                        "Passwords, cookies, tickets and tokens are never written to preferences.",
-                    )
-                    .w_full()
-                    .wrap()
-                    .font(SMALL)
-                    .color(p.text_faint),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
+                );
+            settings_card(
+                "settings-card-connection",
+                "Connection",
+                vec![
+                    settings_row(
+                        "Host",
+                        "Gateway currently attached to this window.",
+                        settings_value(state.host.clone(), p),
+                        p,
+                    ),
+                    settings_row(
+                        "Profile / bot",
+                        "Canonical profile whose sessions, model catalog and agents are active.",
+                        settings_value(
+                            format!(
+                                "{} ({}) · {}",
+                                state.profile_label(),
+                                state.profile,
+                                state.phase.label()
+                            ),
+                            p,
+                        ),
+                        p,
+                    ),
+                    settings_row(
+                        "Session list",
+                        "Source used to populate the sidebar session rows.",
+                        settings_value(local_api, p),
+                        p,
+                    ),
+                    settings_row(
+                        "Profile roster",
+                        "Reload the profile and bot roster from the gateway.",
+                        refresh_control,
+                        p,
+                    ),
+                ],
+                p,
+            )
+        }
+        SettingsSection::Models => {
+            let model_line = state
+                .preferred_model
+                .as_ref()
+                .map(|model| model.label())
+                .unwrap_or_else(|| "Follow the profile default".to_owned());
+            let effort_line = format!(
+                "{} · Fast {}",
+                effort_short_label(&resolved_effort(&state.reasoning_effort)),
+                if state.fast_mode { "on" } else { "off" }
+            );
+            settings_card(
+                "settings-card-models",
+                "Models",
+                vec![
+                    settings_row(
+                        "Preferred model",
+                        "Starts new chats with the model you last picked in the composer. Per-agent defaults are configured in Agent configuration.",
+                        settings_value(model_line, p),
+                        p,
+                    ),
+                    settings_row(
+                        "Reasoning & Fast",
+                        "Default reasoning effort and Fast mode inherited by new chats.",
+                        settings_value(effort_line, p),
+                        p,
+                    ),
+                    settings_row(
+                        "Reset model preferences",
+                        "Forget the preferred model, reasoning effort and Fast setting saved for new chats.",
+                        agent_action_button(
+                            "settings-clear-model",
+                            "Clear model preferences",
+                            true,
+                            p,
+                            |s| s.clear_model_preferences(),
+                        ),
+                        p,
+                    ),
+                ],
+                p,
+            )
+        }
+        SettingsSection::Privacy => {
+            let prefs_path = crate::preferences::default_path()
+                .map(|path| clip(&path.display().to_string(), 72))
+                .unwrap_or_else(|| "(config directory unavailable)".to_owned());
+            let cleanup = row()
                 .items_center()
                 .gap(8.0)
+                .flex_wrap()
+                .child(agent_action_button(
+                    "settings-clear-media",
+                    "Clear media cache",
+                    true,
+                    p,
+                    |s| s.clear_media_cache(),
+                ))
+                .child(agent_action_button(
+                    "settings-reset-preferences",
+                    "Reset saved preferences",
+                    true,
+                    p,
+                    |s| s.reset_saved_preferences(),
+                ));
+            settings_card(
+                "settings-card-privacy",
+                "Privacy & data",
+                vec![
+                    settings_row(
+                        "Preferences file",
+                        "Only non-secret UI preferences are written to this file.",
+                        settings_value(prefs_path, p),
+                        p,
+                    ),
+                    settings_row(
+                        "Media cache",
+                        "Decoded images are cached in memory for this run.",
+                        settings_value(format!("{} item(s)", state.media.len()), p),
+                        p,
+                    ),
+                    settings_row(
+                        "Secrets",
+                        "Passwords, cookies, tickets and tokens are never written to preferences or displayed.",
+                        row()
+                            .items_center()
+                            .gap(6.0)
+                            .child(text("In memory only").font(SMALL_STRONG).color(p.success)),
+                        p,
+                    ),
+                    settings_row(
+                        "Local data",
+                        "Clear decoded images or reset every non-secret preference stored on this machine.",
+                        cleanup,
+                        p,
+                    ),
+                ],
+                p,
+            )
+        }
+    };
+
+    let header = row()
+        .w_full()
+        .items_start()
+        .gap(16.0)
+        .px(40.0)
+        .pt(28.0)
+        .pb(20.0)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(4.0)
                 .child(
-                    mini_action_button("settings-clear-media", "Clear media cache", p)
-                        .on_press(|s: &mut State| s.clear_media_cache()),
+                    text("Settings")
+                        .key("settings-title")
+                        .font(PAGE_TITLE)
+                        .color(p.text),
                 )
                 .child(
-                    mini_action_button("settings-reset-preferences", "Reset saved preferences", p)
-                        .on_press(|s: &mut State| s.reset_saved_preferences()),
+                    text("Customize appearance, agent action previews, connection and local data.")
+                        .w_full()
+                        .wrap()
+                        .font(BODY)
+                        .color(p.text_muted),
                 ),
         )
+        .child(
+            text("Changes save immediately")
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+
+    let main = col()
+        .key("settings-main")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .fill(p.bg)
+        .child(header)
+        .child(
+            col()
+                .key("settings-content-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .key("settings-content")
+                        .w_full()
+                        .max_w(1040.0)
+                        .px(40.0)
+                        .pb(32.0)
+                        .child(content),
+                )
+                .scroll_bar_styled(avatar_scroll_bar(p)),
+        );
+
+    row()
+        .key("settings-panel")
+        .role("dialog")
+        .labelled_by("settings-title")
+        .w_full()
+        .h_full()
+        .fill(p.bg)
+        .modal(true, State::close_settings)
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_settings())
+        .child(sidebar)
+        .child(main)
 }
 
 fn composer(state: &State, p: &Palette) -> El {

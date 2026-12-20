@@ -531,22 +531,33 @@ fn signin_submit_without_runtime_reports_a_preview_error() {
 }
 
 #[test]
-fn settings_popup_exposes_appearance_connection_and_privacy_controls() {
+fn settings_panel_is_full_size_and_exposes_appearance_connection_and_privacy_controls() {
     let mut rt = runtime(State::demo_scene("demo"), true);
     assert!(rt.find("settings-button").is_some());
-    assert!(rt.find("settings-popup").is_none());
+    assert!(rt.find("settings-panel").is_none());
     click(&mut rt, "settings-button");
-    assert!(rt.find("settings-popup").is_some());
+    let (panel_x, panel_y) = rt.find("settings-panel").expect("full-size settings panel");
+    assert!(
+        (panel_x - 620.0).abs() < 1.0 && (panel_y - 400.0).abs() < 1.0,
+        "full-size settings panel should fill the 1240x800 window, got center ({panel_x}, {panel_y})"
+    );
+    assert!(
+        rt.find("composer").is_none(),
+        "chat is replaced by settings"
+    );
+    assert!(rt.find("settings-sidebar").is_some());
+    assert!(rt.find("settings-back-to-app").is_some());
+    assert!(rt.find("settings-search").is_some());
     for key in [
+        "settings-nav-preferences",
+        "settings-nav-connection",
+        "settings-nav-models",
+        "settings-nav-privacy",
         "settings-theme-system",
         "settings-theme-light",
         "settings-theme-dark",
         "settings-action-preview-separate",
         "settings-action-preview-inline",
-        "settings-refresh-profiles",
-        "settings-clear-model",
-        "settings-clear-media",
-        "settings-reset-preferences",
     ] {
         assert!(rt.find(key).is_some(), "missing settings control `{key}`");
     }
@@ -561,9 +572,34 @@ fn settings_popup_exposes_appearance_connection_and_privacy_controls() {
         rt.state.tool_action_preview_mode,
         ToolActionPreview::Separate
     );
-    click(&mut rt, "settings-button");
+
+    click(&mut rt, "settings-nav-connection");
+    assert_eq!(
+        rt.state.settings_section,
+        crate::state::SettingsSection::Connection
+    );
+    assert!(rt.find("settings-refresh-profiles").is_some());
+    click(&mut rt, "settings-nav-models");
+    assert!(rt.find("settings-clear-model").is_some());
+    click(&mut rt, "settings-nav-privacy");
+    assert!(rt.find("settings-clear-media").is_some());
+    assert!(rt.find("settings-reset-preferences").is_some());
+
+    // Searching narrows the navigation without closing the panel.
+    rt.update(|state, tx| {
+        state.settings_search = rune::TextEdit::new("cache");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-nav-privacy").is_some());
+    assert!(rt.find("settings-nav-connection").is_none());
+
+    click(&mut rt, "settings-nav-privacy");
+    click(&mut rt, "settings-back-to-app");
     assert!(!rt.state.settings_open);
-    assert!(rt.find("settings-popup").is_none());
+    assert!(rt.find("settings-panel").is_none());
+    assert!(rt.find("composer").is_some());
+    assert_eq!(rt.state.settings_search.text, "");
 }
 
 #[test]
@@ -753,6 +789,137 @@ fn new_live_actions_preview_separately_while_collapsed_then_hide() {
 }
 
 #[test]
+fn new_live_action_preview_fades_in_and_out() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.runtime_session = Some("live-runtime".to_owned());
+    let mut rt = runtime(state, true);
+    rt.update(|state, tx| {
+        state.handle_event(GatewayEvent::new(
+            "tool.start",
+            Some("live-runtime"),
+            json!({"tool_id":"t1","name":"terminal","context":"Run tests","preview":"cargo test"}),
+        ));
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    let preview_opacity = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .rev()
+            .find(|element| element.key.as_deref() == Some("tool-group-preview-row-t1"))
+            .map(|element| element.opacity)
+    };
+    let entering = preview_opacity(&rt).expect("preview row mounts on tool.start");
+    assert!(
+        entering < 1.0,
+        "preview row should fade in from transparent, opacity={entering}"
+    );
+    assert!(rt.animating, "preview fade-in should be animating");
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+    }
+    let settled = preview_opacity(&rt).expect("preview row stays mounted");
+    assert!(
+        (settled - 1.0).abs() < 0.01,
+        "preview row should settle opaque, opacity={settled}"
+    );
+
+    let expiry = rt
+        .state
+        .tool_action_preview
+        .as_ref()
+        .expect("preview still tracked")
+        .expires_at;
+    rt.update(|state, tx| {
+        assert!(state.expire_tool_action_preview_at(expiry + 0.1));
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    let exiting = rt
+        .elements()
+        .into_iter()
+        .rev()
+        .find(|element| element.key.as_deref() == Some("tool-group-preview-row-t1"))
+        .expect("preview row should remain mounted while fading out");
+    assert!(exiting.exiting, "expired preview should play its exit fade");
+    assert!(
+        exiting.opacity < 1.0,
+        "preview row should fade out, opacity={}",
+        exiting.opacity
+    );
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.find("tool-group-preview-row-t1").is_none(),
+        "preview row should unmount after the exit fade"
+    );
+}
+
+#[test]
+fn new_live_action_inline_preview_fades_in_and_out() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.runtime_session = Some("live-runtime".to_owned());
+    state.tool_action_preview_mode = ToolActionPreview::Inline;
+    let mut rt = runtime(state, true);
+    rt.update(|state, tx| {
+        state.handle_event(GatewayEvent::new(
+            "tool.start",
+            Some("live-runtime"),
+            json!({"tool_id":"t1","name":"terminal","context":"Run tests","preview":"cargo test"}),
+        ));
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    let preview_opacity = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .rev()
+            .find(|element| element.key.as_deref() == Some("tool-group-inline-preview-t1"))
+            .map(|element| element.opacity)
+    };
+    let entering = preview_opacity(&rt).expect("inline preview mounts on tool.start");
+    assert!(
+        entering < 1.0,
+        "inline preview should fade in, opacity={entering}"
+    );
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+    }
+    let settled = preview_opacity(&rt).expect("inline preview stays mounted");
+    assert!(
+        (settled - 1.0).abs() < 0.01,
+        "inline preview should settle opaque, opacity={settled}"
+    );
+
+    let expiry = rt
+        .state
+        .tool_action_preview
+        .as_ref()
+        .expect("preview still tracked")
+        .expires_at;
+    rt.update(|state, tx| {
+        assert!(state.expire_tool_action_preview_at(expiry + 0.1));
+        tx.animated();
+    });
+    rt.frame(1.0 / 60.0);
+    let exiting = rt
+        .elements()
+        .into_iter()
+        .rev()
+        .find(|element| element.key.as_deref() == Some("tool-group-inline-preview-t1"))
+        .expect("inline preview should remain mounted while fading out");
+    assert!(exiting.exiting, "inline preview should play its exit fade");
+    assert!(exiting.opacity < 1.0);
+    for _ in 0..120 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("tool-group-inline-preview-t1").is_none());
+}
+
+#[test]
 fn new_live_actions_preview_inline_after_the_header_then_hide() {
     let state = state_with_live_tool(ToolActionPreview::Inline);
     let expiry = state
@@ -787,6 +954,53 @@ fn set_text(rt: &mut Runtime<State>, update: impl FnOnce(&mut State)) {
         tx.instant();
     });
     rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn agents_panel_is_full_size_with_back_button_and_agent_search() {
+    let mut rt = runtime(State::demo_scene("agents"), true);
+    let (panel_x, panel_y) = rt.find("agents-panel").expect("full-size agents panel");
+    assert!(
+        (panel_x - 620.0).abs() < 1.0 && (panel_y - 400.0).abs() < 1.0,
+        "agents panel should fill the 1240x800 window, got center ({panel_x}, {panel_y})"
+    );
+    assert!(
+        rt.find("composer").is_none(),
+        "chat is replaced by agent settings"
+    );
+    assert!(rt.find("agent-sidebar").is_some());
+    assert!(rt.find("agents-back-to-app").is_some());
+    assert!(rt.find("agent-search").is_some());
+    assert!(rt.find("agent-tabs").is_some());
+    assert!(rt.find("agent-tab-general").is_some());
+    assert!(rt.find("agent-tab-instructions").is_some());
+    assert!(rt.find("agent-tab-model").is_some());
+
+    set_text(&mut rt, |state| {
+        state.agent_search = rune::TextEdit::new("program");
+    });
+    assert!(rt.find("agent-row-2").is_some());
+    assert!(rt.find("agent-row-0").is_none());
+    assert!(rt.find("agent-row-1").is_none());
+
+    set_text(&mut rt, |state| {
+        state.agent_search = rune::TextEdit::new("zzz");
+    });
+    assert!(rt.find("agent-search-empty").is_some());
+    assert!(rt.find("agent-row-0").is_none());
+
+    set_text(&mut rt, |state| {
+        state.agent_search = rune::TextEdit::new("");
+    });
+    assert!(rt.find("agent-row-0").is_some());
+    assert!(rt.find("agent-row-1").is_some());
+    assert!(rt.find("agent-row-2").is_some());
+
+    click(&mut rt, "agents-back-to-app");
+    assert!(!rt.state.agents_open);
+    assert!(rt.find("agents-panel").is_none());
+    assert!(rt.find("composer").is_some());
+    assert_eq!(rt.state.agent_search.text, "");
 }
 
 #[test]

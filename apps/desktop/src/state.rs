@@ -154,6 +154,15 @@ pub struct ModelConfirmation {
     pub token: String,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    #[default]
+    Preferences,
+    Connection,
+    Models,
+    Privacy,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum AgentSection {
     #[default]
     General,
@@ -316,12 +325,15 @@ pub struct State {
     /// Session action (`…`) menu for the selected row.
     pub session_menu_open: bool,
     pub settings_open: bool,
+    pub settings_section: SettingsSection,
+    pub settings_search: TextEdit,
     /// Local gateway HTTP origin when `gateway attach` reported one (for REST session listing).
     pub api_origin: Option<String>,
     /// Loopback local gateway metadata for minting one-request native HTTP tickets.
     pub local_http: Option<LocalGatewayAccess>,
     // ── agents / bot appearance ─────────────────────────────────────────────────────────────
     pub agents_open: bool,
+    pub agent_search: TextEdit,
     pub agent_settings_profile: Option<String>,
     pub agent_title_draft: TextEdit,
     pub agent_busy: bool,
@@ -454,9 +466,12 @@ impl State {
             confirm_delete: None,
             session_menu_open: false,
             settings_open: false,
+            settings_section: SettingsSection::default(),
+            settings_search: TextEdit::new(""),
             api_origin: None,
             local_http: None,
             agents_open: false,
+            agent_search: TextEdit::new(""),
             agent_settings_profile: None,
             agent_title_draft: TextEdit::new(""),
             agent_busy: false,
@@ -769,11 +784,21 @@ impl State {
             self.model_picker_open = false;
             self.model_options_open = false;
             self.session_menu_open = false;
+            self.agents_open = false;
+            self.settings_section = SettingsSection::default();
+            self.settings_search = TextEdit::new("");
+        } else {
+            self.settings_search = TextEdit::new("");
         }
     }
 
     pub fn close_settings(&mut self) {
         self.settings_open = false;
+        self.settings_search = TextEdit::new("");
+    }
+
+    pub fn set_settings_section(&mut self, section: SettingsSection) {
+        self.settings_section = section;
     }
 
     pub fn set_appearance(&mut self, appearance: Option<bool>) {
@@ -852,6 +877,7 @@ impl State {
             self.profile.clone()
         };
         self.agent_settings_profile = Some(target.clone());
+        self.agent_search = TextEdit::new("");
         self.agent_title_draft = TextEdit::new(
             self.profiles
                 .iter()
@@ -885,6 +911,7 @@ impl State {
             return;
         }
         self.agents_open = false;
+        self.agent_search = TextEdit::new("");
         self.agent_dialog = AgentDialog::None;
         self.agent_dialog_target = None;
         self.pending_agent_model_confirmation = None;
@@ -2853,12 +2880,32 @@ impl State {
             let bridge = handle.clone();
             let _ = rune::task::serve("hermes gateway notices", notices, move |notice| {
                 let bridge = bridge.clone();
+                let tool_event = matches!(
+                    &notice,
+                    Notice::Event(event)
+                        if matches!(
+                            event.kind.as_str(),
+                            "tool.start" | "tool.progress" | "tool.complete"
+                        )
+                );
                 bridge.update(move |s, tx| {
                     if s.connect_gen != generation {
                         return;
                     }
+                    let preview_before = s
+                        .tool_action_preview
+                        .as_ref()
+                        .map(|preview| preview.entry_id.clone());
                     s.handle_notice(notice);
-                    tx.instant();
+                    let preview_changed = preview_before
+                        != s.tool_action_preview
+                            .as_ref()
+                            .map(|preview| preview.entry_id.clone());
+                    if tool_event || preview_changed {
+                        tx.animated();
+                    } else {
+                        tx.instant();
+                    }
                 });
                 ControlFlow::Continue(())
             });
@@ -7880,6 +7927,29 @@ mod tests {
         );
         assert_eq!(prefs.active_profile.as_deref(), Some("karolina"));
         assert_eq!(prefs.default_profile.as_deref(), Some("research"));
+    }
+
+    #[test]
+    fn settings_panel_resets_section_and_search_when_opened() {
+        let mut state = State::demo_scene("empty");
+        state.settings_section = SettingsSection::Privacy;
+        state.settings_search = TextEdit::new("cache");
+        state.toggle_settings();
+        assert!(state.settings_open);
+        assert_eq!(state.settings_section, SettingsSection::Preferences);
+        assert!(state.settings_search.text.is_empty());
+        state.set_settings_section(SettingsSection::Models);
+        assert_eq!(state.settings_section, SettingsSection::Models);
+        state.toggle_settings();
+        assert!(!state.settings_open);
+        assert!(state.settings_search.text.is_empty());
+        state.agents_open = true;
+        state.toggle_settings();
+        assert!(state.settings_open);
+        assert!(
+            !state.agents_open,
+            "opening settings replaces an open agents page"
+        );
     }
 
     #[test]
