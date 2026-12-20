@@ -609,6 +609,109 @@ fn media_memos_update_when_async_decode_finishes() {
 }
 
 #[test]
+fn chat_image_click_opens_full_size_overlay_and_closes() {
+    let mut rt = runtime(State::demo_scene("media"), true);
+    let entry_id = rt.state.timeline.entries()[1].id.clone();
+    let image_key = format!("entry-1-{entry_id}-b0-img");
+    click(&mut rt, &image_key);
+    assert!(rt.state.image_viewer.is_some());
+    assert!(
+        rt.find_by_role("dialog", "Image preview cat.jpg").is_ok(),
+        "image lightbox dialog missing"
+    );
+    let picture = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("image-viewer-picture"))
+        .expect("full-size image picture");
+    assert!(
+        (picture.rect[2] - 640.0).abs() < 0.5 && (picture.rect[3] - 400.0).abs() < 0.5,
+        "chat image should open at its full 640×400 size, got {:?}",
+        picture.rect
+    );
+    assert!((picture.rect[0] + picture.rect[2] * 0.5 - 620.0).abs() < 1.5);
+    assert!((picture.rect[1] + picture.rect[3] * 0.5 - 400.0).abs() < 1.5);
+    let close = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("image-viewer-close"))
+        .expect("close button");
+    assert!(
+        close.rect[0] > 1100.0 && close.rect[1] < 80.0,
+        "close button should sit at the overlay's top right, got {:?}",
+        close.rect
+    );
+
+    click(&mut rt, "image-viewer-close");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.image_viewer.is_none());
+    assert!(rt.find("image-viewer").is_none());
+
+    click(&mut rt, &image_key);
+    assert!(rt.find("image-viewer").is_some());
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.image_viewer.is_none());
+    assert!(rt.find("image-viewer").is_none());
+
+    click(&mut rt, &image_key);
+    assert!(rt.find("image-viewer").is_some());
+    rt.pointer_down(5.0, 5.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(5.0, 5.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.image_viewer.is_none());
+}
+
+#[test]
+fn large_chat_image_scales_down_to_fit_the_window() {
+    let state = State::demo_scene("media");
+    let mut rt = Runtime::new(
+        state,
+        view,
+        (500.0, 800.0),
+        Env {
+            scale: 1.0,
+            system_dark: true,
+        },
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    // The narrow chat column clips the inline card, so click its visible portion.
+    rt.pointer_down(400.0, 200.0);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(400.0, 200.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.image_viewer.is_some());
+    let picture = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("image-viewer-picture"))
+        .expect("fitted image picture");
+    assert!(
+        picture.rect[2] <= 444.5 && picture.rect[3] <= 744.5,
+        "image should fit inside the padded window, got {:?}",
+        picture.rect
+    );
+    assert!(
+        picture.rect[2] < 640.0,
+        "oversized image should scale down, got {:?}",
+        picture.rect
+    );
+    assert!(
+        (picture.rect[2] / picture.rect[3] - 1.6).abs() < 0.02,
+        "scaled image should preserve aspect ratio, got {:?}",
+        picture.rect
+    );
+    assert!(picture.rect[0] >= 0.0 && picture.rect[1] >= 0.0);
+    assert!(picture.rect[0] + picture.rect[2] <= 500.5);
+    assert!(picture.rect[1] + picture.rect[3] <= 800.5);
+}
+
+#[test]
 fn chat_image_download_button_saves_the_original_bytes() {
     let mut rt = runtime(State::demo_scene("media"), true);
     let entry_id = rt.state.timeline.entries()[1].id.clone();

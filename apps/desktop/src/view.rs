@@ -53,6 +53,7 @@ const TABLE_HEADER: TextStyle = TextStyle::new(13.0, 650.0).lh(19.0);
 
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     cx.zoom(state.zoom);
+    let (window_w, window_h) = cx.window_size();
     let reduced_motion = cx.is_reduced_motion();
     let dark = state.appearance.unwrap_or_else(|| cx.system_dark());
     let p = palette(dark);
@@ -98,6 +99,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         || state.model_options_open
         || state.profile_picker_open
         || state.session_menu_open
+        || state.image_viewer.is_some()
     {
         let mut root = col()
             .key("app-root")
@@ -116,6 +118,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
         if state.session_menu_open {
             root = root.child(session_menu(state, &p));
+        }
+        if let Some(source) = state.image_viewer.as_deref() {
+            root = root.child(image_viewer_overlay(source, state, &p, window_w, window_h));
         }
         root
     } else {
@@ -3551,6 +3556,129 @@ fn file_download_button(key: &str, source: &str, name: &str, p: &Palette) -> El 
         })
 }
 
+const IMAGE_VIEWER_PAD: f32 = 24.0;
+const IMAGE_VIEWER_FRAME_PAD: f32 = 4.0;
+
+/// Full-window image lightbox: shows the image at its full natural size when it fits, or scales
+/// it down proportionally to fit inside the window. Clicking the scrim, Close, or Escape closes it.
+fn image_viewer_overlay(
+    raw_source: &str,
+    state: &State,
+    p: &Palette,
+    window_w: f32,
+    window_h: f32,
+) -> El {
+    let source = media::normalize_source(raw_source);
+    let name = media::display_name(&source);
+    let max_w = (window_w - 2.0 * IMAGE_VIEWER_PAD - 2.0 * IMAGE_VIEWER_FRAME_PAD).max(1.0);
+    let max_h = (window_h - 2.0 * IMAGE_VIEWER_PAD - 2.0 * IMAGE_VIEWER_FRAME_PAD).max(1.0);
+    let content = match state.media.get(&source).map(|entry| &entry.status) {
+        Some(MediaStatus::Ready(image)) => {
+            let dims = image
+                .intrinsic_size()
+                .or_else(|| image.size().map(|[w, h]| [w as f32, h as f32]));
+            match dims.filter(|[w, h]| *w > 0.0 && *h > 0.0) {
+                Some([width, height]) => {
+                    let scale = (max_w / width).min(max_h / height).min(1.0);
+                    let display_w = (width * scale).max(1.0);
+                    let display_h = (height * scale).max(1.0);
+                    el().key("image-viewer-picture")
+                        .w(display_w)
+                        .h(display_h)
+                        .radius(10.0)
+                        .clip_rounded(10.0)
+                        .pixels_fit(image.pixels(), SurfaceFit::Fit)
+                        .role("img")
+                        .label(format!("Full-size image {name}"))
+                }
+                None => media_placeholder("image-viewer", &name, "Decoding image…", p, false),
+            }
+        }
+        Some(MediaStatus::Failed(error)) => media_placeholder(
+            "image-viewer",
+            &name,
+            &format!("Could not load image: {error}"),
+            p,
+            true,
+        ),
+        Some(MediaStatus::Loading) | None => {
+            media_placeholder("image-viewer", &name, "Loading image…", p, false)
+        }
+    };
+    let scrim = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.86,
+    };
+    col()
+        .key("image-viewer")
+        .role("dialog")
+        .label(format!("Image preview {name}"))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .focusable(true)
+        .no_focus_ring()
+        .modal(true, State::close_image_viewer)
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_image_viewer())
+        .child(
+            el().key("image-viewer-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(scrim)
+                .on_background_press(|s: &mut State, tx: &mut rune::Tx| {
+                    s.close_image_viewer();
+                    tx.instant();
+                })
+                .a11y_hidden(),
+        )
+        .child(
+            col()
+                .key("image-viewer-surface")
+                .padding(IMAGE_VIEWER_FRAME_PAD)
+                .radius(14.0)
+                .fill(p.panel)
+                .border(1.0, p.border)
+                .shadow(
+                    24.0,
+                    48.0,
+                    Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.55,
+                    },
+                )
+                .child(content),
+        )
+        .child(
+            row()
+                .key("image-viewer-close")
+                .role("button")
+                .label("Close image preview")
+                .focusable(true)
+                .press_on_return()
+                .pin(None, Some(16.0), Some(16.0), None)
+                .h(32.0)
+                .px(12.0)
+                .items_center()
+                .radius(8.0)
+                .fill(p.panel)
+                .border(1.0, p.border)
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .child(text("Close").font(SMALL_STRONG).color(p.text))
+                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                    s.close_image_viewer();
+                    tx.instant();
+                }),
+        )
+}
+
 fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
     let source = media::normalize_source(raw_path);
     let name = media::display_name(&source);
@@ -3624,6 +3752,8 @@ fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
             let display_h = (height * scale).max(1.0);
             let download_name = name.clone();
             let download_source = source.clone();
+            let open_source = source.clone();
+            let open_name = name.clone();
             let download_button = row()
                 .key(format!("{key}-download"))
                 .role("button")
@@ -3685,8 +3815,15 @@ fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
                                         .radius(10.0)
                                         .clip_rounded(10.0)
                                         .pixels_fit(image.pixels(), SurfaceFit::Fit)
-                                        .role("img")
-                                        .label(format!("Inline image {name}")),
+                                        .role("button")
+                                        .label(format!("Open image {open_name} full size"))
+                                        .focusable(true)
+                                        .press_on_return()
+                                        .cursor(Cursor::Pointer)
+                                        .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                                            s.open_image_viewer(open_source.clone());
+                                            tx.instant();
+                                        }),
                                 )
                                 .child(download_button.pin(None, Some(8.0), Some(8.0), None)),
                         ),

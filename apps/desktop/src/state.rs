@@ -468,6 +468,8 @@ pub struct State {
     pub editing: Option<EditingMessage>,
     /// True while a file drag hovers the window.
     pub drop_hover: bool,
+    /// Source path of the image open in the full-window preview overlay.
+    pub image_viewer: Option<String>,
     last_event_seq: Option<i64>,
     replay_epoch: Option<String>,
     replay_seq: u64,
@@ -625,6 +627,7 @@ impl State {
             attachments: Vec::new(),
             editing: None,
             drop_hover: false,
+            image_viewer: None,
             last_event_seq: None,
             replay_epoch: None,
             replay_seq: 0,
@@ -744,6 +747,7 @@ impl State {
         self.title = "New chat".to_owned();
         self.timeline = Timeline::new();
         self.stream_reveal.clear();
+        self.image_viewer = None;
         self.pending_approval = None;
         self.pending_resume = false;
         self.busy = false;
@@ -801,6 +805,7 @@ impl State {
         self.expanded_tool_actions.clear();
         self.thought_expansion.clear();
         self.stream_reveal.clear();
+        self.image_viewer = None;
         self.clear_tool_action_preview();
         self.reset_event_replay();
         self.sessions.clear();
@@ -4694,6 +4699,18 @@ impl State {
         self.model_options_open = false;
     }
 
+    pub fn open_image_viewer(&mut self, source: impl Into<String>) {
+        self.image_viewer = Some(source.into());
+        self.model_picker_open = false;
+        self.model_options_open = false;
+        self.profile_picker_open = false;
+        self.session_menu_open = false;
+    }
+
+    pub fn close_image_viewer(&mut self) {
+        self.image_viewer = None;
+    }
+
     fn apply_local_policy(&mut self, effort: Option<&str>, fast: Option<bool>) {
         if let Some(effort) = effort {
             self.reasoning_effort = normalize_effort(effort);
@@ -5494,6 +5511,7 @@ impl State {
         }
         self.timeline.load_history(&messages);
         self.stream_reveal.clear();
+        self.image_viewer = None;
         self.sync_media();
         if let Some(id) = self.selected.clone() {
             self.request_transcript_results(&id);
@@ -5663,6 +5681,7 @@ impl State {
         self.expanded_tool_actions.clear();
         self.thought_expansion.clear();
         self.stream_reveal.clear();
+        self.image_viewer = None;
         self.clear_tool_action_preview();
         if self.demo {
             self.selected = Some(id.to_owned());
@@ -5751,6 +5770,7 @@ impl State {
         self.expanded_tool_actions.clear();
         self.thought_expansion.clear();
         self.stream_reveal.clear();
+        self.image_viewer = None;
         self.clear_tool_action_preview();
         self.draft.clear();
         self.pending_approval = None;
@@ -5928,6 +5948,7 @@ impl State {
         self.title = "New chat".to_owned();
         self.timeline = Timeline::new();
         self.stream_reveal.clear();
+        self.image_viewer = None;
         self.pending_approval = None;
         self.pending_resume = false;
         self.attachments.clear();
@@ -6081,6 +6102,7 @@ impl State {
         if self.demo {
             self.timeline.truncate_from(index);
             self.stream_reveal.clear();
+            self.image_viewer = None;
             self.note = Some("Demo: last turn undone.".to_owned());
             return;
         }
@@ -6147,6 +6169,7 @@ impl State {
                         s.note_generation(Some(outcome.execution_generation));
                         s.timeline.truncate_from(index);
                         s.stream_reveal.clear();
+                        s.image_viewer = None;
                         s.note = Some("Undid the last turn.".to_owned());
                         s.error = None;
                     }
@@ -6562,6 +6585,7 @@ impl State {
         if self.demo {
             self.timeline.truncate_from(target_index);
             self.stream_reveal.clear();
+            self.image_viewer = None;
             self.timeline.add_user_message(&text, Some(unix_now()));
             self.demo_reply(&text);
             self.editing = None;
@@ -7998,6 +8022,7 @@ fn rewrite_turn_blocking(
             s.note_generation(Some(generation));
             s.timeline.truncate_from(target_index);
             s.stream_reveal.clear();
+            s.image_viewer = None;
             s.timeline.add_user_message(&text_for_ui, Some(unix_now()));
             s.busy = true;
             s.can_stop = false;
