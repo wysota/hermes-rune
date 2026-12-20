@@ -4,14 +4,15 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
 use hermes_protocol::{
-    ProtocolError, list_remote_sessions, probe_remote_auth, sign_in_remote,
-    sign_in_remote_with_provider,
+    ProtocolError, import_session_from_cookie_db, list_remote_sessions, probe_remote_auth,
+    sign_in_remote, sign_in_remote_with_provider,
 };
 
 #[derive(Debug, Clone)]
@@ -149,7 +150,7 @@ fn happy_route(request: &RecordedRequest) -> MockResponse {
                 .cookie("hermes_session_at=test-access; Path=/; HttpOnly; SameSite=Lax")
                 .cookie("hermes_session_rt=test-refresh; Path=/; HttpOnly; SameSite=Lax")
         }
-        ("POST", "/hermes/api/webapp/socket-ticket?socket=gateway") => {
+        ("POST", "/hermes/api/auth/ws-ticket") => {
             let cookie = request.headers.get("cookie").cloned().unwrap_or_default();
             assert!(
                 cookie.contains("hermes_session_at=test-access"),
@@ -202,9 +203,7 @@ fn probe_then_password_sign_in_then_ticket_with_proxy_prefix() {
         target.url
     );
     assert!(
-        target
-            .url
-            .ends_with("/hermes/api/ws?native_dial=browser&ticket=ticket-123"),
+        target.url.ends_with("/hermes/api/ws?ticket=ticket-123"),
         "unexpected dial target {}",
         target.url
     );
@@ -232,7 +231,7 @@ fn probe_then_password_sign_in_then_ticket_with_proxy_prefix() {
             "GET /hermes/api/status",
             "GET /hermes/api/auth/providers",
             "POST /hermes/auth/password-login",
-            "POST /hermes/api/webapp/socket-ticket?socket=gateway",
+            "POST /hermes/api/auth/ws-ticket",
         ]
     );
     assert_eq!(
@@ -264,7 +263,7 @@ fn expired_cookie_is_renewed_with_the_retained_login() {
                     "hermes_session_at=session-{n}; Path=/; HttpOnly; SameSite=Lax"
                 ))
             }
-            ("POST", "/api/webapp/socket-ticket?socket=gateway") => {
+            ("POST", "/api/auth/ws-ticket") => {
                 let n = tc.fetch_add(1, Ordering::SeqCst);
                 let cookie = request.headers.get("cookie").cloned().unwrap_or_default();
                 match n {
@@ -318,9 +317,7 @@ fn transient_ticket_failures_are_not_classified_as_auth_failures() {
         "/auth/password-login" => {
             MockResponse::json(200, r#"{"ok":true}"#).cookie("hermes_session_at=s; Path=/")
         }
-        "/api/webapp/socket-ticket?socket=gateway" => {
-            MockResponse::json(503, r#"{"detail":"gateway restarting"}"#)
-        }
+        "/api/auth/ws-ticket" => MockResponse::json(503, r#"{"detail":"gateway restarting"}"#),
         other => MockResponse::json(500, &format!("unexpected route {other}")),
     });
     let session = sign_in_remote_with_provider(&base, "basic", "alice", "secret")
@@ -338,6 +335,66 @@ fn transient_ticket_failures_are_not_classified_as_auth_failures() {
     let debug = format!("{session:?}");
     assert!(debug.contains("StoredLogin"));
     server.join().expect("mock server");
+}
+
+#[test]
+fn imported_hermes_desktop_cookies_are_sent_to_the_gateway() {
+    let db_path = std::env::temp_dir().join(format!(
+        "hermes-rune-cookie-import-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("create cookie db");
+        conn.execute_batch(
+            "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT);
+             INSERT INTO cookies VALUES ('127.0.0.1', 'hermes_session_at', 'imported-access');
+             INSERT INTO cookies VALUES ('127.0.0.1', 'hermes_session_rt', 'imported-refresh');
+             INSERT INTO cookies VALUES ('127.0.0.1', 'hermes_session_provider', 'basic');
+             INSERT INTO cookies VALUES ('127.0.0.1', 'unrelated_site_cookie', 'must-not-leak');
+             INSERT INTO cookies VALUES ('other.example', 'hermes_session_at', 'wrong-host');",
+        )
+        .expect("seed cookie db");
+    }
+
+    let (base, _requests, server) = spawn_mock(1, |request| {
+        let cookie = request.headers.get("cookie").cloned().unwrap_or_default();
+        assert!(
+            cookie.contains("hermes_session_at=imported-access"),
+            "cookie={cookie}"
+        );
+        assert!(
+            cookie.contains("hermes_session_rt=imported-refresh"),
+            "cookie={cookie}"
+        );
+        assert!(!cookie.contains("must-not-leak"));
+        assert!(!cookie.contains("wrong-host"));
+        MockResponse::json(200, r#"{"ticket":"ticket-imported","ttl_seconds":30}"#)
+    });
+
+    let session = import_session_from_cookie_db(Path::new(&db_path), &base)
+        .expect("Hermes Desktop cookies imported");
+    let target = session
+        .gateway_target()
+        .expect("ticket mint with imported cookies");
+    assert!(
+        target.url.ends_with("ticket=ticket-imported"),
+        "unexpected target {}",
+        target.url
+    );
+    let debug = format!("{session:?}");
+    assert!(!debug.contains("imported-access"));
+    assert!(!debug.contains("imported-refresh"));
+    assert!(debug.contains("login: None"));
+
+    server.join().expect("mock server");
+    let _ = std::fs::remove_file(&db_path);
+
+    // A host with no Hermes session cookies yields no imported session.
+    assert!(import_session_from_cookie_db(Path::new(&db_path), &base).is_none());
 }
 
 #[test]

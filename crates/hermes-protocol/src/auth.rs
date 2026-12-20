@@ -4,8 +4,8 @@
 //! 1. `GET  {base}/api/status` → whether authentication is required.
 //! 2. `GET  {base}/api/auth/providers` → interactive providers and whether they support password login.
 //! 3. `POST {base}/auth/password-login` `{provider, username, password}` → session cookies.
-//! 4. `POST {base}/api/webapp/socket-ticket?socket=gateway` (cookie-authenticated) → one-use ticket.
-//! 5. Dial `ws(s)://{base}/api/ws?native_dial=browser&ticket=…`.
+//! 4. `POST {base}/api/auth/ws-ticket` (cookie-authenticated) → one-use ticket.
+//! 5. Dial `ws(s)://{base}/api/ws?ticket=…`.
 //!
 //! Basic-auth gateways sign session cookies with a per-process secret unless the operator sets
 //! `HERMES_DASHBOARD_BASIC_AUTH_SECRET`, so restarting the gateway invalidates the cookie jar.
@@ -14,9 +14,12 @@
 //! session-list request. Credentials are never logged, displayed, or written to disk.
 
 use std::fmt;
-use std::sync::Mutex;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use reqwest::cookie::Jar;
+use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
 use serde_json::json;
 use url::Url;
@@ -27,7 +30,6 @@ use crate::model::PaginatedSessions;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
-const BROWSER_NATIVE_DIAL: &str = "browser";
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct AuthProvider {
@@ -252,10 +254,7 @@ impl RemoteSession {
             ProtocolError::Config("Could not convert the gateway URL to a WebSocket URL".to_owned())
         })?;
         ws_url.query_pairs_mut().clear();
-        ws_url
-            .query_pairs_mut()
-            .append_pair("native_dial", BROWSER_NATIVE_DIAL)
-            .append_pair("ticket", ticket);
+        ws_url.query_pairs_mut().append_pair("ticket", ticket);
         ws_url.set_fragment(None);
 
         Ok(GatewayTarget {
@@ -277,7 +276,10 @@ fn request_ticket(
     base_url: &str,
     display_host: &str,
 ) -> Result<String, HttpFailure> {
-    let ticket_url = format!("{base_url}/api/webapp/socket-ticket?socket=gateway");
+    // `/api/auth/ws-ticket` is the cookie-authenticated ticket minter used by the native Desktop's
+    // remote connections. `/api/webapp/socket-ticket` is for a Webapp page and answers 404 on a
+    // gateway listener surface.
+    let ticket_url = format!("{base_url}/api/auth/ws-ticket");
     let response = client
         .post(&ticket_url)
         .header(reqwest::header::ACCEPT, "application/json")
@@ -365,16 +367,23 @@ pub fn http_base(url: &str) -> Result<(Url, String, String), ProtocolError> {
 }
 
 fn http_client() -> Result<reqwest::blocking::Client, ProtocolError> {
-    reqwest::blocking::Client::builder()
-        .cookie_store(true)
+    http_client_with_jar(None)
+}
+
+fn http_client_with_jar(jar: Option<Arc<Jar>>) -> Result<reqwest::blocking::Client, ProtocolError> {
+    let mut builder = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(HTTP_TIMEOUT)
         .connect_timeout(CONNECT_TIMEOUT)
-        .user_agent(format!("hermes-rune/{}", env!("CARGO_PKG_VERSION")))
-        .build()
-        .map_err(|error| {
-            ProtocolError::Transport(format!("Could not initialize the HTTP client: {error}"))
-        })
+        .user_agent(format!("hermes-rune/{}", env!("CARGO_PKG_VERSION")));
+    if let Some(jar) = jar {
+        builder = builder.cookie_provider(jar);
+    } else {
+        builder = builder.cookie_store(true);
+    }
+    builder.build().map_err(|error| {
+        ProtocolError::Transport(format!("Could not initialize the HTTP client: {error}"))
+    })
 }
 
 /// Read one page of sessions from a remote using a deployment token (or no credential for an
@@ -583,6 +592,140 @@ pub fn sign_in_remote_with_provider(
             password: password.to_owned(),
         }),
     })
+}
+
+/// Best-effort import of an existing **Hermes Desktop** sign-in for `url`.
+///
+/// On Linux, the desktop app's "Sign in" flow leaves its gateway session cookies
+/// (`hermes_session_at`, `hermes_session_rt`, `hermes_session_provider`) in Chromium's cookie database
+/// for the `hermes-remote-oauth` partition. When they are readable (unencrypted `value` cells, as on
+/// this machine), we copy only those Hermes-named cookies for the target host into a fresh reqwest
+/// cookie jar. No unrelated browser cookies are read. If the DB is absent, locked, encrypted, or
+/// holds no usable session, this returns `None` and the caller falls back to the sign-in card.
+///
+/// The imported session has no retained password, so it can reconnect through cookie refreshes
+/// and fresh tickets but, if the gateway invalidates the session by restarting, it returns to the
+/// sign-in card rather than re-authenticating silently.
+pub fn import_hermes_session(url: &str) -> Option<RemoteSession> {
+    let (parsed, base_url, display_host) = http_base(url).ok()?;
+    let host = parsed.host_str()?.to_owned();
+    for candidate in hermes_cookie_db_candidates() {
+        if let Some(session) = import_session_from_cookie_db_parts(
+            &candidate,
+            &parsed,
+            &base_url,
+            &display_host,
+            &host,
+        ) {
+            return Some(session);
+        }
+    }
+    None
+}
+
+/// Import an existing Hermes Desktop session from an explicit Chromium cookie DB path. Used by
+/// tests and by `HERMES_RUNE_HERMES_COOKIE_DB` overrides.
+pub fn import_session_from_cookie_db(db_path: &Path, url: &str) -> Option<RemoteSession> {
+    let (parsed, base_url, display_host) = http_base(url).ok()?;
+    let host = parsed.host_str()?.to_owned();
+    import_session_from_cookie_db_parts(db_path, &parsed, &base_url, &display_host, &host)
+}
+
+fn import_session_from_cookie_db_parts(
+    db_path: &Path,
+    parsed_url: &Url,
+    base_url: &str,
+    display_host: &str,
+    host: &str,
+) -> Option<RemoteSession> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(250));
+    let dotted = format!(".{host}");
+    let mut stmt = conn
+        .prepare(
+            "SELECT name, value FROM cookies \
+             WHERE (host_key = ?1 OR host_key = ?2) \
+               AND value IS NOT NULL AND value <> '' \
+               AND (name LIKE '%hermes_session_at%' \
+                 OR name LIKE '%hermes_session_rt%' \
+                 OR name LIKE '%hermes_session_provider%')",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(params![host, dotted], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .ok()?;
+    let mut cookies: Vec<(String, String)> = rows.flatten().collect();
+    if cookies.is_empty() {
+        return None;
+    }
+    cookies.sort();
+    cookies.dedup();
+    if !cookies
+        .iter()
+        .any(|(name, _)| name.contains("hermes_session_at") || name.contains("hermes_session_rt"))
+    {
+        return None;
+    }
+
+    // A fresh jar for this imported session; later Set-Cookie refreshes rotate into it.
+    let jar = Arc::new(Jar::default());
+    for (name, value) in &cookies {
+        // Values are opaque tokens, not header-shaped text; reject line breaks defensively.
+        if value.contains('\r')
+            || value.contains('\n')
+            || name.contains('\r')
+            || name.contains('\n')
+        {
+            continue;
+        }
+        jar.add_cookie_str(&format!("{name}={value}; Path=/"), parsed_url);
+    }
+    let client = http_client_with_jar(Some(jar)).ok()?;
+    Some(RemoteSession {
+        base_url: base_url.to_owned(),
+        display_host: display_host.to_owned(),
+        client: Mutex::new(client),
+        login: None,
+    })
+}
+
+fn hermes_cookie_db_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(explicit) = std::env::var("HERMES_RUNE_HERMES_COOKIE_DB") {
+        let explicit = explicit.trim();
+        if !explicit.is_empty() {
+            candidates.push(PathBuf::from(explicit));
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let home = PathBuf::from(home);
+        for relative in [
+            ".config/Hermes/Partitions/hermes-remote-oauth/Cookies",
+            ".config/hermes/Partitions/hermes-remote-oauth/Cookies",
+            "Library/Application Support/Hermes/Partitions/hermes-remote-oauth/Cookies",
+        ] {
+            candidates.push(home.join(relative));
+        }
+    }
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        for product in ["Hermes", "hermes"] {
+            candidates.push(
+                PathBuf::from(&appdata)
+                    .join(product)
+                    .join("Partitions/hermes-remote-oauth/Cookies"),
+            );
+        }
+    }
+    candidates
 }
 
 fn password_login_with_client(

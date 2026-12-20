@@ -15,7 +15,8 @@ use hermes_protocol::{
     ApprovalRequest, AuthProvider, ClientIdentity, Connection, Endpoint, GatewayClient,
     GatewayEvent, Notice, PromptSubmitResult, ProtocolError, SessionCreateResult,
     SessionHistoryResult, SessionResumeResult, SessionRow, Timeline, flatten_project_sessions,
-    list_remote_sessions, probe_remote_auth, resolve_target, sign_in_remote_with_provider,
+    import_hermes_session, list_remote_sessions, probe_remote_auth, resolve_target,
+    sign_in_remote_with_provider,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -252,48 +253,62 @@ impl State {
         };
         let may_reset_signin = matches!(&endpoint, Endpoint::RemoteSignIn { .. });
         let task = rune::task::spawn("hermes gateway connect", move || {
+            let mut imported_session: Option<Arc<hermes_protocol::RemoteSession>> = None;
+            let mut imported_target: Option<hermes_protocol::GatewayTarget> = None;
             if let Some(url) = probe_url {
                 match probe_remote_auth(&url) {
                     Ok(info) if info.auth_required => {
-                        if let Some(provider) = info.password_provider() {
-                            let provider_name = provider.name.clone();
-                            let providers = info.providers.clone();
-                            let host = info.display_host.clone();
-                            handle.update(move |s, tx| {
-                                if s.connect_gen != generation {
-                                    return;
-                                }
-                                s.phase = Phase::SignInRequired;
-                                s.host = host.clone();
-                                s.error = None;
-                                s.note = None;
-                                s.auto_reconnect = false;
-                                s.reconnect_attempt = 0;
-                                s.sign_in =
-                                    Some(SignInState::new(url, host, providers, provider_name));
-                                tx.instant();
-                            });
-                        } else {
-                            let message = format!(
-                                "{} requires browser sign-in ({}) rather than a stored session token. This spike currently supports username/password sign-in and token auth; configure a session token on the gateway or use Hermes Desktop for this provider.",
-                                info.display_host,
-                                info.provider_names()
-                            );
-                            handle.update(move |s, tx| {
-                                if s.connect_gen != generation {
-                                    return;
-                                }
-                                s.phase = Phase::Disconnected;
-                                s.host = info.display_host.clone();
-                                s.error = Some(message);
-                                s.note = None;
-                                s.auto_reconnect = false;
-                                s.reconnect_attempt = 0;
-                                s.client = None;
-                                tx.instant();
-                            });
+                        // Reuse an existing Hermes Desktop sign-in for this host when its cookie
+                        // database has a readable Hermes session. If those cookies are stale (for
+                        // example after a gateway restart), fall through to the sign-in card.
+                        if let Some(session) = import_hermes_session(&url) {
+                            let session = Arc::new(session);
+                            if let Ok(target) = session.gateway_target() {
+                                imported_session = Some(session);
+                                imported_target = Some(target);
+                            }
                         }
-                        return;
+                        if imported_target.is_none() {
+                            if let Some(provider) = info.password_provider() {
+                                let provider_name = provider.name.clone();
+                                let providers = info.providers.clone();
+                                let host = info.display_host.clone();
+                                handle.update(move |s, tx| {
+                                    if s.connect_gen != generation {
+                                        return;
+                                    }
+                                    s.phase = Phase::SignInRequired;
+                                    s.host = host.clone();
+                                    s.error = None;
+                                    s.note = None;
+                                    s.auto_reconnect = false;
+                                    s.reconnect_attempt = 0;
+                                    s.sign_in =
+                                        Some(SignInState::new(url, host, providers, provider_name));
+                                    tx.instant();
+                                });
+                            } else {
+                                let message = format!(
+                                    "{} requires browser sign-in ({}) rather than a stored session token. This spike supports username/password sign-in and reusing an existing Hermes Desktop sign-in; sign in with Hermes Desktop for this provider or configure a session token.",
+                                    info.display_host,
+                                    info.provider_names()
+                                );
+                                handle.update(move |s, tx| {
+                                    if s.connect_gen != generation {
+                                        return;
+                                    }
+                                    s.phase = Phase::Disconnected;
+                                    s.host = info.display_host.clone();
+                                    s.error = Some(message);
+                                    s.note = None;
+                                    s.auto_reconnect = false;
+                                    s.reconnect_attempt = 0;
+                                    s.client = None;
+                                    tx.instant();
+                                });
+                            }
+                            return;
+                        }
                     }
                     Ok(_open_gateway) => {}
                     Err(error) => {
@@ -310,9 +325,13 @@ impl State {
                 }
             }
 
-            let connected = match resolve_target(&endpoint) {
-                Ok(target) => GatewayClient::connect(target, ClientIdentity::default()),
-                Err(error) => Err(error),
+            let connected = if let Some(target) = imported_target.take() {
+                GatewayClient::connect(target, ClientIdentity::default())
+            } else {
+                match resolve_target(&endpoint) {
+                    Ok(target) => GatewayClient::connect(target, ClientIdentity::default()),
+                    Err(error) => Err(error),
+                }
             };
             let mut connection = match connected {
                 Ok(connection) => connection,
@@ -355,6 +374,11 @@ impl State {
             handle.update(move |s, tx| {
                 if s.connect_gen != generation {
                     return;
+                }
+                if let Some(session) = imported_session {
+                    // Reconnects now use the imported cookie session (fresh tickets until the
+                    // gateway invalidates it; there is no password to renew it with).
+                    s.endpoint = Endpoint::RemoteSignIn { session };
                 }
                 s.connection = Some(connection);
                 s.client = Some(client);

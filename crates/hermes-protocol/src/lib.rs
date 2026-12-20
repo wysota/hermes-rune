@@ -18,8 +18,9 @@ pub use attach::{
     Endpoint, GatewayTarget, attach_local, redact_url, resolve_remote, resolve_target,
 };
 pub use auth::{
-    AuthProvider, RemoteAuthInfo, RemoteSession, http_base, list_remote_sessions,
-    probe_remote_auth, sign_in_remote, sign_in_remote_with_provider,
+    AuthProvider, RemoteAuthInfo, RemoteSession, http_base, import_hermes_session,
+    import_session_from_cookie_db, list_remote_sessions, probe_remote_auth, sign_in_remote,
+    sign_in_remote_with_provider,
 };
 pub use client::{Connection, DEFAULT_REQUEST_TIMEOUT, GatewayClient, Notice};
 pub use error::ProtocolError;
