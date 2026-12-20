@@ -4,9 +4,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_protocol::{Entry, EntryRole, EntryStatus, ProfileRow, SessionRow, ToolGroup};
 use rune::{
-    Align, Color, Curve, Cx, Easing, El, FileDialogOptions, GridTrack, HasPopup, Icon, ScrollSpec,
-    Side, Span, Spring, SurfaceFit, TextEdit, TextStyle, Transition, col, el, icon, memo, rich,
-    row, text, text_input,
+    Align, Color, Curve, Cx, Easing, El, FileDialogOptions, GridTrack, HasPopup, Icon, Link,
+    ScrollSpec, Side, Span, Spring, SurfaceFit, TextEdit, TextStyle, Transition, col, el, icon,
+    memo, rich, row, text, text_input,
 };
 use rune_kit_core::{Kit, ScrollBar, ScrollBarStyle, Spinner, glyphs};
 
@@ -2106,14 +2106,7 @@ fn render_entry(
                 }
                 content = content.child(chips);
             }
-            content = content.child(
-                text(entry.text.clone())
-                    .font(BODY)
-                    .color(p.text)
-                    .w_full()
-                    .wrap()
-                    .selectable(true),
-            );
+            content = content.child(inline_text(parse_inline(&entry.text), BODY, p, p.text));
             let mut actions = row().items_center().gap(4.0);
             let copy_text = entry.text.clone();
             actions = actions.child(
@@ -2794,6 +2787,48 @@ fn format_work_duration(seconds: f64) -> String {
     }
 }
 
+fn file_download_button(key: &str, source: &str, name: &str, p: &Palette) -> El {
+    let suggested = name.to_owned();
+    let source = source.to_owned();
+    row()
+        .key(format!("{key}-download"))
+        .role("button")
+        .label(format!("Download {name}"))
+        .focusable(true)
+        .press_on_return()
+        .h(30.0)
+        .px(10.0)
+        .items_center()
+        .gap(6.0)
+        .radius(8.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .hover_fill(p.hover)
+        .press_fill(p.selected)
+        .child(icon(&DOWNLOAD_ICON, 14.0).color(p.text_muted).a11y_hidden())
+        .child(text("Download").font(SMALL_STRONG).color(p.text))
+        .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+            let options = FileDialogOptions {
+                title: "Download file".into(),
+                file_name: Some(suggested.clone()),
+                confirm_label: Some("Save".into()),
+                ..Default::default()
+            };
+            let source_for_save = source.clone();
+            tx.save_file(options, move |s: &mut State, result, tx| match result {
+                Ok(Some(path)) => {
+                    s.download_media_asset(&source_for_save, &path);
+                    tx.instant();
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    s.error = Some(format!("Download dialog unavailable: {error}"));
+                    tx.instant();
+                }
+            });
+        })
+}
+
 fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
     let source = media::normalize_source(raw_path);
     let name = media::display_name(&source);
@@ -2844,7 +2879,7 @@ fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
                             .color(p.text_faint),
                     ),
             )
-            .child(text("file").font(SMALL).color(p.text_faint));
+            .child(file_download_button(key, &source, &name, p));
     }
 
     let status = state.media.get(&source).map(|entry| &entry.status);
@@ -3030,12 +3065,41 @@ fn inline_text(inline: Inline, style: TextStyle, p: &Palette, base_color: Color)
             run
         })
         .collect();
-    rich(inline.text, spans)
+    let mut spans = spans;
+    for link in &inline.links {
+        spans.push(
+            Span::new(link.start, link.end)
+                .color(p.syn_function)
+                .underline(p.syn_function),
+        );
+    }
+    spans.sort_by_key(|span| span.start);
+    let links = inline.links.clone();
+    let mut body = rich(inline.text, spans)
         .w_full()
         .wrap()
         .selectable(true)
         .font(style)
-        .color(base_color)
+        .color(base_color);
+    for link in links {
+        body = body.link(
+            Link::new(link.start..link.end, link.target.clone())
+                .href(link.target.clone())
+                .help(link.target),
+        );
+    }
+    body.on_link(|state: &mut State, url: &str, tx: &mut rune::Tx| {
+        let reopened = tx.open_url_then(url, |state: &mut State, result, tx| {
+            if let Err(error) = result {
+                state.error = Some(format!("Could not open link: {error}"));
+                tx.instant();
+            }
+        });
+        if let Err(error) = reopened {
+            state.error = Some(format!("Could not open link: {error}"));
+        }
+        tx.instant();
+    })
 }
 
 fn code_block(key: &str, lang: &str, code: &str, p: &Palette) -> El {

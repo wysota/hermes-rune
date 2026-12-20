@@ -3634,6 +3634,80 @@ impl State {
         }
     }
 
+    /// Fetch an embedded chat file (or decode a data URL) and write it to `path` after the save
+    /// dialog. Local/detached states save synchronously; attached app states fetch off the UI
+    /// thread so remote `/api/fs/read-data-url` requests never block the view.
+    pub fn download_media_asset(&mut self, source: &str, path: &std::path::Path) {
+        let source = source.trim().to_owned();
+        let path = path.to_path_buf();
+        if source.starts_with("data:") {
+            match decode_data_url(&source) {
+                Ok(bytes) => self.finish_media_download(Ok(bytes), &path),
+                Err(error) => {
+                    self.error = Some(format!("Could not decode embedded file: {error}"));
+                }
+            }
+            return;
+        }
+        let session_id = self
+            .selected
+            .clone()
+            .or_else(|| self.runtime_session.clone());
+        if let Some(handle) = self.handle.clone() {
+            let endpoint = self.endpoint.clone();
+            let profile = self.profile.clone();
+            let source_for_fetch = source.clone();
+            let generation = self.connect_gen;
+            let _ = rune::task::spawn("hermes media download", move || {
+                let result = read_gateway_media_for(
+                    &endpoint,
+                    &source_for_fetch,
+                    session_id.as_deref(),
+                    Some(&profile),
+                );
+                handle.update(move |s, tx| {
+                    if s.connect_gen != generation {
+                        return;
+                    }
+                    s.finish_media_download(result, &path);
+                    tx.instant();
+                });
+            });
+            return;
+        }
+        let result = read_gateway_media_for(
+            &self.endpoint,
+            &source,
+            session_id.as_deref(),
+            Some(&self.profile),
+        );
+        self.finish_media_download(result, &path);
+    }
+
+    fn finish_media_download(
+        &mut self,
+        result: Result<Vec<u8>, ProtocolError>,
+        path: &std::path::Path,
+    ) {
+        match result {
+            Ok(bytes) => match std::fs::write(path, &bytes) {
+                Ok(()) => {
+                    self.error = None;
+                    self.note = Some(format!("File saved to {}", path.display()));
+                }
+                Err(error) => {
+                    self.error = Some(format!("Could not save file: {error}"));
+                }
+            },
+            Err(error) => {
+                self.error = Some(format!(
+                    "Could not download file: {}",
+                    friendly_error(&error)
+                ));
+            }
+        }
+    }
+
     /// Attach Rune's repaint waker to the inline media image cache (called by app setup).
     /// The cache decodes asynchronously, so also wake the UI state to invalidate memoized
     /// placeholders once decoding finishes.

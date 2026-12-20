@@ -58,10 +58,18 @@ pub struct InlineSpan {
     pub style: InlineStyle,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineLink {
+    pub start: usize,
+    pub end: usize,
+    pub target: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Inline {
     pub text: String,
     pub spans: Vec<InlineSpan>,
+    pub links: Vec<InlineLink>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,14 +377,15 @@ fn list_item(trimmed: &str) -> Option<(&str, &str)> {
 }
 
 /// Parse inline emphasis, code and links into plain text plus styled byte ranges. The returned
-/// ranges are UTF-8 byte offsets into `Inline::text` (what Rune's `rich` takes).
+/// ranges are UTF-8 byte offsets into `Inline::text` (what Rune's `rich` takes). Explicit
+/// Markdown links and bare http(s)/email addresses become clickable link ranges.
 pub fn parse_inline(source: &str) -> Inline {
     let mut out = Inline::default();
-    parse_inline_segment(source, InlineStyle::default(), &mut out);
+    parse_inline_segment(source, InlineStyle::default(), &mut out, true);
     out
 }
 
-fn parse_inline_segment(source: &str, style: InlineStyle, out: &mut Inline) {
+fn parse_inline_segment(source: &str, style: InlineStyle, out: &mut Inline, autolink: bool) {
     let mut rest = source;
     while !rest.is_empty() {
         if let Some(after) = rest.strip_prefix('`')
@@ -384,7 +393,7 @@ fn parse_inline_segment(source: &str, style: InlineStyle, out: &mut Inline) {
         {
             let mut code_style = style;
             code_style.code = true;
-            push_styled(out, &after[..end], code_style);
+            push_styled(out, &after[..end], code_style, false);
             rest = &after[end + 1..];
             continue;
         }
@@ -395,7 +404,7 @@ fn parse_inline_segment(source: &str, style: InlineStyle, out: &mut Inline) {
             if !inner.trim().is_empty() {
                 let mut bold = style;
                 bold.bold = true;
-                parse_inline_segment(inner, bold, out);
+                parse_inline_segment(inner, bold, out, autolink);
                 rest = &after[end + 2..];
                 continue;
             }
@@ -405,7 +414,7 @@ fn parse_inline_segment(source: &str, style: InlineStyle, out: &mut Inline) {
             && !after[..end].trim().is_empty()
         {
             // Rune spans have no strike flag in this spike; keep the text and drop markers.
-            push_styled(out, &after[..end], style);
+            push_styled(out, &after[..end], style, autolink);
             rest = &after[end + 2..];
             continue;
         }
@@ -416,7 +425,7 @@ fn parse_inline_segment(source: &str, style: InlineStyle, out: &mut Inline) {
             if !inner.trim().is_empty() && !inner.starts_with('*') {
                 let mut italic = style;
                 italic.italic = true;
-                parse_inline_segment(inner, italic, out);
+                parse_inline_segment(inner, italic, out, autolink);
                 rest = &after[end + 1..];
                 continue;
             }
@@ -427,8 +436,18 @@ fn parse_inline_segment(source: &str, style: InlineStyle, out: &mut Inline) {
             let link_rest = &after[label_end + 2..];
             if let Some(url_end) = link_rest.find(')') {
                 let label = &after[..label_end];
+                let raw_target = &link_rest[..url_end];
                 if !label.is_empty() {
-                    parse_inline_segment(label, style, out);
+                    let start = out.text.len();
+                    parse_inline_segment(label, style, out, false);
+                    let end = out.text.len();
+                    if end > start
+                        && let Some(target) = link_target(raw_target)
+                    {
+                        out.links
+                            .retain(|link| link.end <= start || link.start >= end);
+                        out.links.push(InlineLink { start, end, target });
+                    }
                     rest = &link_rest[url_end + 1..];
                     continue;
                 }
@@ -441,18 +460,21 @@ fn parse_inline_segment(source: &str, style: InlineStyle, out: &mut Inline) {
             .find(|(_, c)| matches!(c, '`' | '*' | '~' | '['))
             .map(|(offset, _)| offset)
             .unwrap_or(rest.len());
-        push_styled(out, &rest[..next], style);
+        push_styled(out, &rest[..next], style, autolink);
         rest = &rest[next..];
     }
 }
 
-fn push_styled(out: &mut Inline, text: &str, style: InlineStyle) {
+fn push_styled(out: &mut Inline, text: &str, style: InlineStyle, autolink: bool) {
     if text.is_empty() {
         return;
     }
     let start = out.text.len();
     out.text.push_str(text);
     let end = out.text.len();
+    if autolink && !style.code {
+        collect_auto_links(text, start, &mut out.links);
+    }
     if style == InlineStyle::default() {
         return;
     }
@@ -464,6 +486,151 @@ fn push_styled(out: &mut Inline, text: &str, style: InlineStyle) {
         return;
     }
     out.spans.push(InlineSpan { start, end, style });
+}
+
+fn link_target(raw: &str) -> Option<String> {
+    let raw = raw.trim().trim_matches(['<', '>']);
+    if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(raw.to_owned());
+    }
+    if lower.starts_with("mailto:") && raw.len() > "mailto:".len() {
+        return Some(raw.to_owned());
+    }
+    if is_email_address(raw) {
+        return Some(format!("mailto:{raw}"));
+    }
+    None
+}
+
+fn is_email_address(candidate: &str) -> bool {
+    let Some((local, domain)) = candidate.split_once('@') else {
+        return false;
+    };
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || local.starts_with('.')
+        || local.ends_with('.')
+        || !local
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '%' | '+' | '-'))
+    {
+        return false;
+    }
+    let Some((_, tld)) = domain.rsplit_once('.') else {
+        return false;
+    };
+    !domain.starts_with('.')
+        && !domain.ends_with('.')
+        && domain.contains('.')
+        && domain
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        && tld.len() >= 2
+        && tld.chars().all(|c| c.is_ascii_alphabetic())
+}
+
+fn starts_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    text.len() >= prefix.len()
+        && text.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
+fn collect_auto_links(text: &str, base: usize, links: &mut Vec<InlineLink>) {
+    let mut offset = 0usize;
+    while offset < text.len() {
+        let rest = &text[offset..];
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        let before = text[..offset].chars().next_back();
+        let boundary = before.is_none_or(|previous| {
+            !previous.is_alphanumeric() && !matches!(previous, '_' | '.' | '%' | '+' | '-')
+        });
+        let is_http =
+            starts_ignore_ascii_case(rest, "http://") || starts_ignore_ascii_case(rest, "https://");
+        if is_http
+            && before.is_none_or(|previous| {
+                !previous.is_alphanumeric() && !matches!(previous, '_' | '/')
+            })
+        {
+            let mut end = offset + ch.len_utf8();
+            for (relative, candidate) in rest.char_indices().skip(1) {
+                if candidate.is_whitespace() || matches!(candidate, '<' | '>' | '"' | '\'' | '`') {
+                    break;
+                }
+                end = offset + relative + candidate.len_utf8();
+            }
+            let raw = &text[offset..end];
+            let mut trimmed = raw.trim_end_matches(['.', ',', ';', ':', '!', '?', ')', ']', '}']);
+            if trimmed.len() <= "https://".len() || trimmed.ends_with("://") {
+                offset += ch.len_utf8();
+                continue;
+            }
+            // Put back balanced closing parentheses that belong to the URL itself.
+            if raw.ends_with(')') && trimmed.matches('(').count() > trimmed.matches(')').count() {
+                trimmed = &raw[..trimmed.len() + 1];
+            }
+            if let Some(target) = link_target(trimmed) {
+                links.push(InlineLink {
+                    start: base + offset,
+                    end: base + offset + trimmed.len(),
+                    target,
+                });
+                offset += trimmed.len();
+                continue;
+            }
+            offset += ch.len_utf8();
+            continue;
+        }
+        if boundary && (ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '%' | '+' | '-')) {
+            let mut local_end = offset;
+            for (relative, candidate) in rest.char_indices() {
+                if candidate.is_ascii_alphanumeric()
+                    || matches!(candidate, '.' | '_' | '%' | '+' | '-')
+                {
+                    local_end = offset + relative + candidate.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            if let Some(after_at) = text
+                .get(local_end..)
+                .and_then(|tail| tail.strip_prefix('@'))
+            {
+                let domain_start = local_end + 1;
+                let mut domain_end = domain_start;
+                for (relative, candidate) in text[domain_start..].char_indices() {
+                    if candidate.is_ascii_alphanumeric() || matches!(candidate, '.' | '-') {
+                        domain_end = domain_start + relative + candidate.len_utf8();
+                    } else {
+                        break;
+                    }
+                }
+                let mut domain = &text[domain_start..domain_end];
+                while domain.ends_with('.') || domain.ends_with('-') {
+                    domain = &domain[..domain.len() - 1];
+                }
+                if !domain.is_empty() {
+                    let candidate = &text[offset..domain_start + domain.len()];
+                    if is_email_address(candidate) {
+                        links.push(InlineLink {
+                            start: base + offset,
+                            end: base + offset + candidate.len(),
+                            target: format!("mailto:{candidate}"),
+                        });
+                        offset += candidate.len();
+                        continue;
+                    }
+                }
+                let _ = after_at;
+            }
+        }
+        offset += ch.len_utf8();
+    }
 }
 
 thread_local! {
@@ -649,9 +816,40 @@ mod tests {
                 ..Default::default()
             }
         )));
-        // Links render as their label only; unstyled text has no span entry.
+        // Links render as their label with a clickable range carrying the destination.
         assert!(inline.text.ends_with("and link"));
         assert!(!inline.text.contains("https://"));
+        assert_eq!(inline.links.len(), 1);
+        let link = &inline.links[0];
+        assert_eq!(&inline.text[link.start..link.end], "link");
+        assert_eq!(link.target, "https://x");
+    }
+
+    #[test]
+    fn bare_urls_and_emails_become_links_but_code_stays_plain() {
+        let inline = parse_inline(
+            "Visit https://example.com/docs, or email ada@example.com. Code `https://ignored.test` and **bold https://x.y/z** plus [mail](mailto:hi@example.com).",
+        );
+        let described: Vec<(&str, &str)> = inline
+            .links
+            .iter()
+            .map(|link| (&inline.text[link.start..link.end], link.target.as_str()))
+            .collect();
+        assert_eq!(
+            described,
+            [
+                ("https://example.com/docs", "https://example.com/docs"),
+                ("ada@example.com", "mailto:ada@example.com"),
+                ("https://x.y/z", "https://x.y/z"),
+                ("mail", "mailto:hi@example.com"),
+            ]
+        );
+        assert!(
+            !inline
+                .links
+                .iter()
+                .any(|link| { inline.text[link.start..link.end].contains("ignored") })
+        );
     }
 
     #[test]

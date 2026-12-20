@@ -574,6 +574,75 @@ fn chat_image_download_button_saves_the_original_bytes() {
 }
 
 #[test]
+fn chat_urls_and_email_addresses_open_through_the_default_handler() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.timeline.apply_event(&GatewayEvent::new(
+        "message.complete",
+        None,
+        json!({"text": "Read https://example.com/docs or write to team@example.com."}),
+    ));
+    let mut rt = runtime(state, true);
+    rt.click_by_role("link", "https://example.com/docs");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.take_url_requests(), ["https://example.com/docs"]);
+
+    rt.click_by_role("link", "team@example.com");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.take_url_requests(), ["mailto:team@example.com"]);
+}
+
+#[test]
+fn embedded_file_card_has_a_download_button() {
+    let dir = std::env::temp_dir().join(format!(
+        "hermes-rune-file-download-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let source = dir.join("report.txt");
+    std::fs::write(&source, b"quarterly report\n").expect("source file");
+    let destination = dir.join("downloaded-report.txt");
+
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.timeline.apply_event(&GatewayEvent::new(
+        "message.complete",
+        None,
+        json!({"text": format!("MEDIA:{}\n\nAttached report.", source.display())}),
+    ));
+    let entry_id = state.timeline.entries()[0].id.clone();
+    let file_key = format!("entry-0-{entry_id}-b0-media-file");
+    let download_key = format!("entry-0-{entry_id}-b0-download");
+    let mut rt = runtime(state, true);
+    assert!(rt.find(&file_key).is_some(), "file media card missing");
+    assert!(
+        rt.find(&download_key).is_some(),
+        "file download button missing"
+    );
+    click(&mut rt, &download_key);
+    rt.resolve_file_dialog(Some(destination.clone()))
+        .expect("save dialog resolves");
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        std::fs::read(&destination).expect("saved file exists"),
+        b"quarterly report\n"
+    );
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("File saved to")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn composer_renders_attachment_chips_and_removes_them() {
     let mut state = State::demo_scene("empty");
     state.add_attachment_bytes("notes.txt".to_owned(), b"hello world".to_vec());
