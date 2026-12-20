@@ -1,0 +1,297 @@
+//! Read the connection Hermes Desktop would open on launch from its shared registry
+//! (`$HERMES_HOME/gateway-connections.json`, normally `~/.hermes/gateway-connections.json`).
+//!
+//! The registry is shared by Hermes Desktop and the Webapp. Its shape (v2):
+//! `{version, primary, launchMode: "primary" | "last-used", lastUsed, connections: [...]}`.
+//! A `remote` entry carries `url` and `authMode` (`oauth` = interactive sign-in, `token` = a
+//! deployment session token envelope). `local` is this machine, `cloud`/`ssh` are beyond the Rune
+//! spike. Only non-secret selection fields and a readable plain token are consumed; any
+//! `safeStorage` token envelope is left alone.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde_json::Value;
+
+const LOCAL_ID: &str = "local";
+
+/// The connection Hermes Desktop's registry says to open, reduced to what this client can dial.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HermesLaunchTarget {
+    Local,
+    Remote {
+        url: String,
+        /// Only a plaintext token envelope is readable without Electron's OS-keychain crypto.
+        token: Option<String>,
+        label: Option<String>,
+    },
+    /// A selected connection kind this client cannot dial yet (cloud, SSH, ...).
+    Unsupported {
+        kind: String,
+        label: Option<String>,
+    },
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct Registry {
+    #[serde(default)]
+    primary: String,
+    #[serde(default, rename = "launchMode")]
+    launch_mode: String,
+    #[serde(default, rename = "lastUsed")]
+    last_used: String,
+    #[serde(default)]
+    connections: Vec<RegistryConnection>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct RegistryConnection {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default, rename = "authMode")]
+    auth_mode: Option<String>,
+    #[serde(default)]
+    token: Option<Value>,
+}
+
+/// Default location of the Hermes Desktop connection registry.
+pub fn default_registry_path() -> Option<PathBuf> {
+    if let Ok(home) = std::env::var("HERMES_HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed).join("gateway-connections.json"));
+        }
+    }
+    let home = std::env::var("HOME").ok()?;
+    if home.trim().is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(home).join(".hermes/gateway-connections.json"))
+}
+
+/// Load the connection Hermes Desktop would launch with, if its registry is present and readable.
+/// `None` means "no usable registry here" (caller falls back to local attach).
+pub fn load_hermes_launch_target() -> Option<HermesLaunchTarget> {
+    let path = default_registry_path()?;
+    load_launch_target_from(&path)
+}
+
+/// Read a specific registry file (used by tests).
+pub fn load_launch_target_from(path: &Path) -> Option<HermesLaunchTarget> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let registry: Registry = serde_json::from_str(&raw).ok()?;
+    launch_target_from_registry(&registry)
+}
+
+fn launch_target_from_registry(registry: &Registry) -> Option<HermesLaunchTarget> {
+    let selected_id = if registry.launch_mode == "last-used"
+        && registry
+            .connections
+            .iter()
+            .any(|connection| connection.id == registry.last_used)
+    {
+        registry.last_used.as_str()
+    } else if registry
+        .connections
+        .iter()
+        .any(|connection| connection.id == registry.primary)
+    {
+        registry.primary.as_str()
+    } else if registry.connections.iter().any(|c| c.id == LOCAL_ID) {
+        LOCAL_ID
+    } else {
+        return None;
+    };
+
+    let entry = registry
+        .connections
+        .iter()
+        .find(|connection| connection.id == selected_id)?;
+
+    match entry.kind.as_str() {
+        "local" => Some(HermesLaunchTarget::Local),
+        "remote" => {
+            let url = entry.url.as_deref()?.trim();
+            if url.is_empty() || crate::auth::http_base(url).is_err() {
+                return None;
+            }
+            let token = if entry.auth_mode.as_deref() == Some("token") {
+                plain_token(entry.token.as_ref())
+            } else {
+                None
+            };
+            Some(HermesLaunchTarget::Remote {
+                url: url.to_owned(),
+                token,
+                label: entry.label.clone(),
+            })
+        }
+        other => Some(HermesLaunchTarget::Unsupported {
+            kind: other.to_owned(),
+            label: entry.label.clone(),
+        }),
+    }
+}
+
+/// A registry token is either a raw string or `{encoding: "plain", value: "..."}`. A
+/// `safeStorage` envelope cannot be decrypted by a separate process, so it is ignored.
+fn plain_token(token: Option<&Value>) -> Option<String> {
+    match token? {
+        Value::String(value) => non_empty(value),
+        Value::Object(map) => {
+            let encoding = map.get("encoding").and_then(Value::as_str);
+            if encoding.is_some_and(|encoding| encoding != "plain") {
+                return None;
+            }
+            non_empty(map.get("value").and_then(Value::as_str)?)
+        }
+        _ => None,
+    }
+}
+
+fn non_empty(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn write_registry(json: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "hermes-rune-registry-{}-{}.json",
+            std::process::id(),
+            FILE_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::write(&path, json).expect("write registry fixture");
+        path
+    }
+
+    #[test]
+    fn selected_primary_remote_becomes_a_remote_target() {
+        let path = write_registry(
+            r#"{
+              "version": 2,
+              "primary": "lab",
+              "launchMode": "primary",
+              "lastUsed": "local",
+              "connections": [
+                {"id": "local", "kind": "local", "label": "This device"},
+                {"id": "lab", "kind": "remote", "label": "lab.example:9120", "url": "https://lab.example/hermes/", "authMode": "oauth"}
+              ]
+            }"#,
+        );
+        let target = load_launch_target_from(&path).expect("target");
+        assert_eq!(
+            target,
+            HermesLaunchTarget::Remote {
+                url: "https://lab.example/hermes/".to_owned(),
+                token: None,
+                label: Some("lab.example:9120".to_owned()),
+            }
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn last_used_launch_mode_overrides_primary() {
+        let path = write_registry(
+            r#"{
+              "primary": "local",
+              "launchMode": "last-used",
+              "lastUsed": "remote-a",
+              "connections": [
+                {"id": "local", "kind": "local"},
+                {"id": "remote-a", "kind": "remote", "url": "http://192.168.1.146:9119", "authMode": "oauth"}
+              ]
+            }"#,
+        );
+        let target = load_launch_target_from(&path).expect("target");
+        assert!(matches!(
+            target,
+            HermesLaunchTarget::Remote { ref url, token: None, .. } if url == "http://192.168.1.146:9119"
+        ));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn stale_launch_mode_ids_fall_back_to_primary_then_local() {
+        let registry: Registry = serde_json::from_str(
+            r#"{"primary":"missing","launchMode":"last-used","lastUsed":"gone","connections":[{"id":"local","kind":"local"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            launch_target_from_registry(&registry),
+            Some(HermesLaunchTarget::Local)
+        );
+    }
+
+    #[test]
+    fn token_mode_reads_only_a_plain_envelope_not_safe_storage() {
+        let registry: Registry = serde_json::from_str(
+            r#"{
+              "primary": "t1",
+              "connections": [{"id": "t1", "kind": "remote", "url": "https://one.example", "authMode": "token", "token": {"encoding": "plain", "value": "plain-token"}}]
+            }"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            launch_target_from_registry(&registry),
+            Some(HermesLaunchTarget::Remote { token: Some(ref token), .. }) if token == "plain-token"
+        ));
+
+        let encrypted: Registry = serde_json::from_str(
+            r#"{
+              "primary": "t2",
+              "connections": [{"id": "t2", "kind": "remote", "url": "https://two.example", "authMode": "token", "token": {"encoding": "safeStorage", "value": "ciphertext"}}]
+            }"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            launch_target_from_registry(&encrypted),
+            Some(HermesLaunchTarget::Remote { token: None, .. })
+        ));
+    }
+
+    #[test]
+    fn unsupported_selected_kind_is_reported_not_treated_as_local() {
+        let registry: Registry = serde_json::from_str(
+            r#"{
+              "primary": "cloud-1",
+              "connections": [{"id": "local", "kind": "local"}, {"id": "cloud-1", "kind": "cloud", "label": "Work Cloud"}]
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            launch_target_from_registry(&registry),
+            Some(HermesLaunchTarget::Unsupported {
+                kind: "cloud".to_owned(),
+                label: Some("Work Cloud".to_owned()),
+            })
+        );
+    }
+
+    #[test]
+    fn malformed_or_missing_registry_yields_none() {
+        let path = write_registry("{not json");
+        assert!(load_launch_target_from(&path).is_none());
+        let _ = std::fs::remove_file(path);
+        assert!(
+            load_launch_target_from(Path::new("/nonexistent/hermes-rune/registry.json")).is_none()
+        );
+    }
+}

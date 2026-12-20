@@ -15,7 +15,7 @@ mod view;
 
 use std::path::PathBuf;
 
-use hermes_protocol::Endpoint;
+use hermes_protocol::{Endpoint, HermesLaunchTarget};
 use rune::{App, AppSpec, Key, KeyEvent, Tx};
 
 use crate::state::{Phase, State};
@@ -26,6 +26,8 @@ struct Cli {
     token: Option<String>,
     hermes_bin: Option<PathBuf>,
     demo: bool,
+    /// Force the local `hermes gateway attach` path even when Hermes Desktop selects a remote.
+    local: bool,
     appearance: Option<bool>,
 }
 
@@ -78,6 +80,7 @@ fn parse_cli() -> Result<Cli, String> {
                 ));
             }
             "--demo" => cli.demo = true,
+            "--local" => cli.local = true,
             "--theme" => match args.next().as_deref() {
                 Some("dark") => cli.appearance = Some(true),
                 Some("light") => cli.appearance = Some(false),
@@ -97,21 +100,46 @@ fn parse_cli() -> Result<Cli, String> {
             _ => {}
         }
     }
-    if cli.url.is_none() {
-        if let Ok(url) = std::env::var("HERMES_RUNE_URL")
-            && !url.trim().is_empty()
-        {
-            cli.url = Some(url);
-        }
-        if cli.token.is_none()
-            && let Ok(token) = std::env::var("HERMES_RUNE_TOKEN")
-            && !token.trim().is_empty()
-        {
-            cli.token = Some(token);
+    if cli.url.is_none()
+        && let Ok(url) = std::env::var("HERMES_RUNE_URL")
+        && !url.trim().is_empty()
+    {
+        cli.url = Some(url);
+    }
+    if cli.token.is_none()
+        && let Ok(token) = std::env::var("HERMES_RUNE_TOKEN")
+        && !token.trim().is_empty()
+    {
+        cli.token = Some(token);
+    }
+    // No explicit destination: follow the connection Hermes Desktop itself would open on launch
+    // (`primary`, or `lastUsed` when launchMode is `last-used`). If its registry is missing or
+    // selects the local device, fall through to the local `hermes gateway attach` path.
+    if cli.url.is_none() && !cli.local && !cli.demo {
+        match hermes_protocol::load_hermes_launch_target() {
+            Some(HermesLaunchTarget::Remote { url, token, .. }) => {
+                cli.url = Some(url);
+                if cli.token.is_none() {
+                    cli.token = token;
+                }
+            }
+            Some(HermesLaunchTarget::Local) | None => {}
+            Some(HermesLaunchTarget::Unsupported { kind, label }) => {
+                let label = label
+                    .filter(|label| !label.trim().is_empty())
+                    .map(|label| format!(" ({label})"))
+                    .unwrap_or_default();
+                return Err(format!(
+                    "Hermes Desktop's selected connection{label} is a `{kind}` connection, which hermes-rune cannot dial yet. Pass --url URL for a remote gateway or --local for the local gateway."
+                ));
+            }
         }
     }
     if cli.url.is_none() && cli.token.is_some() {
-        return Err("--token / --token-env requires --url (or HERMES_RUNE_URL)".to_owned());
+        return Err(
+            "A token was provided but no remote URL was selected; pass --url or set HERMES_RUNE_URL."
+                .to_owned(),
+        );
     }
     Ok(cli)
 }
@@ -119,11 +147,10 @@ fn parse_cli() -> Result<Cli, String> {
 fn print_help() {
     println!(
         "hermes-rune {version} — native Rune spike for Hermes Agent\n\n\
-         USAGE:\n  hermes-rune [--demo | --url URL [--token TOKEN | --token-env VAR]] [--hermes-bin PATH] [--theme dark|light|system]\n\n\
-         By default the client runs `hermes gateway attach --json` and attaches to the current\n\
-         local host gateway. It never installs or starts the Hermes runtime.\n\n\
-         REMOTE:\n  --url URL alone probes the gateway first: open gateways connect directly, and a\n  username/password gateway shows a sign-in card. Pass --token / --token-env only for a\n  remote configured with a deployment session token.\n\n\
-         ENVIRONMENT:\n  HERMES_RUNE_URL, HERMES_RUNE_TOKEN, HERMES_BIN\n\n\
+         USAGE:\n  hermes-rune [--demo | [--url URL [--token TOKEN | --token-env VAR] | --local]] [--hermes-bin PATH] [--theme dark|light|system]\n\n\
+         CONNECTION:\n  With no destination flag, the client follows Hermes Desktop's saved selection in\n  $HERMES_HOME/gateway-connections.json (normally ~/.hermes): the remote gateway named by\n  that registry is used directly, and a local selection falls back to running\n  `hermes gateway attach --json` against the local gateway. --url overrides the registry;\n  --local forces the local attach path. It never installs or starts the Hermes runtime.\n\n\
+         REMOTE:\n  --url URL alone probes the gateway first: open gateways connect directly, a readable\n  Hermes Desktop cookie session is reused when present, and otherwise a username/password\n  gateway shows a sign-in card. Pass --token / --token-env only for a remote configured\n  with a deployment session token.\n\n\
+         ENVIRONMENT:\n  HERMES_RUNE_URL, HERMES_RUNE_TOKEN, HERMES_BIN, HERMES_HOME\n\n\
          RUNE HEADLESS FLAGS:\n  --scene demo|light|approval|streaming|empty|signin|disconnected\n  --snap out.png --size 1240x800 --tree out.json --script events.json\n\n\
          Remote tokens passed on the command line are visible in the process list; prefer\n\
          --token-env or HERMES_RUNE_TOKEN.",

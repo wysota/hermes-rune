@@ -10,6 +10,7 @@ pub mod attach;
 pub mod auth;
 pub mod client;
 pub mod error;
+pub mod hermes_config;
 pub mod model;
 pub mod requests;
 pub mod timeline;
@@ -24,6 +25,9 @@ pub use auth::{
 };
 pub use client::{Connection, DEFAULT_REQUEST_TIMEOUT, GatewayClient, Notice};
 pub use error::ProtocolError;
+pub use hermes_config::{
+    HermesLaunchTarget, default_registry_path, load_hermes_launch_target, load_launch_target_from,
+};
 pub use model::{
     ApprovalRequest, AttachInfo, CapabilitiesResult, ClientIdentity, GatewayEvent,
     PaginatedSessions, ProjectsTreeResult, PromptSubmitResult, SessionCreateResult,

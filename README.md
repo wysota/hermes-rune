@@ -28,7 +28,7 @@ Prerequisites:
 
 - Rust **1.99.1** (pinned in `rust-toolchain.toml`); install with rustup if needed.
 - Linux runtime libraries for Rune: `libxkbcommon0`, `libwayland-client0`, and a Vulkan driver for GPU rendering. Headless `--snap` needs no display server.
-- For live mode, a running Hermes host gateway and a working `hermes gateway attach --json`.
+- For live mode, either a running Hermes host gateway (with a working `hermes gateway attach --json`) or a Hermes Desktop connection registry with a selected remote gateway.
 - Network access on the first build: Rune is pinned by git revision (currently `0e61c4de061e8d85c019e6d0dadb157b7c6bf359`, on Rune's `dev` branch).
 
 ```sh
@@ -37,14 +37,19 @@ cd /home/wysota/Dokumenty/projekty/hermes-rune
 # Offline demo: fixtures only, no gateway, no model calls
 cargo run -p hermes-rune -- --demo
 
-# Live: attach to the local host gateway (mints a fresh one-use ticket)
+# Live with no destination flag: follow Hermes Desktop's selected connection.
+# In this setup that is the saved remote http://192.168.1.146:9119, so no --url is needed.
 cargo run -p hermes-rune
 
-# Live with an explicit Hermes CLI path
-cargo run -p hermes-rune -- --hermes-bin /home/wysota/.local/bin/hermes
+# Force the local host gateway instead, even if Hermes Desktop selects a remote
+cargo run -p hermes-rune -- --local
 
-# Remote gateway with username/password sign-in:
-#   --url without a token probes the gateway, then shows a sign-in card.
+# Live local with an explicit Hermes CLI path
+cargo run -p hermes-rune -- --local --hermes-bin /home/wysota/.local/bin/hermes
+
+# Explicit remote overrides the Hermes Desktop selection:
+#   --url without a token probes the gateway, reuses Hermes Desktop cookies if readable,
+#   then otherwise shows a username/password sign-in card.
 cargo run -p hermes-rune -- --url 'http://192.168.1.146:9119'
 
 # Remote gateway using a provisioned deployment token (no sign-in card):
@@ -58,7 +63,21 @@ HERMES_REMOTE_USERNAME=... HERMES_REMOTE_PASSWORD=... \
 cargo run -q -p hermes-protocol --example remote_sign_in
 ```
 
-Useful flags: `--theme dark|light|system`, `--token-env VAR`, `--help`. `HERMES_RUNE_URL`, `HERMES_RUNE_TOKEN`, and `HERMES_BIN` are honoured. A token passed as `--token` is visible in the process list; use only for throwaway testing.
+Useful flags: `--local`, `--theme dark|light|system`, `--token-env VAR`, `--help`. `HERMES_RUNE_URL`, `HERMES_RUNE_TOKEN`, `HERMES_BIN`, and `HERMES_HOME` are honoured. A token passed as `--token` is visible in the process list; use only for throwaway testing.
+
+### Connection selection (no `--url` required)
+
+Destination precedence is:
+
+1. `--url` on the command line (or `HERMES_RUNE_URL` when no flag is given).
+2. Otherwise, unless `--demo` or `--local` is set, the connection Hermes Desktop would open on launch from `$HERMES_HOME/gateway-connections.json` (normally `~/.hermes/gateway-connections.json`):
+   - when `launchMode` is `last-used`, the `lastUsed` connection; otherwise `primary`;
+   - a selected `remote` entry becomes the gateway URL (reverse-proxy paths and `ws(s)://` are accepted); in `oauth`/interactive mode the client then reuses readable Hermes Desktop cookies or shows the sign-in card; in `token` mode a plaintext token envelope is used when present (a `safeStorage` envelope cannot be decrypted by a separate process);
+   - a selected `local` entry or a missing/malformed registry falls back to `hermes gateway attach --json`;
+   - a selected `cloud` or `ssh` entry is reported as unsupported with advice to pass `--url` or `--local`, rather than silently dialling a different backend.
+3. `--local` forces the local attach path.
+
+Only non-secret selection fields (`primary`, `launchMode`, `lastUsed`, connection `kind`/`url`/`authMode`/label) and a readable plain token envelope are consumed from the registry.
 
 ### Remote authentication details
 
@@ -146,7 +165,7 @@ Hermes host gateway (unchanged)  ──  hermes serve / gateway process
 
 | Check | How | Result |
 |---|---|---|
-| Protocol, canonical param + transcript unit tests | `cargo test -p hermes-protocol` | 24 tests: endpoint resolution/redaction, canonical create/resume/submit/interrupt/reattach params, DTO tolerance, tree flattening, transcript reduction, streaming/tool/approval parsing |
+| Protocol, canonical param + transcript unit tests | `cargo test -p hermes-protocol` | 30 tests: endpoint resolution/redaction, canonical create/resume/submit/interrupt/reattach params, Hermes Desktop registry selection (`primary`/`last-used`, local/remote/unsupported kinds, plain vs safeStorage token), DTO tolerance, tree flattening, transcript reduction, streaming/tool/approval parsing |
 | Live-socket mock gateway | `crates/hermes-protocol/tests/gateway_roundtrip.rs` | 3 tests: full handshake → event → RPC while streaming → legacy server `approval` request answered → close; unsupported request auto-refusal; close before ready |
 | Remote sign-in + REST session flow | `crates/hermes-protocol/tests/remote_sign_in.rs` | 9 tests against a local mock Webapp: status/provider probe, password login with proxy prefix, cookie-bound ticket mint, paginated REST session list with cookies, expired-cookie transparent re-login with retained credentials, transient 503 not treated as an auth failure, Hermes Desktop cookie-DB import (only matching host + Hermes session cookies), token-header session list, invalid credentials message, OAuth-only refusal, open-gateway skip |
 | Markdown/highlighter + state + Rune layout tests | `cargo test -p hermes-rune` | 31 tests: 7 Markdown/highlighter, 15 state/reducer (approvals, stale generation, sign-in validation, snapshot reattach, load-more gating, reconnect wait protection, connection-loss resume intent, turn completion), 9 headless Rune interaction tests (including sign-in and Load more) |
@@ -156,10 +175,11 @@ Hermes host gateway (unchanged)  ──  hermes serve / gateway process
 | Remote transport | token URL/scheme unit tests + the mock WebSocket and mock sign-in servers | token and password-sign-in flows verified against local mocks; real credentials were not entered by the agent |
 | Live remote gate | `cargo run -q -p hermes-protocol --example remote_sign_in` against the configured remote + the app run by the user | probe reached the real remote and reported `auth_required=true`, provider “Username & Password”; an intentionally wrong password produced the remote's `Invalid username or password.` error. The user then signed in through the app and confirmed basic agent communication works. |
 | Live Hermes Desktop cookie import | `cargo run -q -p hermes-protocol --example import_probe -- --url http://192.168.1.146:9119` and the app launched with `--url http://192.168.1.146:9119` | read the 3 readable `hermes_session_*` cookies for that host from Hermes Desktop's cookie DB; minted a ticket at `/api/auth/ws-ticket`; connected over WebSocket and listed sessions; the app opened and established `192.168.1.4 → 192.168.1.146:9119` without showing the sign-in card |
+| Live config-selected launch | `cargo run -p hermes-rune` with no `--url` and no URL environment variable | read `~/.hermes/gateway-connections.json` (`primary` remote `192-168-1-146-9119`), imported Hermes Desktop cookies, and established `192.168.1.4 → 192.168.1.146:9119` without any destination flags or sign-in prompt |
 | Visual states | `--snap` for every scene; see `docs/assets/` | reviewed: dark demo, light, approval card, streaming, empty, sign-in, disconnected, plus an interaction strip |
 | Performance smoke | `docs/phase0-benchmark.md` and `scripts/bench.sh` | measured, small sample; not a controlled benchmark |
 
-The benchmark note records headless-render cost and window footprint samples, clearly labelled; it does not compare a feature-complete Electron app against a vertical slice as if they were equivalent. Headline numbers on this machine: 73 MB release binary, ~0.55 s median for a headless 1240×800 demo render, and **108–118 MB PSS in one process** for the demo, live-attached and remote sign-in windows (the running Electron app measured ~830 MB PSS across 12 processes).
+The benchmark note records headless-render cost and window footprint samples, clearly labelled; it does not compare a feature-complete Electron app against a vertical slice as if they were equivalent. Headline numbers on this machine: 75 MB release binary, ~0.53 s median for a headless 1240×800 demo render, and **108–118 MB PSS in one process** for the demo, live-attached and remote sign-in windows (the running Electron app measured ~830 MB PSS across 12 processes).
 
 ## Scope and known gaps
 
@@ -195,8 +215,9 @@ apps/desktop/
   src/ui_tests.rs                   headless Runtime interaction tests
 crates/hermes-protocol/
   src/attach.rs                      local attach + remote URL resolution, redaction
-  src/auth.rs                        remote auth probe, password sign-in, cookie session, socket tickets
+  src/auth.rs                        remote auth probe, password sign-in, Hermes cookie import, session, tickets, REST session list
   src/client.rs                      WebSocket/JSON-RPC transport and heartbeat
+  src/hermes_config.rs               Hermes Desktop connection registry selection (primary / last-used)
   src/model.rs                       contract subset DTOs and tree flattening
   src/requests.rs                    canonical create/resume/submit/interrupt/approval param builders
   src/timeline.rs                    pure transcript reducer
