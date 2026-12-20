@@ -1,7 +1,7 @@
 //! Headless Rune interaction tests. They run the real layout and hit-testing path with no window.
 
 use hermes_protocol::{Endpoint, GatewayEvent};
-use rune::{Env, Runtime};
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use serde_json::json;
 
 use crate::preferences::ToolActionPreview;
@@ -32,6 +32,69 @@ fn click(rt: &mut Runtime<State>, key: &str) {
     rt.pointer_up(x, y);
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn zoom_shortcuts_zoom_the_window_in_out_and_reset() {
+    let mut state = State::demo_scene("empty");
+    state.draft = rune::TextEdit::new("typing stays focused");
+    let mut rt = runtime(state, true);
+    rt.on_key = Some(crate::on_key);
+    click(&mut rt, "composer");
+    assert_eq!(rt.zoom(), 1.0);
+
+    let key = |key: Key, mods: Mods| KeyEvent { key, mods };
+    let command = |c: char| {
+        key(
+            Key::Command(c),
+            Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        )
+    };
+    rt.key(command('='));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.zoom > 1.0);
+    assert!((rt.zoom() - rt.state.zoom).abs() < 0.001);
+    let zoomed = rt.state.zoom;
+
+    rt.key(command('+'));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.zoom > zoomed);
+
+    let before_out = rt.state.zoom;
+    rt.key(command('-'));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.zoom < before_out);
+
+    rt.key(command('0'));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.zoom, 1.0);
+    assert!((rt.zoom() - 1.0).abs() < 0.001);
+    assert_eq!(rt.state.draft.text, "typing stays focused");
+
+    // Ctrl+0 resets from either direction; ctrl-delivered text punctuation also works.
+    rt.key(key(
+        Key::Text("+".to_owned()),
+        Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        },
+    ));
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.zoom > 1.0);
+    rt.key(key(
+        Key::Text("0".to_owned()),
+        Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        },
+    ));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.zoom, 1.0);
 }
 
 #[test]
@@ -1186,6 +1249,16 @@ fn agent_description_and_schema_driven_config_edit_in_demo() {
             .contains("configuration saved")
     );
 
+    click(&mut rt, "agent-tab-workspace");
+    assert!(rt.find("agent-config-terminal-cwd-input").is_some());
+    assert!(
+        rt.find("agent-config-desktop-repo_scan_roots-scroll")
+            .is_some()
+    );
+    assert!(
+        rt.find("agent-config-desktop-repo_scan_exclude_paths-scroll")
+            .is_some()
+    );
     click(&mut rt, "agent-tab-memory");
     assert!(rt.find("agent-config-memory-provider-select").is_some());
     assert!(
@@ -1371,6 +1444,7 @@ fn agent_instructions_tab_saves_cancels_and_counts_characters_in_demo() {
     assert!(rt.find("agent-identity").is_some());
     click(&mut rt, "agent-tab-instructions");
     assert!(rt.find("agent-instructions").is_some());
+    assert!(rt.find("agent-soul-scroll").is_some());
     assert!(rt.find("agent-soul-input").is_some());
     assert!(rt.find("agent-soul-count").is_some());
     assert!(

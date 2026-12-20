@@ -166,8 +166,42 @@ fn print_help() {
     );
 }
 
-fn on_key(state: &mut State, event: &KeyEvent, _tx: &mut Tx) -> bool {
-    match event.key {
+fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    match &event.key {
+        Key::Command('=' | '+') => {
+            state.zoom_in();
+            tx.instant();
+            true
+        }
+        Key::Command('-') => {
+            state.zoom_out();
+            tx.instant();
+            true
+        }
+        Key::Command('0') => {
+            state.reset_zoom();
+            tx.instant();
+            true
+        }
+        // Some hosts/browser bridges deliver Ctrl/⌘ plus punctuation as text.
+        Key::Text(text)
+            if event.mods.primary() && matches!(text.as_str(), "=" | "+" | "-" | "0") =>
+        {
+            match text.as_str() {
+                "=" | "+" => {
+                    state.zoom_in();
+                }
+                "-" => {
+                    state.zoom_out();
+                }
+                "0" => {
+                    state.reset_zoom();
+                }
+                _ => {}
+            }
+            tx.instant();
+            true
+        }
         Key::Command('n') => {
             if !state.busy {
                 state.new_chat();

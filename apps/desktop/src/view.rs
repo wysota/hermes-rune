@@ -42,6 +42,7 @@ const TABLE_TEXT: TextStyle = TextStyle::new(13.0, 400.0).lh(19.0);
 const TABLE_HEADER: TextStyle = TextStyle::new(13.0, 650.0).lh(19.0);
 
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
+    cx.zoom(state.zoom);
     let dark = state.appearance.unwrap_or_else(|| cx.system_dark());
     let p = palette(dark);
     let [top, right, bottom, left] = cx.safe_area();
@@ -236,6 +237,7 @@ fn sidebar(state: &State, p: &Palette) -> El {
                     .w_full()
                     .h(34.0)
                     .px(10.0)
+                    .py(7.0)
                     .radius(9.0)
                     .fill(p.panel)
                     .border(1.0, p.border_soft)
@@ -875,6 +877,7 @@ fn model_picker(state: &State, p: &Palette) -> El {
         .min_w(0.0)
         .h(36.0)
         .px(10.0)
+        .py(7.0)
         .radius(9.0)
         .fill(p.panel_alt)
         .border(1.0, p.border)
@@ -1402,6 +1405,7 @@ fn sign_in_view(sign_in: &SignInState, p: &Palette) -> El {
         .w_full()
         .h(44.0)
         .px(12.0)
+        .py(11.0)
         .radius(10.0)
         .fill(p.panel_alt)
         .border(1.0, p.border)
@@ -1433,6 +1437,7 @@ fn sign_in_view(sign_in: &SignInState, p: &Palette) -> El {
         .w_full()
         .h(44.0)
         .px(12.0)
+        .py(11.0)
         .radius(10.0)
         .fill(p.panel_alt)
         .border(1.0, p.border)
@@ -3147,6 +3152,7 @@ fn sidebar_management(state: &State, p: &Palette) -> El {
             .min_w(0.0)
             .h(34.0)
             .px(9.0)
+            .py(7.0)
             .radius(8.0)
             .fill(p.panel)
             .border(1.0, p.border)
@@ -3824,6 +3830,7 @@ fn agents_panel(state: &State, p: &Palette) -> El {
                 .min_w(0.0)
                 .h(26.0)
                 .px(0.0)
+                .py(4.0)
                 .fill(Color::TRANSPARENT)
                 .border(0.0, Color::TRANSPARENT)
                 .focus_border(p.accent)
@@ -3942,7 +3949,7 @@ fn agents_panel(state: &State, p: &Palette) -> El {
                 .color(p.text_faint)
         });
 
-    let mut detail = col().key("agent-detail").w_full().max_w(900.0).gap(12.0);
+    let mut detail = col().key("agent-detail").w_full().gap(12.0);
     if let Some(error) = &state.agent_error {
         detail = detail.child(
             text(error.clone())
@@ -4050,8 +4057,7 @@ fn agents_panel(state: &State, p: &Palette) -> El {
                     col()
                         .key("agent-content")
                         .w_full()
-                        .max_w(1040.0)
-                        .px(36.0)
+                        .px(40.0)
                         .pb(32.0)
                         .child(detail),
                 )
@@ -4191,6 +4197,7 @@ fn agent_identity_editor(state: &State, profile: &ProfileRow, p: &Palette) -> El
                             .min_w(0.0)
                             .h(34.0)
                             .px(9.0)
+                            .py(7.0)
                             .radius(8.0)
                             .fill(p.panel_alt)
                             .border(1.0, p.border_soft)
@@ -4523,25 +4530,36 @@ fn agent_description_editor(state: &State, p: &Palette) -> El {
         .gap(5.0)
         .child(text("DESCRIPTION").font(SMALL_STRONG).color(p.text_faint))
         .child(
-            text_input(
-                &state.agent_description_draft,
-                TextStyle::new(13.0, 400.0).lh(18.0),
-            )
-            .key("agent-description-input")
-            .label("Agent description")
-            .placeholder("Short description shown in the agent list", p.text_faint)
-            .disabled(!editable)
-            .color(p.text)
-            .w_full()
-            .min_h(58.0)
-            .max_h(110.0)
-            .px(9.0)
-            .py(7.0)
-            .radius(8.0)
-            .fill(p.panel_alt)
-            .border(1.0, p.border_soft)
-            .focus_border(p.accent)
-            .on_edit(|s: &mut State| &mut s.agent_description_draft),
+            col()
+                .key("agent-description-scroll")
+                .w_full()
+                .h(74.0)
+                .radius(8.0)
+                .fill(p.panel_alt)
+                .border(1.0, p.border_soft)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    text_input(
+                        &state.agent_description_draft,
+                        TextStyle::new(13.0, 400.0).lh(18.0),
+                    )
+                    .key("agent-description-input")
+                    .label("Agent description")
+                    .placeholder("Short description shown in the agent list", p.text_faint)
+                    .disabled(!editable)
+                    .color(p.text)
+                    .w_full()
+                    .min_h(70.0)
+                    .px(9.0)
+                    .py(7.0)
+                    .fill(Color::TRANSPARENT)
+                    .border(0.0, Color::TRANSPARENT)
+                    .focus_border(p.accent)
+                    .on_edit(|s: &mut State| &mut s.agent_description_draft),
+                )
+                .scroll_bar_styled(avatar_scroll_bar(p)),
         )
         .child(
             row()
@@ -4882,6 +4900,7 @@ fn agent_config_editor(state: &State, section: crate::state::AgentSection, p: &P
                                         .min_w(0.0)
                                         .h(22.0)
                                         .px(0.0)
+                                        .py(3.0)
                                         .fill(Color::TRANSPARENT)
                                         .border(0.0, Color::TRANSPARENT)
                                         .focus_border(p.accent)
@@ -4910,7 +4929,7 @@ fn agent_config_editor(state: &State, section: crate::state::AgentSection, p: &P
                     let draft = state.agent_config_text.get(spec.key).unwrap_or(&empty);
                     let multiline = matches!(kind, FieldKind::Text | FieldKind::List);
                     let edit_key = spec.key.to_owned();
-                    let mut input = text_input(draft, TextStyle::new(13.0, 400.0).lh(18.0))
+                    let input = text_input(draft, TextStyle::new(13.0, 400.0).lh(18.0))
                         .key(format!("{widget_key}-input"))
                         .label(spec.label)
                         .placeholder(
@@ -4925,19 +4944,45 @@ fn agent_config_editor(state: &State, section: crate::state::AgentSection, p: &P
                         )
                         .disabled(!editable)
                         .color(p.text)
-                        .fill(p.panel_alt)
-                        .border(1.0, p.border_soft)
-                        .focus_border(p.accent);
+                        .on_edit(move |s: &mut State| {
+                            s.agent_config_text
+                                .entry(edit_key.clone())
+                                .or_insert_with(|| TextEdit::new(""))
+                        });
                     if multiline {
-                        input = input.w_full().min_h(64.0).max_h(110.0).px(9.0).py(7.0);
+                        col()
+                            .key(format!("{widget_key}-scroll"))
+                            .w(320.0)
+                            .h(104.0)
+                            .radius(8.0)
+                            .fill(p.panel_alt)
+                            .border(1.0, p.border_soft)
+                            .scroll(ScrollSpec {
+                                stick_bottom: false,
+                            })
+                            .child(
+                                input
+                                    .w_full()
+                                    .min_h(100.0)
+                                    .px(9.0)
+                                    .py(7.0)
+                                    .fill(Color::TRANSPARENT)
+                                    .border(0.0, Color::TRANSPARENT)
+                                    .focus_border(p.accent),
+                            )
+                            .scroll_bar_styled(avatar_scroll_bar(p))
                     } else {
-                        input = input.single_line().w(260.0).h(32.0).px(9.0);
+                        input
+                            .single_line()
+                            .w(260.0)
+                            .h(32.0)
+                            .px(9.0)
+                            .py(6.0)
+                            .radius(8.0)
+                            .fill(p.panel_alt)
+                            .border(1.0, p.border_soft)
+                            .focus_border(p.accent)
                     }
-                    input.on_edit(move |s: &mut State| {
-                        s.agent_config_text
-                            .entry(edit_key.clone())
-                            .or_insert_with(|| TextEdit::new(""))
-                    })
                 }
             };
             let mut field = col()
@@ -5462,6 +5507,7 @@ fn agent_create_dialog(state: &State, p: &Palette) -> El {
                     .w_full()
                     .h(34.0)
                     .px(9.0)
+                    .py(7.0)
                     .radius(8.0)
                     .fill(p.panel)
                     .border(1.0, p.border_soft)
@@ -5501,25 +5547,36 @@ fn agent_create_dialog(state: &State, p: &Palette) -> El {
                         .color(p.text_faint),
                 )
                 .child(
-                    text_input(
-                        &state.agent_dialog_soul,
-                        TextStyle::new(13.0, 400.0).lh(18.0),
-                    )
-                    .key("agent-create-soul")
-                    .label("Initial SOUL.md instructions")
-                    .placeholder("Initial persona and instructions (optional)", p.text_faint)
-                    .disabled(busy)
-                    .color(p.text)
-                    .w_full()
-                    .min_h(64.0)
-                    .max_h(110.0)
-                    .px(9.0)
-                    .py(7.0)
-                    .radius(8.0)
-                    .fill(p.panel)
-                    .border(1.0, p.border_soft)
-                    .focus_border(p.accent)
-                    .on_edit(|s: &mut State| &mut s.agent_dialog_soul),
+                    col()
+                        .key("agent-create-soul-scroll")
+                        .w_full()
+                        .h(82.0)
+                        .radius(8.0)
+                        .fill(p.panel)
+                        .border(1.0, p.border_soft)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(
+                            text_input(
+                                &state.agent_dialog_soul,
+                                TextStyle::new(13.0, 400.0).lh(18.0),
+                            )
+                            .key("agent-create-soul")
+                            .label("Initial SOUL.md instructions")
+                            .placeholder("Initial persona and instructions (optional)", p.text_faint)
+                            .disabled(busy)
+                            .color(p.text)
+                            .w_full()
+                            .min_h(78.0)
+                            .px(9.0)
+                            .py(7.0)
+                            .fill(Color::TRANSPARENT)
+                            .border(0.0, Color::TRANSPARENT)
+                            .focus_border(p.accent)
+                            .on_edit(|s: &mut State| &mut s.agent_dialog_soul),
+                        )
+                        .scroll_bar_styled(avatar_scroll_bar(p)),
                 )
                 .child(
                     text("Optional. Older gateways receive it right after profile creation.")
@@ -5605,6 +5662,7 @@ fn agent_rename_dialog(state: &State, p: &Palette) -> El {
                     .w_full()
                     .h(34.0)
                     .px(9.0)
+                    .py(7.0)
                     .radius(8.0)
                     .fill(p.panel)
                     .border(1.0, p.border_soft)
@@ -5751,25 +5809,36 @@ fn agent_instructions_editor(state: &State, p: &Palette) -> El {
                 .color(p.text_muted),
         )
         .child(
-            text_input(
-                &state.agent_soul_draft,
-                TextStyle::new(13.0, 400.0).lh(19.0),
-            )
-            .key("agent-soul-input")
-            .label("SOUL.md instructions")
-            .placeholder("Describe who this agent is and how it should work…", p.text_faint)
-            .disabled(!editable)
-            .color(p.text)
-            .w_full()
-            .min_h(200.0)
-            .max_h(300.0)
-            .px(10.0)
-            .py(9.0)
-            .radius(9.0)
-            .fill(p.panel_alt)
-            .border(1.0, p.border_soft)
-            .focus_border(p.accent)
-            .on_edit(|s: &mut State| &mut s.agent_soul_draft),
+            col()
+                .key("agent-soul-scroll")
+                .w_full()
+                .h(260.0)
+                .radius(9.0)
+                .fill(p.panel_alt)
+                .border(1.0, p.border_soft)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    text_input(
+                        &state.agent_soul_draft,
+                        TextStyle::new(13.0, 400.0).lh(19.0),
+                    )
+                    .key("agent-soul-input")
+                    .label("SOUL.md instructions")
+                    .placeholder("Describe who this agent is and how it should work…", p.text_faint)
+                    .disabled(!editable)
+                    .color(p.text)
+                    .w_full()
+                    .min_h(252.0)
+                    .px(10.0)
+                    .py(9.0)
+                    .fill(Color::TRANSPARENT)
+                    .border(0.0, Color::TRANSPARENT)
+                    .focus_border(p.accent)
+                    .on_edit(|s: &mut State| &mut s.agent_soul_draft),
+                )
+                .scroll_bar_styled(avatar_scroll_bar(p)),
         )
         .child(if loading {
             text("Loading instructions…")
@@ -6256,6 +6325,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 .min_w(0.0)
                 .h(26.0)
                 .px(0.0)
+                .py(4.0)
                 .fill(Color::TRANSPARENT)
                 .border(0.0, Color::TRANSPARENT)
                 .focus_border(p.accent)
@@ -6586,7 +6656,6 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                     col()
                         .key("settings-content")
                         .w_full()
-                        .max_w(1040.0)
                         .px(40.0)
                         .pb(32.0)
                         .child(content),

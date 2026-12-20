@@ -45,6 +45,11 @@ use crate::preferences::ToolActionPreview;
 /// How long a newly arrived live action stays visibly previewed after its group is collapsed.
 pub const TOOL_ACTION_PREVIEW_SECS: f64 = 4.0;
 
+/// Browser-style UI zoom ladder for Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0.
+pub const ZOOM_LEVELS: [f32; 17] = [
+    0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
+];
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolActionPreviewState {
     pub entry_id: String,
@@ -298,6 +303,8 @@ pub struct State {
     pub demo: bool,
     /// `Some(true)` forces the dark palette, `Some(false)` the light palette; `None` follows the OS.
     pub appearance: Option<bool>,
+    /// Whole-window UI zoom (`1.0` = 100%), applied through `Cx::zoom`.
+    pub zoom: f32,
     pub phase: Phase,
     pub host: String,
     pub sessions: Vec<SessionRow>,
@@ -477,6 +484,7 @@ impl State {
             endpoint,
             demo: false,
             appearance: None,
+            zoom: 1.0,
             phase: Phase::Connecting,
             host: "Connecting…".to_owned(),
             sessions: Vec::new(),
@@ -879,6 +887,41 @@ impl State {
     pub fn set_appearance(&mut self, appearance: Option<bool>) {
         self.appearance = appearance;
         self.persist_preferences();
+    }
+
+    pub fn zoom_in(&mut self) -> bool {
+        let next = ZOOM_LEVELS
+            .iter()
+            .copied()
+            .find(|level| *level > self.zoom + 0.005)
+            .unwrap_or(*ZOOM_LEVELS.last().unwrap_or(&self.zoom));
+        if (next - self.zoom).abs() < 0.005 {
+            return false;
+        }
+        self.zoom = next;
+        true
+    }
+
+    pub fn zoom_out(&mut self) -> bool {
+        let next = ZOOM_LEVELS
+            .iter()
+            .rev()
+            .copied()
+            .find(|level| *level < self.zoom - 0.005)
+            .unwrap_or(*ZOOM_LEVELS.first().unwrap_or(&self.zoom));
+        if (next - self.zoom).abs() < 0.005 {
+            return false;
+        }
+        self.zoom = next;
+        true
+    }
+
+    pub fn reset_zoom(&mut self) -> bool {
+        if (self.zoom - 1.0).abs() < 0.005 {
+            return false;
+        }
+        self.zoom = 1.0;
+        true
     }
 
     pub fn set_tool_action_preview_mode(&mut self, mode: ToolActionPreview) {
