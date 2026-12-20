@@ -398,6 +398,20 @@ pub fn parse_inline(source: &str) -> Inline {
 fn parse_inline_segment(source: &str, style: InlineStyle, out: &mut Inline, autolink: bool) {
     let mut rest = source;
     while !rest.is_empty() {
+        if let Some((url, consumed)) = parse_url_directive(rest) {
+            let start = out.text.len();
+            push_styled(out, &url, style, false);
+            let end = out.text.len();
+            out.links
+                .retain(|link| link.end <= start || link.start >= end);
+            out.links.push(InlineLink {
+                start,
+                end,
+                target: url,
+            });
+            rest = &rest[consumed..];
+            continue;
+        }
         if let Some(after) = rest.strip_prefix('`')
             && let Some(end) = after.find('`')
         {
@@ -464,15 +478,50 @@ fn parse_inline_segment(source: &str, style: InlineStyle, out: &mut Inline, auto
             }
         }
         // Plain text up to the next Markdown punctuation, so the common path is one push.
-        let next = rest
+        let mut next = rest
             .char_indices()
             .skip(1)
             .find(|(_, c)| matches!(c, '`' | '*' | '~' | '['))
             .map(|(offset, _)| offset)
             .unwrap_or(rest.len());
+        let first_len = rest.chars().next().map(char::len_utf8).unwrap_or(0);
+        if let Some(offset) = rest[first_len..].find("@url:") {
+            next = next.min(first_len + offset);
+        }
         push_styled(out, &rest[..next], style, autolink);
         rest = &rest[next..];
     }
+}
+
+/// Hermes `@url:` references (`@url:` followed by a backtick/single/double quoted or bare
+/// http(s) URL) are display syntax, not code: render the URL itself as a clickable link.
+fn parse_url_directive(rest: &str) -> Option<(String, usize)> {
+    let after = rest.strip_prefix("@url:")?;
+    let (raw, tail_consumed) = if let Some(quoted) = after.strip_prefix('`') {
+        let end = quoted.find('`')?;
+        (&quoted[..end], end + 2)
+    } else if let Some(quoted) = after.strip_prefix('"') {
+        let end = quoted.find('"')?;
+        (&quoted[..end], end + 2)
+    } else if let Some(quoted) = after.strip_prefix('\'') {
+        let end = quoted.find('\'')?;
+        (&quoted[..end], end + 2)
+    } else {
+        let end = after
+            .find(|c: char| c.is_whitespace())
+            .unwrap_or(after.len());
+        (&after[..end], end)
+    };
+    let value = raw.trim();
+    if value.is_empty() || value.contains('\n') || value.contains('\r') {
+        return None;
+    }
+    let lower = value.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return None;
+    }
+    link_target(value)?;
+    Some((value.to_owned(), "@url:".len() + tail_consumed))
 }
 
 fn push_styled(out: &mut Inline, text: &str, style: InlineStyle, autolink: bool) {
@@ -860,6 +909,30 @@ mod tests {
                 .iter()
                 .any(|link| { inline.text[link.start..link.end].contains("ignored") })
         );
+    }
+
+    #[test]
+    fn hermes_url_directives_render_as_clickable_urls() {
+        let url = "http://localhost:1/?state=abc&iss=https://accounts.google.com&scope=email%20https://www.googleapis.com/auth/gmail.readonly";
+        let inline = parse_inline(&format!("@url:`{url}`"));
+        assert_eq!(inline.text, url);
+        assert!(inline.spans.iter().all(|span| !span.style.code));
+        assert_eq!(inline.links.len(), 1);
+        let link = &inline.links[0];
+        assert_eq!(&inline.text[link.start..link.end], url);
+        assert_eq!(link.target, url);
+
+        let mixed = parse_inline("see @url:https://a.test/x and @url:`https://b.test/y?z=1` now");
+        assert_eq!(
+            mixed.text,
+            "see https://a.test/x and https://b.test/y?z=1 now"
+        );
+        let targets: Vec<&str> = mixed
+            .links
+            .iter()
+            .map(|link| link.target.as_str())
+            .collect();
+        assert_eq!(targets, ["https://a.test/x", "https://b.test/y?z=1"]);
     }
 
     #[test]

@@ -937,6 +937,38 @@ fn chat_urls_and_email_addresses_open_through_the_default_handler() {
 }
 
 #[test]
+fn hermes_url_directive_in_user_message_is_a_clickable_url() {
+    let url = "http://localhost:1/?state=abc&iss=https://accounts.google.com&scope=email%20https://www.googleapis.com/auth/gmail.readonly";
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state
+        .timeline
+        .add_user_message(&format!("@url:`{url}`"), None);
+    let mut rt = runtime(state, true);
+    assert!(
+        !rt.elements().iter().any(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("@url:"))
+        }),
+        "the directive prefix should not be shown as raw text"
+    );
+    assert!(
+        rt.elements().iter().any(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains(url))
+        }),
+        "the URL should be visible in the bubble"
+    );
+    rt.click_by_role("link", url);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.take_url_requests(), [url]);
+}
+
+#[test]
 fn embedded_file_card_has_a_download_button() {
     let dir = std::env::temp_dir().join(format!(
         "hermes-rune-file-download-{}-{}",
