@@ -441,6 +441,17 @@ pub fn fast_config_set_params(runtime_session_id: &str, fast: bool) -> Value {
     })
 }
 
+/// Session-scoped live reasoning visibility (`/reasoning show|hide`). The canonical owner keeps
+/// this on the live session only — it is never a settings write. ACP adapters request it the same
+/// way so a `gui` viewer receives `reasoning.delta` frames while the model thinks.
+pub fn show_reasoning_config_set_params(runtime_session_id: &str, show: bool) -> Value {
+    json!({
+        "session_id": runtime_session_id,
+        "key": "show_reasoning",
+        "value": if show { "1" } else { "0" },
+    })
+}
+
 /// `session.resume` on the canonical owner. `lazy`, `eager_build`, `inline_images` and
 /// `close_on_disconnect` are legacy-only keys and must not be sent here.
 pub fn resume_session_params(stored_session_id: &str) -> Value {
@@ -603,6 +614,14 @@ mod tests {
         assert_eq!(
             fast_config_set_params("rt-1", false),
             json!({"session_id": "rt-1", "key": "fast", "value": "normal"})
+        );
+        assert_eq!(
+            show_reasoning_config_set_params("rt-1", true),
+            json!({"session_id": "rt-1", "key": "show_reasoning", "value": "1"})
+        );
+        assert_eq!(
+            show_reasoning_config_set_params("rt-1", false),
+            json!({"session_id": "rt-1", "key": "show_reasoning", "value": "0"})
         );
     }
 

@@ -20,7 +20,7 @@ use hermes_protocol::requests::{
     profile_set_asset_params, profile_skills_params, profile_soul_params, profile_toolsets_params,
     profiles_list_params, reasoning_mutate_params, reattach_session_params, rename_mutate_params,
     resume_session_params, rewind_mutate_params, session_delete_params, session_list_params,
-    steer_params, submit_prompt_params,
+    show_reasoning_config_set_params, steer_params, submit_prompt_params,
 };
 use hermes_protocol::{
     ApprovalRequest, AttachedImageResult, AuthProvider, ClientIdentity, ConfigFieldSchema,
@@ -5286,6 +5286,9 @@ impl State {
             let result = client
                 .request("session.resume", reattach_session_params(&requested))
                 .and_then(|value| parse_value::<SessionResumeResult>(value, "session.resume"));
+            if let Ok(snapshot) = &result {
+                request_live_reasoning(&client, &snapshot.session_id);
+            }
             handle.update(move |s, tx| {
                 if s.connect_gen != generation
                     || s.history_seq != seq
@@ -7577,6 +7580,15 @@ fn session_action_blocking(
     })
 }
 
+/// Best-effort session-scoped `show_reasoning` toggle so the gateway streams `reasoning.delta`
+/// frames to this GUI viewer. It never writes profile settings and never blocks sending a prompt.
+fn request_live_reasoning(client: &GatewayClient, runtime_session_id: &str) {
+    let _ = client.request(
+        "config.set",
+        show_reasoning_config_set_params(runtime_session_id, true),
+    );
+}
+
 struct TurnRequest {
     generation: u64,
     seq: u64,
@@ -7651,6 +7663,9 @@ fn submit_turn(
                 None,
             )
         };
+
+    // Ask this live session to stream provider reasoning as it arrives.
+    request_live_reasoning(client, &runtime_id);
 
     // Stage attachments on the live runtime before submitting the text that references them.
     let mut attachment_refs = Vec::new();
@@ -7837,6 +7852,7 @@ fn rewrite_turn_blocking(
             tx.instant();
         });
     }
+    request_live_reasoning(client, &fence.runtime_id);
     let result = client.request(
         "prompt.submit",
         submit_prompt_params(&fence.runtime_id, text, &fresh_id("sub")),

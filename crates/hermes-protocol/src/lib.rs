@@ -52,6 +52,7 @@ pub use requests::{
     profile_description_params, profile_mcp_servers_params, profile_skills_params,
     profile_toolsets_params, profiles_list_params, reasoning_mutate_params,
     reattach_session_params, rename_mutate_params, resume_session_params, rewind_mutate_params,
-    scoped_params, session_delete_params, session_list_params, steer_params, submit_prompt_params,
+    scoped_params, session_delete_params, session_list_params, show_reasoning_config_set_params,
+    steer_params, submit_prompt_params,
 };
 pub use timeline::{Entry, EntryRole, EntryStatus, Timeline, ToolGroup};
