@@ -51,6 +51,12 @@ pub const ZOOM_LEVELS: [f32; 17] = [
     0.25, 0.33, 0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 4.0, 5.0,
 ];
 
+/// Most recent transcript entries rendered synchronously so a long chat paints immediately;
+/// older entries follow in scheduled chunks.
+const TRANSCRIPT_RENDER_TAIL_ENTRIES: usize = 16;
+const TRANSCRIPT_RENDER_CHUNK_ENTRIES: usize = 12;
+const TRANSCRIPT_RENDER_CHUNK_DELAY_MS: u64 = 16;
+
 /// Left sidebar resize bounds in logical points (matches Rune's sidebar pane range).
 pub const SIDEBAR_DEFAULT_WIDTH: f32 = 272.0;
 pub const SIDEBAR_MIN_WIDTH: f32 = 200.0;
@@ -340,6 +346,11 @@ pub struct State {
     pub execution_generation: Option<i64>,
     pub title: String,
     pub timeline: Timeline,
+    /// First transcript entry currently rendered (0 renders the whole timeline). Older entries
+    /// above this index arrive asynchronously in chunks after the recent tail paints.
+    transcript_render_from: usize,
+    transcript_render_scheduled: bool,
+    transcript_render_seq: u64,
     /// Tool-action groups the user expanded; groups start collapsed.
     pub expanded_tool_groups: HashSet<String>,
     /// Individual tool actions the user expanded to show their content (epoch + entry id).
@@ -530,6 +541,9 @@ impl State {
             execution_generation: None,
             title: "Hermes".to_owned(),
             timeline: Timeline::new(),
+            transcript_render_from: 0,
+            transcript_render_scheduled: false,
+            transcript_render_seq: 0,
             expanded_tool_groups: HashSet::new(),
             expanded_tool_actions: HashSet::new(),
             thought_expansion: HashMap::new(),
@@ -754,6 +768,7 @@ impl State {
         self.session_revision = None;
         self.title = "New chat".to_owned();
         self.timeline = Timeline::new();
+        self.reset_transcript_render_window();
         self.stream_reveal.clear();
         self.image_viewer = None;
         self.pending_approval = None;
@@ -4001,6 +4016,118 @@ impl State {
         self.history_seq
     }
 
+    /// First timeline entry currently rendered. The recent tail paints first and older entries
+    /// are prepended in chunks by background timer updates, keeping the UI responsive.
+    pub(crate) fn transcript_render_start(&self) -> usize {
+        if self.transcript_render_from < self.timeline.entries().len() {
+            self.transcript_render_from
+        } else {
+            0
+        }
+    }
+
+    /// Seed the progressive render window with the newest entries (without splitting a tool or
+    /// reasoning work group) after a transcript is loaded. Older entries are then revealed by
+    /// scheduled chunks until the whole transcript is mounted.
+    pub(crate) fn seed_transcript_render_window(&mut self) {
+        self.reset_transcript_render_window();
+        let start = {
+            let entries = self.timeline.entries();
+            if entries.len() <= TRANSCRIPT_RENDER_TAIL_ENTRIES {
+                return;
+            }
+            let requested = entries.len() - TRANSCRIPT_RENDER_TAIL_ENTRIES;
+            Self::align_transcript_window_start(entries, requested)
+        };
+        if start == 0 {
+            return;
+        }
+        self.transcript_render_from = start;
+        self.schedule_transcript_render_chunk();
+    }
+
+    fn align_transcript_window_start(entries: &[Entry], requested: usize) -> usize {
+        let mut start = requested.min(entries.len());
+        let is_work = |role| {
+            matches!(
+                role,
+                hermes_protocol::EntryRole::Tool | hermes_protocol::EntryRole::Reasoning
+            )
+        };
+        while start > 0
+            && start < entries.len()
+            && is_work(entries[start].role)
+            && is_work(entries[start - 1].role)
+        {
+            start -= 1;
+        }
+        start
+    }
+
+    fn reset_transcript_render_window(&mut self) {
+        self.transcript_render_seq = self.transcript_render_seq.wrapping_add(1);
+        self.transcript_render_from = 0;
+        self.transcript_render_scheduled = false;
+    }
+
+    /// Reveal the next chunk of older entries. Returns true when the window changed.
+    pub(crate) fn advance_transcript_render_window(&mut self) -> bool {
+        if self.transcript_render_from == 0 {
+            return false;
+        }
+        let len = self.timeline.entries().len();
+        if self.transcript_render_from >= len {
+            self.transcript_render_from = 0;
+            return true;
+        }
+        let next = self
+            .transcript_render_from
+            .saturating_sub(TRANSCRIPT_RENDER_CHUNK_ENTRIES);
+        let aligned = {
+            let entries = self.timeline.entries();
+            Self::align_transcript_window_start(entries, next)
+        };
+        let aligned = if aligned == self.transcript_render_from {
+            0
+        } else {
+            aligned
+        };
+        self.transcript_render_from = aligned;
+        true
+    }
+
+    fn schedule_transcript_render_chunk(&mut self) {
+        if self.transcript_render_scheduled || self.transcript_render_from == 0 {
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let seq = self.transcript_render_seq;
+        self.transcript_render_scheduled = true;
+        let spawned = rune::task::spawn_after(
+            "hermes transcript render chunk",
+            Duration::from_millis(TRANSCRIPT_RENDER_CHUNK_DELAY_MS),
+            move || {
+                handle.update(move |s, tx| {
+                    if s.transcript_render_seq != seq || !s.transcript_render_scheduled {
+                        return;
+                    }
+                    s.transcript_render_scheduled = false;
+                    if s.advance_transcript_render_window() {
+                        s.schedule_transcript_render_chunk();
+                        tx.instant();
+                    }
+                });
+            },
+        );
+        if spawned.is_err() {
+            self.transcript_render_scheduled = false;
+            // No scheduler available: fail open and show the full transcript synchronously.
+            self.transcript_render_from = 0;
+        }
+    }
+
     pub fn tool_group_expanded(&self, group_id: &str) -> bool {
         self.expanded_tool_groups.contains(group_id)
     }
@@ -4282,6 +4409,7 @@ impl State {
         self.sessions_seq += 1;
         self.history_seq += 1;
         self.send_seq += 1;
+        self.reset_transcript_render_window();
         if let Some(old) = self.connection.take() {
             old.client.close();
         }
@@ -5521,6 +5649,7 @@ impl State {
             self.apply_session_info(&info);
         }
         self.timeline.load_history(&messages);
+        self.seed_transcript_render_window();
         self.stream_reveal.clear();
         self.image_viewer = None;
         self.sync_media();
@@ -5710,6 +5839,7 @@ impl State {
         self.execution_generation = None;
         self.title = row.display_title().to_owned();
         self.timeline = Timeline::new();
+        self.reset_transcript_render_window();
         self.pending_approval = None;
         self.error = None;
         self.note = None;
@@ -5733,12 +5863,14 @@ impl State {
                 match result {
                     Ok(history) => {
                         s.timeline.load_history(&history.messages);
+                        s.seed_transcript_render_window();
                         s.sync_media();
                         s.request_transcript_results(&requested);
                         s.error = None;
                     }
                     Err(error) => {
                         s.timeline = Timeline::new();
+                        s.reset_transcript_render_window();
                         s.error = Some(format!(
                             "Could not load this transcript: {}",
                             friendly_error(&error)
@@ -5777,6 +5909,7 @@ impl State {
         self.model_search.clear();
         self.title = "New chat".to_owned();
         self.timeline = Timeline::new();
+        self.reset_transcript_render_window();
         self.expanded_tool_groups.clear();
         self.expanded_tool_actions.clear();
         self.thought_expansion.clear();
@@ -5958,6 +6091,7 @@ impl State {
         self.session_revision = None;
         self.title = "New chat".to_owned();
         self.timeline = Timeline::new();
+        self.reset_transcript_render_window();
         self.stream_reveal.clear();
         self.image_viewer = None;
         self.pending_approval = None;
@@ -6048,6 +6182,7 @@ impl State {
                                         .unwrap_or_default();
                                 if let Some(messages) = result.messages {
                                     s.timeline.load_history(&messages);
+                                    s.seed_transcript_render_window();
                                     s.sync_media();
                                     if let Some(id) = active_id.clone() {
                                         s.request_transcript_results(&id);
@@ -6112,6 +6247,7 @@ impl State {
         };
         if self.demo {
             self.timeline.truncate_from(index);
+            self.reset_transcript_render_window();
             self.stream_reveal.clear();
             self.image_viewer = None;
             self.note = Some("Demo: last turn undone.".to_owned());
@@ -6179,6 +6315,7 @@ impl State {
                         s.session_revision = Some(outcome.revision);
                         s.note_generation(Some(outcome.execution_generation));
                         s.timeline.truncate_from(index);
+                        s.reset_transcript_render_window();
                         s.stream_reveal.clear();
                         s.image_viewer = None;
                         s.note = Some("Undid the last turn.".to_owned());
@@ -6595,6 +6732,7 @@ impl State {
         }
         if self.demo {
             self.timeline.truncate_from(target_index);
+            self.reset_transcript_render_window();
             self.stream_reveal.clear();
             self.image_viewer = None;
             self.timeline.add_user_message(&text, Some(unix_now()));
@@ -8032,6 +8170,7 @@ fn rewrite_turn_blocking(
             s.session_revision = Some(revision);
             s.note_generation(Some(generation));
             s.timeline.truncate_from(target_index);
+            s.reset_transcript_render_window();
             s.stream_reveal.clear();
             s.image_viewer = None;
             s.timeline.add_user_message(&text_for_ui, Some(unix_now()));
@@ -10080,5 +10219,63 @@ mod tests {
         state.new_chat();
         assert!(!state.buffering_events);
         assert!(state.buffered_events.is_empty());
+    }
+
+    #[test]
+    fn progressive_transcript_window_aligns_groups_and_reveals_all_chunks() {
+        let mut state = State::demo_scene("empty");
+        state.selected = Some("demo-rust".to_owned());
+        for index in 0..20 {
+            state
+                .timeline
+                .add_user_message(&format!("Question {index}"), None);
+            state.timeline.apply_event(&GatewayEvent::new(
+                "message.complete",
+                Some("demo-runtime"),
+                json!({"text": format!("Answer {index}")}),
+            ));
+        }
+        let total = state.timeline.entries().len();
+        assert_eq!(total, 40);
+        state.seed_transcript_render_window();
+        let mut start = state.transcript_render_start();
+        assert_eq!(start, total - TRANSCRIPT_RENDER_TAIL_ENTRIES);
+        let mut steps = 0;
+        while start > 0 {
+            assert!(state.advance_transcript_render_window());
+            let next = state.transcript_render_start();
+            assert!(next < start);
+            start = next;
+            steps += 1;
+        }
+        assert!(!state.advance_transcript_render_window());
+        assert!(steps >= 2);
+
+        // A window boundary inside a contiguous run of tool/thought entries backs up to the
+        // group's start instead of splitting it into two partial groups.
+        state.timeline = Timeline::new();
+        state.timeline.add_user_message("Before tools", None);
+        for index in 0..4 {
+            state.timeline.apply_event(&GatewayEvent::new(
+                "tool.start",
+                Some("demo-runtime"),
+                json!({"tool_id": format!("align-tool-{index}"), "name": "read_file", "context": "file"}),
+            ));
+        }
+        state.timeline.add_user_message("After tools", None);
+        let entries = state.timeline.entries();
+        assert_eq!(entries.len(), 6);
+        let aligned = State::align_transcript_window_start(entries, 3);
+        assert_eq!(
+            aligned, 1,
+            "boundary inside the tool run backs up to entry 1"
+        );
+        assert_eq!(State::align_transcript_window_start(entries, 5), 5);
+
+        state.seed_transcript_render_window();
+        assert_eq!(state.transcript_render_start(), 0);
+        state.new_chat();
+        assert_eq!(state.transcript_render_start(), 0);
+        assert!(!state.transcript_render_scheduled);
     }
 }

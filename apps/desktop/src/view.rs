@@ -1919,7 +1919,7 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
             ToolActionPreview::Separate => 0_u8,
             ToolActionPreview::Inline => 1_u8,
         };
-        let mut index = 0;
+        let mut index = state.transcript_render_start();
         while index < entries.len() {
             let entry = &entries[index];
             if matches!(entry.role, EntryRole::Tool | EntryRole::Reasoning)
@@ -2067,6 +2067,7 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::stick_bottom())
+        .scroll_anchor()
         .scroll_edge_fade(18.0)
         .px(24.0)
         .py(22.0)

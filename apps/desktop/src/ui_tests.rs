@@ -3266,3 +3266,114 @@ fn closing_image_lightbox_keeps_transcript_scroll_position() {
         "closing the image should keep transcript scroll {before}, got {after} (bottom is {max})"
     );
 }
+
+#[test]
+fn long_transcript_renders_recent_tail_first_then_loads_older_chunks() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    for index in 0..28 {
+        state
+            .timeline
+            .add_user_message(&format!("Question {index}"), None);
+        state.timeline.apply_event(&GatewayEvent::new(
+            "message.complete",
+            Some("demo-runtime"),
+            json!({"text": format!("Answer {index}")}),
+        ));
+    }
+    let entries = state.timeline.entries().to_vec();
+    let total = entries.len();
+    state.seed_transcript_render_window();
+    let start = state.transcript_render_start();
+    assert_eq!(start, total - 16);
+
+    let mut rt = runtime(state, true);
+    let body_key = |index: usize| format!("entry-{index}-{}-body", entries[index].id);
+    let bubble_key = |index: usize| format!("entry-{index}-{}-bubble", entries[index].id);
+    let rect_of = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element {key}"))
+            .rect
+    };
+    assert!(
+        rt.find(&body_key(total - 1)).is_some(),
+        "newest answer should render on the first paint"
+    );
+    assert!(
+        rt.find(&bubble_key(0)).is_none(),
+        "oldest message should wait for its background chunk"
+    );
+    let last_before = rect_of(&rt, &body_key(total - 1));
+    let mut steps = 0;
+    while rt.state.transcript_render_start() > 0 {
+        let before = rt.state.transcript_render_start();
+        rt.update(|s, tx| {
+            assert!(s.advance_transcript_render_window());
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        let after = rt.state.transcript_render_start();
+        assert!(after < before && before - after <= 12);
+        let last_after = rect_of(&rt, &body_key(total - 1));
+        assert!(
+            (last_after[1] - last_before[1]).abs() < 1.5,
+            "the pinned newest message should not jump as older chunks prepend, before={last_before:?} after={last_after:?}"
+        );
+        steps += 1;
+    }
+    assert_eq!(rt.state.transcript_render_start(), 0);
+    assert!(rt.find(&bubble_key(0)).is_some());
+    assert!(
+        steps >= 3,
+        "older entries should arrive over several chunks"
+    );
+}
+
+#[test]
+fn transcript_prepend_keeps_scrolled_up_reading_position() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    for index in 0..20 {
+        state
+            .timeline
+            .add_user_message(&format!("Question {index}"), None);
+        state.timeline.apply_event(&GatewayEvent::new(
+            "message.complete",
+            Some("demo-runtime"),
+            json!({"text": format!("Answer {index}")}),
+        ));
+    }
+    let entries = state.timeline.entries().to_vec();
+    let total = entries.len();
+    state.seed_transcript_render_window();
+    let mut rt = runtime(state, true);
+    assert!(rt.state.transcript_render_start() > 0);
+    rt.wheel(800.0, 300.0, 60.0);
+    for _ in 0..40 {
+        rt.frame(1.0 / 120.0);
+    }
+    let key = format!("entry-{}-{}-body", total - 1, entries[total - 1].id);
+    let before = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(&key))
+        .expect("newest body")
+        .rect;
+    rt.update(|s, tx| {
+        assert!(s.advance_transcript_render_window());
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    let after = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(&key))
+        .expect("newest body after prepend")
+        .rect;
+    assert!(
+        (after[1] - before[1]).abs() < 1.5,
+        "scroll anchor should hold the reading position while older entries prepend: before={before:?} after={after:?}"
+    );
+}
