@@ -7,6 +7,7 @@ use rune::{
     Align, Color, Cx, El, FileDialogOptions, HasPopup, ScrollSpec, Side, Span, SurfaceFit,
     TextEdit, TextStyle, col, el, rich, row, text, text_input,
 };
+use rune_kit_core::{ScrollBar, ScrollBarStyle};
 
 use crate::markdown::{
     Block, Inline, SyntaxClass, SyntaxSpan, highlight_code, parse_blocks, parse_inline,
@@ -1614,7 +1615,7 @@ fn transcript(state: &State, p: &Palette) -> El {
         state.selected.as_deref().unwrap_or("new"),
         state.transcript_epoch()
     );
-    col()
+    let viewport = col()
         .key(transcript_key)
         .w_full()
         .grow(1.0)
@@ -1624,7 +1625,19 @@ fn transcript(state: &State, p: &Palette) -> El {
         .px(24.0)
         .py(22.0)
         .fill(p.bg)
-        .child(column)
+        .child(column);
+    // Always show the transcript's scroll bar while messages overflow the viewport, instead of
+    // relying on the system's hidden-at-rest overlay setting.
+    let bar = ScrollBarStyle::native(p.text_faint, p.text_muted)
+        .inside()
+        .always_visible()
+        .width(6.0)
+        .hover_width(8.0)
+        .track_inset(6.0)
+        .min_thumb(36.0)
+        .track(p.panel_alt)
+        .track_hover(p.hover);
+    viewport.scroll_bar_styled(bar)
 }
 
 fn welcome(state: &State, p: &Palette) -> El {

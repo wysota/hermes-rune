@@ -528,6 +528,22 @@ fn load_more_button_appears_when_the_remote_reports_more_rows() {
 }
 
 #[test]
+fn transcript_has_a_visible_scroll_bar_on_long_conversations() {
+    let rt = runtime(State::demo_scene("demo"), true);
+    let (x, _) = rt
+        .find("scroll-bar")
+        .expect("overflowing transcript mounts its scroll bar");
+    assert!(
+        x > 1200.0,
+        "scroll bar should sit on the transcript's right edge, got x={x}"
+    );
+    assert!(
+        rt.find("thumb").is_some(),
+        "scroll bar thumb should be mounted"
+    );
+}
+
+#[test]
 fn light_scene_uses_the_light_palette() {
     let rt = runtime(State::demo_scene("light"), false);
     assert_eq!(rt.state.appearance, Some(false));
