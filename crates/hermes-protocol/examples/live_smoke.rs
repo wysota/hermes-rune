@@ -8,8 +8,8 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::time::{Duration, Instant};
 
 use hermes_protocol::requests::{
-    create_session_params, events_since_params, fresh_id, reattach_session_params,
-    submit_prompt_params,
+    create_session_params, delete_mutate_params, events_since_params, fresh_id,
+    reattach_session_params, submit_prompt_params,
 };
 use hermes_protocol::{
     ClientIdentity, Endpoint, GatewayClient, Notice, PromptSubmitResult, SessionCreateResult,
@@ -164,9 +164,10 @@ fn main() {
     );
     eprintln!("assistant text: {:?}", clip(streamed.trim(), 200));
 
-    // Verify the reconnect replay RPC shape against the real gateway on this hidden session:
-    // resume reports the snapshot watermark, and events.since accepts it (and the replay epoch)
-    // with the canonical result shape.
+    // Verify the reconnect replay RPC shape and canonical delete against the real gateway on this
+    // hidden session: resume reports the watermark, events.since accepts it, and
+    // session.mutate {operation:"delete"} retires the throwaway row.
+    let mut canonical_deleted = false;
     if completed {
         let snapshot = client
             .request("session.resume", reattach_session_params(&runtime_id))
@@ -202,14 +203,44 @@ fn main() {
                     ),
                     Err(error) => eprintln!("events.since check failed: {error}"),
                 }
+                match (snapshot.revision, snapshot.execution_generation) {
+                    (Some(revision), Some(generation)) => {
+                        let params = delete_mutate_params(
+                            &snapshot.session_id,
+                            revision,
+                            generation,
+                            &fresh_id("delete"),
+                        );
+                        match client.request("session.mutate", params) {
+                            Ok(value) => {
+                                canonical_deleted = true;
+                                eprintln!(
+                                    "session.mutate delete: ok revision={:?} generation={:?}",
+                                    value.get("revision").and_then(serde_json::Value::as_i64),
+                                    value
+                                        .get("execution_generation")
+                                        .and_then(serde_json::Value::as_i64)
+                                );
+                            }
+                            Err(error) => eprintln!("session.mutate delete check failed: {error}"),
+                        }
+                    }
+                    _ => eprintln!(
+                        "session.mutate delete check skipped: snapshot lacked revision/generation"
+                    ),
+                }
             }
             Err(error) => eprintln!("replay snapshot check failed: {error}"),
         }
     }
 
-    // The owner refuses prunes of live sessions. Try on this connection, then close the socket
-    // (releasing the live session) and prune the hidden stored row from a fresh connection.
-    let deleted_live = prune_now(&client, &stored_id, "before disconnect");
+    // If canonical delete did not run, fall back to the test-only prune helper. The owner refuses
+    // prunes of live sessions, so try here then again from a fresh connection.
+    let deleted_live = if canonical_deleted {
+        1
+    } else {
+        prune_now(&client, &stored_id, "before disconnect")
+    };
     connection.join();
     if deleted_live == 0 {
         let mut second = connect();

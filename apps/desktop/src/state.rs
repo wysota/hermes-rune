@@ -11,12 +11,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hermes_protocol::requests::{
     approval_respond_params, archive_mutate_params, branch_mutate_params, clarify_skip_params,
-    compress_mutate_params, create_session_params_with_selection, events_since_params,
-    fast_config_set_params, file_attach_data_url_params, fresh_id, image_attach_bytes_params,
-    interrupt_params, model_mutate_confirm_params, model_mutate_params, model_options_params,
-    profiles_list_params, reasoning_mutate_params, reattach_session_params, rename_mutate_params,
-    resume_session_params, rewind_mutate_params, session_delete_params, session_list_params,
-    steer_params, submit_prompt_params,
+    compress_mutate_params, create_session_params_with_selection, delete_mutate_params,
+    events_since_params, fast_config_set_params, file_attach_data_url_params, fresh_id,
+    image_attach_bytes_params, interrupt_params, model_mutate_confirm_params, model_mutate_params,
+    model_options_params, profiles_list_params, reasoning_mutate_params, reattach_session_params,
+    rename_mutate_params, resume_session_params, rewind_mutate_params, session_delete_params,
+    session_list_params, steer_params, submit_prompt_params,
 };
 use hermes_protocol::{
     ApprovalRequest, AttachedImageResult, AuthProvider, ClientIdentity, ConfigSetReceipt,
@@ -2306,6 +2306,8 @@ impl State {
         self.auto_reconnect = false;
         self.loading_more_sessions = false;
         self.session_menu_open = false;
+        self.confirm_delete = None;
+        self.rename_open = false;
         self.pending_model = None;
         self.active_model = None;
         self.session_revision = None;
@@ -2389,6 +2391,8 @@ impl State {
         self.model_options_open = false;
         self.pending_model_confirmation = None;
         self.session_menu_open = false;
+        self.confirm_delete = None;
+        self.rename_open = false;
         self.reset_event_replay();
         self.model_search.clear();
         self.title = "New chat".to_owned();
@@ -2543,6 +2547,12 @@ impl State {
         let Some(id) = self.confirm_delete.take() else {
             return;
         };
+        if self.selected.as_deref() != Some(id.as_str()) {
+            self.error = Some(
+                "That session is no longer selected. Reopen its menu to delete it.".to_owned(),
+            );
+            return;
+        }
         if self.demo {
             self.sessions.retain(|row| row.id != id);
             if self.selected.as_deref() == Some(id.as_str()) {
@@ -2551,48 +2561,7 @@ impl State {
             self.note = Some("Demo: session deleted locally.".to_owned());
             return;
         }
-        let Some(handle) = self.handle.clone() else {
-            return;
-        };
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        self.busy = true;
-        self.note = Some("Deleting session…".to_owned());
-        self.session_action_seq += 1;
-        let seq = self.session_action_seq;
-        let generation = self.connect_gen;
-        let _ = rune::task::spawn("hermes session.delete", move || {
-            let result = client
-                .request("session.delete", session_delete_params(&id))
-                .and_then(|value| parse_value::<Value>(value, "session.delete"));
-            handle.update(move |s, tx| {
-                if s.connect_gen != generation || s.session_action_seq != seq {
-                    return;
-                }
-                s.busy = false;
-                s.note = None;
-                match result {
-                    Ok(_) => {
-                        s.sessions.retain(|row| row.id != id);
-                        if s.selected.as_deref() == Some(id.as_str()) {
-                            s.clear_active_after_removal();
-                        }
-                        s.sessions_total = s.sessions.len() as i64;
-                        s.note = Some("Session deleted.".to_owned());
-                        s.error = None;
-                        s.refresh_sessions();
-                    }
-                    Err(error) => {
-                        s.error = Some(format!(
-                            "Could not delete session: {}",
-                            friendly_error(&error)
-                        ));
-                    }
-                }
-                tx.instant();
-            });
-        });
+        self.start_session_action(SessionAction::Delete);
     }
 
     fn clear_active_after_removal(&mut self) {
@@ -2628,6 +2597,7 @@ impl State {
                 SessionAction::Archive(_) => "Archiving session…",
                 SessionAction::Branch(_) => "Creating branch…",
                 SessionAction::Compress(_) => "Compressing conversation…",
+                SessionAction::Delete => "Deleting session…",
             }
             .to_owned(),
         );
@@ -2705,6 +2675,19 @@ impl State {
                                             )
                                         }),
                                 );
+                            }
+                            SessionAction::Delete => {
+                                let removed =
+                                    active_id.clone().or(outcome.stored_session_id.clone());
+                                if let Some(id) = removed {
+                                    s.sessions.retain(|row| row.id != id);
+                                    if s.selected.as_deref() == Some(id.as_str()) {
+                                        s.clear_active_after_removal();
+                                    }
+                                }
+                                s.sessions_total = s.sessions.len() as i64;
+                                s.note = Some("Session deleted.".to_owned());
+                                s.refresh_sessions();
                             }
                         }
                         s.error = None;
@@ -4223,6 +4206,7 @@ enum SessionAction {
     Archive(bool),
     Branch(Option<String>),
     Compress(Option<String>),
+    Delete,
 }
 
 struct SessionActionResult {
@@ -4244,17 +4228,17 @@ fn session_action_blocking(
 ) -> Result<SessionActionResult, ProtocolError> {
     let fence =
         ensure_live_session_blocking(client, selected, runtime, revision, execution_generation)?;
-    let params = match action {
+    let params = match &action {
         SessionAction::Rename(title) => rename_mutate_params(
             &fence.runtime_id,
             fence.revision,
-            &title,
+            title,
             &fresh_id("rename"),
         ),
         SessionAction::Archive(archived) => archive_mutate_params(
             &fence.runtime_id,
             fence.revision,
-            archived,
+            *archived,
             &fresh_id("archive"),
         ),
         SessionAction::Branch(title) => branch_mutate_params(
@@ -4271,8 +4255,26 @@ fn session_action_blocking(
             focus.as_deref(),
             &fresh_id("compress"),
         ),
+        SessionAction::Delete => delete_mutate_params(
+            &fence.runtime_id,
+            fence.revision,
+            fence.execution_generation,
+            &fresh_id("delete"),
+        ),
     };
-    let value = client.request("session.mutate", params)?;
+    let value = match client.request("session.mutate", params) {
+        Ok(value) => value,
+        // Older backends may lack the canonical delete operation but still expose the direct
+        // stored-session method; keep that as a narrow fallback for a method-not-found answer.
+        Err(ProtocolError::Rpc { code: -32601, .. }) if matches!(action, SessionAction::Delete) => {
+            let stored = fence
+                .stored_session_id
+                .as_deref()
+                .unwrap_or(&fence.runtime_id);
+            client.request("session.delete", session_delete_params(stored))?
+        }
+        Err(error) => return Err(error),
+    };
     let receipt: ModelMutationReceipt = parse_value(value.clone(), "session.mutate")?;
     if receipt.confirm_required || receipt.status.as_deref() == Some("confirmation_required") {
         return Err(ProtocolError::Rejected(

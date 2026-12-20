@@ -275,6 +275,25 @@ pub fn compress_mutate_params(
     })
 }
 
+/// Revision/generation-fenced canonical deletion through `session.mutate {operation:"delete"}`.
+/// `payload` accepts only an optional `keep_pinned` flag; empty means delete normally.
+pub fn delete_mutate_params(
+    session_id: &str,
+    expected_revision: i64,
+    expected_generation: i64,
+    request_id: &str,
+) -> Value {
+    json!({
+        "session_id": session_id,
+        "request_id": request_id,
+        "expected_revision": expected_revision,
+        "expected_generation": expected_generation,
+        "operation": "delete",
+        "payload": {},
+    })
+}
+
+/// Legacy direct-delete shape retained only for a backend without `session.mutate` delete.
 pub fn session_delete_params(session_id: &str) -> Value {
     json!({"session_id": session_id})
 }
@@ -670,6 +689,17 @@ mod tests {
         assert_eq!(
             events_since_params("rt-1", Some(17), Some("epoch-1")),
             json!({"session_id": "rt-1", "last_seen": 17, "replay_epoch": "epoch-1"})
+        );
+        assert_eq!(
+            delete_mutate_params("rt-1", 7, 3, "req-del"),
+            json!({
+                "session_id": "rt-1",
+                "request_id": "req-del",
+                "expected_revision": 7,
+                "expected_generation": 3,
+                "operation": "delete",
+                "payload": {}
+            })
         );
     }
 }
