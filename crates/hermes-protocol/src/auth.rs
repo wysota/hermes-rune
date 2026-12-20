@@ -27,7 +27,7 @@ use url::Url;
 
 use crate::attach::{Endpoint, GatewayTarget, LocalGatewayAccess};
 use crate::error::ProtocolError;
-use crate::model::PaginatedSessions;
+use crate::model::{NON_CHAT_SESSION_SOURCES, PaginatedSessions};
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -199,16 +199,27 @@ impl RemoteSession {
         Ok(())
     }
 
-    /// Read one page of the authoritative session list. A cookie rejected by a restarted gateway
-    /// is renewed once from the in-memory login before giving up.
+    /// Read one page of the authoritative launch-profile session list. A cookie rejected by a
+    /// restarted gateway is renewed once from the in-memory login before giving up.
     pub fn list_sessions(
         &self,
         limit: usize,
         offset: usize,
     ) -> Result<PaginatedSessions, ProtocolError> {
+        self.list_sessions_for_profile(limit, offset, None)
+    }
+
+    /// Read one page of the authoritative session list for `profile` (`None`/`"default"` uses
+    /// the launch profile, any named profile adds `&profile=` like Hermes Desktop's REST route).
+    pub fn list_sessions_for_profile(
+        &self,
+        limit: usize,
+        offset: usize,
+        profile: Option<&str>,
+    ) -> Result<PaginatedSessions, ProtocolError> {
         for attempt in 0..2 {
             let client = self.current_client();
-            match list_sessions_with(&client, &self.base_url, None, limit, offset) {
+            match list_sessions_with(&client, &self.base_url, None, limit, offset, profile) {
                 Ok(page) => return Ok(page),
                 Err(HttpFailure::Auth) if attempt == 0 && self.login.is_some() => {
                     self.reauthenticate()?;
@@ -459,14 +470,27 @@ pub fn list_remote_sessions(
     limit: usize,
     offset: usize,
 ) -> Result<PaginatedSessions, ProtocolError> {
+    list_remote_sessions_for_profile(url, token, limit, offset, None)
+}
+
+/// Token/open remote variant of [`RemoteSession::list_sessions_for_profile`].
+pub fn list_remote_sessions_for_profile(
+    url: &str,
+    token: Option<&str>,
+    limit: usize,
+    offset: usize,
+    profile: Option<&str>,
+) -> Result<PaginatedSessions, ProtocolError> {
     let (_parsed, base_url, _host) = http_base(url)?;
     let client = http_client()?;
-    list_sessions_with(&client, &base_url, token, limit, offset).map_err(|failure| match failure {
-        HttpFailure::Auth => ProtocolError::Auth(
-            "Remote session list was rejected (authentication missing, expired, or not allowed)."
-                .to_owned(),
-        ),
-        HttpFailure::Other(error) => error,
+    list_sessions_with(&client, &base_url, token, limit, offset, profile).map_err(|failure| {
+        match failure {
+            HttpFailure::Auth => ProtocolError::Auth(
+                "Remote session list was rejected (authentication missing, expired, or not allowed)."
+                    .to_owned(),
+            ),
+            HttpFailure::Other(error) => error,
+        }
     })
 }
 
@@ -476,6 +500,7 @@ fn list_sessions_with(
     token: Option<&str>,
     limit: usize,
     offset: usize,
+    profile: Option<&str>,
 ) -> Result<PaginatedSessions, HttpFailure> {
     let token = token.map(str::trim).filter(|token| !token.is_empty());
     list_sessions_with_header(
@@ -483,8 +508,24 @@ fn list_sessions_with(
         base_url,
         limit,
         offset,
+        profile,
         token.map(|token| ("X-Hermes-Session-Token", token)),
     )
+}
+
+fn session_list_path(limit: usize, offset: usize, profile: Option<&str>) -> String {
+    let exclude = NON_CHAT_SESSION_SOURCES.join(",");
+    let mut path = format!(
+        "/api/sessions?limit={limit}&offset={offset}&min_messages=0&archived=exclude&order=recent&exclude_sources={exclude}"
+    );
+    if let Some(profile) = profile
+        .map(str::trim)
+        .filter(|profile| !profile.is_empty() && !profile.eq_ignore_ascii_case("default"))
+    {
+        path.push_str("&profile=");
+        path.push_str(&encode_path_segment(profile));
+    }
+    path
 }
 
 fn list_sessions_with_header(
@@ -492,11 +533,10 @@ fn list_sessions_with_header(
     base_url: &str,
     limit: usize,
     offset: usize,
+    profile: Option<&str>,
     auth_header: Option<(&str, &str)>,
 ) -> Result<PaginatedSessions, HttpFailure> {
-    let url = format!(
-        "{base_url}/api/sessions?limit={limit}&offset={offset}&min_messages=0&archived=exclude&order=recent&exclude_sources=cron"
-    );
+    let url = format!("{base_url}{}", session_list_path(limit, offset, profile));
     let mut request = client
         .get(&url)
         .header(reqwest::header::ACCEPT, "application/json")
@@ -824,6 +864,7 @@ pub fn list_local_gateway_sessions(
             &base_url,
             limit,
             offset,
+            None,
             Some(("X-Hermes-Gateway-Ticket", ticket.as_str())),
         );
         match result {
@@ -1681,6 +1722,23 @@ mod tests {
                     .starts_with("data:application/octet-stream;base64,")
             );
         }
+    }
+
+    #[test]
+    fn session_list_path_excludes_non_chat_sources_and_scopes_named_profiles() {
+        assert_eq!(
+            session_list_path(40, 80, None),
+            "/api/sessions?limit=40&offset=80&min_messages=0&archived=exclude&order=recent&exclude_sources=acp,cron,kanban,oneshot,subagent,tool"
+        );
+        assert_eq!(
+            session_list_path(40, 0, Some("default")),
+            session_list_path(40, 0, None)
+        );
+        assert_eq!(
+            session_list_path(40, 0, Some("programmer")),
+            "/api/sessions?limit=40&offset=0&min_messages=0&archived=exclude&order=recent&exclude_sources=acp,cron,kanban,oneshot,subagent,tool&profile=programmer"
+        );
+        assert!(session_list_path(5, 0, Some("a/b c")).ends_with("&profile=a%2Fb%20c"));
     }
 
     #[test]

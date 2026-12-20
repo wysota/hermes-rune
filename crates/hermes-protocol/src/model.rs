@@ -154,6 +154,12 @@ pub struct AttachEndpoint {
     pub runtime_protocol: Option<u32>,
 }
 
+/// Sources Hermes Desktop omits from sidebar recents: scheduled runs, editor/ACP sessions,
+/// kanban workers, one-shot commands, delegate children and tool-only runs. Messaging platforms
+/// stay in this client's flat list with their source badge.
+pub const NON_CHAT_SESSION_SOURCES: &[&str] =
+    &["acp", "cron", "kanban", "oneshot", "subagent", "tool"];
+
 /// One sidebar row. The REST API and the `projects.tree` gateways share this shape. The gateway
 /// spells the identifier both `id` and `session_id` depending on the method, so both are read.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -215,6 +221,16 @@ impl SessionRow {
         } else {
             self.title.trim()
         }
+    }
+
+    /// Whether the sidebar recents list should show this row (not archived and not an internal
+    /// non-conversation source).
+    pub fn is_listed_session(&self) -> bool {
+        let source = self.source.trim();
+        !self.archived
+            && !NON_CHAT_SESSION_SOURCES
+                .iter()
+                .any(|excluded| source.eq_ignore_ascii_case(excluded))
     }
 }
 
@@ -997,6 +1013,27 @@ mod tests {
         assert_eq!(row.title, "");
         assert_eq!(row.display_title(), "Untitled session");
         assert_eq!(row.recency(), 10.0);
+    }
+
+    #[test]
+    fn sidebar_listing_hides_non_chat_sources_and_archived_rows() {
+        let listed = |source: &str, archived: bool| {
+            SessionRow {
+                source: source.to_owned(),
+                archived,
+                ..SessionRow::default()
+            }
+            .is_listed_session()
+        };
+        for source in ["local", "desktop", "cli", "discord", "telegram", "slack"] {
+            assert!(listed(source, false), "{source} should be listed");
+        }
+        for source in [
+            "acp", "cron", "kanban", "oneshot", "subagent", "tool", " KANBAN ",
+        ] {
+            assert!(!listed(source, false), "{source} should be hidden");
+        }
+        assert!(!listed("local", true), "archived rows stay hidden");
     }
 
     #[test]

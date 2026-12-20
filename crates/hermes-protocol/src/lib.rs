@@ -22,9 +22,9 @@ pub use attach::{
 pub use auth::{
     AuthProvider, RemoteAuthInfo, RemoteSession, base64_data_url, decode_data_url, encode_base64,
     encode_path_segment, http_base, import_hermes_session, import_session_from_cookie_db,
-    list_local_gateway_sessions, list_remote_sessions, mint_local_native_ticket, probe_remote_auth,
-    profile_rest_request, read_gateway_media, read_gateway_media_for, sign_in_remote,
-    sign_in_remote_with_provider,
+    list_local_gateway_sessions, list_remote_sessions, list_remote_sessions_for_profile,
+    mint_local_native_ticket, probe_remote_auth, profile_rest_request, read_gateway_media,
+    read_gateway_media_for, sign_in_remote, sign_in_remote_with_provider,
 };
 pub use client::{Connection, DEFAULT_REQUEST_TIMEOUT, GatewayClient, Notice};
 pub use error::ProtocolError;
@@ -35,13 +35,13 @@ pub use model::{
     ApprovalRequest, AttachInfo, AttachedImageResult, CapabilitiesResult, ClientIdentity,
     ConfigFieldSchema, ConfigSchemaResponse, ConfigSetReceipt, FileAttachResult, GatewayEvent,
     McpServerEntry, ModelCapabilities, ModelMutationReceipt, ModelOptionsResult, ModelProvider,
-    PaginatedSessions, ProfileModelPin, ProfileRow, ProfilesConfigureApplied,
-    ProfilesConfigureResult, ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult,
-    ProfilesListResult, ProfilesSetAssetResult, ProjectsTreeResult, PromptSubmitResult,
-    SessionCompressResult, SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult,
-    SessionHistoryResult, SessionInfoLite, SessionListResult, SessionMessagesResult,
-    SessionResumeResult, SessionRow, SkillEntry, ToolsetEntry, TranscriptMessage, UiMetaConflict,
-    count_tree_sessions, flatten_project_sessions,
+    NON_CHAT_SESSION_SOURCES, PaginatedSessions, ProfileModelPin, ProfileRow,
+    ProfilesConfigureApplied, ProfilesConfigureResult, ProfilesCreateResult,
+    ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
+    ProjectsTreeResult, PromptSubmitResult, SessionCompressResult, SessionCorrectionResult,
+    SessionCreateResult, SessionEventsSinceResult, SessionHistoryResult, SessionInfoLite,
+    SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow, SkillEntry,
+    ToolsetEntry, TranscriptMessage, UiMetaConflict, count_tree_sessions, flatten_project_sessions,
 };
 pub use requests::{
     approval_respond_params, archive_mutate_params, branch_mutate_params, clarify_skip_params,

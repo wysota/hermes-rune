@@ -1,5 +1,6 @@
-//! Live multi-profile diagnostic: lists gateway profiles and per-profile session counts, and
-//! shows whether profile-scoped `model.options` answers. Prints names/counts only, no secrets.
+//! Live multi-profile diagnostic: lists gateway profiles and per-profile session counts from the
+//! authoritative REST list (`?profile=`), and shows whether profile-scoped `model.options`
+//! answers. Prints names/counts only, no secrets.
 
 use std::sync::Arc;
 
@@ -23,8 +24,9 @@ fn main() {
     let Some(session) = import_hermes_session(&url) else {
         fail("no readable Hermes Desktop session cookies for this host");
     };
+    let session = Arc::new(session);
     let endpoint = Endpoint::RemoteSignIn {
-        session: Arc::new(session),
+        session: session.clone(),
     };
     let target =
         resolve_target(&endpoint).unwrap_or_else(|error| fail(&format!("ticket: {error}")));
@@ -54,16 +56,13 @@ fn main() {
             .unwrap_or(false);
         println!("  name={name} display={display} default={default}");
         client.set_profile(Some(name));
-        let list = client.request("session.list", json!({"limit": 5}));
-        match list {
-            Ok(value) => {
-                let count = value
-                    .get("sessions")
-                    .and_then(Value::as_array)
-                    .map_or(0, Vec::len);
-                println!("    session.list: {count} rows");
-            }
-            Err(error) => println!("    session.list failed: {error}"),
+        match session.list_sessions_for_profile(5, 0, Some(name)) {
+            Ok(page) => println!(
+                "    REST session list: {} rows (total {})",
+                page.sessions.len(),
+                page.total
+            ),
+            Err(error) => println!("    REST session list failed: {error}"),
         }
         match client.request("model.options", model_options_params(None, false)) {
             Ok(value) => match serde_json::from_value::<ModelOptionsResult>(value) {

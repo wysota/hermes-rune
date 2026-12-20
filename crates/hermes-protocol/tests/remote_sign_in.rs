@@ -236,7 +236,7 @@ fn probe_then_password_sign_in_then_ticket_with_proxy_prefix() {
     );
     assert_eq!(
         paths[4],
-        "GET /hermes/api/sessions?limit=40&offset=0&min_messages=0&archived=exclude&order=recent&exclude_sources=cron"
+        "GET /hermes/api/sessions?limit=40&offset=0&min_messages=0&archived=exclude&order=recent&exclude_sources=acp,cron,kanban,oneshot,subagent,tool"
     );
 
     // The password is never part of the session's debug output, and cookies are not logged.
@@ -403,7 +403,7 @@ fn token_remote_session_list_sends_the_session_token_header() {
         assert_eq!(request.method, "GET");
         assert_eq!(
             request.path,
-            "/api/sessions?limit=40&offset=40&min_messages=0&archived=exclude&order=recent&exclude_sources=cron"
+            "/api/sessions?limit=40&offset=40&min_messages=0&archived=exclude&order=recent&exclude_sources=acp,cron,kanban,oneshot,subagent,tool"
         );
         assert_eq!(
             request
@@ -420,6 +420,95 @@ fn token_remote_session_list_sends_the_session_token_header() {
     assert_eq!(page.total, 0);
     assert!(page.sessions.is_empty());
     server.join().expect("mock server");
+}
+
+#[test]
+fn token_remote_session_list_scopes_named_profiles_and_omits_default() {
+    let (base, requests, server) = spawn_mock(2, |request| {
+        assert_eq!(request.method, "GET");
+        assert_eq!(
+            request
+                .headers
+                .get("x-hermes-session-token")
+                .map(String::as_str),
+            Some("static-token")
+        );
+        if request.path.contains("profile=programmer") {
+            MockResponse::json(
+                200,
+                r#"{"sessions":[{"id":"local-programmer","title":"Grupowanie zaworów","source":"local","message_count":150}],"total":1,"limit":40,"offset":0}"#,
+            )
+        } else {
+            assert!(
+                !request.path.contains("profile="),
+                "default list must not send a profile scope: {}",
+                request.path
+            );
+            MockResponse::json(200, r#"{"sessions":[],"total":0,"limit":40,"offset":0}"#)
+        }
+    });
+    let page = hermes_protocol::list_remote_sessions_for_profile(
+        &base,
+        Some("static-token"),
+        40,
+        0,
+        Some("programmer"),
+    )
+    .expect("profile-scoped REST list succeeds");
+    assert_eq!(page.total, 1);
+    assert_eq!(page.sessions[0].id, "local-programmer");
+    let default = list_remote_sessions(&base, Some("static-token"), 40, 0)
+        .expect("default REST list succeeds");
+    assert_eq!(default.total, 0);
+    server.join().expect("mock server");
+    let paths: Vec<String> = requests
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|request| request.path.clone())
+        .collect();
+    assert!(paths[0].contains("exclude_sources=acp,cron,kanban,oneshot,subagent,tool"));
+    assert!(paths[0].ends_with("&profile=programmer"), "{}", paths[0]);
+    assert!(!paths[1].contains("profile="), "{}", paths[1]);
+}
+
+#[test]
+fn password_session_profile_rest_list_uses_cookie_and_profile_scope() {
+    let (base, requests, server) = spawn_mock(2, |request| {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/auth/password-login") => {
+                MockResponse::json(200, r#"{"ok":true,"next":"/"}"#)
+                    .cookie("hermes_session_at=test-access; Path=/; HttpOnly; SameSite=Lax")
+            }
+            ("GET", path) if path.starts_with("/api/sessions?") => {
+                let cookie = request.headers.get("cookie").cloned().unwrap_or_default();
+                assert!(cookie.contains("hermes_session_at=test-access"));
+                assert!(path.ends_with("&profile=programmer"), "{path}");
+                MockResponse::json(
+                    200,
+                    r#"{"sessions":[{"id":"local-programmer","title":"Programista chat","source":"local","message_count":12}],"total":1,"limit":40,"offset":0}"#,
+                )
+            }
+            other => MockResponse::json(500, &format!("unexpected route {other:?}")),
+        }
+    });
+    let session =
+        sign_in_remote_with_provider(&base, "basic", "alice", "secret").expect("sign in succeeds");
+    let page = session
+        .list_sessions_for_profile(40, 0, Some("programmer"))
+        .expect("profile REST list succeeds");
+    assert_eq!(page.total, 1);
+    assert_eq!(page.sessions[0].display_title(), "Programista chat");
+    server.join().expect("mock server");
+    let paths: Vec<String> = requests
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|request| request.path.clone())
+        .collect();
+    assert!(paths[1].starts_with("/api/sessions?limit=40&offset=0"));
+    assert!(paths[1].contains("exclude_sources=acp,cron,kanban,oneshot,subagent,tool"));
+    assert!(paths[1].ends_with("&profile=programmer"), "{}", paths[1]);
 }
 
 #[test]

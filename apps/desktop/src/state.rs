@@ -33,8 +33,9 @@ use hermes_protocol::{
     SessionHistoryResult, SessionInfoLite, SessionListResult, SessionMessagesResult,
     SessionResumeResult, SessionRow, SkillEntry, Timeline, ToolsetEntry, base64_data_url,
     decode_data_url, encode_base64, encode_path_segment, flatten_project_sessions,
-    import_hermes_session, list_local_gateway_sessions, list_remote_sessions, probe_remote_auth,
-    profile_rest_request, read_gateway_media_for, resolve_target, sign_in_remote_with_provider,
+    import_hermes_session, list_local_gateway_sessions, list_remote_sessions_for_profile,
+    probe_remote_auth, profile_rest_request, read_gateway_media_for, resolve_target,
+    sign_in_remote_with_provider,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -5063,6 +5064,21 @@ impl State {
             self.loading_more_sessions = true;
         }
         let _ = rune::task::spawn("hermes session list", move || {
+            let named_profile = profile.trim();
+            let rest_profile = (!named_profile.is_empty()
+                && !named_profile.eq_ignore_ascii_case("default"))
+            .then_some(named_profile);
+            let ws_list = || {
+                client
+                    .request("session.list", session_list_params(200))
+                    .and_then(|value| parse_value::<SessionListResult>(value, "session.list"))
+                    .map(|list| {
+                        let mut rows = list.sessions;
+                        rows.retain(SessionRow::is_listed_session);
+                        let total = rows.len() as i64;
+                        (rows, Some(total))
+                    })
+            };
             let result: Result<(Vec<SessionRow>, Option<i64>), ProtocolError> =
                 if let Some(access) = local_http {
                     // Same-user local REST: mint a one-request native ticket for this profile home.
@@ -5077,17 +5093,8 @@ impl State {
                         Ok(page) => Ok((page.sessions, Some(page.total))),
                         Err(error) if append => Err(error),
                         Err(error) => {
-                            if profile != "default" {
-                                client
-                                    .request("session.list", session_list_params(200))
-                                    .and_then(|value| {
-                                        parse_value::<SessionListResult>(value, "session.list")
-                                    })
-                                    .map(|list| {
-                                        let total = list.sessions.len() as i64;
-                                        (list.sessions, Some(total))
-                                    })
-                                    .map_err(|_| error)
+                            if rest_profile.is_some() {
+                                ws_list().map_err(|_| error)
                             } else {
                                 fetch_tree_sessions(&client)
                                     .map(|rows| (rows, None))
@@ -5095,26 +5102,22 @@ impl State {
                             }
                         }
                     }
-                } else if profile != "default" {
-                    // Named profiles list through the profile-scoped WebSocket method; the REST
-                    // /api/sessions endpoint serves only the launch profile.
-                    client
-                        .request("session.list", session_list_params(200))
-                        .and_then(|value| parse_value::<SessionListResult>(value, "session.list"))
-                        .map(|list| {
-                            let total = list.sessions.len() as i64;
-                            (list.sessions, Some(total))
-                        })
                 } else {
-                    // Signed-in and token remotes use the authoritative REST list (all rows, paging).
+                    // Signed-in and token remotes use the authoritative REST list with `profile=`
+                    // for named profiles (same route Hermes Desktop's remote profile read uses);
+                    // this also avoids gateways whose profile-scoped WebSocket listing can lag.
                     // Local attach without control-socket metadata falls back to the project tree.
                     let rest = match &endpoint {
                         Endpoint::LocalAttach { .. } => None,
-                        Endpoint::Remote { url, token } => {
-                            Some(list_remote_sessions(url, token.as_deref(), limit, offset))
-                        }
+                        Endpoint::Remote { url, token } => Some(list_remote_sessions_for_profile(
+                            url,
+                            token.as_deref(),
+                            limit,
+                            offset,
+                            rest_profile,
+                        )),
                         Endpoint::RemoteSignIn { session } => {
-                            Some(session.list_sessions(limit, offset))
+                            Some(session.list_sessions_for_profile(limit, offset, rest_profile))
                         }
                     };
                     match rest {
@@ -5122,6 +5125,14 @@ impl State {
                         Some(Err(error)) => {
                             if append {
                                 Err(error)
+                            } else if rest_profile.is_some() {
+                                // Older transports may lack REST profile selection; keep the
+                                // profile-scoped WebSocket list, then the project tree, as fallback.
+                                ws_list().or_else(|_| {
+                                    fetch_tree_sessions(&client)
+                                        .map(|rows| (rows, None))
+                                        .map_err(|_| error)
+                                })
                             } else {
                                 match fetch_tree_sessions(&client) {
                                     Ok(rows) => Ok((rows, None)),
@@ -5160,7 +5171,7 @@ impl State {
                                     let next = s
                                         .sessions
                                         .iter()
-                                        .find(|row| row.source != "cron" && !row.archived)
+                                        .find(|row| row.is_listed_session())
                                         .or_else(|| s.sessions.first())
                                         .map(|row| row.id.clone());
                                     if let Some(id) = next {
@@ -7400,8 +7411,8 @@ fn fetch_tree_sessions(client: &GatewayClient) -> Result<Vec<SessionRow>, Protoc
     let value = client.request("projects.tree", json!({}))?;
     let tree: hermes_protocol::ProjectsTreeResult = parse_value(value, "projects.tree")?;
     let mut rows = flatten_project_sessions(&tree, 80);
-    // Match the REST recents filter, which excludes scheduled cron runs and archived rows.
-    rows.retain(|row| row.source != "cron" && !row.archived);
+    // Match the REST recents filter, which hides archived rows and non-conversation sources.
+    rows.retain(SessionRow::is_listed_session);
     Ok(rows)
 }
 
