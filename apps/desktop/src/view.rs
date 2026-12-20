@@ -11,7 +11,7 @@ use rune::{
 use crate::markdown::{
     Block, Inline, SyntaxClass, SyntaxSpan, highlight_code, parse_blocks, parse_inline,
 };
-use crate::state::{Phase, State, clip};
+use crate::state::{Phase, SignInState, State, clip};
 use crate::theme::{Palette, palette};
 
 const BODY: TextStyle = TextStyle::new(14.0, 400.0).lh(21.5);
@@ -80,7 +80,7 @@ fn sidebar(state: &State, p: &Palette) -> El {
             "+  New chat",
             p,
             ButtonKind::Secondary,
-            !state.busy,
+            !state.busy && state.phase != Phase::SignInRequired,
             |s| s.new_chat(),
         )
         .w_full(),
@@ -193,6 +193,7 @@ fn connection_footer(state: &State, p: &Palette) -> El {
     let (dot, phase_color) = match state.phase {
         Phase::Ready => (p.success, p.text_muted),
         Phase::Connecting => (p.warning, p.text_muted),
+        Phase::SignInRequired => (p.warning, p.warning),
         Phase::Disconnected => (p.danger, p.danger),
     };
     let host = if state.host.is_empty() {
@@ -251,6 +252,17 @@ fn connection_footer(state: &State, p: &Palette) -> El {
 }
 
 fn main(state: &State, p: &Palette) -> El {
+    if state.phase == Phase::SignInRequired
+        && let Some(sign_in) = &state.sign_in
+    {
+        return col()
+            .key("main")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .fill(p.bg)
+            .child(sign_in_view(sign_in, p));
+    }
     let header = chat_header(state, p);
     // Grow into the height left by the fixed header; `h_full` here would add a second full-window
     // height and push the composer below the bottom edge.
@@ -341,6 +353,7 @@ fn status_pill(state: &State, p: &Palette) -> El {
                 p.text_muted,
             ),
             Phase::Connecting => (p.warning, "Connecting…", p.text_muted),
+            Phase::SignInRequired => (p.warning, "Sign in required", p.warning),
             Phase::Disconnected => (p.danger, "Offline", p.danger),
         }
     };
@@ -385,6 +398,218 @@ fn banner(key: &str, message: &str, fg: Color, bg: Color, p: &Palette, show_retr
         ));
     }
     col().key(key).w_full().child(content)
+}
+
+fn sign_in_view(sign_in: &SignInState, p: &Palette) -> El {
+    let submitting = sign_in.submitting;
+    let field_style = TextStyle::new(14.0, 400.0).lh(20.0);
+    let username = text_input(&sign_in.username, field_style)
+        .key("signin-username")
+        .label("Username")
+        .placeholder("Username", p.text_faint)
+        .required(true)
+        .single_line()
+        .color(p.text)
+        .w_full()
+        .h(44.0)
+        .px(12.0)
+        .radius(10.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border)
+        .disabled(submitting)
+        .on_edit(|s: &mut State| {
+            &mut s
+                .sign_in
+                .as_mut()
+                .expect("sign-in field only exists while signing in")
+                .username
+        })
+        .on_submit(|s: &mut State, tx: &mut rune::Tx| {
+            if s.sign_in
+                .as_ref()
+                .is_some_and(|form| !form.password.text.is_empty())
+            {
+                s.begin_sign_in();
+            } else {
+                tx.focus("signin-password", true);
+            }
+        });
+    let password = text_input(&sign_in.password, field_style)
+        .key("signin-password")
+        .label("Password")
+        .placeholder("Password", p.text_faint)
+        .required(true)
+        .single_line()
+        .color(p.text)
+        .w_full()
+        .h(44.0)
+        .px(12.0)
+        .radius(10.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border)
+        .disabled(submitting)
+        .on_edit(|s: &mut State| {
+            &mut s
+                .sign_in
+                .as_mut()
+                .expect("sign-in field only exists while signing in")
+                .password
+        })
+        .on_submit(|s: &mut State, _| s.begin_sign_in());
+
+    let submit_enabled = sign_in.ready_to_submit();
+    let mut submit = el()
+        .key("signin-submit")
+        .role("button")
+        .label("Sign in")
+        .focusable(submit_enabled)
+        .press_on_return()
+        .h(44.0)
+        .px(18.0)
+        .center()
+        .radius(10.0)
+        .fill(if submit_enabled {
+            p.accent
+        } else {
+            p.panel_alt
+        })
+        .border(
+            1.0,
+            if submit_enabled {
+                p.accent
+            } else {
+                p.border_soft
+            },
+        )
+        .child(
+            text(if submitting {
+                "Signing in…"
+            } else {
+                "Sign in"
+            })
+            .font(SMALL_STRONG)
+            .color(if submit_enabled {
+                p.accent_text
+            } else {
+                p.text_faint
+            }),
+        );
+    if submit_enabled {
+        submit = submit.on_press(|s: &mut State| s.begin_sign_in());
+    } else {
+        submit = submit.disabled(true);
+    }
+
+    let mut card = col()
+        .key("signin-card")
+        .w_full()
+        .max_w(470.0)
+        .gap(14.0)
+        .padding(26.0)
+        .radius(16.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(12.0)
+                .child(
+                    el()
+                        .size(42.0, 42.0)
+                        .radius(12.0)
+                        .fill(p.accent)
+                        .center()
+                        .child(text("H").font(BRAND).color(p.accent_text)),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text("Sign in to Hermes").font(H2).color(p.text))
+                        .child(
+                            text(format!("{} · {}", sign_in.display_host, sign_in.provider_label()))
+                                .w_full()
+                                .truncate()
+                                .font(SMALL)
+                                .color(p.text_faint),
+                        ),
+                ),
+        )
+        .child(
+            text("This gateway requires a username and password. They are sent only to the gateway you entered.")
+                .w_full()
+                .wrap()
+                .font(BODY)
+                .color(p.text_muted),
+        );
+
+    if let Some(error) = &sign_in.error {
+        card = card.child(
+            col()
+                .key("signin-error")
+                .w_full()
+                .px(12.0)
+                .py(9.0)
+                .radius(9.0)
+                .fill(p.danger_bg)
+                .border(1.0, p.danger)
+                .child(
+                    text(error.clone())
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.danger),
+                ),
+        );
+    }
+
+    card = card
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text("USERNAME")
+                        .font(TextStyle::new(10.5, 700.0).lh(14.0))
+                        .color(p.text_faint),
+                )
+                .child(username),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text("PASSWORD")
+                        .font(TextStyle::new(10.5, 700.0).lh(14.0))
+                        .color(p.text_faint),
+                )
+                .child(password),
+        )
+        .child(
+            row().w_full().items_center().gap(10.0).child(submit).child(
+                text("Session stays in memory for this run only.")
+                    .font(SMALL)
+                    .color(p.text_faint)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            ),
+        );
+
+    col()
+        .key("signin")
+        .w_full()
+        .h_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .fill(p.bg)
+        .items_center()
+        .justify_center()
+        .padding(24.0)
+        .child(card)
 }
 
 fn transcript(state: &State, p: &Palette) -> El {

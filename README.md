@@ -9,7 +9,10 @@ A native Rust desktop client for **Hermes Agent**, built on [Rune](https://githu
 ## What the spike does
 
 - Attaches to the local Hermes host gateway by running `hermes gateway attach --json` and dials the one-use ticket over the WebSocket subprotocol the CLI returns. It never installs, starts or replaces the Hermes runtime.
-- Can also dial an explicit remote gateway (`--url` + token), including reverse-proxy path prefixes and `wss://`.
+- Can dial an explicit remote gateway (`--url`), including reverse-proxy path prefixes and `wss://`:
+  - **Username/password sign-in:** an `--url` without a token probes `/api/status` and `/api/auth/providers`; when the gateway advertises a password provider, a sign-in card appears, then the client logs in, receives session cookies and mints one-use WebSocket tickets for each dial. The password is only held for that one call and is never persisted; reconnects reuse the in-memory session until it expires.
+  - **Static deployment token:** pass `--token` / `--token-env` / `HERMES_RUNE_TOKEN` for a gateway configured with `HERMES_DASHBOARD_SESSION_TOKEN`; the token rides `?token=` on the WebSocket.
+  - OAuth/OIDC browser sign-in is not implemented in the Rune client; a gateway offering only those providers gets a clear error suggesting a session token or Hermes Desktop.
 - Speaks the gateway's current **canonical session-authority contract**: `gateway.ready`, `client.capabilities`, heartbeat ping/pong, request/response correlation, notifications, and execution-generation-fenced prompts. The exact request shapes are centralised in `crates/hermes-protocol/src/requests.rs` and tested, because the canonical dispatcher rejects unknown keys with `4001 invalid_params`.
 - Lists stored sessions, loads a durable transcript with `session.history`, and creates/resumes a live session lazily only when you send the first prompt.
 - Streams an assistant reply from `message.delta` / `message.complete`, renders Markdown natively (headings, paragraphs, emphasis, inline code, lists, quotes, fenced code with syntax highlighting) and shows tool activity as compact `tool.start` / `tool.progress` / `tool.complete` rows.
@@ -39,13 +42,34 @@ cargo run -p hermes-rune
 # Live with an explicit Hermes CLI path
 cargo run -p hermes-rune -- --hermes-bin /home/wysota/.local/bin/hermes
 
-# Remote gateway. Prefer the environment variable or --token-env so the token is not in argv.
+# Remote gateway with username/password sign-in:
+#   --url without a token probes the gateway, then shows a sign-in card.
+cargo run -p hermes-rune -- --url 'http://192.168.1.146:9119'
+
+# Remote gateway using a provisioned deployment token (no sign-in card):
 HERMES_RUNE_URL=https://hermes.example.com/hermes \
 HERMES_RUNE_TOKEN=... \
 cargo run -p hermes-rune
+
+# Headless remote sign-in check (credentials come from environment variables, never argv)
+HERMES_REMOTE_URL='http://192.168.1.146:9119' \
+HERMES_REMOTE_USERNAME=... HERMES_REMOTE_PASSWORD=... \
+cargo run -q -p hermes-protocol --example remote_sign_in
 ```
 
 Useful flags: `--theme dark|light|system`, `--token-env VAR`, `--help`. `HERMES_RUNE_URL`, `HERMES_RUNE_TOKEN`, and `HERMES_BIN` are honoured. A token passed as `--token` is visible in the process list; use only for throwaway testing.
+
+### Remote authentication details
+
+`--url` alone never guesses credentials. The client:
+
+1. `GET {base}/api/status`; if `auth_required` is false it dials `/api/ws` directly.
+2. `GET {base}/api/auth/providers`; picks the password-capable provider (preferring `basic`).
+3. On **Sign in**, `POST {base}/auth/password-login` with `{provider, username, password}`; the gateway sets session cookies in an in-memory cookie jar.
+4. `POST {base}/api/webapp/socket-ticket?socket=gateway` (cookie-authenticated) and dials `ws(s)://{base}/api/ws?native_dial=browser&ticket=…`.
+5. On reconnect, mints a fresh one-use ticket from the same session. If the gateway answers 401/403, the session is discarded and **Retry** returns to the sign-in card.
+
+The password lives only in the sign-in task and is dropped after the cookie exchange; it is not stored on the session object or written to disk. The remote URL and provider are still shown on the card. HTTPS/WSS with a valid certificate is recommended outside a trusted LAN/VPN.
 
 ### Headless checks and screenshots
 
@@ -71,7 +95,7 @@ cargo run -q -p hermes-protocol --example probe
 ./scripts/phase0-check.sh
 ```
 
-The scenes are `demo` (dark, rich Markdown + tool rows), `light`, `approval` (open approval card), `streaming` (open delta segment with Stop available), `empty` (new-chat welcome), and `disconnected` (offline state with Retry).
+The scenes are `demo` (dark, rich Markdown + tool rows), `light`, `approval` (open approval card), `streaming` (open delta segment with Stop available), `empty` (new-chat welcome), `signin` (remote username/password card), and `disconnected` (offline state with Retry).
 
 ## Architecture
 
@@ -83,6 +107,8 @@ apps/desktop  (binary: hermes-rune)
         ▼
 crates/hermes-protocol  (no Rune dependency)
   attach.rs   hermes gateway attach / remote URL + token resolution
+  auth.rs     remote status/providers probe, password sign-in, cookie session, socket-ticket mint
+  requests.rs canonical JSON-RPC param builders
   client.rs   Tokio task on a dedicated thread; JSON-RPC over WebSocket; notices
   model.rs    serde models for the contract subset used by Phase 0
   timeline.rs pure history + event reducer (tested without UI or network)
@@ -93,7 +119,7 @@ Hermes host gateway (unchanged)  ──  hermes serve / gateway process
 
 - **One Rune process.** The core UI has no Chromium, no Node, no DOM and no WebView. The only extra OS processes in live mode are the ones Hermes already runs (the gateway) and, briefly, the `hermes gateway attach` CLI that mints the ticket.
 - **Double boundary retained.** Renderer/UI state owns presentation; the Hermes gateway owns sessions, transcripts, tools and model calls. The Rune client caches and reduces events, it does not reimplement agent behaviour.
-- **Single use of an approved connection.** Local attach returns `url` + `protocols` (protocol name and one-use ticket) from the CLI. The protocol crate puts those protocols in `Sec-WebSocket-Protocol`, never in the URL. For remote gateways the token is a `?token=` query over `ws(s)://…/api/ws`. URL logs and UI always use the redacted form.
+- **Single use of approved credentials.** Local attach returns `url` + `protocols` (protocol name and one-use ticket) from the CLI; the protocol crate puts those protocols in `Sec-WebSocket-Protocol`, never in the URL. For token-authenticated remotes the token is a `?token=` query over `ws(s)://…/api/ws`. For password remotes, the HTTP cookie session mints a fresh 30-second one-use `?ticket=` per WebSocket dial; neither the password nor the ticket is displayed or logged. URL logs and UI always use the redacted form.
 - **Thread model.** `GatewayClient::connect` blocks only through the handshake. A dedicated thread owns a Tokio current-thread runtime and the socket; `request()` sends work there and waits on a bounded reply channel. Notifications and server requests arrive on a channel consumed by a `rune::task::serve` bridge, which calls `AppHandle::update`. Blocking RPCs never run on the UI thread.
 - **Turn flow (canonical contract).**
   1. Selecting a session calls `session.history` only — read-only, no agent build.
@@ -110,15 +136,17 @@ Hermes host gateway (unchanged)  ──  hermes serve / gateway process
 |---|---|---|
 | Protocol, canonical param + transcript unit tests | `cargo test -p hermes-protocol` | 23 tests: endpoint resolution/redaction, canonical request shapes, DTO tolerance, tree flattening, transcript reduction, streaming/tool/approval parsing |
 | Live-socket mock gateway | `crates/hermes-protocol/tests/gateway_roundtrip.rs` | 3 tests: full handshake → event → RPC while streaming → legacy server `approval` request answered → close; unsupported request auto-refusal; close before ready |
-| Markdown/highlighter + state + Rune layout tests | `cargo test -p hermes-rune` | 23 tests: 7 Markdown/highlighter, 9 state/reducer (canonical approval event, stale generation, duplicate prompt, turn completion), 7 headless Rune interaction tests |
+| Remote sign-in HTTP flow | `crates/hermes-protocol/tests/remote_sign_in.rs` | 5 tests against a local mock Webapp: status/provider probe, password login with proxy prefix, cookie-bound ticket mint, invalid credentials message, OAuth-only refusal, open-gateway skip |
+| Markdown/highlighter + state + Rune layout tests | `cargo test -p hermes-rune` | 26 tests: 7 Markdown/highlighter, 10 state/reducer (approvals, stale generation, sign-in validation, turn completion), 9 headless Rune interaction tests (including the sign-in card) |
 | Live local attach | `cargo run -p hermes-protocol --example probe` | verified against the running gateway on this machine; 20 server-request capabilities, 5 rows from `projects.tree` |
 | Live canonical turn | `cargo run -p hermes-protocol --example live_smoke -- --confirm` | verified: hidden session created through `session.create`, one prompt admitted (`queued`), 16 events received, `message.complete` arrived, hidden row pruned (`deleted=1`). The configured provider rejected the request with **HTTP 401 (expired API key)**, so the completed message was the provider error, not a model answer. |
 | Live app window | release/debug binary launched under the session's Wayland display, for both demo and live attach | process stayed alive; the live window showed an established TCP connection to the gateway; no error output. Visual states were checked through headless renders, not by GUI automation. |
-| Remote transport | unit tests for URL/scheme/token handling + the same mock WebSocket path | transport verified against a local mock; no hosted remote gateway was available for a live check |
-| Visual states | `--snap` for every scene; see `docs/assets/` | reviewed: dark demo, light, approval card, streaming, empty, disconnected, plus an interaction strip |
+| Remote transport | token URL/scheme unit tests + the mock WebSocket and mock sign-in servers | token and password-sign-in flows verified against local mocks; real credentials were not entered by the agent |
+| Live remote gate | `cargo run -q -p hermes-protocol --example remote_sign_in` against the configured remote | probe reached the real remote and reported `auth_required=true`, provider “Username & Password”; an intentionally wrong password produced the remote's `Invalid username or password.` error. A successful login through the real remote remains for the user to perform with real credentials. |
+| Visual states | `--snap` for every scene; see `docs/assets/` | reviewed: dark demo, light, approval card, streaming, empty, sign-in, disconnected, plus an interaction strip |
 | Performance smoke | `docs/phase0-benchmark.md` and `scripts/bench.sh` | measured, small sample; not a controlled benchmark |
 
-The benchmark note records headless-render cost and window footprint samples, clearly labelled; it does not compare a feature-complete Electron app against a vertical slice as if they were equivalent. Headline numbers on this machine: 70 MB release binary, 0.51 s median for a headless 1240×800 demo render, and **112–117 MB PSS / 22–25 threads in one process** for the demo and live-attached windows (the running Electron app measured ~830 MB PSS across 12 processes).
+The benchmark note records headless-render cost and window footprint samples, clearly labelled; it does not compare a feature-complete Electron app against a vertical slice as if they were equivalent. Headline numbers on this machine: 73 MB release binary, 0.54 s median for a headless 1240×800 demo render, and **108–118 MB PSS / 22–25 threads in one process** for the demo, live-attached and remote sign-in windows (the running Electron app measured ~830 MB PSS across 12 processes).
 
 ## Scope and known gaps
 
@@ -133,6 +161,8 @@ This is deliberately narrower than Hermes Desktop:
 - **Markdown is a useful subset,** not CommonMark: headings, paragraphs, soft line joins, emphasis/strong, inline code, links (rendered as their label, not clickable), blockquotes, lists, horizontal rules and fenced code. Nested lists, tables, images, task lists, footnotes, HTML, math, Mermaid and clickable links are absent. Code wraps rather than scrolling horizontally.
 - **Accessibility and keyboard coverage are partial.** The composer, buttons, session rows, suggestions and approval choices have roles/labels and focus handling; a full screen-reader pass and full shortcut map are Phase 1 work. Plain Enter inserts a newline; Cmd/Ctrl+Enter submits (the field uses Rune's `return_inserts_newline` + primary-Return submit).
 - **Rune is pre-release.** Its API moves between `dev` revisions. Bumping Rune means bumping both git pins and re-running the headless checks. Desktop native menus and embedded native views have Linux gaps upstream; this spike does not depend on them.
+- **Remote auth coverage:** username/password (`basic`-style) sign-in, static deployment-token remotes and unauthenticated remotes are supported. OAuth/OIDC/Auth0/Okta-style browser sign-in is not implemented in the Rune client yet; such a gateway shows an explanatory error. The default password-flow path is derived from the current Webapp routes (`/auth/password-login`, `/api/webapp/socket-ticket`, `/api/ws?ticket=…`); a remote on an older Hermes version that lacks `/api/webapp/socket-ticket` would need the older `/api/auth/ws-ticket` route or Hermes Desktop.
+- **Credentials only in memory.** The password is not stored, but the signed-in remote's session cookie jar lives in the Rune process until exit, so restarting the app requires signing in again. A successful real login has not yet been exercised by the agent because it requires the user's password.
 - **Canonical gateway first.** The client sends the canonical session-authority shapes (`source:"gui"`, `request_id`, `submission_id`, generation-fenced interrupt/approval). There is no legacy-owner fallback negotiated from `gateway.ready` yet, so an older gateway that rejects these keys with `4001` would need the legacy shape. The live-socket mock still covers a legacy server-request approval.
 - **Live coverage caveat.** The real gateway path was exercised live for attach, session history/resume, canonical `session.create` + `prompt.submit`, event delivery through `message.complete`, and `session.prune` cleanup. The user's configured model provider rejected that smoke prompt with an expired API key (HTTP 401), so actual streamed model output, a live tool call, a live interrupt and a live approval card were **not** observed. Those paths are covered by the reducer/state tests, the mock gateway and the rendered fixtures; run the live smoke again with a working provider before treating them as field-proven.
 
@@ -152,13 +182,16 @@ apps/desktop/
   src/ui_tests.rs                   headless Runtime interaction tests
 crates/hermes-protocol/
   src/attach.rs                      local attach + remote URL resolution, redaction
+  src/auth.rs                        remote auth probe, password sign-in, cookie session, socket tickets
   src/client.rs                      WebSocket/JSON-RPC transport and heartbeat
   src/model.rs                       contract subset DTOs and tree flattening
   src/requests.rs                    canonical create/resume/submit/interrupt/approval param builders
   src/timeline.rs                    pure transcript reducer
-  examples/probe.rs                  read-only live connectivity check
+  examples/probe.rs                  read-only live connectivity / remote auth check
+  examples/remote_sign_in.rs         headless remote sign-in + session-list check (env credentials)
   examples/live_smoke.rs             opt-in one-prompt canonical live smoke + cleanup
   tests/gateway_roundtrip.rs         mock-gateway integration tests
+  tests/remote_sign_in.rs            mock Webapp auth + ticket flow tests
 fixtures/type-and-send.json          scripted headless interaction
 scripts/phase0-check.sh              full check entry point
 scripts/bench.sh                     footprint and render timing sample

@@ -12,6 +12,8 @@ pub enum ProtocolError {
     AttachFailed { command: String, message: String },
     #[error("Hermes gateway is not ready ({state}): {detail}")]
     AttachNotReady { state: String, detail: String },
+    #[error("{0}")]
+    Auth(String),
     #[error("gateway handshake failed: {0}")]
     Handshake(String),
     #[error("gateway handshake timed out")]

@@ -4,6 +4,7 @@
 //! `AppHandle::update`. State is only mutated on the UI thread.
 
 use std::ops::ControlFlow;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_protocol::requests::{
@@ -11,9 +12,10 @@ use hermes_protocol::requests::{
     interrupt_params, resume_session_params, submit_prompt_params,
 };
 use hermes_protocol::{
-    ApprovalRequest, ClientIdentity, Connection, Endpoint, GatewayClient, GatewayEvent, Notice,
-    PromptSubmitResult, ProtocolError, SessionCreateResult, SessionHistoryResult,
-    SessionResumeResult, SessionRow, Timeline, flatten_project_sessions, resolve_target,
+    ApprovalRequest, AuthProvider, ClientIdentity, Connection, Endpoint, GatewayClient,
+    GatewayEvent, Notice, PromptSubmitResult, ProtocolError, SessionCreateResult,
+    SessionHistoryResult, SessionResumeResult, SessionRow, Timeline, flatten_project_sessions,
+    probe_remote_auth, resolve_target, sign_in_remote_with_provider,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -22,6 +24,7 @@ use serde_json::{Value, json};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
     Connecting,
+    SignInRequired,
     Ready,
     Disconnected,
 }
@@ -30,6 +33,7 @@ impl Phase {
     pub fn label(self) -> &'static str {
         match self {
             Self::Connecting => "Connecting",
+            Self::SignInRequired => "Sign in required",
             Self::Ready => "Connected",
             Self::Disconnected => "Disconnected",
         }
@@ -56,6 +60,51 @@ pub struct PendingApproval {
     pub request: ApprovalRequest,
 }
 
+/// UI-only fields for the remote password sign-in card. Password input uses a secure `TextEdit`
+/// and the entered string is moved into one background sign-in call, never persisted or logged.
+pub struct SignInState {
+    pub url: String,
+    pub display_host: String,
+    pub providers: Vec<AuthProvider>,
+    pub provider: String,
+    pub username: TextEdit,
+    pub password: TextEdit,
+    pub submitting: bool,
+    pub error: Option<String>,
+}
+
+impl SignInState {
+    pub fn new(
+        url: String,
+        display_host: String,
+        providers: Vec<AuthProvider>,
+        provider: String,
+    ) -> Self {
+        Self {
+            url,
+            display_host,
+            providers,
+            provider,
+            username: TextEdit::new(""),
+            password: TextEdit::new("").secure(),
+            submitting: false,
+            error: None,
+        }
+    }
+
+    pub fn provider_label(&self) -> &str {
+        self.providers
+            .iter()
+            .find(|provider| provider.name == self.provider)
+            .map(AuthProvider::label)
+            .unwrap_or(&self.provider)
+    }
+
+    pub fn ready_to_submit(&self) -> bool {
+        !self.submitting && !self.username.text.trim().is_empty() && !self.password.text.is_empty()
+    }
+}
+
 pub struct State {
     pub endpoint: Endpoint,
     pub demo: bool,
@@ -78,6 +127,7 @@ pub struct State {
     pub can_stop: bool,
     pub loading_history: bool,
     pub pending_approval: Option<PendingApproval>,
+    pub sign_in: Option<SignInState>,
     pub error: Option<String>,
     pub note: Option<String>,
     pub handle: Option<AppHandle<State>>,
@@ -109,6 +159,7 @@ impl State {
             can_stop: false,
             loading_history: false,
             pending_approval: None,
+            sign_in: None,
             error: None,
             note: None,
             handle,
@@ -156,6 +207,7 @@ impl State {
         self.host = "Connecting…".to_owned();
         self.error = None;
         self.note = None;
+        self.sign_in = None;
         self.busy = false;
         self.can_stop = false;
         self.loading_history = false;
@@ -165,7 +217,72 @@ impl State {
         self.timeline.finalize_streaming();
 
         let endpoint = self.endpoint.clone();
+        let probe_url = match &endpoint {
+            // No static token and no signed-in session: check the remote's auth gate before
+            // dialling. Open gateways fall straight through to the normal WebSocket connect.
+            Endpoint::Remote { url, token: None } => Some(url.clone()),
+            _ => None,
+        };
+        let fallback_remote = match &endpoint {
+            Endpoint::RemoteSignIn { session } => Some(session.base_url().to_owned()),
+            _ => None,
+        };
+        let may_reset_signin = matches!(&endpoint, Endpoint::RemoteSignIn { .. });
         let task = rune::task::spawn("hermes gateway connect", move || {
+            if let Some(url) = probe_url {
+                match probe_remote_auth(&url) {
+                    Ok(info) if info.auth_required => {
+                        if let Some(provider) = info.password_provider() {
+                            let provider_name = provider.name.clone();
+                            let providers = info.providers.clone();
+                            let host = info.display_host.clone();
+                            handle.update(move |s, tx| {
+                                if s.connect_gen != generation {
+                                    return;
+                                }
+                                s.phase = Phase::SignInRequired;
+                                s.host = host.clone();
+                                s.error = None;
+                                s.note = None;
+                                s.sign_in =
+                                    Some(SignInState::new(url, host, providers, provider_name));
+                                tx.instant();
+                            });
+                        } else {
+                            let message = format!(
+                                "{} requires browser sign-in ({}) rather than a stored session token. This spike currently supports username/password sign-in and token auth; configure a session token on the gateway or use Hermes Desktop for this provider.",
+                                info.display_host,
+                                info.provider_names()
+                            );
+                            handle.update(move |s, tx| {
+                                if s.connect_gen != generation {
+                                    return;
+                                }
+                                s.phase = Phase::Disconnected;
+                                s.host = info.display_host.clone();
+                                s.error = Some(message);
+                                tx.instant();
+                            });
+                        }
+                        return;
+                    }
+                    Ok(_open_gateway) => {}
+                    Err(error) => {
+                        let message = friendly_error(&error);
+                        handle.update(move |s, tx| {
+                            if s.connect_gen != generation {
+                                return;
+                            }
+                            s.phase = Phase::Disconnected;
+                            s.host = "Not connected".to_owned();
+                            s.error = Some(message);
+                            tx.instant();
+                        });
+                        return;
+                    }
+                }
+            }
+
             let connected = match resolve_target(&endpoint) {
                 Ok(target) => GatewayClient::connect(target, ClientIdentity::default()),
                 Err(error) => Err(error),
@@ -173,14 +290,29 @@ impl State {
             let mut connection = match connected {
                 Ok(connection) => connection,
                 Err(error) => {
+                    let reset_signin = may_reset_signin && matches!(error, ProtocolError::Auth(_));
                     let message = friendly_error(&error);
                     handle.update(move |s, tx| {
                         if s.connect_gen != generation {
                             return;
                         }
+                        if reset_signin {
+                            if let Some(url) = fallback_remote {
+                                s.endpoint = Endpoint::Remote { url, token: None };
+                            }
+                            s.error = Some(format!(
+                                "{message} The remote sign-in is no longer valid; press Retry to sign in again."
+                            ));
+                        } else {
+                            s.error = Some(message);
+                        }
                         s.phase = Phase::Disconnected;
+                        s.client = None;
                         s.host = "Not connected".to_owned();
-                        s.error = Some(message);
+                        s.busy = false;
+                        s.can_stop = false;
+                        s.loading_history = false;
+                        s.timeline.finalize_streaming();
                         tx.instant();
                     });
                     return;
@@ -226,6 +358,74 @@ impl State {
             self.phase = Phase::Disconnected;
             self.error = Some(format!("Could not start connection task: {error}"));
         }
+    }
+
+    /// Exchange the username/password entered on the sign-in card for a remote gateway session,
+    /// validate that the session can mint a socket ticket, then connect. The password is moved
+    /// into this one background call and is not kept on the resulting `RemoteSession`.
+    pub fn begin_sign_in(&mut self) {
+        let Some(sign_in) = self.sign_in.as_ref() else {
+            return;
+        };
+        if sign_in.submitting {
+            return;
+        }
+        if sign_in.username.text.trim().is_empty() || sign_in.password.text.is_empty() {
+            if let Some(sign_in) = self.sign_in.as_mut() {
+                sign_in.error = Some("Enter both username and password.".to_owned());
+            }
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            if let Some(sign_in) = self.sign_in.as_mut() {
+                sign_in.error =
+                    Some("Sign-in needs the running app; this is a static preview.".to_owned());
+            }
+            return;
+        };
+        let url = sign_in.url.clone();
+        let provider = sign_in.provider.clone();
+        let username = sign_in.username.text.trim().to_owned();
+        let password = sign_in.password.text.clone();
+        if let Some(sign_in) = self.sign_in.as_mut() {
+            sign_in.submitting = true;
+            sign_in.error = None;
+        }
+        self.error = None;
+        self.note = Some("Signing in…".to_owned());
+        let generation = self.connect_gen;
+        let _ = rune::task::spawn("hermes remote sign in", move || {
+            let outcome = sign_in_remote_with_provider(&url, &provider, &username, &password)
+                .and_then(|session| {
+                    let session = Arc::new(session);
+                    // Mint once now so an accepted password with an unusable ticket/session is
+                    // reported on the sign-in card instead of as a generic connect failure.
+                    let _ = session.gateway_target()?;
+                    Ok(session)
+                });
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation {
+                    return;
+                }
+                match outcome {
+                    Ok(session) => {
+                        s.endpoint = Endpoint::RemoteSignIn { session };
+                        s.sign_in = None;
+                        s.note = None;
+                        s.error = None;
+                        s.start_connect();
+                    }
+                    Err(error) => {
+                        s.note = None;
+                        if let Some(sign_in) = s.sign_in.as_mut() {
+                            sign_in.submitting = false;
+                            sign_in.error = Some(friendly_error(&error));
+                        }
+                    }
+                }
+                tx.instant();
+            });
+        });
     }
 
     fn refresh_sessions(&mut self) {
@@ -278,7 +478,7 @@ impl State {
     /// Open a stored session's durable transcript. Does not build a live agent; that happens on
     /// the first send through `session.resume`.
     pub fn select_session(&mut self, id: &str) {
-        if self.busy {
+        if self.busy || self.phase == Phase::SignInRequired {
             return;
         }
         let row = self.sessions.iter().find(|row| row.id == id).cloned();
@@ -337,7 +537,7 @@ impl State {
     }
 
     pub fn new_chat(&mut self) {
-        if self.busy {
+        if self.busy || self.phase == Phase::SignInRequired {
             return;
         }
         self.selected = None;
@@ -886,6 +1086,22 @@ impl State {
                 state.busy = true;
                 state.can_stop = true;
             }
+            "signin" => {
+                state.title = "Sign in".to_owned();
+                state.sessions = Vec::new();
+                state.phase = Phase::SignInRequired;
+                state.host = "hermes.example.test".to_owned();
+                state.sign_in = Some(SignInState::new(
+                    "https://hermes.example.test".to_owned(),
+                    "hermes.example.test".to_owned(),
+                    vec![AuthProvider {
+                        name: "basic".to_owned(),
+                        display_name: "Username & Password".to_owned(),
+                        supports_password: true,
+                    }],
+                    "basic".to_owned(),
+                ));
+            }
             "disconnected" => {
                 state.selected = Some("demo-rust".to_owned());
                 state.title = "Porting the Hermes UI to Rune".to_owned();
@@ -1139,6 +1355,26 @@ Inline `code`, *emphasis* and [links](https://hermes-agent.nousresearch.com/docs
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signin_scene_starts_required_and_validates_empty_fields_without_network() {
+        let mut state = State::demo_scene("signin");
+        assert_eq!(state.phase, Phase::SignInRequired);
+        assert!(!state.can_send());
+        assert!(state.sessions.is_empty());
+        let form = state.sign_in.as_ref().expect("form present");
+        assert_eq!(form.provider, "basic");
+        assert!(!form.ready_to_submit());
+
+        state.begin_sign_in();
+        let form = state.sign_in.as_ref().expect("form stays open");
+        assert!(
+            form.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("both username and password")
+        );
+    }
 
     #[test]
     fn demo_scenes_are_self_contained_and_never_need_a_gateway() {

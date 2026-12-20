@@ -18,6 +18,7 @@ tokio = { version = "1.48", features = ["rt", "macros", "sync", "time", "net"] }
 tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 futures-util = "0.3"
 url = "2.5"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "cookies", "json", "rustls-tls-webpki-roots"] }
 
 # Match Rune's own build profiles: lean debuginfo and optimised test dependencies keep Rune's
 # large test binary fast to link without turning every debug build into an -O2 build.

@@ -1,0 +1,279 @@
+//! HTTP-level tests for remote username/password sign-in and ticket minting, using a local mock
+//! gateway that follows the Hermes Webapp auth contract.
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use hermes_protocol::{
+    ProtocolError, probe_remote_auth, sign_in_remote, sign_in_remote_with_provider,
+};
+
+#[derive(Debug, Clone)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: String,
+}
+
+struct MockResponse {
+    status: u16,
+    body: String,
+    cookies: Vec<String>,
+}
+
+impl MockResponse {
+    fn json(status: u16, body: &str) -> Self {
+        Self {
+            status,
+            body: body.to_owned(),
+            cookies: Vec::new(),
+        }
+    }
+
+    fn cookie(mut self, cookie: &str) -> Self {
+        self.cookies.push(cookie.to_owned());
+        self
+    }
+}
+
+type Handler = dyn Fn(&RecordedRequest) -> MockResponse + Send + Sync + 'static;
+
+fn spawn_mock(
+    expected_requests: usize,
+    handler: impl Fn(&RecordedRequest) -> MockResponse + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<RecordedRequest>>>, JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
+    let addr = listener.local_addr().expect("mock address");
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    let handler: Arc<Handler> = Arc::new(handler);
+    let handle = std::thread::spawn(move || {
+        for _ in 0..expected_requests {
+            let (stream, _) = listener.accept().expect("accept request");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("timeout");
+            let request = read_request(&stream);
+            recorded.lock().expect("lock").push(request.clone());
+            let response = handler(&request);
+            write_response(stream, response);
+        }
+    });
+    (format!("http://{addr}"), requests, handle)
+}
+
+fn read_request(stream: &TcpStream) -> RecordedRequest {
+    let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+    let mut request_line = String::new();
+    reader.read_line(&mut request_line).expect("request line");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_owned();
+    let path = parts.next().unwrap_or("").to_owned();
+    let mut headers = HashMap::new();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).expect("header line");
+        if line == "\r\n" || line.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+        }
+    }
+    let length: usize = headers
+        .get("content-length")
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
+    let mut body = vec![0u8; length];
+    if length > 0 {
+        reader.read_exact(&mut body).expect("request body");
+    }
+    RecordedRequest {
+        method,
+        path,
+        headers,
+        body: String::from_utf8_lossy(&body).into_owned(),
+    }
+}
+
+fn write_response(mut stream: TcpStream, response: MockResponse) {
+    let reason = match response.status {
+        200 => "OK",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        429 => "Too Many Requests",
+        _ => "Error",
+    };
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        response.status,
+        reason,
+        response.body.len()
+    );
+    for cookie in &response.cookies {
+        head.push_str(&format!("Set-Cookie: {cookie}\r\n"));
+    }
+    head.push_str("\r\n");
+    stream.write_all(head.as_bytes()).expect("response head");
+    stream
+        .write_all(response.body.as_bytes())
+        .expect("response body");
+}
+
+fn happy_route(request: &RecordedRequest) -> MockResponse {
+    match (request.method.as_str(), request.path.as_str()) {
+        ("GET", "/hermes/api/status") => {
+            MockResponse::json(200, r#"{"auth_required":true,"auth_providers":["basic"]}"#)
+        }
+        ("GET", "/hermes/api/auth/providers") => MockResponse::json(
+            200,
+            r#"{"providers":[{"name":"basic","display_name":"Username & Password","supports_password":true}]}"#,
+        ),
+        ("POST", "/hermes/auth/password-login") => {
+            let body: serde_json::Value = serde_json::from_str(&request.body).expect("JSON login");
+            assert_eq!(body["provider"], "basic");
+            assert_eq!(body["username"], "alice");
+            assert_eq!(body["password"], "correct horse");
+            assert!(
+                !request.headers.contains_key("cookie"),
+                "login request must not send cookies"
+            );
+            MockResponse::json(200, r#"{"ok":true,"next":"/"}"#)
+                .cookie("hermes_session_at=test-access; Path=/; HttpOnly; SameSite=Lax")
+                .cookie("hermes_session_rt=test-refresh; Path=/; HttpOnly; SameSite=Lax")
+        }
+        ("POST", "/hermes/api/webapp/socket-ticket?socket=gateway") => {
+            let cookie = request.headers.get("cookie").cloned().unwrap_or_default();
+            assert!(
+                cookie.contains("hermes_session_at=test-access"),
+                "ticket mint must use the session cookie, got {cookie:?}"
+            );
+            MockResponse::json(200, r#"{"ticket":"ticket-123","ttl_seconds":30}"#)
+        }
+        other => MockResponse::json(500, &format!("unexpected route {other:?}")),
+    }
+}
+
+#[test]
+fn probe_then_password_sign_in_then_ticket_with_proxy_prefix() {
+    let (base, requests, server) = spawn_mock(4, happy_route);
+
+    let info = probe_remote_auth(&format!("{base}/hermes/")).expect("probe succeeds");
+    assert!(info.auth_required);
+    assert_eq!(info.base_url, format!("{base}/hermes"));
+    assert_eq!(
+        info.password_provider().map(|p| p.name.as_str()),
+        Some("basic")
+    );
+
+    let session = sign_in_remote_with_provider(
+        &format!("{base}/hermes/"),
+        "basic",
+        "alice",
+        "correct horse",
+    )
+    .expect("sign in succeeds");
+
+    let target = session.gateway_target().expect("ticket mint succeeds");
+    assert!(
+        target.url.starts_with("ws://127.0.0.1:"),
+        "url was {}",
+        target.url
+    );
+    assert!(
+        target
+            .url
+            .ends_with("/hermes/api/ws?native_dial=browser&ticket=ticket-123"),
+        "unexpected dial target {}",
+        target.url
+    );
+    assert!(target.protocols.is_empty());
+
+    server.join().expect("mock server");
+    let paths: Vec<String> = requests
+        .lock()
+        .expect("lock")
+        .iter()
+        .map(|request| format!("{} {}", request.method, request.path))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "GET /hermes/api/status",
+            "GET /hermes/api/auth/providers",
+            "POST /hermes/auth/password-login",
+            "POST /hermes/api/webapp/socket-ticket?socket=gateway",
+        ]
+    );
+
+    // The password is never part of the session's debug output, and cookies are not logged.
+    let debug = format!("{session:?}");
+    assert!(!debug.contains("correct horse"));
+    assert!(!debug.contains("test-access"));
+}
+
+#[test]
+fn wrong_password_surfaces_a_generic_invalid_credentials_error() {
+    let (base, _requests, server) = spawn_mock(1, |request| {
+        assert_eq!(request.path, "/auth/password-login");
+        MockResponse::json(401, r#"{"detail":"Invalid credentials"}"#)
+    });
+    let error = sign_in_remote_with_provider(&base, "basic", "alice", "wrong")
+        .expect_err("wrong password must fail");
+    match error {
+        ProtocolError::Auth(message) => assert_eq!(message, "Invalid username or password."),
+        other => panic!("expected auth error, got {other:?}"),
+    }
+    server.join().expect("mock server");
+}
+
+#[test]
+fn sign_in_remote_reports_when_only_browser_sign_in_is_offered() {
+    let (base, _requests, server) = spawn_mock(2, |request| match request.path.as_str() {
+        "/api/status" => {
+            MockResponse::json(200, r#"{"auth_required":true,"auth_providers":["nous"]}"#)
+        }
+        "/api/auth/providers" => MockResponse::json(
+            200,
+            r#"{"providers":[{"name":"nous","display_name":"Nous Research","supports_password":false}]}"#,
+        ),
+        other => MockResponse::json(500, &format!("unexpected route {other}")),
+    });
+    let error = sign_in_remote(&base, "alice", "secret").expect_err("no password provider");
+    match error {
+        ProtocolError::Auth(message) => {
+            assert!(message.contains("browser sign-in"), "message was {message}");
+            assert!(message.contains("Nous Research"), "message was {message}");
+        }
+        other => panic!("expected auth error, got {other:?}"),
+    }
+    server.join().expect("mock server");
+}
+
+#[test]
+fn open_gateway_probe_skips_provider_discovery() {
+    let (base, requests, server) = spawn_mock(1, |request| match request.path.as_str() {
+        "/api/status" => MockResponse::json(200, r#"{"auth_required":false}"#),
+        other => MockResponse::json(500, &format!("unexpected route {other}")),
+    });
+    let info = probe_remote_auth(&base).expect("probe succeeds");
+    assert!(!info.auth_required);
+    assert!(info.providers.is_empty());
+    server.join().expect("mock server");
+    assert_eq!(requests.lock().expect("lock").len(), 1);
+}
+
+#[test]
+fn password_sign_in_validates_empty_fields_before_any_request() {
+    let error = sign_in_remote_with_provider("http://127.0.0.1:1", "basic", " ", "")
+        .expect_err("empty fields refused");
+    match error {
+        ProtocolError::Auth(message) => assert!(message.contains("both username and password")),
+        other => panic!("expected auth error, got {other:?}"),
+    }
+}

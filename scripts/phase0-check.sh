@@ -26,6 +26,7 @@ mkdir -p target/phase0
 "$CARGO" run -q -p hermes-rune -- --scene approval --snap target/phase0/approval.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene streaming --snap target/phase0/streaming.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene empty --snap target/phase0/empty.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene signin --snap target/phase0/signin.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene light --snap target/phase0/light.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene demo --tree target/phase0/tree.json --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene empty --script fixtures/type-and-send.json \

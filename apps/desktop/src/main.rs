@@ -122,8 +122,9 @@ fn print_help() {
          USAGE:\n  hermes-rune [--demo | --url URL [--token TOKEN | --token-env VAR]] [--hermes-bin PATH] [--theme dark|light|system]\n\n\
          By default the client runs `hermes gateway attach --json` and attaches to the current\n\
          local host gateway. It never installs or starts the Hermes runtime.\n\n\
+         REMOTE:\n  --url URL alone probes the gateway first: open gateways connect directly, and a\n  username/password gateway shows a sign-in card. Pass --token / --token-env only for a\n  remote configured with a deployment session token.\n\n\
          ENVIRONMENT:\n  HERMES_RUNE_URL, HERMES_RUNE_TOKEN, HERMES_BIN\n\n\
-         RUNE HEADLESS FLAGS:\n  --scene demo|light|approval|streaming|empty|disconnected\n  --snap out.png --size 1240x800 --tree out.json --script events.json\n\n\
+         RUNE HEADLESS FLAGS:\n  --scene demo|light|approval|streaming|empty|signin|disconnected\n  --snap out.png --size 1240x800 --tree out.json --script events.json\n\n\
          Remote tokens passed on the command line are visible in the process list; prefer\n\
          --token-env or HERMES_RUNE_TOKEN.",
         version = env!("CARGO_PKG_VERSION")
@@ -160,6 +161,7 @@ fn main() {
             ("approval", |s| *s = State::demo_scene("approval")),
             ("streaming", |s| *s = State::demo_scene("streaming")),
             ("empty", |s| *s = State::demo_scene("empty")),
+            ("signin", |s| *s = State::demo_scene("signin")),
             ("disconnected", |s| *s = State::demo_scene("disconnected")),
         ],
         on_key: Some(on_key),

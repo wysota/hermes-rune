@@ -3,9 +3,11 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
 
 use url::Url;
 
+use crate::auth::RemoteSession;
 use crate::error::ProtocolError;
 use crate::model::AttachInfo;
 
@@ -17,6 +19,9 @@ pub enum Endpoint {
     LocalAttach { hermes_bin: Option<PathBuf> },
     /// Dial an explicit HTTP(S) or WS(S) gateway URL. A token is added as `?token=` over WS(S).
     Remote { url: String, token: Option<String> },
+    /// A password-authenticated remote gateway. Holds only the cookie-issuing HTTP session, not
+    /// the password; each connect mints a fresh one-use WebSocket ticket.
+    RemoteSignIn { session: Arc<RemoteSession> },
 }
 
 impl std::fmt::Debug for Endpoint {
@@ -30,6 +35,10 @@ impl std::fmt::Debug for Endpoint {
                 .debug_struct("Remote")
                 .field("url", &redact_url(url))
                 .field("token", &token.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::RemoteSignIn { session } => f
+                .debug_struct("RemoteSignIn")
+                .field("session", session)
                 .finish(),
         }
     }
@@ -263,6 +272,7 @@ pub fn resolve_target(endpoint: &Endpoint) -> Result<GatewayTarget, ProtocolErro
             })
         }
         Endpoint::Remote { url, token } => resolve_remote(url, token.as_deref()),
+        Endpoint::RemoteSignIn { session } => session.gateway_target(),
     }
 }
 

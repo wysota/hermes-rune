@@ -110,6 +110,43 @@ fn disconnected_scene_offers_retry_without_starting_network_from_a_demo_scene() 
 }
 
 #[test]
+fn signin_scene_renders_the_password_form() {
+    let rt = runtime(State::demo_scene("signin"), true);
+    for key in [
+        "signin",
+        "signin-card",
+        "signin-username",
+        "signin-password",
+        "signin-submit",
+    ] {
+        assert!(rt.find(key).is_some(), "missing sign-in control `{key}`");
+    }
+    // The transcript/composer belong to a connected session and must not be shown.
+    assert!(rt.find("composer").is_none());
+    assert!(rt.find("send").is_none());
+}
+
+#[test]
+fn signin_submit_without_runtime_reports_a_preview_error() {
+    let mut state = State::demo_scene("signin");
+    let form = state.sign_in.as_mut().unwrap();
+    form.username = rune::TextEdit::new("alice");
+    form.password = rune::TextEdit::new("secret");
+    let mut rt = runtime(state, true);
+    click(&mut rt, "signin-submit");
+    let form = rt.state.sign_in.as_ref().expect("form stays open");
+    assert!(
+        form.error
+            .as_deref()
+            .unwrap_or("")
+            .contains("static preview"),
+        "unexpected error: {:?}",
+        form.error
+    );
+    assert!(rt.find("signin-error").is_some());
+}
+
+#[test]
 fn light_scene_uses_the_light_palette() {
     let rt = runtime(State::demo_scene("light"), false);
     assert_eq!(rt.state.appearance, Some(false));

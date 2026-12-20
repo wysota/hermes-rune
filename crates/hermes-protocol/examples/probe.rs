@@ -21,6 +21,28 @@ fn main() {
             }
         }
     }
+    if let Some(remote) = url.as_deref()
+        && token.is_none()
+    {
+        match hermes_protocol::probe_remote_auth(remote) {
+            Ok(info) if info.auth_required => {
+                println!(
+                    "remote {}: sign-in required (providers: {})",
+                    info.display_host,
+                    info.provider_names()
+                );
+                eprintln!(
+                    "Pass --token to probe, use the `remote_sign_in` example with username/password, or run `hermes-rune --url <URL>` to sign in interactively."
+                );
+                return;
+            }
+            Ok(info) => eprintln!("remote {}: no sign-in required", info.display_host),
+            Err(error) => {
+                eprintln!("remote probe failed: {error}");
+                std::process::exit(1);
+            }
+        }
+    }
     let endpoint = match url {
         Some(url) => Endpoint::Remote { url, token },
         None => Endpoint::LocalAttach { hermes_bin: None },

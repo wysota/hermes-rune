@@ -7,6 +7,7 @@
 #![forbid(unsafe_code)]
 
 pub mod attach;
+pub mod auth;
 pub mod client;
 pub mod error;
 pub mod model;
@@ -15,6 +16,10 @@ pub mod timeline;
 
 pub use attach::{
     Endpoint, GatewayTarget, attach_local, redact_url, resolve_remote, resolve_target,
+};
+pub use auth::{
+    AuthProvider, RemoteAuthInfo, RemoteSession, http_base, probe_remote_auth, sign_in_remote,
+    sign_in_remote_with_provider,
 };
 pub use client::{Connection, DEFAULT_REQUEST_TIMEOUT, GatewayClient, Notice};
 pub use error::ProtocolError;
