@@ -660,6 +660,46 @@ fn chat_message_bubble_text_is_selectable_across_blocks_and_copyable() {
 }
 
 #[test]
+fn light_theme_selection_highlight_is_visible_over_white_text() {
+    let mut state = State::demo_scene("empty");
+    state.appearance = Some(false);
+    state.selected = Some("demo-rust".to_owned());
+    state
+        .timeline
+        .add_user_message("Select this light-theme sentence", None);
+    let mut rt = runtime(state, false);
+    let text = rt
+        .elements()
+        .into_iter()
+        .find(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("Select this light-theme sentence"))
+        })
+        .expect("user text")
+        .rect;
+    let x0 = text[0] + 2.0;
+    let x1 = text[0] + text[2] - 2.0;
+    let y = text[1] + text[3] * 0.5;
+    rt.pointer_move(x0, y);
+    rt.pointer_down(x0, y);
+    rt.pointer_move(x1, y);
+    rt.pointer_up(x1, y);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.selected_text().is_some());
+    let want = crate::theme::palette(false).selection.premul_srgb(1.0);
+    assert!(
+        rt.instances.iter().any(|instance| instance
+            .fill
+            .iter()
+            .zip(want)
+            .all(|(a, b)| (a - b).abs() < 1e-3)),
+        "light-theme selection must paint a visible highlight instead of the default white tint"
+    );
+}
+
+#[test]
 fn chat_urls_and_email_addresses_open_through_the_default_handler() {
     let mut state = State::demo_scene("empty");
     state.selected = Some("demo-rust".to_owned());

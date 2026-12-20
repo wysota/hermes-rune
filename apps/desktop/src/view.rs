@@ -248,6 +248,7 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
                     .placeholder("Search sessions…", p.text_faint)
                     .single_line()
                     .color(p.text)
+                    .selection_color(p.selection)
                     .w_full()
                     .h(34.0)
                     .px(10.0)
@@ -314,6 +315,7 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, d
                     .single_line()
                     .select_all_on_focus(true)
                     .color(p.text)
+                    .selection_color(p.selection)
                     .w_full()
                     .h(30.0)
                     .px(7.0)
@@ -1095,6 +1097,7 @@ fn model_picker(state: &State, p: &Palette) -> El {
         .single_line()
         .autofocus()
         .color(p.text)
+        .selection_color(p.selection)
         .grow(1.0)
         .min_w(0.0)
         .h(36.0)
@@ -1624,6 +1627,7 @@ fn sign_in_view(sign_in: &SignInState, p: &Palette) -> El {
         .required(true)
         .single_line()
         .color(p.text)
+        .selection_color(p.selection)
         .w_full()
         .h(44.0)
         .px(12.0)
@@ -1656,6 +1660,7 @@ fn sign_in_view(sign_in: &SignInState, p: &Palette) -> El {
         .required(true)
         .single_line()
         .color(p.text)
+        .selection_color(p.selection)
         .w_full()
         .h(44.0)
         .px(12.0)
@@ -2105,7 +2110,8 @@ fn render_entry(
                                 text(clip(name, 28))
                                     .font(SMALL)
                                     .color(p.text_muted)
-                                    .selectable(true),
+                                    .selectable(true)
+                                    .selection_color(p.selection),
                             ),
                     );
                 }
@@ -2210,7 +2216,8 @@ fn render_entry(
                         .wrap()
                         .font(SMALL)
                         .color(p.text_muted)
-                        .selectable(true),
+                        .selectable(true)
+                        .selection_color(p.selection),
                 ),
         ),
     }
@@ -2659,7 +2666,8 @@ fn tool_row(
                         .grow(1.0)
                         .min_w(0.0)
                         .wrap()
-                        .selectable(true),
+                        .selectable(true)
+                        .selection_color(p.selection),
                 );
             if let Some(code) = content.exit_code {
                 command_row = command_row.child(exit_code_chip(code, p));
@@ -2683,7 +2691,8 @@ fn tool_row(
                     .wrap()
                     .font(CODE)
                     .color(p.text_muted)
-                    .selectable(true),
+                    .selectable(true)
+                    .selection_color(p.selection),
             );
         }
         if let Some(stderr) = content.stderr.as_deref() {
@@ -2702,7 +2711,8 @@ fn tool_row(
                             .wrap()
                             .font(CODE)
                             .color(p.text_muted)
-                            .selectable(true),
+                            .selectable(true)
+                            .selection_color(p.selection),
                     ),
             );
         }
@@ -2723,7 +2733,8 @@ fn tool_row(
                             .wrap()
                             .font(SMALL)
                             .color(p.text_muted)
-                            .selectable(true),
+                            .selectable(true)
+                            .selection_color(p.selection),
                     ),
             );
         }
@@ -2734,7 +2745,8 @@ fn tool_row(
                     .wrap()
                     .font(SMALL)
                     .color(p.danger)
-                    .selectable(true),
+                    .selectable(true)
+                    .selection_color(p.selection),
             );
         }
         if let Some(text_body) = content.body.as_deref() {
@@ -2745,7 +2757,8 @@ fn tool_row(
                     .wrap()
                     .font(CODE)
                     .color(p.text_muted)
-                    .selectable(true),
+                    .selectable(true)
+                    .selection_color(p.selection),
             );
         }
         let body =
@@ -2879,7 +2892,8 @@ fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
                             .truncate()
                             .font(SMALL_STRONG)
                             .color(p.text)
-                            .selectable(true),
+                            .selectable(true)
+                            .selection_color(p.selection),
                     )
                     .child(
                         text(source.clone())
@@ -2887,7 +2901,8 @@ fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
                             .truncate()
                             .font(SMALL)
                             .color(p.text_faint)
-                            .selectable(true),
+                            .selectable(true)
+                            .selection_color(p.selection),
                     ),
             )
             .child(file_download_button(key, &source, &name, p));
@@ -2984,7 +2999,8 @@ fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
                             text(name)
                                 .font(SMALL_STRONG)
                                 .color(p.text_muted)
-                                .selectable(true),
+                                .selectable(true)
+                                .selection_color(p.selection),
                         )
                         .child(
                             text(format!(
@@ -2994,7 +3010,8 @@ fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
                             ))
                             .font(SMALL)
                             .color(p.text_faint)
-                            .selectable(true),
+                            .selectable(true)
+                            .selection_color(p.selection),
                         ),
                 )
         }
@@ -3049,7 +3066,8 @@ fn media_placeholder(key: &str, name: &str, message: &str, p: &Palette, failed: 
                         .truncate()
                         .font(SMALL_STRONG)
                         .color(p.text)
-                        .selectable(true),
+                        .selectable(true)
+                        .selection_color(p.selection),
                 )
                 .child(
                     text(message.to_owned())
@@ -3057,7 +3075,8 @@ fn media_placeholder(key: &str, name: &str, message: &str, p: &Palette, failed: 
                         .wrap()
                         .font(SMALL)
                         .color(fg)
-                        .selectable(true),
+                        .selectable(true)
+                        .selection_color(p.selection),
                 ),
         )
 }
@@ -3098,6 +3117,7 @@ fn inline_text(inline: Inline, style: TextStyle, p: &Palette, base_color: Color)
         .w_full()
         .wrap()
         .selectable(true)
+        .selection_color(p.selection)
         .font(style)
         .color(base_color);
     for link in links {
@@ -3134,6 +3154,7 @@ fn code_block(key: &str, lang: &str, code: &str, p: &Palette) -> El {
             .w_full()
             .wrap()
             .selectable(true)
+            .selection_color(p.selection)
             .font(CODE)
             .color(p.text)
     } else {
@@ -3141,6 +3162,7 @@ fn code_block(key: &str, lang: &str, code: &str, p: &Palette) -> El {
             .w_full()
             .wrap()
             .selectable(true)
+            .selection_color(p.selection)
             .font(CODE)
             .color(p.text)
     };
@@ -3241,6 +3263,7 @@ fn approval_card(pending: &crate::state::PendingApproval, p: &Palette) -> El {
                         .w_full()
                         .wrap()
                         .selectable(true)
+                        .selection_color(p.selection)
                         .font(CODE)
                         .color(p.text),
                 ),
@@ -4135,6 +4158,7 @@ fn agents_panel(state: &State, p: &Palette) -> El {
                 .placeholder("Search agents", p.text_faint)
                 .single_line()
                 .color(p.text)
+                .selection_color(p.selection)
                 .grow(1.0)
                 .min_w(0.0)
                 .h(26.0)
@@ -4502,6 +4526,7 @@ fn agent_identity_editor(state: &State, profile: &ProfileRow, p: &Palette) -> El
                             .placeholder("Agent name", p.text_faint)
                             .single_line()
                             .color(p.text)
+                            .selection_color(p.selection)
                             .grow(1.0)
                             .min_w(0.0)
                             .h(34.0)
@@ -4859,6 +4884,7 @@ fn agent_description_editor(state: &State, p: &Palette) -> El {
                     .placeholder("Short description shown in the agent list", p.text_faint)
                     .disabled(!editable)
                     .color(p.text)
+                    .selection_color(p.selection)
                     .w_full()
                     .min_h(70.0)
                     .px(9.0)
@@ -5205,6 +5231,7 @@ fn agent_config_editor(state: &State, section: crate::state::AgentSection, p: &P
                                         .single_line()
                                         .disabled(!editable)
                                         .color(p.text)
+                                        .selection_color(p.selection)
                                         .grow(1.0)
                                         .min_w(0.0)
                                         .h(22.0)
@@ -5253,6 +5280,7 @@ fn agent_config_editor(state: &State, section: crate::state::AgentSection, p: &P
                         )
                         .disabled(!editable)
                         .color(p.text)
+                        .selection_color(p.selection)
                         .on_edit(move |s: &mut State| {
                             s.agent_config_text
                                 .entry(edit_key.clone())
@@ -5813,6 +5841,7 @@ fn agent_create_dialog(state: &State, p: &Palette) -> El {
                     .single_line()
                     .disabled(busy)
                     .color(p.text)
+                    .selection_color(p.selection)
                     .w_full()
                     .h(34.0)
                     .px(9.0)
@@ -5876,6 +5905,7 @@ fn agent_create_dialog(state: &State, p: &Palette) -> El {
                             .placeholder("Initial persona and instructions (optional)", p.text_faint)
                             .disabled(busy)
                             .color(p.text)
+                            .selection_color(p.selection)
                             .w_full()
                             .min_h(78.0)
                             .px(9.0)
@@ -5968,6 +5998,7 @@ fn agent_rename_dialog(state: &State, p: &Palette) -> El {
                     .single_line()
                     .disabled(busy)
                     .color(p.text)
+                    .selection_color(p.selection)
                     .w_full()
                     .h(34.0)
                     .px(9.0)
@@ -6138,6 +6169,7 @@ fn agent_instructions_editor(state: &State, p: &Palette) -> El {
                     .placeholder("Describe who this agent is and how it should work…", p.text_faint)
                     .disabled(!editable)
                     .color(p.text)
+                    .selection_color(p.selection)
                     .w_full()
                     .min_h(252.0)
                     .px(10.0)
@@ -6759,6 +6791,7 @@ fn settings_model_panel(state: &State, p: &Palette) -> El {
     .placeholder("Search providers or models", p.text_faint)
     .single_line()
     .color(p.text)
+    .selection_color(p.selection)
     .w_full()
     .h(32.0)
     .px(9.0)
@@ -6903,6 +6936,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 .placeholder("Search settings", p.text_faint)
                 .single_line()
                 .color(p.text)
+                .selection_color(p.selection)
                 .grow(1.0)
                 .min_w(0.0)
                 .h(26.0)
@@ -7259,6 +7293,7 @@ fn composer(state: &State, p: &Palette) -> El {
         .label("Message Hermes")
         .placeholder("Message Hermes…", p.text_faint)
         .color(p.text)
+        .selection_color(p.selection)
         .grow(1.0)
         .min_w(0.0)
         .min_h(44.0)
