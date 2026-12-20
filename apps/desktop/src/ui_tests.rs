@@ -1512,6 +1512,28 @@ fn running_tool_stays_visible_with_spinners_until_finished() {
     );
     assert!(rt.find("tool-group-preview-row-t1").is_none());
 
+    // The collapsed active card keeps equal top and bottom padding around its header instead of
+    // reserving an empty flex gap for the zero-height details body.
+    let elements = rt.elements();
+    let card = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("tool-group-active-row-t1"))
+        .expect("active row card")
+        .rect;
+    let header = elements
+        .iter()
+        .filter(|element| element.key.as_deref() == Some("tool-action-toggle-t1"))
+        .map(|element| element.rect)
+        .find(|rect| rect[1] >= card[1] && rect[1] < card[1] + card[3])
+        .expect("active row header");
+    let top_inset = header[1] - card[1];
+    let bottom_inset = card[1] + card[3] - (header[1] + header[3]);
+    assert!(
+        (top_inset - bottom_inset).abs() < 0.5,
+        "collapsed active tool card padding should be symmetric: top={top_inset}, bottom={bottom_inset}"
+    );
+
+    // The preview timeout must not hide a tool that is still running.
     // The preview timeout must not hide a tool that is still running.
     rt.update(|state, tx| {
         assert!(state.expire_tool_action_preview_at(expiry + 0.1));

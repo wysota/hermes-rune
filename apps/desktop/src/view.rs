@@ -2703,10 +2703,13 @@ fn tool_row(
             .press_on_return()
             .on_press(move |s: &mut State| s.toggle_tool_action(&action_state_key));
     }
+    // Keep the collapsed card's top and bottom padding symmetric: only add the header-to-details
+    // gap while the details body is expanded, since a zero-height live-height body still
+    // contributes a flex gap otherwise.
     let mut card = col()
         .key(key.clone())
         .w_full()
-        .gap(6.0)
+        .gap(if expandable && expanded { 6.0 } else { 0.0 })
         .px(12.0)
         .py(9.0)
         .radius(10.0)
