@@ -58,21 +58,12 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let dark = state.appearance.unwrap_or_else(|| cx.system_dark());
     let p = palette(dark);
     let [top, right, bottom, left] = cx.safe_area();
-    if state.agents_open {
-        return agents_panel(state, &p)
-            .pt(top)
-            .pr(right)
-            .pb(bottom)
-            .pl(left);
-    }
-    if state.settings_open {
-        return settings_popup(state, &p)
-            .pt(top)
-            .pr(right)
-            .pb(bottom)
-            .pl(left);
-    }
-    let app = row()
+    let full_page_open = state.agents_open || state.settings_open;
+    // Keep the chat subtree mounted while a full-window page is open, so going back reuses its
+    // memo/layout/text caches and scroll position instead of rebuilding a long transcript. The
+    // opaque page covers the chat; inert/a11y_hidden keep it non-interactive and out of the
+    // accessibility tree until Back.
+    let mut app = row()
         .key("app")
         .w_full()
         .h_full()
@@ -80,7 +71,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .pt(top)
         .pr(right)
         .pb(bottom)
-        .pl(left)
+        .pl(left);
+    if full_page_open {
+        app = app.inert().a11y_hidden();
+    }
+    let app = app
         .accepts_files(|_| true)
         .on_drop_hover(|s: &mut State, over, tx: &mut rune::Tx| {
             if s.drop_hover != over {
@@ -118,6 +113,31 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if let Some(viewer) = state.image_viewer.as_ref() {
         root = root.child(image_viewer_overlay(viewer, state, &p, window_w, window_h));
     }
+    let mut full_page = el()
+        .key("full-page-host")
+        .mount_whole()
+        .transition(Transition::none())
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full();
+    if state.settings_open {
+        full_page = full_page.child(
+            settings_popup(state, &p)
+                .pt(top)
+                .pr(right)
+                .pb(bottom)
+                .pl(left),
+        );
+    } else if state.agents_open {
+        full_page = full_page.child(
+            agents_panel(state, &p)
+                .pt(top)
+                .pr(right)
+                .pb(bottom)
+                .pl(left),
+        );
+    }
+    root = root.child(full_page);
     root
 }
 
@@ -5244,6 +5264,8 @@ fn agents_panel(state: &State, p: &Palette) -> El {
 
     row()
         .key("agents-panel")
+        .mount_whole()
+        .transition(Transition::none())
         .role("dialog")
         .labelled_by("agents-title")
         .w_full()
@@ -8120,6 +8142,8 @@ fn settings_popup(state: &State, p: &Palette) -> El {
 
     row()
         .key("settings-panel")
+        .mount_whole()
+        .transition(Transition::none())
         .role("dialog")
         .labelled_by("settings-title")
         .w_full()

@@ -1329,9 +1329,14 @@ fn settings_panel_is_full_size_and_exposes_appearance_connection_and_privacy_con
         (panel_x - 620.0).abs() < 1.0 && (panel_y - 400.0).abs() < 1.0,
         "full-size settings panel should fill the 1240x800 window, got center ({panel_x}, {panel_y})"
     );
+    let composer = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("composer"))
+        .expect("chat stays mounted behind settings");
     assert!(
-        rt.find("composer").is_none(),
-        "chat is replaced by settings"
+        composer.inert,
+        "chat should be inert while the full-window settings page covers it"
     );
     assert!(rt.find("settings-sidebar").is_some());
     assert!(rt.find("settings-back-to-app").is_some());
@@ -2834,9 +2839,14 @@ fn agents_panel_is_full_size_with_back_button_and_agent_search() {
         (panel_x - 620.0).abs() < 1.0 && (panel_y - 400.0).abs() < 1.0,
         "agents panel should fill the 1240x800 window, got center ({panel_x}, {panel_y})"
     );
+    let composer = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("composer"))
+        .expect("chat stays mounted behind agent settings");
     assert!(
-        rt.find("composer").is_none(),
-        "chat is replaced by agent settings"
+        composer.inert,
+        "chat should be inert while the full-window agent page covers it"
     );
     assert!(rt.find("agent-sidebar").is_some());
     assert!(rt.find("agents-back-to-app").is_some());
@@ -3397,5 +3407,127 @@ fn transcript_prepend_keeps_scrolled_up_reading_position() {
     assert!(
         (after[1] - before[1]).abs() < 1.5,
         "scroll anchor should hold the reading position while older entries prepend: before={before:?} after={after:?}"
+    );
+}
+
+#[test]
+fn full_page_panels_keep_long_chat_mounted_without_fade_or_relayout() {
+    let mut state = State::demo_scene("demo");
+    state.timeline = hermes_protocol::Timeline::new();
+    for index in 0..40 {
+        state.timeline.add_user_message(
+            &format!("Turn {index}: explain the next step in detail"),
+            None,
+        );
+        let reply = format!(
+            "## Turn {index}\n\nParagraph with **bold** and `code`.\n\n- one\n- two\n\n```rust\nfn f() {{ println!(\"{index}\"); }}\n```\n\n{}",
+            "More explanatory text. ".repeat(4)
+        );
+        state.timeline.apply_event(&GatewayEvent::new(
+            "message.complete",
+            Some("demo-runtime"),
+            json!({"text": reply}),
+        ));
+    }
+    let mut rt = runtime(state, true);
+    let transcript_key = rt
+        .elements()
+        .into_iter()
+        .find_map(|element| {
+            element
+                .key
+                .filter(|key| key.starts_with("transcript-demo") && element.scroll_axes[1])
+        })
+        .expect("transcript viewport");
+    let max = rt.scroll_max_f64(&transcript_key).expect("scroll range").1;
+    rt.wheel(800.0, 300.0, 160.0);
+    for _ in 0..40 {
+        rt.frame(1.0 / 120.0);
+    }
+    rt.pointer_leave();
+    let before = rt
+        .scroll_offset_f64(&transcript_key)
+        .expect("scrolled offset")
+        .1;
+    assert!(
+        before < max - 50.0,
+        "test should be scrolled away from bottom"
+    );
+
+    rt.update(|state, _tx| state.open_agents_panel());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("agents-panel").is_some());
+    assert!(
+        !rt.animating,
+        "opening a full page should not fade the chat"
+    );
+    let inert = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("composer"))
+        .expect("chat stays mounted behind agents")
+        .inert;
+    assert!(inert, "chat should be inert behind agent management");
+    rt.update(|state, tx| {
+        state.agent_search = rune::TextEdit::new("research");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+
+    click(&mut rt, "agents-back-to-app");
+    assert!(!rt.state.agents_open);
+    assert!(rt.find("agents-panel").is_none());
+    assert!(
+        !rt.animating,
+        "returning to chat should not fade the whole tree"
+    );
+    let composer = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("composer"))
+        .expect("chat still mounted after Back");
+    assert!(!composer.inert, "chat should be interactive again");
+    assert!(
+        rt.stats.layout_solver_visits < 100,
+        "returning should reuse cached layout, got {} visits",
+        rt.stats.layout_solver_visits
+    );
+    let after = rt
+        .scroll_offset_f64(&transcript_key)
+        .expect("scroll offset after Back")
+        .1;
+    assert!(
+        (after - before).abs() < 0.5,
+        "chat scroll should survive the full-page round trip: before={before} after={after}"
+    );
+
+    rt.pointer_leave();
+    rt.settle_all();
+    rt.update(|state, _tx| state.toggle_settings());
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-panel").is_some());
+    assert!(
+        !rt.animating,
+        "opening settings should not fade the retained chat"
+    );
+    let settings_inert = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("composer"))
+        .expect("chat stays mounted behind settings")
+        .inert;
+    assert!(settings_inert, "chat should be inert behind settings");
+    rt.update(|state, _tx| state.close_settings());
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.settings_open);
+    assert!(rt.find("settings-panel").is_none());
+    assert!(!rt.animating, "returning from settings must not fade");
+    let after_settings = rt
+        .scroll_offset_f64(&transcript_key)
+        .expect("scroll offset after settings")
+        .1;
+    assert!(
+        (after_settings - before).abs() < 0.5,
+        "chat scroll should survive settings too: before={before} after={after_settings}"
     );
 }
