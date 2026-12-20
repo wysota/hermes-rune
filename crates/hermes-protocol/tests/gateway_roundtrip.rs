@@ -6,12 +6,13 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use hermes_protocol::requests::{
-    events_since_params, profile_bot_meta_params, profile_set_asset_params,
+    events_since_params, profile_bot_meta_params, profile_create_params, profile_describe_params,
+    profile_model_params, profile_set_asset_params, profile_soul_params,
 };
 use hermes_protocol::{
-    ClientIdentity, GatewayClient, Notice, ProfilesConfigureResult, ProfilesSetAssetResult,
-    ProtocolError, SessionEventsSinceResult, SessionResumeResult, SessionRow,
-    flatten_project_sessions, resolve_remote,
+    ClientIdentity, GatewayClient, Notice, ProfilesConfigureResult, ProfilesCreateResult,
+    ProfilesDescribeResult, ProfilesSetAssetResult, ProtocolError, SessionEventsSinceResult,
+    SessionResumeResult, SessionRow, flatten_project_sessions, resolve_remote,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -635,6 +636,201 @@ async fn profile_appearance_rpcs_route_to_the_explicit_profile_and_parse() {
     assert!(asset.ok);
     assert_eq!(asset.asset, "avatar");
     assert_eq!(asset.size, 1);
+    server.await.unwrap();
+    connection.join();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile_management_and_model_pin_rpcs_route_and_parse() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        mock_handshake(&mut ws).await;
+
+        let create = read_json(&mut ws).await;
+        assert_eq!(create["method"], "profiles.create");
+        assert_eq!(create["params"]["profile"], "default");
+        assert_eq!(create["params"]["name"], "scout");
+        assert_eq!(create["params"]["clone_from"], "default");
+        assert_eq!(create["params"]["soul"], "You are Scout.");
+        send_text(
+            &mut ws,
+            json!({
+                "jsonrpc": "2.0",
+                "id": create["id"],
+                "result": {
+                    "ok": true,
+                    "name": "scout",
+                    "path": "/home/agent/.hermes/profiles/scout",
+                    "soul_written": false,
+                    "model_set": false
+                }
+            }),
+        )
+        .await;
+
+        let soul = read_json(&mut ws).await;
+        assert_eq!(soul["method"], "profiles.configure");
+        assert_eq!(soul["params"]["profile"], "scout");
+        assert_eq!(soul["params"]["name"], "scout");
+        assert_eq!(soul["params"]["soul"], "Be concise.");
+        assert!(soul["params"].get("ui_meta").is_none());
+        send_text(
+            &mut ws,
+            json!({
+                "jsonrpc": "2.0",
+                "id": soul["id"],
+                "result": {"ok": true, "applied": {"soul": true}}
+            }),
+        )
+        .await;
+
+        let model_first = read_json(&mut ws).await;
+        assert_eq!(model_first["method"], "profiles.configure");
+        assert_eq!(model_first["params"]["profile"], "scout");
+        assert_eq!(model_first["params"]["provider"], "anthropic");
+        assert_eq!(model_first["params"]["model"], "claude-opus-4.1");
+        assert!(
+            model_first["params"]
+                .get("confirm_expensive_model")
+                .is_none()
+        );
+        send_text(
+            &mut ws,
+            json!({
+                "jsonrpc": "2.0",
+                "id": model_first["id"],
+                "result": {
+                    "ok": true,
+                    "confirm_required": true,
+                    "confirm_message": "This model is expensive."
+                }
+            }),
+        )
+        .await;
+
+        let model_confirmed = read_json(&mut ws).await;
+        assert_eq!(model_confirmed["method"], "profiles.configure");
+        assert_eq!(model_confirmed["params"]["confirm_expensive_model"], true);
+        send_text(
+            &mut ws,
+            json!({
+                "jsonrpc": "2.0",
+                "id": model_confirmed["id"],
+                "result": {"ok": true, "applied": {"model": true}}
+            }),
+        )
+        .await;
+
+        let describe = read_json(&mut ws).await;
+        assert_eq!(describe["method"], "profiles.describe");
+        assert_eq!(describe["params"]["profile"], "scout");
+        assert_eq!(describe["params"]["name"], "scout");
+        send_text(
+            &mut ws,
+            json!({
+                "jsonrpc": "2.0",
+                "id": describe["id"],
+                "result": {
+                    "name": "scout",
+                    "description": "Scout desc",
+                    "soul": "Be concise.",
+                    "model": {"provider": "anthropic", "default": "claude-opus-4.1"},
+                    "toolsets_pinned": false
+                }
+            }),
+        )
+        .await;
+        let _ = ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "done".into(),
+            }))
+            .await;
+    });
+
+    let target = resolve_remote(&format!("ws://{addr}"), None).unwrap();
+    let mut connection = GatewayClient::connect(target, ClientIdentity::default()).unwrap();
+    let _notices = connection.take_notices().unwrap();
+    connection.client.set_profile(Some("default"));
+
+    let created: ProfilesCreateResult = serde_json::from_value(
+        connection
+            .client
+            .request_for_profile(
+                "default",
+                "profiles.create",
+                profile_create_params("scout", Some("default"), Some("You are Scout.")),
+            )
+            .expect("create succeeds"),
+    )
+    .unwrap();
+    assert!(created.ok);
+    assert_eq!(created.name, "scout");
+    assert_eq!(created.path, "/home/agent/.hermes/profiles/scout");
+    assert!(!created.soul_written);
+
+    let soul = connection
+        .client
+        .request_for_profile(
+            "scout",
+            "profiles.configure",
+            profile_soul_params("scout", "Be concise."),
+        )
+        .expect("soul save succeeds");
+    let soul: ProfilesConfigureResult = serde_json::from_value(soul).unwrap();
+    assert_eq!(soul.applied.soul, Some(true));
+
+    let first: ProfilesConfigureResult = serde_json::from_value(
+        connection
+            .client
+            .request_for_profile(
+                "scout",
+                "profiles.configure",
+                profile_model_params("scout", "anthropic", "claude-opus-4.1", false),
+            )
+            .expect("first model pin answers confirmation"),
+    )
+    .unwrap();
+    assert_eq!(first.confirm_required, Some(true));
+    assert_eq!(
+        first.confirm_message.as_deref(),
+        Some("This model is expensive.")
+    );
+    assert_eq!(first.applied.model, None);
+
+    let confirmed: ProfilesConfigureResult = serde_json::from_value(
+        connection
+            .client
+            .request_for_profile(
+                "scout",
+                "profiles.configure",
+                profile_model_params("scout", "anthropic", "claude-opus-4.1", true),
+            )
+            .expect("confirmed model pin succeeds"),
+    )
+    .unwrap();
+    assert_eq!(confirmed.applied.model, Some(true));
+
+    let described: ProfilesDescribeResult = serde_json::from_value(
+        connection
+            .client
+            .request_for_profile(
+                "scout",
+                "profiles.describe",
+                profile_describe_params("scout"),
+            )
+            .expect("describe succeeds"),
+    )
+    .unwrap();
+    assert_eq!(described.name, "scout");
+    assert_eq!(described.description, "Scout desc");
+    assert_eq!(described.soul, "Be concise.");
+    assert_eq!(described.model.provider, "anthropic");
+    assert_eq!(described.model.default, "claude-opus-4.1");
+    assert!(!described.toolsets_pinned);
     server.await.unwrap();
     connection.join();
 }

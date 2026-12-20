@@ -18,10 +18,23 @@ pub struct PreferenceModel {
     pub model: String,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolActionPreview {
+    /// Show a newly arrived action as a separate row beneath its collapsed group.
+    #[default]
+    Separate,
+    /// Append the newly arrived action briefly to the group's header text.
+    Inline,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preferences {
     #[serde(default)]
     pub active_profile: Option<String>,
+    /// Default agent used for new chats / initial profile when set.
+    #[serde(default)]
+    pub default_profile: Option<String>,
     /// `Some(true)` dark, `Some(false)` light, `None` follow the system.
     #[serde(default)]
     pub appearance: Option<bool>,
@@ -31,18 +44,27 @@ pub struct Preferences {
     pub reasoning_effort: Option<String>,
     #[serde(default)]
     pub fast_mode: Option<bool>,
+    /// How new live tool actions are previewed while their group is collapsed.
+    #[serde(default)]
+    pub tool_action_preview: ToolActionPreview,
 }
 
 impl Preferences {
     pub fn from_state(
         profile: &str,
+        default_profile: Option<&str>,
         appearance: Option<bool>,
         choice: Option<&ModelChoice>,
         effort: &str,
         fast: bool,
+        tool_action_preview: ToolActionPreview,
     ) -> Self {
         Self {
             active_profile: Some(profile.trim().to_owned()).filter(|profile| !profile.is_empty()),
+            default_profile: default_profile
+                .map(str::trim)
+                .filter(|profile| !profile.is_empty())
+                .map(str::to_owned),
             appearance,
             preferred_model: choice.map(|choice| PreferenceModel {
                 provider: choice.provider.clone(),
@@ -51,6 +73,7 @@ impl Preferences {
             }),
             reasoning_effort: Some(effort.trim().to_ascii_lowercase()),
             fast_mode: Some(fast),
+            tool_action_preview,
         }
     }
 }
@@ -141,6 +164,7 @@ mod tests {
         let path = dir.join("nested").join("preferences.json");
         let prefs = Preferences {
             active_profile: Some("karolina".to_owned()),
+            default_profile: Some("default".to_owned()),
             appearance: Some(true),
             preferred_model: Some(PreferenceModel {
                 provider: "anthropic".to_owned(),
@@ -149,6 +173,7 @@ mod tests {
             }),
             reasoning_effort: Some("high".to_owned()),
             fast_mode: Some(true),
+            tool_action_preview: ToolActionPreview::Inline,
         };
         save_to(&path, &prefs).expect("save");
         assert_eq!(load_from(&path), prefs);
@@ -157,6 +182,7 @@ mod tests {
         assert!(!raw.contains("cookie"));
         assert!(!raw.contains("ticket"));
         assert!(raw.contains("appearance"));
+        assert!(raw.contains("tool_action_preview"));
         // Corrupt files fall back to defaults rather than blocking startup.
         fs::write(&path, "{not json").expect("corrupt");
         assert_eq!(load_from(&path), Preferences::default());

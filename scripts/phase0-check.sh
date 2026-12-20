@@ -30,6 +30,9 @@ mkdir -p target/phase0
 "$CARGO" run -q -p hermes-rune -- --scene session-menu --snap target/phase0/session-menu.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene profiles --snap target/phase0/profiles.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene agents --snap target/phase0/agents.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene agent-instructions --snap target/phase0/agent-instructions.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene agent-model --snap target/phase0/agent-model.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene agent-create --snap target/phase0/agent-create.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene attachments --snap target/phase0/attachments.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene media --snap target/phase0/media.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene streaming --snap target/phase0/streaming.png --size 1240x800

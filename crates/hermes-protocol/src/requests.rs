@@ -197,6 +197,42 @@ pub fn profile_bot_meta_params(
     params
 }
 
+/// `profiles.create` (new profile or duplicate of `clone_from`). Optional soul/persona is written
+/// by the owner when accepted; older owners may ignore it.
+pub fn profile_create_params(name: &str, clone_from: Option<&str>, soul: Option<&str>) -> Value {
+    let mut params = json!({"name": name});
+    if let Some(source) = clone_from
+        .map(str::trim)
+        .filter(|source| !source.is_empty())
+    {
+        params["clone_from"] = json!(source);
+    }
+    if let Some(soul) = soul.filter(|soul| !soul.trim().is_empty()) {
+        params["soul"] = json!(soul);
+    }
+    params
+}
+
+/// `profiles.configure` updating only the profile's SOUL.md instructions.
+pub fn profile_soul_params(name: &str, soul: &str) -> Value {
+    json!({"name": name, "soul": soul})
+}
+
+/// `profiles.configure` pinning the profile's default model/provider. A guarded model answers
+/// `confirm_required` + `confirm_message` and writes nothing until resent with
+/// `confirm_expensive_model: true`.
+pub fn profile_model_params(name: &str, provider: &str, model: &str, confirmed: bool) -> Value {
+    let mut params = json!({
+        "name": name,
+        "provider": provider,
+        "model": model,
+    });
+    if confirmed {
+        params["confirm_expensive_model"] = json!(true);
+    }
+    params
+}
+
 pub fn profile_describe_params(name: &str) -> Value {
     json!({"name": name})
 }
@@ -722,6 +758,31 @@ mod tests {
         assert_eq!(
             events_since_params("rt-1", Some(17), Some("epoch-1")),
             json!({"session_id": "rt-1", "last_seen": 17, "replay_epoch": "epoch-1"})
+        );
+        assert_eq!(
+            profile_create_params("scout", Some("default"), Some("You are Scout.")),
+            json!({"name": "scout", "clone_from": "default", "soul": "You are Scout."})
+        );
+        assert_eq!(
+            profile_create_params("fresh", None, None),
+            json!({"name": "fresh"})
+        );
+        assert_eq!(
+            profile_soul_params("scout", "Be concise."),
+            json!({"name": "scout", "soul": "Be concise."})
+        );
+        assert_eq!(
+            profile_model_params("scout", "anthropic", "claude-opus-4.1", false),
+            json!({"name": "scout", "provider": "anthropic", "model": "claude-opus-4.1"})
+        );
+        assert_eq!(
+            profile_model_params("scout", "anthropic", "claude-opus-4.1", true),
+            json!({
+                "name": "scout",
+                "provider": "anthropic",
+                "model": "claude-opus-4.1",
+                "confirm_expensive_model": true
+            })
         );
         assert_eq!(
             profile_bot_meta_params(

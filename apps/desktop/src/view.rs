@@ -16,6 +16,7 @@ use crate::markdown::{
     Block, Inline, SyntaxClass, SyntaxSpan, TableAlign, highlight_code, parse_blocks, parse_inline,
 };
 use crate::media::{self, MediaStatus};
+use crate::preferences::ToolActionPreview;
 use crate::state::{AttachmentKind, ComposerAttachment};
 use crate::state::{
     Phase, REASONING_EFFORTS, SignInState, State, clip, effort_label, effort_short_label,
@@ -1619,10 +1620,17 @@ fn transcript(state: &State, p: &Palette, dark: bool) -> El {
         let last_user = entries
             .iter()
             .rposition(|entry| entry.role == EntryRole::User);
-        let media_generation = state.media.generation();
+        let media_generation = state.media.render_generation();
         let active_profile = state.profiles.iter().find(|row| row.name == state.profile);
-        let avatar_version =
-            agent_avatar::avatar_visual_version(active_profile, state.avatar_photos.generation());
+        let avatar_version = agent_avatar::avatar_visual_version(
+            active_profile,
+            state.avatar_photos.render_generation(),
+        );
+        let now = unix_now_seconds();
+        let preview_mode = match state.tool_action_preview_mode {
+            ToolActionPreview::Separate => 0_u8,
+            ToolActionPreview::Inline => 1_u8,
+        };
         let mut index = 0;
         while index < entries.len() {
             let entry = &entries[index];
@@ -1632,13 +1640,25 @@ fn transcript(state: &State, p: &Palette, dark: bool) -> El {
                 let first_id = entry.id.clone();
                 let group_state_key = format!("{}:{first_id}", state.transcript_epoch());
                 let open = state.tool_group_expanded(&group_state_key);
+                let slots = &entries[index..group.end];
+                let preview_entry = if !open
+                    && let Some(preview) = state.active_tool_action_preview(now)
+                    && preview.group_key == group_state_key
+                {
+                    slots.iter().find(|entry| entry.id == preview.entry_id)
+                } else {
+                    None
+                };
+                let preview_id = preview_entry.map(|entry| entry.id.as_str());
                 let version = (
                     dark,
                     open,
                     group.running,
                     group.started_at.map(f64::to_bits),
                     group.duration_seconds.map(f64::to_bits),
-                    entries[index..group.end]
+                    preview_mode,
+                    preview_id,
+                    slots
                         .iter()
                         .map(|entry| {
                             (
@@ -1657,9 +1677,16 @@ fn transcript(state: &State, p: &Palette, dark: bool) -> El {
                 );
                 let memo_id = format!("{transcript_key}-tool-group-{first_id}");
                 let widget_key = memo_id.clone();
-                let slots = &entries[index..group.end];
                 column = column.child(memo(memo_id, version, || {
-                    tool_group(widget_key, group_state_key, open, group, slots, p)
+                    tool_group(
+                        widget_key,
+                        group_state_key,
+                        open,
+                        (state.tool_action_preview_mode, preview_entry),
+                        group,
+                        slots,
+                        p,
+                    )
                 }));
                 index = group.end;
                 continue;
@@ -2122,10 +2149,12 @@ fn tool_group(
     widget_key: String,
     toggle_state_key: String,
     open: bool,
+    preview: (ToolActionPreview, Option<&Entry>),
     group: ToolGroup,
     entries: &[Entry],
     p: &Palette,
 ) -> El {
+    let (preview_mode, preview_entry) = preview;
     let first_id = &entries[0].id;
     let summary = tool_group_summary(group);
     let count = entries.len();
@@ -2134,11 +2163,18 @@ fn tool_group(
     } else {
         format!("{count} actions")
     };
-    let toggle = row()
+    let inline_preview = (preview_mode == ToolActionPreview::Inline && !open)
+        .then(|| preview_entry.map(tool_action_preview_label))
+        .flatten();
+    let preview_accessibility = inline_preview
+        .as_deref()
+        .map(|label| format!(" Preview: {label}."))
+        .unwrap_or_default();
+    let mut toggle = row()
         .key(format!("tool-group-toggle-{first_id}"))
         .role("button")
         .label(format!(
-            "{summary}, {count_label}. {}",
+            "{summary}, {count_label}.{preview_accessibility} {}",
             if open {
                 "Collapse agent actions"
             } else {
@@ -2169,6 +2205,17 @@ fn tool_group(
                 .a11y_hidden(),
         )
         .child(text(summary).font(SMALL_STRONG).color(p.text_muted));
+    if let Some(label) = inline_preview {
+        toggle = toggle.child(
+            text(format!("· {label}"))
+                .key(format!("tool-group-inline-preview-{first_id}"))
+                .font(SMALL)
+                .color(p.text_faint)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+    }
     let mut body = col()
         .key(format!("tool-group-body-{first_id}"))
         .w_full()
@@ -2182,12 +2229,52 @@ fn tool_group(
         ));
     }
     let body = body.animated_height_auto(open, Curve::tween_proportional(0.22, Easing::EASE_OUT));
-    col()
-        .key(widget_key)
-        .w_full()
-        .gap(3.0)
-        .child(toggle)
-        .child(body)
+    let mut group = col().key(widget_key).w_full().gap(3.0).child(toggle);
+    if preview_mode == ToolActionPreview::Separate {
+        let mut preview_body = col()
+            .key(format!("tool-group-preview-body-{first_id}"))
+            .w_full()
+            .min_w(0.0);
+        if let Some(entry) = preview_entry {
+            preview_body = preview_body.child(tool_row(
+                format!("tool-group-preview-row-{}", entry.id),
+                entry,
+                p,
+            ));
+        }
+        let preview_body = preview_body.animated_height_auto(
+            preview_entry.is_some() && !open,
+            Curve::tween_proportional(0.22, Easing::EASE_OUT),
+        );
+        group = group.child(preview_body);
+    }
+    group.child(body)
+}
+
+fn tool_action_preview_label(entry: &Entry) -> String {
+    let title = entry
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let detail = entry
+        .detail
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (title, detail) {
+        (Some(title), Some(detail)) if title != detail => format!("{title}: {detail}"),
+        (Some(title), _) => title.to_owned(),
+        (None, Some(detail)) => detail.to_owned(),
+        (None, None) => {
+            let text = entry.text.trim();
+            if text.is_empty() {
+                "Action".to_owned()
+            } else {
+                clip(text, 60)
+            }
+        }
+    }
 }
 
 fn tool_row(key: String, entry: &Entry, p: &Palette) -> El {
@@ -3329,9 +3416,23 @@ fn agents_panel(state: &State, p: &Palette) -> El {
         .min_h(0.0)
         .gap(6.0)
         .child(
-            text("AGENTS")
-                .font(TextStyle::new(10.5, 700.0).lh(14.0))
-                .color(p.text_faint),
+            row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    text("AGENTS")
+                        .font(TextStyle::new(10.5, 700.0).lh(14.0))
+                        .color(p.text_faint),
+                )
+                .child(el().grow(1.0))
+                .child(agent_action_button(
+                    "agent-create",
+                    "New agent",
+                    !state.agent_busy && !state.agent_manage_busy,
+                    p,
+                    |s| s.open_create_agent_dialog(None),
+                )),
         )
         .child(
             col()
@@ -3346,21 +3447,64 @@ fn agents_panel(state: &State, p: &Palette) -> El {
                 .scroll_bar_styled(avatar_scroll_bar(p)),
         );
 
-    let detail: El = if let Some(profile) = state.agent_profile() {
-        agent_identity_editor(state, profile, p)
-    } else {
-        col()
-            .key("agent-empty-detail")
-            .w_full()
-            .grow(1.0)
-            .items_center()
-            .justify_center()
-            .child(
-                text("Select an agent to edit its artwork and name.")
-                    .font(BODY)
-                    .color(p.text_muted),
-            )
-    };
+    let mut detail = col().key("agent-detail").w_full().gap(12.0).pr(10.0);
+    if let Some(error) = &state.agent_error {
+        detail = detail.child(
+            text(error.clone())
+                .key("agent-error-banner")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.danger)
+                .px(10.0)
+                .py(8.0)
+                .radius(8.0)
+                .fill(p.danger_bg)
+                .border(1.0, p.danger),
+        );
+    }
+    match state.agent_dialog {
+        crate::state::AgentDialog::Create => {
+            detail = detail.child(agent_create_dialog(state, p));
+        }
+        crate::state::AgentDialog::Rename => {
+            detail = detail.child(agent_rename_dialog(state, p));
+        }
+        crate::state::AgentDialog::Delete => {
+            detail = detail.child(agent_delete_dialog(state, p));
+        }
+        crate::state::AgentDialog::None => {
+            if let Some(profile) = state.agent_profile() {
+                detail = detail.child(agent_section_tabs(state, p));
+                detail = match state.agent_section {
+                    crate::state::AgentSection::General => {
+                        detail.child(agent_identity_editor(state, profile, p))
+                    }
+                    crate::state::AgentSection::Instructions => {
+                        detail.child(agent_instructions_editor(state, p))
+                    }
+                    crate::state::AgentSection::Model => {
+                        detail.child(agent_model_editor(state, profile, p))
+                    }
+                };
+            } else {
+                detail = detail.child(
+                    col()
+                        .key("agent-empty-detail")
+                        .w_full()
+                        .items_center()
+                        .justify_center()
+                        .py(60.0)
+                        .child(
+                            text("Select an agent to edit its instructions, model and appearance.")
+                                .font(BODY)
+                                .color(p.text_muted),
+                        ),
+                );
+            }
+        }
+    }
+    let detail: El = detail;
 
     let body = row()
         .w_full()
@@ -3429,7 +3573,7 @@ fn agents_panel(state: &State, p: &Palette) -> El {
         )
         .child(body)
         .child(
-            text("Appearance is stored on the gateway in profile.yaml and synchronizes across clients.")
+            text("Agent settings are stored on the gateway: appearance in profile.yaml, instructions in SOUL.md and the default model in the profile configuration.")
                 .w_full()
                 .wrap()
                 .font(SMALL)
@@ -3442,10 +3586,67 @@ fn agent_identity_editor(state: &State, profile: &ProfileRow, p: &Palette) -> El
     let label = profile_label_for(profile);
     let busy = state.agent_busy;
     let description = agent_avatar::profile_description(profile);
+    let management_enabled = !busy && !state.agent_manage_busy;
+    let is_default = state.is_default_agent(&profile.name);
+    let is_builtin_default = profile.is_default || profile.name == "default";
     let mut identity = col()
         .key("agent-identity")
         .w_full()
         .gap(12.0)
+        .child(
+            row()
+                .key("agent-management-actions")
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .flex_wrap()
+                .child(agent_action_button(
+                    "agent-rename",
+                    "Rename",
+                    management_enabled,
+                    p,
+                    |s| s.open_rename_agent_dialog(),
+                ))
+                .child(agent_action_button(
+                    "agent-duplicate",
+                    "Duplicate",
+                    management_enabled,
+                    p,
+                    |s| {
+                        let source = s.agent_settings_profile.clone();
+                        s.open_create_agent_dialog(source.as_deref());
+                    },
+                ))
+                .child(agent_action_button(
+                    "agent-delete",
+                    "Delete",
+                    management_enabled && !is_builtin_default && !is_default,
+                    p,
+                    |s| s.open_delete_agent_dialog(),
+                ))
+                .child(el().grow(1.0))
+                .child(if is_default {
+                    row()
+                        .key("agent-default-badge")
+                        .items_center()
+                        .gap(4.0)
+                        .h(30.0)
+                        .px(10.0)
+                        .center()
+                        .radius(8.0)
+                        .fill(p.accent_soft)
+                        .border(1.0, p.accent)
+                        .child(text("✓ Default agent").font(SMALL_STRONG).color(p.accent))
+                } else {
+                    agent_action_button(
+                        "agent-make-default",
+                        "Make default",
+                        management_enabled,
+                        p,
+                        |s| s.make_default_agent(),
+                    )
+                }),
+        )
         .child(
             row()
                 .w_full()
@@ -3711,22 +3912,697 @@ fn agent_identity_editor(state: &State, profile: &ProfileRow, p: &Palette) -> El
             .child(actions)
             .child(grid),
     );
-    if let Some(error) = &state.agent_error {
-        identity = identity.child(
-            text(error.clone())
-                .key("agent-error-banner")
+    identity
+}
+
+fn agent_section_tabs(state: &State, p: &Palette) -> El {
+    let sections = [
+        (
+            crate::state::AgentSection::General,
+            "General",
+            "agent-tab-general",
+        ),
+        (
+            crate::state::AgentSection::Instructions,
+            "Instructions",
+            "agent-tab-instructions",
+        ),
+        (
+            crate::state::AgentSection::Model,
+            "Model",
+            "agent-tab-model",
+        ),
+    ];
+    let mut tabs = row().key("agent-tabs").w_full().items_center().gap(6.0);
+    for (section, label, key) in sections {
+        let selected = state.agent_section == section;
+        tabs = tabs.child(
+            row()
+                .key(key)
+                .role("button")
+                .label(label)
+                .checked(selected)
+                .focusable(!state.agent_manage_busy)
+                .press_on_return()
+                .h(32.0)
+                .px(12.0)
+                .center()
+                .radius(8.0)
+                .fill(if selected { p.accent_soft } else { p.panel_alt })
+                .border(1.0, if selected { p.accent } else { p.border_soft })
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .on_press(move |s: &mut State| s.set_agent_section(section))
+                .child(text(label).font(SMALL_STRONG).color(if selected {
+                    p.accent
+                } else {
+                    p.text_muted
+                })),
+        );
+    }
+    col()
+        .key("agent-tabs-shell")
+        .w_full()
+        .gap(8.0)
+        .child(tabs)
+        .child(el().w_full().h(1.0).fill(p.border_soft))
+}
+
+fn agent_dialog_card(key: &str, title: &str, subtitle: &str, p: &Palette) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .gap(10.0)
+        .px(14.0)
+        .py(14.0)
+        .radius(12.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border)
+        .child(text(title).font(H2).color(p.text))
+        .child(
+            text(subtitle)
                 .w_full()
                 .wrap()
                 .font(SMALL)
-                .color(p.danger)
-                .px(10.0)
-                .py(8.0)
-                .radius(8.0)
-                .fill(p.danger_bg)
-                .border(1.0, p.danger),
+                .color(p.text_muted),
+        )
+}
+
+fn agent_create_dialog(state: &State, p: &Palette) -> El {
+    let busy = state.agent_manage_busy;
+    let duplicate = state.agent_dialog_target.is_some();
+    let title = if duplicate {
+        "Duplicate agent"
+    } else {
+        "New agent"
+    };
+    let subtitle = if duplicate {
+        "Create a new agent with its own folder. Choose what the copy starts from."
+    } else {
+        "Give the agent a canonical name and optionally start from another agent's profile."
+    };
+    let mut choices = row()
+        .key("agent-clone-sources")
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .flex_wrap()
+        .child(agent_toggle_button(
+            "agent-clone-source-none",
+            "Fresh profile",
+            state.agent_dialog_clone_from.is_none(),
+            !busy,
+            p,
+            |s| s.select_agent_clone_source(None),
+        ));
+    for (index, profile) in state.profiles.iter().enumerate() {
+        let selected = state.agent_dialog_clone_from.as_deref() == Some(profile.name.as_str());
+        let label = format!("Clone {}", profile_label_for(profile));
+        let name = profile.name.clone();
+        choices = choices.child(agent_toggle_button(
+            &format!("agent-clone-source-{index}"),
+            &label,
+            selected,
+            !busy,
+            p,
+            move |s| s.select_agent_clone_source(Some(&name)),
+        ));
+    }
+    agent_dialog_card("agent-create-dialog", title, subtitle, p)
+        .child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(text("NAME").font(SMALL_STRONG).color(p.text_faint))
+                .child(
+                    text_input(
+                        &state.agent_dialog_name,
+                        TextStyle::new(13.0, 400.0).lh(18.0),
+                    )
+                    .key("agent-create-name")
+                    .label("New agent name")
+                    .placeholder("my-agent", p.text_faint)
+                    .single_line()
+                    .disabled(busy)
+                    .color(p.text)
+                    .w_full()
+                    .h(34.0)
+                    .px(9.0)
+                    .radius(8.0)
+                    .fill(p.panel)
+                    .border(1.0, p.border_soft)
+                    .focus_border(p.accent)
+                    .on_edit(|s: &mut State| &mut s.agent_dialog_name)
+                    .on_submit(|s: &mut State, _| s.submit_agent_dialog()),
+                )
+                .child(
+                    text("Lowercase letters, digits, `-` or `_` (1-64, starting with a letter or digit).")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text_faint),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(text("CLONE FROM").font(SMALL_STRONG).color(p.text_faint))
+                .child(choices)
+                .child(
+                    text("Copies the source agent's skills and configuration into the new agent.")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text_faint),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(
+                    text("SOUL.md (OPTIONAL)")
+                        .font(SMALL_STRONG)
+                        .color(p.text_faint),
+                )
+                .child(
+                    text_input(
+                        &state.agent_dialog_soul,
+                        TextStyle::new(13.0, 400.0).lh(18.0),
+                    )
+                    .key("agent-create-soul")
+                    .label("Initial SOUL.md instructions")
+                    .placeholder("Initial persona and instructions (optional)", p.text_faint)
+                    .disabled(busy)
+                    .color(p.text)
+                    .w_full()
+                    .min_h(64.0)
+                    .max_h(110.0)
+                    .px(9.0)
+                    .py(7.0)
+                    .radius(8.0)
+                    .fill(p.panel)
+                    .border(1.0, p.border_soft)
+                    .focus_border(p.accent)
+                    .on_edit(|s: &mut State| &mut s.agent_dialog_soul),
+                )
+                .child(
+                    text("Optional. Older gateways receive it right after profile creation.")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text_faint),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(button(
+                    "agent-create-submit",
+                    if busy {
+                        "Creating…"
+                    } else if duplicate {
+                        "Duplicate agent"
+                    } else {
+                        "Create agent"
+                    },
+                    p,
+                    ButtonKind::Primary,
+                    !busy,
+                    |s| s.submit_agent_dialog(),
+                ))
+                .child(button(
+                    "agent-create-cancel",
+                    "Cancel",
+                    p,
+                    ButtonKind::Secondary,
+                    !busy,
+                    |s| s.cancel_agent_dialog(),
+                )),
+        )
+}
+
+fn agent_rename_dialog(state: &State, p: &Palette) -> El {
+    let busy = state.agent_manage_busy;
+    let target = state
+        .agent_dialog_target
+        .as_deref()
+        .and_then(|name| state.profiles.iter().find(|row| row.name == name));
+    let is_default = target.is_some_and(|row| row.is_default);
+    let current = target.map(profile_label_for).unwrap_or_default();
+    let title = if is_default {
+        "Rename default agent"
+    } else {
+        "Rename agent"
+    };
+    let subtitle = if is_default {
+        format!(
+            "The canonical id stays `default`. This changes only the presentation name shown for {current}."
+        )
+    } else {
+        format!(
+            "This moves {current}'s profile folder to the new canonical name. Sessions and the current selection follow the rename."
+        )
+    };
+    agent_dialog_card("agent-rename-dialog", title, &subtitle, p)
+        .child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(
+                    text(if is_default { "DISPLAY NAME" } else { "NEW NAME" })
+                        .font(SMALL_STRONG)
+                        .color(p.text_faint),
+                )
+                .child(
+                    text_input(
+                        &state.agent_dialog_name,
+                        TextStyle::new(13.0, 400.0).lh(18.0),
+                    )
+                    .key("agent-rename-input")
+                    .label("Agent name")
+                    .placeholder("agent-name", p.text_faint)
+                    .single_line()
+                    .disabled(busy)
+                    .color(p.text)
+                    .w_full()
+                    .h(34.0)
+                    .px(9.0)
+                    .radius(8.0)
+                    .fill(p.panel)
+                    .border(1.0, p.border_soft)
+                    .focus_border(p.accent)
+                    .on_edit(|s: &mut State| &mut s.agent_dialog_name)
+                    .on_submit(|s: &mut State, _| s.submit_agent_dialog()),
+                )
+                .child(
+                    text(if is_default {
+                        "Any non-empty display name is allowed; the canonical id remains `default`."
+                    } else {
+                        "Lowercase letters, digits, `-` or `_`; 1-64 characters, starting with a letter or digit."
+                    })
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.text_faint),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(button(
+                    "agent-rename-submit",
+                    if busy { "Saving…" } else { "Save name" },
+                    p,
+                    ButtonKind::Primary,
+                    !busy,
+                    |s| s.submit_agent_dialog(),
+                ))
+                .child(button(
+                    "agent-rename-cancel",
+                    "Cancel",
+                    p,
+                    ButtonKind::Secondary,
+                    !busy,
+                    |s| s.cancel_agent_dialog(),
+                )),
+        )
+}
+
+fn agent_delete_dialog(state: &State, p: &Palette) -> El {
+    let busy = state.agent_manage_busy;
+    let label = state
+        .agent_dialog_target
+        .as_deref()
+        .and_then(|name| state.profiles.iter().find(|row| row.name == name))
+        .map(profile_label_for)
+        .unwrap_or_else(|| "this agent".to_owned());
+    let subtitle = format!(
+        "Delete {label}? Its profile folder, skills and saved instructions are removed from the gateway. This cannot be undone."
+    );
+    agent_dialog_card(
+        "agent-delete-dialog",
+        &format!("Delete {label}?"),
+        &subtitle,
+        p,
+    )
+    .child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(button(
+                "agent-delete-submit",
+                if busy { "Deleting…" } else { "Delete agent" },
+                p,
+                ButtonKind::Danger,
+                !busy,
+                |s| s.submit_agent_dialog(),
+            ))
+            .child(button(
+                "agent-delete-cancel",
+                "Cancel",
+                p,
+                ButtonKind::Secondary,
+                !busy,
+                |s| s.cancel_agent_dialog(),
+            )),
+    )
+}
+
+fn agent_instructions_editor(state: &State, p: &Palette) -> El {
+    let loading = state.agent_describe_loading;
+    let busy = state.agent_soul_busy;
+    let dirty = state.agent_soul_dirty();
+    let editable = !loading && !busy;
+    let char_count = state.agent_soul_draft.text.chars().count();
+    let mut footer = row()
+        .key("agent-soul-footer")
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .child(
+            text(format!("{char_count} characters"))
+                .key("agent-soul-count")
+                .font(SMALL)
+                .color(p.text_faint)
+                .grow(1.0),
+        );
+    if dirty {
+        footer = footer.child(
+            text("Unsaved changes")
+                .key("agent-soul-dirty")
+                .font(SMALL_STRONG)
+                .color(p.warning),
         );
     }
-    identity
+    footer = footer
+        .child(agent_action_button(
+            "agent-soul-cancel",
+            "Cancel",
+            dirty && !busy && !loading,
+            p,
+            |s| s.cancel_agent_soul(),
+        ))
+        .child(agent_action_button(
+            "agent-soul-save",
+            if busy {
+                "Saving…"
+            } else {
+                "Save instructions"
+            },
+            dirty && !busy && !loading,
+            p,
+            |s| s.save_agent_soul(),
+        ));
+    col()
+        .key("agent-instructions")
+        .w_full()
+        .gap(8.0)
+        .child(
+            text("SOUL.md")
+                .font(SMALL_STRONG)
+                .color(p.text_faint),
+        )
+        .child(
+            text("Defines this agent's persona, goals and operating rules. The gateway writes it to the agent's SOUL.md and reuses it as the system prompt for this profile.")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        )
+        .child(
+            text_input(
+                &state.agent_soul_draft,
+                TextStyle::new(13.0, 400.0).lh(19.0),
+            )
+            .key("agent-soul-input")
+            .label("SOUL.md instructions")
+            .placeholder("Describe who this agent is and how it should work…", p.text_faint)
+            .disabled(!editable)
+            .color(p.text)
+            .w_full()
+            .min_h(200.0)
+            .max_h(300.0)
+            .px(10.0)
+            .py(9.0)
+            .radius(9.0)
+            .fill(p.panel_alt)
+            .border(1.0, p.border_soft)
+            .focus_border(p.accent)
+            .on_edit(|s: &mut State| &mut s.agent_soul_draft),
+        )
+        .child(if loading {
+            text("Loading instructions…")
+                .key("agent-soul-loading")
+                .font(SMALL)
+                .color(p.text_faint)
+        } else {
+            text("Saved to the selected profile only. Other agents keep their own instructions.")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_faint)
+        })
+        .child(footer)
+}
+
+fn agent_model_editor(state: &State, profile: &ProfileRow, p: &Palette) -> El {
+    let (current_provider, current_model) = if state.agent_describe_for.as_deref()
+        == Some(profile.name.as_str())
+        && let Some(describe) = &state.agent_describe
+    {
+        (
+            describe.model.provider.clone(),
+            describe.model.default.clone(),
+        )
+    } else {
+        (
+            profile.provider.clone().unwrap_or_default(),
+            profile.model.clone().unwrap_or_default(),
+        )
+    };
+    let provider_label = |slug: &str| {
+        state
+            .agent_model_providers
+            .iter()
+            .find(|provider| provider.slug == slug)
+            .map(|provider| {
+                if provider.name.trim().is_empty() {
+                    provider.slug.clone()
+                } else {
+                    provider.name.clone()
+                }
+            })
+            .unwrap_or_else(|| slug.to_owned())
+    };
+    let current_label = if current_model.trim().is_empty() {
+        "Inherits the gateway default model.".to_owned()
+    } else if current_provider.trim().is_empty() {
+        current_model.clone()
+    } else {
+        format!("{} · {}", provider_label(&current_provider), current_model)
+    };
+    let busy = state.agent_model_busy;
+    let mut section = col()
+        .key("agent-model")
+        .w_full()
+        .gap(10.0)
+        .child(text("DEFAULT MODEL").font(SMALL_STRONG).color(p.text_faint))
+        .child(
+            text("Pin the provider and model new chats with this agent start on. Existing sessions keep their own selection until changed.")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        )
+        .child(
+            col()
+                .key("agent-model-current")
+                .w_full()
+                .gap(3.0)
+                .px(10.0)
+                .py(8.0)
+                .radius(9.0)
+                .fill(p.panel_alt)
+                .border(1.0, p.border_soft)
+                .child(
+                    text("Current default")
+                        .font(SMALL_STRONG)
+                        .color(p.text_faint),
+                )
+                .child(text(current_label).font(BODY).color(p.text)),
+        );
+    if let Some(pending) = state
+        .pending_agent_model_confirmation
+        .as_ref()
+        .filter(|pending| pending.profile == profile.name)
+    {
+        section = section.child(
+            col()
+                .key("agent-model-confirm-card")
+                .w_full()
+                .gap(8.0)
+                .px(12.0)
+                .py(10.0)
+                .radius(10.0)
+                .fill(p.accent_soft)
+                .border(1.0, p.accent)
+                .child(
+                    text(format!(
+                        "Confirm pin to {} · {}",
+                        pending.provider_label, pending.model
+                    ))
+                    .font(BODY_STRONG)
+                    .color(p.text),
+                )
+                .child(
+                    text(pending.message.clone())
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text_muted),
+                )
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .child(agent_action_button(
+                            "agent-model-confirm-yes",
+                            "Pin model",
+                            !busy,
+                            p,
+                            |s| s.confirm_agent_model_pin(),
+                        ))
+                        .child(agent_action_button(
+                            "agent-model-confirm-no",
+                            "Cancel",
+                            !busy,
+                            p,
+                            |s| s.cancel_agent_model_pin(),
+                        )),
+                ),
+        );
+    }
+    if state.agent_model_loading {
+        section = section.child(
+            text("Loading available models…")
+                .key("agent-model-loading")
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+    } else if state.agent_model_providers.is_empty() {
+        section = section.child(
+            text("No model catalog was reported for this agent. Configure a provider on the gateway or retry.")
+                .key("agent-model-empty")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted)
+                .px(10.0)
+                .py(10.0)
+                .radius(9.0)
+                .fill(p.panel_alt)
+                .border(1.0, p.border_soft),
+        );
+    }
+    for (provider_index, provider) in state.agent_model_providers.iter().enumerate() {
+        let label = if provider.name.trim().is_empty() {
+            provider.slug.clone()
+        } else {
+            provider.name.clone()
+        };
+        let mut card = col()
+            .key(format!("agent-model-provider-{provider_index}"))
+            .w_full()
+            .gap(6.0)
+            .px(10.0)
+            .py(9.0)
+            .radius(10.0)
+            .fill(p.panel)
+            .border(1.0, p.border_soft)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .child(text(label.clone()).font(SMALL_STRONG).color(p.text))
+                    .child(text(provider.slug.clone()).font(SMALL).color(p.text_faint))
+                    .child(el().grow(1.0)),
+            );
+        if provider.authenticated == Some(false)
+            || provider
+                .warning
+                .as_deref()
+                .is_some_and(|warning| !warning.trim().is_empty())
+        {
+            let warning = provider
+                .warning
+                .clone()
+                .filter(|warning| !warning.trim().is_empty())
+                .unwrap_or_else(|| "Provider is not signed in.".to_owned());
+            card = card.child(
+                text(format!("⚠ {warning}"))
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.warning),
+            );
+        }
+        let mut models = row().w_full().items_center().gap(6.0).flex_wrap();
+        for (model_index, model) in provider.models.iter().enumerate() {
+            let selected = current_provider == provider.slug && current_model == *model;
+            let slug = provider.slug.clone();
+            let model_name = model.clone();
+            let enabled = !busy && !selected;
+            let mut choice = row()
+                .key(format!("agent-model-{provider_index}-{model_index}"))
+                .role("button")
+                .label(format!("Pin {model} on {label}"))
+                .checked(selected)
+                .focusable(enabled)
+                .press_on_return()
+                .h(30.0)
+                .px(9.0)
+                .items_center()
+                .gap(5.0)
+                .radius(8.0)
+                .fill(if selected { p.accent_soft } else { p.panel_alt })
+                .border(1.0, if selected { p.accent } else { p.border_soft })
+                .child(text(model.clone()).font(SMALL_STRONG).color(if selected {
+                    p.accent
+                } else {
+                    p.text
+                }));
+            if selected {
+                choice = choice.child(text("✓").font(SMALL_STRONG).color(p.accent));
+            }
+            if enabled {
+                choice = choice
+                    .hover_fill(p.hover)
+                    .press_fill(p.selected)
+                    .on_press(move |s: &mut State| s.choose_agent_model(&slug, &model_name));
+            } else {
+                choice = choice.disabled(true);
+            }
+            models = models.child(choice);
+        }
+        if provider.models.is_empty() {
+            models = models.child(
+                text("No models reported for this provider.")
+                    .font(SMALL)
+                    .color(p.text_faint),
+            );
+        }
+        card = card.child(models);
+        section = section.child(card);
+    }
+    section
 }
 
 fn model_confirm_card(state: &State, p: &Palette) -> El {
@@ -3890,6 +4766,43 @@ fn settings_popup(state: &State, p: &Palette) -> El {
         .child(el().w_full().h(1.0).fill(p.border_soft))
         .child(text("Appearance").font(SMALL_STRONG).color(p.text_muted))
         .child(appearance)
+        .child(el().w_full().h(1.0).fill(p.border_soft))
+        .child(
+            text("Agent actions")
+                .font(SMALL_STRONG)
+                .color(p.text_muted),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(settings_choice_button(
+                    "settings-action-preview-separate",
+                    "Separate",
+                    state.tool_action_preview_mode == ToolActionPreview::Separate,
+                    p,
+                    |s: &mut State| {
+                        s.set_tool_action_preview_mode(ToolActionPreview::Separate)
+                    },
+                ))
+                .child(settings_choice_button(
+                    "settings-action-preview-inline",
+                    "Inline",
+                    state.tool_action_preview_mode == ToolActionPreview::Inline,
+                    p,
+                    |s: &mut State| s.set_tool_action_preview_mode(ToolActionPreview::Inline),
+                )),
+        )
+        .child(
+            text(
+                "Action groups start collapsed. New live actions briefly appear as a separate row or inline after the header.",
+            )
+            .w_full()
+            .wrap()
+            .font(SMALL)
+            .color(p.text_faint),
+        )
         .child(el().w_full().h(1.0).fill(p.border_soft))
         .child(
             text("Connection & profile")

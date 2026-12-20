@@ -670,3 +670,116 @@ fn local_native_ticket_supports_a_profile_and_validated_pointer_socket() {
     let _ = std::fs::remove_dir_all(&home);
     let _ = std::fs::remove_dir_all(&runtime);
 }
+
+#[test]
+fn profile_rest_request_sends_token_and_json_bodies() {
+    let (base, requests, server) = spawn_mock(2, |request| {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("PATCH", "/api/profiles/research") => {
+                assert_eq!(
+                    request
+                        .headers
+                        .get("x-hermes-session-token")
+                        .map(String::as_str),
+                    Some("static-token")
+                );
+                let body: serde_json::Value =
+                    serde_json::from_str(&request.body).expect("JSON body");
+                assert_eq!(body, serde_json::json!({"new_name": "scout"}));
+                MockResponse::json(
+                    200,
+                    r#"{"ok":true,"name":"scout","path":"/home/agent/.hermes/profiles/scout"}"#,
+                )
+            }
+            ("DELETE", "/api/profiles/scout") => {
+                assert_eq!(
+                    request
+                        .headers
+                        .get("x-hermes-session-token")
+                        .map(String::as_str),
+                    Some("static-token")
+                );
+                assert!(request.body.is_empty(), "DELETE must send no body");
+                MockResponse::json(200, r#"{"ok":true,"removed":"scout"}"#)
+            }
+            other => MockResponse::json(500, &format!("unexpected route {other:?}")),
+        }
+    });
+    let endpoint = hermes_protocol::Endpoint::Remote {
+        url: base.clone(),
+        token: Some("static-token".to_owned()),
+    };
+    let renamed = hermes_protocol::profile_rest_request(
+        &endpoint,
+        None,
+        None,
+        "PATCH",
+        "/api/profiles/research",
+        Some(&serde_json::json!({"new_name": "scout"})),
+    )
+    .expect("rename succeeds");
+    assert_eq!(renamed["name"], "scout");
+    let deleted = hermes_protocol::profile_rest_request(
+        &endpoint,
+        None,
+        None,
+        "DELETE",
+        "/api/profiles/scout",
+        None,
+    )
+    .expect("delete succeeds");
+    assert_eq!(deleted["ok"], true);
+    server.join().expect("mock server");
+    assert_eq!(requests.lock().expect("lock").len(), 2);
+}
+
+#[test]
+fn profile_rest_request_renews_an_expired_cookie_session() {
+    let login_calls = Arc::new(AtomicUsize::new(0));
+    let patch_calls = Arc::new(AtomicUsize::new(0));
+    let lc = login_calls.clone();
+    let pc = patch_calls.clone();
+    let (base, _requests, server) = spawn_mock(4, move |request| {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/auth/password-login") => {
+                let n = lc.fetch_add(1, Ordering::SeqCst);
+                MockResponse::json(200, r#"{"ok":true,"next":"/"}"#).cookie(&format!(
+                    "hermes_session_at=renewed-{n}; Path=/; HttpOnly; SameSite=Lax"
+                ))
+            }
+            ("PATCH", "/api/profiles/research") => {
+                let n = pc.fetch_add(1, Ordering::SeqCst);
+                let cookie = request.headers.get("cookie").cloned().unwrap_or_default();
+                if n == 0 {
+                    assert!(cookie.contains("hermes_session_at=renewed-0"));
+                    MockResponse::json(401, r#"{"detail":"Unauthorized"}"#)
+                } else {
+                    assert!(cookie.contains("hermes_session_at=renewed-1"));
+                    let body: serde_json::Value =
+                        serde_json::from_str(&request.body).expect("JSON body");
+                    assert_eq!(body, serde_json::json!({"new_name": "scout"}));
+                    MockResponse::json(200, r#"{"ok":true,"display_name":"Scout"}"#)
+                }
+            }
+            other => MockResponse::json(500, &format!("unexpected route {other:?}")),
+        }
+    });
+    let session = sign_in_remote_with_provider(&base, "basic", "alice", "correct horse")
+        .expect("initial sign-in");
+    let endpoint = hermes_protocol::Endpoint::RemoteSignIn {
+        session: Arc::new(session),
+    };
+    let response = hermes_protocol::profile_rest_request(
+        &endpoint,
+        None,
+        None,
+        "PATCH",
+        "/api/profiles/research",
+        Some(&serde_json::json!({"new_name": "scout"})),
+    )
+    .expect("renewed profile request succeeds");
+    assert_eq!(response["display_name"], "Scout");
+    assert_eq!(login_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(patch_calls.load(Ordering::SeqCst), 2);
+    server.join().expect("mock server");
+}

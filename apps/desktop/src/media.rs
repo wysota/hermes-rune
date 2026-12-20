@@ -267,10 +267,54 @@ impl MediaStore {
         self.items.remove(source);
     }
 
-    /// Monotonic change counter used by view memos to invalidate media cards when an image
-    /// finishes decoding or fails.
-    pub fn generation(&self) -> u64 {
-        self.generation
+    /// Bump the store generation when an image decode/failure wake arrives so view memos rebuild.
+    pub fn note_decode(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Fingerprint of the store contents plus each ready image's decoded state. ImageCache
+    /// decodes asynchronously after [`Self::insert_ready`], so view memos must include this
+    /// (recomputed during the wake-triggered view rebuild) to replace a loading placeholder with
+    /// the decoded image without requiring a transcript remount.
+    pub fn render_generation(&self) -> u64 {
+        let mut hash = self.generation;
+        let mut mix = |value: u64| {
+            hash ^= value
+                .wrapping_add(0x9e37_79b9_7f4a_7c15)
+                .wrapping_add(hash << 6)
+                .wrapping_add(hash >> 2);
+        };
+        let mut keys: Vec<&String> = self.items.keys().collect();
+        keys.sort();
+        for source in keys {
+            for byte in source.as_bytes() {
+                mix(u64::from(*byte));
+            }
+            match &self.items[source].status {
+                MediaStatus::Loading => mix(1),
+                MediaStatus::Failed(message) => {
+                    mix(2);
+                    for byte in message.as_bytes() {
+                        mix(u64::from(*byte));
+                    }
+                }
+                MediaStatus::Ready(image) => {
+                    mix(3);
+                    mix(u64::from(image.is_ready()));
+                    let size = image.size().unwrap_or([0, 0]);
+                    mix(u64::from(size[0]) | (u64::from(size[1]) << 32));
+                    let intrinsic = image
+                        .intrinsic_size()
+                        .map(|[width, height]| {
+                            u64::from(width.to_bits()) | (u64::from(height.to_bits()) << 32)
+                        })
+                        .unwrap_or(0);
+                    mix(intrinsic);
+                    mix(image.decoded_bytes() as u64);
+                }
+            }
+        }
+        hash
     }
 
     pub fn mark_loading(&mut self, source: &str) {
@@ -320,6 +364,36 @@ impl MediaStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_generation_tracks_async_decode_completion() {
+        let mut store = MediaStore::default();
+        store.insert_ready(
+            "/tmp/render-generation-test.png",
+            include_bytes!("../../../fixtures/demo-cat.png").as_slice(),
+        );
+        let before = store.render_generation();
+        let was_pending = match store.get("/tmp/render-generation-test.png") {
+            Some(MediaEntry {
+                status: MediaStatus::Ready(image),
+            }) => {
+                let pending = !image.is_ready();
+                if pending {
+                    let _ = image.wait();
+                }
+                pending
+            }
+            _ => panic!("expected a ready image entry"),
+        };
+        let after = store.render_generation();
+        assert_eq!(after, store.render_generation(), "stable at rest");
+        if was_pending {
+            assert_ne!(
+                before, after,
+                "decode completion must invalidate memoized placeholders"
+            );
+        }
+    }
 
     #[test]
     fn parses_standalone_quoted_and_inline_media_directives() {

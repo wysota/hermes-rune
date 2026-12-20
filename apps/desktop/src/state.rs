@@ -15,26 +15,40 @@ use hermes_protocol::requests::{
     events_since_params, fast_config_set_params, file_attach_data_url_params, fresh_id,
     image_attach_bytes_params, interrupt_params, model_mutate_confirm_params, model_mutate_params,
     model_options_params, profile_bot_meta_params, profile_clear_asset_params,
-    profile_get_asset_params, profile_set_asset_params, profiles_list_params,
-    reasoning_mutate_params, reattach_session_params, rename_mutate_params, resume_session_params,
-    rewind_mutate_params, session_delete_params, session_list_params, steer_params,
-    submit_prompt_params,
+    profile_create_params, profile_describe_params, profile_get_asset_params, profile_model_params,
+    profile_set_asset_params, profile_soul_params, profiles_list_params, reasoning_mutate_params,
+    reattach_session_params, rename_mutate_params, resume_session_params, rewind_mutate_params,
+    session_delete_params, session_list_params, steer_params, submit_prompt_params,
 };
 use hermes_protocol::{
     ApprovalRequest, AttachedImageResult, AuthProvider, ClientIdentity, ConfigSetReceipt,
     Connection, Endpoint, FileAttachResult, GatewayClient, GatewayEvent, LocalGatewayAccess,
-    ModelCapabilities, ModelMutationReceipt, ModelOptionsResult, ModelProvider, Notice, ProfileRow,
-    ProfilesConfigureResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
+    ModelCapabilities, ModelMutationReceipt, ModelOptionsResult, ModelProvider, Notice,
+    ProfileModelPin, ProfileRow, ProfilesConfigureResult, ProfilesCreateResult,
+    ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
     PromptSubmitResult, ProtocolError, SessionCompressResult, SessionCorrectionResult,
     SessionCreateResult, SessionEventsSinceResult, SessionHistoryResult, SessionInfoLite,
     SessionListResult, SessionResumeResult, SessionRow, Timeline, base64_data_url, decode_data_url,
-    encode_base64, flatten_project_sessions, import_hermes_session, list_local_gateway_sessions,
-    list_remote_sessions, probe_remote_auth, read_gateway_media_for, resolve_target,
-    sign_in_remote_with_provider,
+    encode_base64, encode_path_segment, flatten_project_sessions, import_hermes_session,
+    list_local_gateway_sessions, list_remote_sessions, probe_remote_auth, profile_rest_request,
+    read_gateway_media_for, resolve_target, sign_in_remote_with_provider,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+
+use crate::preferences::ToolActionPreview;
+
+/// How long a newly arrived live action stays visibly previewed after its group is collapsed.
+pub const TOOL_ACTION_PREVIEW_SECS: f64 = 4.0;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ToolActionPreviewState {
+    pub entry_id: String,
+    pub group_key: String,
+    pub expires_at: f64,
+    seq: u64,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -138,6 +152,31 @@ pub struct ModelConfirmation {
     pub model: String,
     pub message: String,
     pub token: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentSection {
+    #[default]
+    General,
+    Instructions,
+    Model,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AgentDialog {
+    #[default]
+    None,
+    Create,
+    Rename,
+    Delete,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AgentModelConfirmation {
+    pub profile: String,
+    pub provider: String,
+    pub provider_label: String,
+    pub model: String,
+    pub message: String,
 }
 
 /// Canonical reasoning ladder (excluding `none`, which is the Thinking toggle).
@@ -251,8 +290,12 @@ pub struct State {
     pub execution_generation: Option<i64>,
     pub title: String,
     pub timeline: Timeline,
-    /// Tool-action groups the user collapsed, keyed by transcript epoch + first tool id.
-    pub collapsed_tool_groups: HashSet<String>,
+    /// Tool-action groups the user expanded; groups start collapsed.
+    pub expanded_tool_groups: HashSet<String>,
+    /// How new live tool actions are previewed while their group is collapsed.
+    pub tool_action_preview_mode: ToolActionPreview,
+    /// Transient preview of the newest live action in a collapsed group.
+    pub tool_action_preview: Option<ToolActionPreviewState>,
     pub draft: TextEdit,
     /// A send/resume/turn is in flight; session switching and another send wait for it.
     pub busy: bool,
@@ -284,6 +327,29 @@ pub struct State {
     pub agent_busy: bool,
     pub agent_error: Option<String>,
     agent_seq: u64,
+    pub agent_section: AgentSection,
+    pub agent_describe: Option<ProfilesDescribeResult>,
+    pub agent_describe_for: Option<String>,
+    pub agent_describe_loading: bool,
+    agent_describe_seq: u64,
+    pub agent_soul_draft: TextEdit,
+    pub agent_soul_baseline: String,
+    pub agent_soul_busy: bool,
+    agent_soul_seq: u64,
+    pub agent_model_providers: Vec<ModelProvider>,
+    pub agent_model_loading: bool,
+    pub agent_model_busy: bool,
+    agent_model_seq: u64,
+    pub pending_agent_model_confirmation: Option<AgentModelConfirmation>,
+    pub agent_dialog: AgentDialog,
+    pub agent_dialog_name: TextEdit,
+    pub agent_dialog_clone_from: Option<String>,
+    pub agent_dialog_target: Option<String>,
+    pub agent_dialog_soul: TextEdit,
+    pub agent_manage_busy: bool,
+    agent_manage_seq: u64,
+    pub default_profile: Option<String>,
+    demo_agent_souls: HashMap<String, String>,
     pub avatar_photos: crate::media::MediaStore,
     // ── model / provider picker ─────────────────────────────────────────────────────────────
     pub model_providers: Vec<ModelProvider>,
@@ -328,6 +394,7 @@ pub struct State {
     /// monotonic seq watermark deduplicates the overlap without skipping a gap.
     buffering_events: bool,
     buffered_events: VecDeque<GatewayEvent>,
+    tool_action_preview_seq: u64,
     pub session_revision: Option<i64>,
     pub error: Option<String>,
     pub note: Option<String>,
@@ -369,7 +436,9 @@ impl State {
             execution_generation: None,
             title: "Hermes".to_owned(),
             timeline: Timeline::new(),
-            collapsed_tool_groups: HashSet::new(),
+            expanded_tool_groups: HashSet::new(),
+            tool_action_preview_mode: ToolActionPreview::default(),
+            tool_action_preview: None,
             draft: TextEdit::new(""),
             busy: false,
             can_stop: false,
@@ -393,6 +462,29 @@ impl State {
             agent_busy: false,
             agent_error: None,
             agent_seq: 0,
+            agent_section: AgentSection::General,
+            agent_describe: None,
+            agent_describe_for: None,
+            agent_describe_loading: false,
+            agent_describe_seq: 0,
+            agent_soul_draft: TextEdit::new(""),
+            agent_soul_baseline: String::new(),
+            agent_soul_busy: false,
+            agent_soul_seq: 0,
+            agent_model_providers: Vec::new(),
+            agent_model_loading: false,
+            agent_model_busy: false,
+            agent_model_seq: 0,
+            pending_agent_model_confirmation: None,
+            agent_dialog: AgentDialog::None,
+            agent_dialog_name: TextEdit::new(""),
+            agent_dialog_clone_from: None,
+            agent_dialog_target: None,
+            agent_dialog_soul: TextEdit::new(""),
+            agent_manage_busy: false,
+            agent_manage_seq: 0,
+            default_profile: None,
+            demo_agent_souls: HashMap::new(),
             avatar_photos: crate::media::MediaStore::default(),
             model_providers: Vec::new(),
             model_catalog_loading: false,
@@ -419,6 +511,7 @@ impl State {
             replay_seq: 0,
             buffering_events: false,
             buffered_events: VecDeque::new(),
+            tool_action_preview_seq: 0,
             session_revision: None,
             error: None,
             note: None,
@@ -557,6 +650,27 @@ impl State {
         self.rename_open = false;
         self.confirm_delete = None;
         self.session_menu_open = false;
+        self.agents_open = false;
+        self.agent_dialog = AgentDialog::None;
+        self.agent_dialog_target = None;
+        self.agent_manage_busy = false;
+        self.agent_busy = false;
+        self.agent_soul_busy = false;
+        self.agent_model_busy = false;
+        self.agent_describe = None;
+        self.agent_describe_for = None;
+        self.agent_describe_loading = false;
+        self.agent_describe_seq = self.agent_describe_seq.wrapping_add(1);
+        self.agent_soul_draft = TextEdit::new("");
+        self.agent_soul_baseline.clear();
+        self.agent_soul_seq = self.agent_soul_seq.wrapping_add(1);
+        self.agent_model_providers.clear();
+        self.agent_model_loading = false;
+        self.agent_model_seq = self.agent_model_seq.wrapping_add(1);
+        self.agent_manage_seq = self.agent_manage_seq.wrapping_add(1);
+        self.pending_agent_model_confirmation = None;
+        self.expanded_tool_groups.clear();
+        self.clear_tool_action_preview();
         self.reset_event_replay();
         self.sessions.clear();
         self.sessions_total = 0;
@@ -597,10 +711,16 @@ impl State {
 
     pub fn apply_preferences(&mut self, prefs: crate::preferences::Preferences) {
         self.appearance = prefs.appearance;
+        self.default_profile = prefs
+            .default_profile
+            .map(|profile| profile.trim().to_owned())
+            .filter(|profile| !profile.is_empty());
         if let Some(profile) = prefs.active_profile
             && !profile.trim().is_empty()
         {
             self.profile = profile.trim().to_owned();
+        } else if let Some(profile) = &self.default_profile {
+            self.profile = profile.clone();
         }
         if let Some(saved) = prefs.preferred_model
             && !saved.provider.trim().is_empty()
@@ -619,6 +739,7 @@ impl State {
             self.fast_mode = fast;
             self.service_tier = if fast { "priority" } else { "normal" }.to_owned();
         }
+        self.tool_action_preview_mode = prefs.tool_action_preview;
     }
 
     fn persist_preferences(&self) {
@@ -628,10 +749,12 @@ impl State {
         }
         let prefs = crate::preferences::Preferences::from_state(
             &self.profile,
+            self.default_profile.as_deref(),
             self.appearance,
             self.preferred_model.as_ref(),
             &self.reasoning_effort,
             self.fast_mode,
+            self.tool_action_preview_mode,
         );
         let _ = crate::preferences::save(&prefs);
     }
@@ -655,6 +778,11 @@ impl State {
 
     pub fn set_appearance(&mut self, appearance: Option<bool>) {
         self.appearance = appearance;
+        self.persist_preferences();
+    }
+
+    pub fn set_tool_action_preview_mode(&mut self, mode: ToolActionPreview) {
+        self.tool_action_preview_mode = mode;
         self.persist_preferences();
     }
 
@@ -685,6 +813,7 @@ impl State {
         self.fast_mode = false;
         self.service_tier.clear();
         self.appearance = None;
+        self.tool_action_preview_mode = ToolActionPreview::default();
         self.note = Some("Saved preferences cleared.".to_owned());
     }
 
@@ -701,7 +830,11 @@ impl State {
     }
 
     pub fn open_agents_panel(&mut self) {
-        if self.busy || self.agent_busy || (self.phase != Phase::Ready && !self.demo) {
+        if self.busy
+            || self.agent_busy
+            || self.agent_manage_busy
+            || (self.phase != Phase::Ready && !self.demo)
+        {
             return;
         }
         self.profile_picker_open = false;
@@ -726,21 +859,44 @@ impl State {
                 .map(profile_label_for)
                 .unwrap_or_else(|| profile_label_for_name(&target)),
         );
+        self.agent_section = AgentSection::General;
+        self.agent_dialog = AgentDialog::None;
+        self.agent_dialog_target = None;
+        self.agent_describe = None;
+        self.agent_describe_for = None;
+        self.agent_describe_loading = false;
+        self.agent_soul_draft = TextEdit::new("");
+        self.agent_soul_baseline.clear();
+        self.agent_model_providers.clear();
+        self.agent_model_loading = false;
+        self.pending_agent_model_confirmation = None;
         self.agent_error = None;
         self.agents_open = true;
         self.sync_avatar_photos();
+        self.load_agent_describe();
     }
 
     pub fn close_agents_panel(&mut self) {
-        if self.agent_busy {
+        if self.agent_busy
+            || self.agent_manage_busy
+            || self.agent_soul_busy
+            || self.agent_model_busy
+        {
             return;
         }
         self.agents_open = false;
+        self.agent_dialog = AgentDialog::None;
+        self.agent_dialog_target = None;
+        self.pending_agent_model_confirmation = None;
         self.agent_error = None;
     }
 
     pub fn select_agent_for_settings(&mut self, name: &str) {
-        if self.agent_busy {
+        if self.agent_busy
+            || self.agent_manage_busy
+            || self.agent_soul_busy
+            || self.agent_model_busy
+        {
             return;
         }
         let Some(row) = self.profiles.iter().find(|row| row.name == name) else {
@@ -748,8 +904,1030 @@ impl State {
         };
         self.agent_settings_profile = Some(name.to_owned());
         self.agent_title_draft = TextEdit::new(profile_label_for(row));
+        self.agent_section = AgentSection::General;
+        self.agent_dialog = AgentDialog::None;
+        self.agent_dialog_target = None;
+        self.agent_describe = None;
+        self.agent_describe_for = None;
+        self.agent_describe_loading = false;
+        self.agent_describe_seq = self.agent_describe_seq.wrapping_add(1);
+        self.agent_soul_draft = TextEdit::new("");
+        self.agent_soul_baseline.clear();
+        self.agent_soul_seq = self.agent_soul_seq.wrapping_add(1);
+        self.agent_model_providers.clear();
+        self.agent_model_loading = false;
+        self.agent_model_seq = self.agent_model_seq.wrapping_add(1);
+        self.pending_agent_model_confirmation = None;
         self.agent_error = None;
         self.sync_avatar_photos();
+        self.load_agent_describe();
+    }
+
+    pub fn set_agent_section(&mut self, section: AgentSection) {
+        self.agent_section = section;
+        self.agent_error = None;
+        if matches!(section, AgentSection::Instructions | AgentSection::Model) {
+            self.load_agent_describe();
+        }
+        if section == AgentSection::Model {
+            self.load_agent_models();
+        }
+    }
+
+    pub fn load_agent_describe(&mut self) {
+        let Some(name) = self.agent_settings_profile.clone() else {
+            return;
+        };
+        if self.demo {
+            let Some(row) = self.profiles.iter().find(|row| row.name == name).cloned() else {
+                return;
+            };
+            let soul = self
+                .demo_agent_souls
+                .get(&name)
+                .cloned()
+                .unwrap_or_else(|| demo_soul_for(&row));
+            self.agent_describe = Some(ProfilesDescribeResult {
+                name: name.clone(),
+                description: row.description.clone(),
+                soul: soul.clone(),
+                model: ProfileModelPin {
+                    provider: row.provider.clone().unwrap_or_default(),
+                    default: row.model.clone().unwrap_or_default(),
+                },
+                toolsets_pinned: false,
+            });
+            self.agent_describe_for = Some(name);
+            self.agent_describe_loading = false;
+            self.agent_soul_draft = TextEdit::new(soul.clone());
+            self.agent_soul_baseline = soul;
+            return;
+        }
+        if self.agent_describe_loading {
+            return;
+        }
+        if self.agent_describe_for.as_deref() == Some(name.as_str())
+            && self.agent_describe.is_some()
+        {
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            self.agent_error = Some("Not connected to a gateway.".to_owned());
+            return;
+        };
+        self.agent_describe_loading = true;
+        self.agent_describe_seq = self.agent_describe_seq.wrapping_add(1);
+        let seq = self.agent_describe_seq;
+        let generation = self.connect_gen;
+        let requested = name.clone();
+        let _ = rune::task::spawn("hermes agent describe", move || {
+            let result = client
+                .request_for_profile(
+                    &requested,
+                    "profiles.describe",
+                    profile_describe_params(&requested),
+                )
+                .and_then(|value| {
+                    parse_value::<ProfilesDescribeResult>(value, "profiles.describe")
+                });
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.agent_describe_seq != seq
+                    || s.agent_settings_profile.as_deref() != Some(requested.as_str())
+                {
+                    return;
+                }
+                s.agent_describe_loading = false;
+                match result {
+                    Ok(desc) => {
+                        let untouched = s.agent_soul_draft.text == s.agent_soul_baseline;
+                        s.agent_describe_for = Some(requested);
+                        if untouched {
+                            s.agent_soul_baseline = desc.soul.clone();
+                            s.agent_soul_draft = TextEdit::new(desc.soul.clone());
+                        }
+                        s.agent_describe = Some(desc);
+                        s.agent_error = None;
+                    }
+                    Err(error) => {
+                        s.agent_error = Some(format!(
+                            "Could not load agent settings: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn save_agent_soul(&mut self) {
+        if self.agent_soul_busy {
+            return;
+        }
+        let Some(name) = self.agent_settings_profile.clone() else {
+            return;
+        };
+        let content = self.agent_soul_draft.text.clone();
+        if self.agent_describe_for.as_deref() == Some(name.as_str())
+            && content == self.agent_soul_baseline
+        {
+            return;
+        }
+        self.agent_error = None;
+        if self.demo {
+            self.demo_agent_souls.insert(name, content.clone());
+            self.agent_soul_baseline = content;
+            if let Some(desc) = self.agent_describe.as_mut() {
+                desc.soul = self.agent_soul_baseline.clone();
+            }
+            self.note = Some("Agent instructions saved.".to_owned());
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            self.agent_error = Some("Not connected to a gateway.".to_owned());
+            return;
+        };
+        self.agent_soul_busy = true;
+        self.agent_soul_seq = self.agent_soul_seq.wrapping_add(1);
+        let seq = self.agent_soul_seq;
+        let generation = self.connect_gen;
+        let _ = rune::task::spawn("hermes agent soul save", move || {
+            let result = client
+                .request_for_profile(
+                    &name,
+                    "profiles.configure",
+                    profile_soul_params(&name, &content),
+                )
+                .and_then(|value| {
+                    parse_value::<ProfilesConfigureResult>(value, "profiles.configure")
+                });
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.agent_soul_seq != seq {
+                    return;
+                }
+                s.agent_soul_busy = false;
+                match result {
+                    Ok(result) if result.applied.soul == Some(true) => {
+                        if s.agent_settings_profile.as_deref() == Some(name.as_str()) {
+                            s.agent_soul_baseline = content.clone();
+                            if s.agent_soul_draft.text == content
+                                && let Some(desc) = s.agent_describe.as_mut()
+                            {
+                                desc.soul = content.clone();
+                            }
+                        }
+                        s.agent_error = None;
+                        s.note = Some("Agent instructions saved.".to_owned());
+                    }
+                    Ok(_) => {
+                        s.agent_error =
+                            Some("The gateway did not save the agent instructions.".to_owned());
+                    }
+                    Err(error) => {
+                        s.agent_error = Some(format!(
+                            "Could not save agent instructions: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn cancel_agent_soul(&mut self) {
+        if self.agent_soul_busy {
+            return;
+        }
+        self.agent_soul_draft = TextEdit::new(self.agent_soul_baseline.clone());
+        self.agent_error = None;
+    }
+
+    pub fn agent_soul_dirty(&self) -> bool {
+        self.agent_soul_draft.text != self.agent_soul_baseline
+    }
+
+    pub fn load_agent_models(&mut self) {
+        let Some(name) = self.agent_settings_profile.clone() else {
+            return;
+        };
+        if self.demo {
+            if self.agent_model_providers.is_empty() {
+                self.agent_model_providers = demo_model_providers();
+            }
+            self.agent_model_loading = false;
+            return;
+        }
+        if self.agent_model_loading || !self.agent_model_providers.is_empty() {
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            self.agent_error = Some("Not connected to a gateway.".to_owned());
+            return;
+        };
+        self.agent_model_loading = true;
+        self.agent_model_seq = self.agent_model_seq.wrapping_add(1);
+        let seq = self.agent_model_seq;
+        let generation = self.connect_gen;
+        let requested = name.clone();
+        let _ = rune::task::spawn("hermes agent model catalog", move || {
+            let result = client
+                .request_for_profile(
+                    &requested,
+                    "model.options",
+                    model_options_params(None, false),
+                )
+                .and_then(|value| parse_value::<ModelOptionsResult>(value, "model.options"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.agent_model_seq != seq
+                    || s.agent_settings_profile.as_deref() != Some(requested.as_str())
+                {
+                    return;
+                }
+                s.agent_model_loading = false;
+                match result {
+                    Ok(options) => {
+                        s.agent_model_providers = options.providers;
+                        s.agent_error = None;
+                    }
+                    Err(error) => {
+                        s.agent_error = Some(format!(
+                            "Could not load agent models: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn choose_agent_model(&mut self, provider: &str, model: &str) {
+        if self.agent_model_busy || provider.trim().is_empty() || model.trim().is_empty() {
+            return;
+        }
+        self.pending_agent_model_confirmation = None;
+        let label = self
+            .agent_model_providers
+            .iter()
+            .find(|candidate| candidate.slug == provider)
+            .map(|candidate| {
+                if candidate.name.trim().is_empty() {
+                    candidate.slug.clone()
+                } else {
+                    candidate.name.clone()
+                }
+            })
+            .unwrap_or_else(|| provider.to_owned());
+        self.save_agent_model_pin(provider.to_owned(), label, model.to_owned(), false);
+    }
+
+    pub fn confirm_agent_model_pin(&mut self) {
+        let Some(pending) = self.pending_agent_model_confirmation.clone() else {
+            return;
+        };
+        if pending.profile != self.agent_settings_profile.clone().unwrap_or_default() {
+            self.pending_agent_model_confirmation = None;
+            return;
+        }
+        self.save_agent_model_pin(
+            pending.provider,
+            pending.provider_label,
+            pending.model,
+            true,
+        );
+    }
+
+    pub fn cancel_agent_model_pin(&mut self) {
+        if self.agent_model_busy {
+            return;
+        }
+        self.pending_agent_model_confirmation = None;
+        self.agent_error = None;
+    }
+
+    fn save_agent_model_pin(
+        &mut self,
+        provider: String,
+        provider_label: String,
+        model: String,
+        confirmed: bool,
+    ) {
+        if self.agent_model_busy {
+            return;
+        }
+        let Some(name) = self.agent_settings_profile.clone() else {
+            return;
+        };
+        self.agent_error = None;
+        if self.demo {
+            if let Some(row) = self.profiles.iter_mut().find(|row| row.name == name) {
+                row.provider = Some(provider.clone());
+                row.model = Some(model.clone());
+            }
+            if let Some(desc) = self.agent_describe.as_mut() {
+                desc.model.provider = provider;
+                desc.model.default = model.clone();
+            }
+            self.pending_agent_model_confirmation = None;
+            self.note = Some(format!(
+                "{} now uses {} as its default model.",
+                self.profile_label_for_name(&name),
+                self.agent_model_pin_label(&provider_label, &model)
+            ));
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            self.agent_error = Some("Not connected to a gateway.".to_owned());
+            return;
+        };
+        self.agent_model_busy = true;
+        self.agent_model_seq = self.agent_model_seq.wrapping_add(1);
+        let seq = self.agent_model_seq;
+        let generation = self.connect_gen;
+        let _ = rune::task::spawn("hermes agent model pin", move || {
+            let result = client
+                .request_for_profile(
+                    &name,
+                    "profiles.configure",
+                    profile_model_params(&name, &provider, &model, confirmed),
+                )
+                .and_then(|value| {
+                    parse_value::<ProfilesConfigureResult>(value, "profiles.configure")
+                });
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.agent_model_seq != seq {
+                    return;
+                }
+                s.agent_model_busy = false;
+                match result {
+                    Ok(result) if result.confirm_required == Some(true) && !confirmed => {
+                        if s.agent_settings_profile.as_deref() == Some(name.as_str()) {
+                            s.pending_agent_model_confirmation = Some(AgentModelConfirmation {
+                                profile: name.clone(),
+                                provider: provider.clone(),
+                                provider_label: provider_label.clone(),
+                                model: model.clone(),
+                                message: result.confirm_message.unwrap_or_else(|| {
+                                    "The gateway requires confirmation for this model.".to_owned()
+                                }),
+                            });
+                            s.agent_error = None;
+                        }
+                    }
+                    Ok(result) if result.applied.model == Some(true) => {
+                        if let Some(row) = s.profiles.iter_mut().find(|row| row.name == name) {
+                            row.provider = Some(provider.clone());
+                            row.model = Some(model.clone());
+                        }
+                        if s.agent_settings_profile.as_deref() == Some(name.as_str()) {
+                            if let Some(desc) = s.agent_describe.as_mut() {
+                                desc.model.provider = provider.clone();
+                                desc.model.default = model.clone();
+                            }
+                            s.pending_agent_model_confirmation = None;
+                            s.agent_error = None;
+                            s.note = Some(format!(
+                                "{} now uses {} as its default model.",
+                                profile_label_for_name(&name),
+                                if provider_label.trim().is_empty() {
+                                    format!("{provider}/{model}")
+                                } else {
+                                    format!("{provider_label} · {model}")
+                                }
+                            ));
+                        }
+                    }
+                    Ok(_) => {
+                        if s.agent_settings_profile.as_deref() == Some(name.as_str()) {
+                            s.pending_agent_model_confirmation = None;
+                            s.agent_error =
+                                Some("The gateway did not save the agent model pin.".to_owned());
+                        }
+                    }
+                    Err(error) => {
+                        if s.agent_settings_profile.as_deref() == Some(name.as_str()) {
+                            s.pending_agent_model_confirmation = None;
+                            s.agent_error = Some(format!(
+                                "Could not save agent model: {}",
+                                friendly_error(&error)
+                            ));
+                        }
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    fn agent_model_pin_label(&self, provider_label: &str, model: &str) -> String {
+        if provider_label.trim().is_empty() {
+            model.to_owned()
+        } else {
+            format!("{provider_label} · {model}")
+        }
+    }
+
+    fn profile_label_for_name(&self, name: &str) -> String {
+        self.profiles
+            .iter()
+            .find(|row| row.name == name)
+            .map(profile_label_for)
+            .unwrap_or_else(|| profile_label_for_name(name))
+    }
+
+    pub fn default_agent_name(&self) -> String {
+        self.default_profile
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| {
+                self.profiles
+                    .iter()
+                    .find(|row| row.is_default)
+                    .map(|row| row.name.clone())
+            })
+            .unwrap_or_else(|| "default".to_owned())
+    }
+
+    pub fn is_default_agent(&self, name: &str) -> bool {
+        self.default_agent_name().eq_ignore_ascii_case(name.trim())
+    }
+
+    pub fn make_default_agent(&mut self) {
+        let Some(name) = self.agent_settings_profile.clone() else {
+            return;
+        };
+        if self.is_default_agent(&name) {
+            return;
+        }
+        self.default_profile = Some(name.clone());
+        self.persist_preferences();
+        self.agent_error = None;
+        self.note = Some(format!(
+            "{} is now the default agent.",
+            self.profile_label_for_name(&name)
+        ));
+    }
+
+    pub fn open_create_agent_dialog(&mut self, duplicate_from: Option<&str>) {
+        if self.busy
+            || self.agent_manage_busy
+            || self.agent_busy
+            || (self.phase != Phase::Ready && !self.demo)
+        {
+            return;
+        }
+        let source = duplicate_from.map(str::to_owned);
+        let clone_from = source.clone().or_else(|| {
+            self.profiles
+                .iter()
+                .find(|row| row.is_default)
+                .or_else(|| self.profiles.first())
+                .map(|row| row.name.clone())
+        });
+        self.agent_dialog = AgentDialog::Create;
+        self.agent_dialog_target = source;
+        self.agent_dialog_clone_from = clone_from;
+        self.agent_dialog_name = TextEdit::new("");
+        self.agent_dialog_soul = TextEdit::new("");
+        self.agent_error = None;
+    }
+
+    pub fn select_agent_clone_source(&mut self, source: Option<&str>) {
+        if self.agent_manage_busy {
+            return;
+        }
+        self.agent_dialog_clone_from = source
+            .map(str::trim)
+            .filter(|source| !source.is_empty())
+            .map(str::to_owned);
+        self.agent_error = None;
+    }
+
+    pub fn open_rename_agent_dialog(&mut self) {
+        if self.agent_manage_busy || self.agent_busy {
+            return;
+        }
+        let Some(row) = self.agent_profile().cloned() else {
+            return;
+        };
+        let initial = if row.is_default {
+            let display = row.display_name.trim();
+            if display.is_empty() {
+                row.name.clone()
+            } else {
+                display.to_owned()
+            }
+        } else {
+            row.name.clone()
+        };
+        self.agent_dialog = AgentDialog::Rename;
+        self.agent_dialog_target = Some(row.name);
+        self.agent_dialog_name = TextEdit::new(initial);
+        self.agent_error = None;
+    }
+
+    pub fn open_delete_agent_dialog(&mut self) {
+        if self.agent_manage_busy || self.agent_busy {
+            return;
+        }
+        let Some(row) = self.agent_profile().cloned() else {
+            return;
+        };
+        if row.is_default || row.name == "default" || self.is_default_agent(&row.name) {
+            self.agent_error = Some("The default agent cannot be deleted.".to_owned());
+            return;
+        }
+        self.agent_dialog = AgentDialog::Delete;
+        self.agent_dialog_target = Some(row.name);
+        self.agent_error = None;
+    }
+
+    pub fn cancel_agent_dialog(&mut self) {
+        if self.agent_manage_busy {
+            return;
+        }
+        self.agent_dialog = AgentDialog::None;
+        self.agent_dialog_target = None;
+        self.agent_error = None;
+    }
+
+    pub fn submit_agent_dialog(&mut self) {
+        match self.agent_dialog {
+            AgentDialog::Create => self.submit_agent_create(),
+            AgentDialog::Rename => self.submit_agent_rename(),
+            AgentDialog::Delete => self.submit_agent_delete(),
+            AgentDialog::None => {}
+        }
+    }
+
+    fn submit_agent_create(&mut self) {
+        if self.agent_manage_busy {
+            return;
+        }
+        let name = self.agent_dialog_name.text.trim().to_owned();
+        if !is_valid_profile_name(&name) {
+            self.agent_error = Some(
+                "Use 1-64 lowercase letters, digits, `_` or `-`, starting with a letter or digit."
+                    .to_owned(),
+            );
+            return;
+        }
+        if name == "default" || self.profiles.iter().any(|row| row.name == name) {
+            self.agent_error = Some(format!("An agent named `{name}` already exists."));
+            return;
+        }
+        let clone_from = self.agent_dialog_clone_from.clone();
+        let soul = self.agent_dialog_soul.text.trim().to_owned();
+        let soul_opt = (!soul.is_empty()).then_some(soul.clone());
+        self.agent_error = None;
+        if self.demo {
+            let source = clone_from
+                .as_deref()
+                .and_then(|source| self.profiles.iter().find(|row| row.name == source))
+                .cloned();
+            let model = source
+                .as_ref()
+                .and_then(|row| row.model.clone())
+                .or_else(|| {
+                    self.default_model
+                        .as_ref()
+                        .map(|choice| choice.model.clone())
+                });
+            let provider = source.as_ref().and_then(|row| row.provider.clone());
+            let mut created = ProfileRow {
+                name: name.clone(),
+                path: format!("/home/agent/.hermes/profiles/{name}"),
+                is_default: false,
+                model,
+                provider,
+                description: String::new(),
+                display_name: String::new(),
+                ..ProfileRow::default()
+            };
+            crate::agent_avatar::set_demo_look(
+                &mut created,
+                None,
+                Some(&crate::agent_avatar::format_orb_shape(
+                    crate::agent_avatar::default_avatar_index(&name),
+                    false,
+                )),
+                None,
+            );
+            self.profiles.push(created);
+            if let Some(soul) = soul_opt {
+                self.demo_agent_souls.insert(name.clone(), soul);
+            }
+            self.agent_dialog = AgentDialog::None;
+            self.agent_dialog_target = None;
+            self.note = Some(format!("Agent {name} created."));
+            self.select_agent_for_settings(&name);
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            self.agent_error = Some("Not connected to a gateway.".to_owned());
+            return;
+        };
+        let scope_profile = self
+            .agent_settings_profile
+            .clone()
+            .unwrap_or_else(|| self.profile.clone());
+        let params = profile_create_params(&name, clone_from.as_deref(), soul_opt.as_deref());
+        self.agent_manage_busy = true;
+        self.agent_manage_seq = self.agent_manage_seq.wrapping_add(1);
+        let seq = self.agent_manage_seq;
+        let generation = self.connect_gen;
+        let requested_name = name.clone();
+        let clone_for_row = clone_from.clone();
+        let soul_fallback = soul_opt.clone();
+        let _ = rune::task::spawn("hermes agent create", move || {
+            let result = client
+                .request_for_profile(&scope_profile, "profiles.create", params)
+                .and_then(|value| parse_value::<ProfilesCreateResult>(value, "profiles.create"))
+                .and_then(|created| {
+                    let created_name = if created.name.trim().is_empty() {
+                        requested_name.clone()
+                    } else {
+                        created.name.clone()
+                    };
+                    if let Some(soul) = soul_fallback.as_deref()
+                        && !created.soul_written
+                    {
+                        let _ = client
+                            .request_for_profile(
+                                &created_name,
+                                "profiles.configure",
+                                profile_soul_params(&created_name, soul),
+                            )
+                            .and_then(|value| {
+                                parse_value::<ProfilesConfigureResult>(value, "profiles.configure")
+                            })?;
+                    }
+                    Ok(created)
+                });
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.agent_manage_seq != seq {
+                    return;
+                }
+                s.agent_manage_busy = false;
+                match result {
+                    Ok(created) => {
+                        let new_name = if created.name.trim().is_empty() {
+                            requested_name.clone()
+                        } else {
+                            created.name.clone()
+                        };
+                        let source = clone_for_row
+                            .as_deref()
+                            .and_then(|source| s.profiles.iter().find(|row| row.name == source))
+                            .cloned();
+                        let mut row = ProfileRow {
+                            name: new_name.clone(),
+                            path: created.path.clone(),
+                            is_default: false,
+                            model: source.as_ref().and_then(|row| row.model.clone()),
+                            provider: source.as_ref().and_then(|row| row.provider.clone()),
+                            description: String::new(),
+                            display_name: String::new(),
+                            ..ProfileRow::default()
+                        };
+                        crate::agent_avatar::set_demo_look(
+                            &mut row,
+                            None,
+                            Some(&crate::agent_avatar::format_orb_shape(
+                                crate::agent_avatar::default_avatar_index(&new_name),
+                                false,
+                            )),
+                            None,
+                        );
+                        if let Some(slot) = s.profiles.iter_mut().find(|r| r.name == new_name) {
+                            *slot = row;
+                        } else {
+                            s.profiles.push(row);
+                        }
+                        s.agent_dialog = AgentDialog::None;
+                        s.agent_dialog_target = None;
+                        s.agent_error = None;
+                        s.note = Some(format!("Agent {new_name} created."));
+                        s.select_agent_for_settings(&new_name);
+                        s.sync_avatar_photos();
+                        s.fetch_profiles();
+                    }
+                    Err(error) => {
+                        s.agent_error = Some(format!(
+                            "Could not create agent: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    fn submit_agent_rename(&mut self) {
+        if self.agent_manage_busy {
+            return;
+        }
+        let Some(old) = self.agent_dialog_target.clone() else {
+            return;
+        };
+        let Some(row) = self.profiles.iter().find(|row| row.name == old).cloned() else {
+            self.agent_dialog = AgentDialog::None;
+            return;
+        };
+        let new_name = self.agent_dialog_name.text.trim().to_owned();
+        if new_name.is_empty() {
+            self.agent_error = Some("Enter a name.".to_owned());
+            return;
+        }
+        if row.is_default {
+            let current = row.display_name.trim();
+            if new_name == current || (current.is_empty() && new_name == row.name) {
+                self.cancel_agent_dialog();
+                return;
+            }
+        } else {
+            if !is_valid_profile_name(&new_name) {
+                self.agent_error = Some(
+                    "Use 1-64 lowercase letters, digits, `_` or `-`, starting with a letter or digit."
+                        .to_owned(),
+                );
+                return;
+            }
+            if new_name == old {
+                self.cancel_agent_dialog();
+                return;
+            }
+            if self
+                .profiles
+                .iter()
+                .any(|candidate| candidate.name == new_name)
+            {
+                self.agent_error = Some(format!("An agent named `{new_name}` already exists."));
+                return;
+            }
+        }
+        self.agent_error = None;
+        if self.demo {
+            if row.is_default {
+                if let Some(slot) = self.profiles.iter_mut().find(|slot| slot.name == old) {
+                    slot.display_name = new_name.clone();
+                    if slot
+                        .ui_meta
+                        .get("hermes-bots")
+                        .and_then(Value::as_object)
+                        .is_some()
+                    {
+                        let mut meta = slot.bot_meta();
+                        meta.remove("title");
+                        slot.ui_meta
+                            .insert("hermes-bots".to_owned(), Value::Object(meta));
+                    }
+                }
+                if self.agent_settings_profile.as_deref() == Some(old.as_str()) {
+                    self.agent_title_draft = TextEdit::new(new_name.clone());
+                }
+            } else {
+                if let Some(slot) = self.profiles.iter_mut().find(|slot| slot.name == old) {
+                    slot.name = new_name.clone();
+                    if let Some(rest) = slot.path.rsplit_once(&format!("/{old}")) {
+                        slot.path = format!("{}/{new_name}", rest.0);
+                    }
+                }
+                if self.agent_settings_profile.as_deref() == Some(old.as_str()) {
+                    self.agent_settings_profile = Some(new_name.clone());
+                    self.agent_title_draft = TextEdit::new(new_name.clone());
+                }
+                if self.profile == old {
+                    self.profile = new_name.clone();
+                }
+                if self.default_profile.as_deref() == Some(old.as_str()) {
+                    self.default_profile = Some(new_name.clone());
+                    self.persist_preferences();
+                }
+            }
+            self.agent_dialog = AgentDialog::None;
+            self.agent_dialog_target = None;
+            self.note = Some("Agent renamed.".to_owned());
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            self.agent_error = Some("Not connected to a gateway.".to_owned());
+            return;
+        };
+        let endpoint = self.endpoint.clone();
+        let local_http = self.local_http.clone();
+        let profile_home = row.path.clone();
+        let path = format!("/api/profiles/{}", encode_path_segment(&old));
+        let body = json!({"new_name": new_name});
+        let was_default = row.is_default;
+        let requested_new = new_name.clone();
+        self.agent_manage_busy = true;
+        self.agent_manage_seq = self.agent_manage_seq.wrapping_add(1);
+        let seq = self.agent_manage_seq;
+        let generation = self.connect_gen;
+        let _ = rune::task::spawn("hermes agent rename", move || {
+            let result = profile_rest_request(
+                &endpoint,
+                local_http.as_ref(),
+                Some(&profile_home),
+                "PATCH",
+                &path,
+                Some(&body),
+            );
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.agent_manage_seq != seq {
+                    return;
+                }
+                s.agent_manage_busy = false;
+                match result {
+                    Ok(value) => {
+                        if was_default {
+                            if let Some(slot) = s.profiles.iter_mut().find(|slot| slot.name == old)
+                            {
+                                slot.display_name = value
+                                    .get("display_name")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|name| !name.is_empty())
+                                    .unwrap_or(&requested_new)
+                                    .to_owned();
+                                let mut meta = slot.bot_meta();
+                                meta.remove("title");
+                                slot.ui_meta
+                                    .insert("hermes-bots".to_owned(), Value::Object(meta));
+                            }
+                        } else {
+                            let canonical = value
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|name| !name.is_empty())
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| requested_new.clone());
+                            let new_path =
+                                value.get("path").and_then(Value::as_str).map(str::to_owned);
+                            if let Some(slot) = s.profiles.iter_mut().find(|slot| slot.name == old)
+                            {
+                                slot.name = canonical.clone();
+                                if let Some(path) = new_path {
+                                    slot.path = path;
+                                }
+                            }
+                            if s.default_profile.as_deref() == Some(old.as_str()) {
+                                s.default_profile = Some(canonical.clone());
+                                s.persist_preferences();
+                            }
+                            if s.profile == old {
+                                s.switch_profile_state(&canonical);
+                                if let Some(client) = &s.client {
+                                    client.set_profile(Some(&s.profile));
+                                }
+                                s.fetch_model_defaults(false);
+                                s.refresh_sessions();
+                            }
+                            if s.agent_settings_profile.as_deref() == Some(old.as_str()) {
+                                s.agent_settings_profile = Some(canonical.clone());
+                                s.agent_title_draft =
+                                    TextEdit::new(s.profile_label_for_name(&canonical));
+                            }
+                        }
+                        if s.agent_settings_profile.as_deref() == Some(old.as_str()) && was_default
+                        {
+                            s.agent_title_draft =
+                                TextEdit::new(s.profile_label_for_name(&old).to_owned());
+                        }
+                        s.agent_dialog = AgentDialog::None;
+                        s.agent_dialog_target = None;
+                        s.agent_error = None;
+                        s.note = Some("Agent renamed.".to_owned());
+                        s.fetch_profiles();
+                    }
+                    Err(error) => {
+                        s.agent_error = Some(format!(
+                            "Could not rename agent: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    fn submit_agent_delete(&mut self) {
+        if self.agent_manage_busy {
+            return;
+        }
+        let Some(name) = self.agent_dialog_target.clone() else {
+            return;
+        };
+        let Some(row) = self.profiles.iter().find(|row| row.name == name).cloned() else {
+            self.agent_dialog = AgentDialog::None;
+            return;
+        };
+        if row.is_default || name == "default" || self.is_default_agent(&name) {
+            self.agent_error = Some("The default agent cannot be deleted.".to_owned());
+            return;
+        }
+        self.agent_error = None;
+        if self.demo {
+            self.profiles.retain(|slot| slot.name != name);
+            self.avatar_photos.remove(&name);
+            if self.default_profile.as_deref() == Some(name.as_str()) {
+                self.default_profile = None;
+            }
+            let fallback = self
+                .profiles
+                .iter()
+                .find(|slot| slot.is_default)
+                .or_else(|| self.profiles.first())
+                .map(|slot| slot.name.clone())
+                .unwrap_or_else(|| "default".to_owned());
+            self.agent_settings_profile = Some(fallback.clone());
+            self.agent_dialog = AgentDialog::None;
+            self.agent_dialog_target = None;
+            self.select_agent_for_settings(&fallback);
+            if self.profile == name {
+                self.switch_profile_state(&fallback);
+            }
+            self.note = Some("Agent deleted.".to_owned());
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            self.agent_error = Some("Not connected to a gateway.".to_owned());
+            return;
+        };
+        let endpoint = self.endpoint.clone();
+        let local_http = self.local_http.clone();
+        let profile_home = row.path.clone();
+        let path = format!("/api/profiles/{}", encode_path_segment(&name));
+        self.agent_manage_busy = true;
+        self.agent_manage_seq = self.agent_manage_seq.wrapping_add(1);
+        let seq = self.agent_manage_seq;
+        let generation = self.connect_gen;
+        let deleted_name = name.clone();
+        let _ = rune::task::spawn("hermes agent delete", move || {
+            let result = profile_rest_request(
+                &endpoint,
+                local_http.as_ref(),
+                Some(&profile_home),
+                "DELETE",
+                &path,
+                None,
+            );
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.agent_manage_seq != seq {
+                    return;
+                }
+                s.agent_manage_busy = false;
+                match result {
+                    Ok(_) => {
+                        s.profiles.retain(|slot| slot.name != deleted_name);
+                        s.avatar_photos.remove(&deleted_name);
+                        if s.default_profile.as_deref() == Some(deleted_name.as_str()) {
+                            s.default_profile = None;
+                            s.persist_preferences();
+                        }
+                        let was_active = s.profile == deleted_name;
+                        let fallback = s
+                            .profiles
+                            .iter()
+                            .find(|slot| slot.is_default)
+                            .or_else(|| s.profiles.first())
+                            .map(|slot| slot.name.clone())
+                            .unwrap_or_else(|| "default".to_owned());
+                        if s.agent_settings_profile.as_deref() == Some(deleted_name.as_str()) {
+                            s.agent_settings_profile = Some(fallback.clone());
+                        }
+                        if was_active {
+                            s.switch_profile_state(&fallback);
+                            if let Some(client) = &s.client {
+                                client.set_profile(Some(&s.profile));
+                            }
+                            s.fetch_model_defaults(false);
+                            s.refresh_sessions();
+                        }
+                        s.agent_dialog = AgentDialog::None;
+                        s.agent_dialog_target = None;
+                        s.agent_error = None;
+                        s.note = Some(format!("Agent {deleted_name} deleted."));
+                        s.select_agent_for_settings(&fallback);
+                        s.fetch_profiles();
+                    }
+                    Err(error) => {
+                        s.agent_error = Some(format!(
+                            "Could not delete agent: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
     }
 
     pub fn save_agent_title(&mut self) {
@@ -1221,9 +2399,33 @@ impl State {
     }
 
     /// Attach Rune's repaint waker to the inline media image cache (called by app setup).
+    /// The cache decodes asynchronously, so also wake the UI state to invalidate memoized
+    /// placeholders once decoding finishes.
     pub fn attach_media_waker(&mut self, waker: rune::Waker) {
-        self.media.attach_waker(waker.clone());
-        self.avatar_photos.attach_waker(waker);
+        let media_handle = self.handle.clone();
+        let media_base = waker.clone();
+        let media_waker: rune::Waker = Arc::new(move || {
+            media_base();
+            if let Some(handle) = media_handle.clone() {
+                handle.update(|s, tx| {
+                    s.media.note_decode();
+                    tx.instant();
+                });
+            }
+        });
+        self.media.attach_waker(media_waker);
+
+        let avatar_handle = self.handle.clone();
+        let avatar_waker: rune::Waker = Arc::new(move || {
+            waker();
+            if let Some(handle) = avatar_handle.clone() {
+                handle.update(|s, tx| {
+                    s.avatar_photos.note_decode();
+                    tx.instant();
+                });
+            }
+        });
+        self.avatar_photos.attach_waker(avatar_waker);
     }
 
     /// Start background fetches for image `MEDIA:` directives in the current transcript.
@@ -1311,13 +2513,107 @@ impl State {
     }
 
     pub fn tool_group_expanded(&self, group_id: &str) -> bool {
-        !self.collapsed_tool_groups.contains(group_id)
+        self.expanded_tool_groups.contains(group_id)
     }
 
     pub fn toggle_tool_group(&mut self, group_id: &str) {
-        if !self.collapsed_tool_groups.remove(group_id) {
-            self.collapsed_tool_groups.insert(group_id.to_owned());
+        if !self.expanded_tool_groups.remove(group_id) {
+            self.expanded_tool_groups.insert(group_id.to_owned());
+            if self
+                .tool_action_preview
+                .as_ref()
+                .is_some_and(|preview| preview.group_key == group_id)
+            {
+                self.clear_tool_action_preview();
+            }
         }
+    }
+
+    pub fn clear_tool_action_preview(&mut self) {
+        if self.tool_action_preview.take().is_some() {
+            self.tool_action_preview_seq = self.tool_action_preview_seq.wrapping_add(1);
+        }
+    }
+
+    /// The live-action preview if it has not expired yet.
+    pub fn active_tool_action_preview(&self, now: f64) -> Option<&ToolActionPreviewState> {
+        self.tool_action_preview
+            .as_ref()
+            .filter(|preview| preview.expires_at > now)
+    }
+
+    /// Hide an expired live-action preview. Returns true when state changed.
+    #[cfg(test)]
+    pub fn expire_tool_action_preview_at(&mut self, now: f64) -> bool {
+        let Some(seq) = self.tool_action_preview.as_ref().map(|preview| preview.seq) else {
+            return false;
+        };
+        self.expire_tool_action_preview(seq, now)
+    }
+
+    fn expire_tool_action_preview(&mut self, seq: u64, now: f64) -> bool {
+        let Some(preview) = self.tool_action_preview.as_ref() else {
+            return false;
+        };
+        if preview.seq != seq || now < preview.expires_at {
+            return false;
+        }
+        self.tool_action_preview = None;
+        true
+    }
+
+    fn arm_tool_action_preview(&mut self, entry_id: String, group_key: String, now: f64) {
+        self.tool_action_preview_seq = self.tool_action_preview_seq.wrapping_add(1);
+        let seq = self.tool_action_preview_seq;
+        let expires_at = now + TOOL_ACTION_PREVIEW_SECS;
+        self.tool_action_preview = Some(ToolActionPreviewState {
+            entry_id,
+            group_key,
+            expires_at,
+            seq,
+        });
+        if let Some(handle) = self.handle.clone() {
+            let delay = Duration::from_secs_f64(TOOL_ACTION_PREVIEW_SECS.max(0.0));
+            let _ = rune::task::spawn_after("hermes hide tool action preview", delay, move || {
+                handle.update(move |s, tx| {
+                    if s.expire_tool_action_preview(seq, unix_now()) {
+                        tx.animated();
+                    }
+                });
+            });
+        }
+    }
+
+    fn note_live_tool_preview(&mut self, event: &GatewayEvent, now: f64) {
+        if !matches!(
+            event.kind.as_str(),
+            "tool.start" | "tool.progress" | "tool.complete"
+        ) {
+            return;
+        }
+        let Some(tool_id) = event.payload.get("tool_id").and_then(Value::as_str) else {
+            return;
+        };
+        let (entry_id, group_key) = {
+            let entries = self.timeline.entries();
+            let Some(entry_index) = entries.iter().rposition(|entry| {
+                entry.role == hermes_protocol::EntryRole::Tool && entry.id == tool_id
+            }) else {
+                return;
+            };
+            let mut group_start = entry_index;
+            while group_start > 0
+                && entries[group_start - 1].role == hermes_protocol::EntryRole::Tool
+            {
+                group_start -= 1;
+            }
+            let group_key = format!("{}:{}", self.transcript_epoch(), entries[group_start].id);
+            (entries[entry_index].id.clone(), group_key)
+        };
+        if self.tool_group_expanded(&group_key) {
+            return;
+        }
+        self.arm_tool_action_preview(entry_id, group_key, now);
     }
 
     /// True while waiting between automatic reconnect attempts for a previously selected session.
@@ -2683,7 +3979,8 @@ impl State {
         self.model_search.clear();
         self.reset_session_policy_state();
         let row = self.sessions.iter().find(|row| row.id == id).cloned();
-        self.collapsed_tool_groups.clear();
+        self.expanded_tool_groups.clear();
+        self.clear_tool_action_preview();
         if self.demo {
             self.selected = Some(id.to_owned());
             self.title = row
@@ -2766,7 +4063,8 @@ impl State {
         self.model_search.clear();
         self.title = "New chat".to_owned();
         self.timeline = Timeline::new();
-        self.collapsed_tool_groups.clear();
+        self.expanded_tool_groups.clear();
+        self.clear_tool_action_preview();
         self.draft.clear();
         self.pending_approval = None;
         self.error = None;
@@ -3868,7 +5166,7 @@ impl State {
         }
     }
 
-    fn handle_event(&mut self, event: GatewayEvent) {
+    pub(crate) fn handle_event(&mut self, event: GatewayEvent) {
         if self.buffering_events {
             if self.buffered_events.len() >= 1024 {
                 self.buffered_events.pop_front();
@@ -4015,7 +5313,9 @@ impl State {
                 }
                 self.note_generation(event_generation);
                 let completes = event.kind == "message.complete";
-                self.timeline.apply_event_at(&event, Some(unix_now()));
+                let now = unix_now();
+                self.timeline.apply_event_at(&event, Some(now));
+                self.note_live_tool_preview(&event, now);
                 if completes {
                     self.busy = false;
                     self.can_stop = false;
@@ -4297,14 +5597,31 @@ impl State {
             state.draft = TextEdit::new("Explain the approval bridge");
             state.profile_picker_open = true;
         }
-        if name == "agents" {
+        if matches!(
+            name,
+            "agents" | "agent-instructions" | "agent-model" | "agent-create"
+        ) {
             state.selected = Some("demo-rust".to_owned());
-            state.title = "Agent appearance".to_owned();
+            state.title = method_title_for_scene(name).to_owned();
             state.timeline = demo_timeline();
             state.draft = TextEdit::new("Explain the approval bridge");
             state.agents_open = true;
             state.agent_settings_profile = Some("research".to_owned());
             state.agent_title_draft = TextEdit::new("Research");
+            state.load_agent_describe();
+            state.load_agent_models();
+            match name {
+                "agent-instructions" => {
+                    state.agent_section = AgentSection::Instructions;
+                }
+                "agent-model" => {
+                    state.agent_section = AgentSection::Model;
+                }
+                "agent-create" => {
+                    state.open_create_agent_dialog(None);
+                }
+                _ => {}
+            }
         }
         if name == "attachments" {
             state.selected = Some("demo-rust".to_owned());
@@ -5003,6 +6320,17 @@ pub fn profile_label_for(profile: &ProfileRow) -> String {
     crate::agent_avatar::profile_title(profile)
 }
 
+pub fn is_valid_profile_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    let mut chars = trimmed.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    trimmed.len() <= 64
+        && (first.is_ascii_lowercase() || first.is_ascii_digit())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
+}
+
 #[derive(Debug, Clone)]
 enum AgentLookPatch {
     Title(String),
@@ -5155,6 +6483,28 @@ fn configure_agent_look_blocking(
         return fetch_profile_row_blocking(client, name);
     }
     unreachable!("CAS loop returns on the last attempt")
+}
+
+fn method_title_for_scene(scene: &str) -> &'static str {
+    match scene {
+        "agent-instructions" => "Agent instructions",
+        "agent-model" => "Agent model pin",
+        "agent-create" => "New agent dialog",
+        _ => "Agent appearance",
+    }
+}
+
+fn demo_soul_for(profile: &ProfileRow) -> String {
+    let label = profile_label_for(profile);
+    let description = crate::agent_avatar::profile_description(profile);
+    let focus = if description.trim().is_empty() {
+        "Help the people you work with get clear, accurate answers.".to_owned()
+    } else {
+        description.trim().to_owned()
+    };
+    format!(
+        "# {label}\n\nYou are {label}. {focus}\n\n## Working style\n\n- Be direct and explain your reasoning briefly.\n- Ask before taking irreversible actions.\n- Keep answers grounded in the files and tools you can actually see.\n"
+    )
 }
 
 fn demo_profiles() -> Vec<ProfileRow> {
@@ -5628,6 +6978,7 @@ mod tests {
         let mut state = State::demo_scene("empty");
         state.apply_preferences(crate::preferences::Preferences {
             active_profile: None,
+            default_profile: None,
             appearance: Some(true),
             preferred_model: Some(crate::preferences::PreferenceModel {
                 provider: "opencode-go".to_owned(),
@@ -5636,6 +6987,7 @@ mod tests {
             }),
             reasoning_effort: Some("high".to_owned()),
             fast_mode: Some(true),
+            tool_action_preview: crate::preferences::ToolActionPreview::Inline,
         });
         assert_eq!(
             state
@@ -5649,6 +7001,10 @@ mod tests {
         assert_eq!(state.reasoning_effort, "high");
         assert!(state.fast_mode);
         assert_eq!(state.service_tier, "priority");
+        assert_eq!(
+            state.tool_action_preview_mode,
+            crate::preferences::ToolActionPreview::Inline
+        );
     }
 
     #[test]
@@ -6362,6 +7718,168 @@ mod tests {
         );
         assert!(!state.avatar_photos.contains("research"));
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn agent_settings_load_per_profile_soul_and_model_tab_catalog_in_demo() {
+        let mut state = State::demo_scene("agents");
+        assert!(state.agents_open);
+        assert_eq!(state.agent_settings_profile.as_deref(), Some("research"));
+        assert_eq!(state.agent_section, AgentSection::General);
+        assert!(state.agent_describe_for.as_deref() == Some("research"));
+        assert!(state.agent_soul_baseline.contains("# Research"));
+        assert!(
+            state
+                .agent_model_providers
+                .iter()
+                .any(|provider| provider.slug == "anthropic")
+        );
+
+        state.agent_soul_draft = TextEdit::new("Research only the primary sources.");
+        assert!(state.agent_soul_dirty());
+        state.cancel_agent_soul();
+        assert!(!state.agent_soul_dirty());
+        assert!(state.agent_soul_draft.text.contains("# Research"));
+
+        state.agent_soul_draft = TextEdit::new("Research only the primary sources.");
+        state.save_agent_soul();
+        assert_eq!(
+            state.agent_soul_baseline,
+            "Research only the primary sources."
+        );
+        assert!(state.agent_error.is_none());
+
+        state.set_agent_section(AgentSection::Model);
+        assert_eq!(state.agent_section, AgentSection::Model);
+        state.choose_agent_model("anthropic", "claude-opus-4.1");
+        let research = state
+            .profiles
+            .iter()
+            .find(|row| row.name == "research")
+            .unwrap();
+        assert_eq!(research.provider.as_deref(), Some("anthropic"));
+        assert_eq!(research.model.as_deref(), Some("claude-opus-4.1"));
+
+        state.select_agent_for_settings("default");
+        assert_eq!(state.agent_section, AgentSection::General);
+        assert_eq!(state.agent_soul_draft.text, state.agent_soul_baseline);
+        assert!(state.agent_soul_baseline.contains("# Hermes"));
+        assert!(state.agent_model_providers.is_empty());
+        assert!(state.pending_agent_model_confirmation.is_none());
+
+        // Returning to the edited agent keeps the saved per-profile SOUL.md.
+        state.select_agent_for_settings("research");
+        assert_eq!(
+            state.agent_soul_baseline,
+            "Research only the primary sources."
+        );
+        assert!(!state.agent_soul_dirty());
+    }
+
+    #[test]
+    fn agent_management_validates_names_protects_defaults_and_switches_default_in_demo() {
+        let mut state = State::demo_scene("agents");
+        state.select_agent_for_settings("default");
+        state.make_default_agent();
+        assert!(state.is_default_agent("default"));
+        state.open_delete_agent_dialog();
+        assert_eq!(state.agent_dialog, AgentDialog::None);
+        assert!(
+            state
+                .agent_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("cannot be deleted")
+        );
+
+        state.select_agent_for_settings("research");
+        state.open_create_agent_dialog(None);
+        assert_eq!(state.agent_dialog, AgentDialog::Create);
+        assert_eq!(state.agent_dialog_clone_from.as_deref(), Some("default"));
+        state.agent_dialog_name = TextEdit::new("Invalid Name");
+        state.submit_agent_dialog();
+        assert_eq!(state.agent_dialog, AgentDialog::Create);
+        assert!(state.agent_error.is_some());
+        state.agent_dialog_name = TextEdit::new("research");
+        state.submit_agent_dialog();
+        assert!(
+            state
+                .agent_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("already exists")
+        );
+        state.select_agent_clone_source(None);
+        state.agent_dialog_name = TextEdit::new("scout");
+        state.agent_dialog_soul = TextEdit::new("You are Scout.");
+        state.submit_agent_dialog();
+        assert!(state.profiles.iter().any(|row| row.name == "scout"));
+        assert_eq!(state.agent_settings_profile.as_deref(), Some("scout"));
+        assert_eq!(state.agent_dialog, AgentDialog::None);
+        assert_eq!(
+            state.demo_agent_souls.get("scout").map(String::as_str),
+            Some("You are Scout.")
+        );
+
+        state.open_delete_agent_dialog();
+        assert_eq!(state.agent_dialog, AgentDialog::Delete);
+        state.cancel_agent_dialog();
+        assert_eq!(state.agent_dialog, AgentDialog::None);
+        state.open_delete_agent_dialog();
+        state.submit_agent_dialog();
+        assert!(state.profiles.iter().all(|row| row.name != "scout"));
+        assert!(state.agent_error.is_none());
+
+        state.select_agent_for_settings("research");
+        state.make_default_agent();
+        assert!(state.is_default_agent("research"));
+        state.open_delete_agent_dialog();
+        assert_eq!(state.agent_dialog, AgentDialog::None);
+        assert!(state.is_default_agent("research"));
+
+        // Rename moves a non-builtin profile and keeps the default preference pointed at it.
+        state.open_rename_agent_dialog();
+        state.agent_dialog_name = TextEdit::new("research-2");
+        state.submit_agent_dialog();
+        assert!(state.profiles.iter().all(|row| row.name != "research"));
+        assert!(state.profiles.iter().any(|row| row.name == "research-2"));
+        assert_eq!(state.default_profile.as_deref(), Some("research-2"));
+        assert_eq!(state.agent_settings_profile.as_deref(), Some("research-2"));
+        // Rename keeps the builtin default agent's canonical id.
+        state.select_agent_for_settings("default");
+        state.open_rename_agent_dialog();
+        state.agent_dialog_name = TextEdit::new("Hermes Prime");
+        state.submit_agent_dialog();
+        let default = state
+            .profiles
+            .iter()
+            .find(|row| row.name == "default")
+            .unwrap();
+        assert_eq!(default.display_name, "Hermes Prime");
+        assert_eq!(profile_label_for(default), "Hermes Prime");
+    }
+
+    #[test]
+    fn preferences_default_profile_applies_when_no_active_profile_is_saved() {
+        let mut state = State::demo_scene("empty");
+        state.default_profile = Some("research".to_owned());
+        state.apply_preferences(crate::preferences::Preferences {
+            active_profile: None,
+            default_profile: Some("research".to_owned()),
+            ..crate::preferences::Preferences::default()
+        });
+        assert_eq!(state.profile, "research");
+        let prefs = crate::preferences::Preferences::from_state(
+            "karolina",
+            Some("research"),
+            Some(true),
+            None,
+            "high",
+            false,
+            ToolActionPreview::Separate,
+        );
+        assert_eq!(prefs.active_profile.as_deref(), Some("karolina"));
+        assert_eq!(prefs.default_profile.as_deref(), Some("research"));
     }
 
     #[test]

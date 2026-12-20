@@ -4,6 +4,7 @@ use hermes_protocol::{Endpoint, GatewayEvent};
 use rune::{Env, Runtime};
 use serde_json::json;
 
+use crate::preferences::ToolActionPreview;
 use crate::state::State;
 use crate::view::view;
 
@@ -315,6 +316,51 @@ fn media_scene_preloads_the_image_and_sync_marks_unknown_images_loading() {
 }
 
 #[test]
+fn media_memos_update_when_async_decode_finishes() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.timeline.apply_event(&GatewayEvent::new(
+        "message.complete",
+        None,
+        json!({"text": "MEDIA:/tmp/memo-decode.png"}),
+    ));
+    let entry_id = state.timeline.entries()[0].id.clone();
+    let image_key = format!("entry-0-{entry_id}-b0-img");
+    let image_card_key = format!("entry-0-{entry_id}-b0-media-image");
+    let placeholder_key = format!("entry-0-{entry_id}-b0-media-placeholder");
+    let mut rt = runtime(state, true);
+    assert!(
+        rt.find(&placeholder_key).is_some(),
+        "missing media entry starts as a placeholder"
+    );
+
+    rt.update(|state, tx| {
+        state.media.insert_ready(
+            "/tmp/memo-decode.png",
+            include_bytes!("../../../fixtures/demo-cat.png").as_slice(),
+        );
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+
+    if let Some(crate::media::MediaEntry {
+        status: crate::media::MediaStatus::Ready(image),
+    }) = rt.state.media.get("/tmp/memo-decode.png")
+    {
+        let _ = image.wait();
+    }
+    // A decode wake only repaints/commits; it does not mutate media_generation. The memo must
+    // still rebuild from the decoded-state fingerprint.
+    rt.update(|_, tx| tx.instant());
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find(&image_card_key).is_some(),
+        "decoded image card should replace the placeholder"
+    );
+    assert!(rt.find(&image_key).is_some());
+}
+
+#[test]
 fn composer_renders_attachment_chips_and_removes_them() {
     let mut state = State::demo_scene("empty");
     state.add_attachment_bytes("notes.txt".to_owned(), b"hello world".to_vec());
@@ -495,6 +541,8 @@ fn settings_popup_exposes_appearance_connection_and_privacy_controls() {
         "settings-theme-system",
         "settings-theme-light",
         "settings-theme-dark",
+        "settings-action-preview-separate",
+        "settings-action-preview-inline",
         "settings-refresh-profiles",
         "settings-clear-model",
         "settings-clear-media",
@@ -506,6 +554,13 @@ fn settings_popup_exposes_appearance_connection_and_privacy_controls() {
     assert_eq!(rt.state.appearance, Some(false));
     click(&mut rt, "settings-theme-system");
     assert_eq!(rt.state.appearance, None);
+    click(&mut rt, "settings-action-preview-inline");
+    assert_eq!(rt.state.tool_action_preview_mode, ToolActionPreview::Inline);
+    click(&mut rt, "settings-action-preview-separate");
+    assert_eq!(
+        rt.state.tool_action_preview_mode,
+        ToolActionPreview::Separate
+    );
     click(&mut rt, "settings-button");
     assert!(!rt.state.settings_open);
     assert!(rt.find("settings-popup").is_none());
@@ -602,7 +657,7 @@ fn markdown_tables_render_as_a_grid_of_aligned_cells() {
 }
 
 #[test]
-fn tool_action_groups_collapse_and_expand_with_animation() {
+fn tool_action_groups_start_collapsed_by_default() {
     let state = State::demo_scene("demo");
     let tool_id = state
         .timeline
@@ -612,39 +667,111 @@ fn tool_action_groups_collapse_and_expand_with_animation() {
         .expect("demo timeline has a tool action")
         .id
         .clone();
-    let toggle_key = format!("tool-group-toggle-{tool_id}");
     let group_state_key = format!("{}:{tool_id}", state.transcript_epoch());
-    let mut rt = runtime(state, true);
-    assert!(rt.find(&toggle_key).is_some());
-    assert!(
-        rt.find_by_role(
-            "button",
-            "Worked for 4m 41s, 1 action. Collapse agent actions"
-        )
-        .is_ok(),
-        "group header should expose its duration and count"
-    );
-    assert!(rt.state.tool_group_expanded(&group_state_key));
-
-    click(&mut rt, &toggle_key);
+    let rt = runtime(state, true);
     assert!(!rt.state.tool_group_expanded(&group_state_key));
-    assert!(rt.animating, "collapsing the group should animate");
-    rt.settle_all();
-    rt.frame(1.0 / 60.0);
     assert!(
         rt.find_by_role(
             "button",
             "Worked for 4m 41s, 1 action. Expand agent actions"
         )
-        .is_ok()
+        .is_ok(),
+        "group header should expose its duration and start collapsed"
     );
+}
 
-    click(&mut rt, &toggle_key);
+#[test]
+fn tool_action_groups_collapse_and_expand_with_animation() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.runtime_session = Some("live-runtime".to_owned());
+    state.handle_event(GatewayEvent::new(
+        "tool.start",
+        Some("live-runtime"),
+        json!({"tool_id":"t1","name":"terminal","context":"Run tests"}),
+    ));
+    state.handle_event(GatewayEvent::new(
+        "tool.complete",
+        Some("live-runtime"),
+        json!({"tool_id":"t1","summary":"All passed"}),
+    ));
+    state.clear_tool_action_preview();
+    let group_state_key = format!("{}:t1", state.transcript_epoch());
+    let toggle_key = "tool-group-toggle-t1";
+    let mut rt = runtime(state, true);
+    assert!(!rt.state.tool_group_expanded(&group_state_key));
+
+    click(&mut rt, toggle_key);
     assert!(rt.state.tool_group_expanded(&group_state_key));
     assert!(rt.animating, "expanding the group should animate");
     rt.settle_all();
     rt.frame(1.0 / 60.0);
-    assert!(rt.find(&toggle_key).is_some());
+
+    click(&mut rt, toggle_key);
+    assert!(!rt.state.tool_group_expanded(&group_state_key));
+    assert!(rt.animating, "collapsing the group should animate");
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(toggle_key).is_some());
+}
+
+fn state_with_live_tool(preview_mode: ToolActionPreview) -> State {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.runtime_session = Some("live-runtime".to_owned());
+    state.tool_action_preview_mode = preview_mode;
+    state.handle_event(GatewayEvent::new(
+        "tool.start",
+        Some("live-runtime"),
+        json!({"tool_id":"t1","name":"terminal","context":"Run tests","preview":"cargo test"}),
+    ));
+    state
+}
+
+#[test]
+fn new_live_actions_preview_separately_while_collapsed_then_hide() {
+    let state = state_with_live_tool(ToolActionPreview::Separate);
+    let expiry = state
+        .tool_action_preview
+        .as_ref()
+        .expect("a new action arms a preview")
+        .expires_at;
+    let group_key = format!("{}:t1", state.transcript_epoch());
+    let mut rt = runtime(state, true);
+    assert!(!rt.state.tool_group_expanded(&group_key));
+    assert!(rt.find("tool-group-preview-row-t1").is_some());
+    assert!(rt.find("tool-group-inline-preview-t1").is_none());
+
+    rt.update(|state, tx| {
+        assert!(state.expire_tool_action_preview_at(expiry + 0.1));
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.tool_action_preview.is_none());
+    assert!(rt.find("tool-group-preview-row-t1").is_none());
+    assert!(rt.find("tool-group-toggle-t1").is_some());
+}
+
+#[test]
+fn new_live_actions_preview_inline_after_the_header_then_hide() {
+    let state = state_with_live_tool(ToolActionPreview::Inline);
+    let expiry = state
+        .tool_action_preview
+        .as_ref()
+        .expect("a new action arms a preview")
+        .expires_at;
+    let mut rt = runtime(state, true);
+    assert!(rt.find("tool-group-inline-preview-t1").is_some());
+    assert!(rt.find("tool-group-preview-row-t1").is_none());
+
+    rt.update(|state, tx| {
+        assert!(state.expire_tool_action_preview_at(expiry + 0.1));
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.tool_action_preview.is_none());
+    assert!(rt.find("tool-group-inline-preview-t1").is_none());
+    assert!(rt.find("tool-group-toggle-t1").is_some());
 }
 
 #[test]
@@ -652,4 +779,316 @@ fn light_scene_uses_the_light_palette() {
     let rt = runtime(State::demo_scene("light"), false);
     assert_eq!(rt.state.appearance, Some(false));
     assert!(rt.find("composer").is_some());
+}
+
+fn set_text(rt: &mut Runtime<State>, update: impl FnOnce(&mut State)) {
+    rt.update(|state, tx| {
+        update(state);
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+}
+
+#[test]
+fn agent_instructions_tab_saves_cancels_and_counts_characters_in_demo() {
+    let mut rt = runtime(State::demo_scene("agents"), true);
+    assert!(rt.find("agent-tabs").is_some());
+    assert!(rt.find("agent-identity").is_some());
+    click(&mut rt, "agent-tab-instructions");
+    assert!(rt.find("agent-instructions").is_some());
+    assert!(rt.find("agent-soul-input").is_some());
+    assert!(rt.find("agent-soul-count").is_some());
+    assert!(
+        rt.state.agent_soul_baseline.contains("# Research"),
+        "demo instructions seed the baseline, got {:?}",
+        rt.state.agent_soul_baseline
+    );
+    assert!(rt.find("agent-soul-dirty").is_none());
+
+    set_text(&mut rt, |state| {
+        state.agent_soul_draft = rune::TextEdit::new("Be concise.\nCite sources.");
+    });
+    assert!(rt.find("agent-soul-dirty").is_some());
+    click(&mut rt, "agent-soul-cancel");
+    assert_eq!(rt.state.agent_soul_draft.text, rt.state.agent_soul_baseline);
+    assert!(rt.find("agent-soul-dirty").is_none());
+
+    set_text(&mut rt, |state| {
+        state.agent_soul_draft = rune::TextEdit::new("Be concise.");
+    });
+    click(&mut rt, "agent-soul-save");
+    assert_eq!(rt.state.agent_soul_baseline, "Be concise.");
+    assert_eq!(rt.state.agent_soul_draft.text, "Be concise.");
+    assert!(rt.find("agent-soul-dirty").is_none());
+    assert!(rt.state.agent_error.is_none());
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("instructions saved")
+    );
+
+    // The saved instructions belong to the selected profile only.
+    click(&mut rt, "agent-row-0");
+    assert_eq!(rt.state.agent_settings_profile.as_deref(), Some("default"));
+    click(&mut rt, "agent-tab-instructions");
+    assert!(
+        rt.state.agent_soul_draft.text.contains("# Hermes"),
+        "switching agents loads their own SOUL.md, got {:?}",
+        rt.state.agent_soul_draft.text
+    );
+    click(&mut rt, "agent-row-1");
+    click(&mut rt, "agent-tab-instructions");
+    assert_eq!(rt.state.agent_soul_draft.text, "Be concise.");
+}
+
+#[test]
+fn agent_model_tab_pins_a_model_and_handles_confirmation_in_demo() {
+    let mut rt = runtime(State::demo_scene("agents"), true);
+    click(&mut rt, "agent-tab-model");
+    assert!(rt.find("agent-model").is_some());
+    assert!(rt.find("agent-model-current").is_some());
+    assert!(rt.find("agent-model-0-0").is_some());
+    assert!(rt.find("agent-model-0-1").is_some());
+    assert!(rt.find("agent-model-provider-1").is_some());
+
+    click(&mut rt, "agent-model-0-1");
+    let research = rt
+        .state
+        .profiles
+        .iter()
+        .find(|row| row.name == "research")
+        .unwrap();
+    assert_eq!(research.provider.as_deref(), Some("anthropic"));
+    assert_eq!(research.model.as_deref(), Some("claude-opus-4.1"));
+    assert_eq!(
+        rt.state
+            .agent_describe
+            .as_ref()
+            .map(|desc| desc.model.default.as_str()),
+        Some("claude-opus-4.1")
+    );
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("Research now uses Anthropic · claude-opus-4.1")
+    );
+
+    // A guarded model answers confirm_required; the confirmation card is explicit and Cancel
+    // leaves the saved pin untouched.
+    set_text(&mut rt, |state| {
+        state.pending_agent_model_confirmation = Some(crate::state::AgentModelConfirmation {
+            profile: "research".to_owned(),
+            provider: "opencode-go".to_owned(),
+            provider_label: "OpenCode Go".to_owned(),
+            model: "deepseek-v4-flash".to_owned(),
+            message: "This model can be expensive; confirm to pin it.".to_owned(),
+        });
+    });
+    assert!(rt.find("agent-model-confirm-card").is_some());
+    click(&mut rt, "agent-model-confirm-no");
+    assert!(rt.state.pending_agent_model_confirmation.is_none());
+    assert!(rt.find("agent-model-confirm-card").is_none());
+    let research = rt
+        .state
+        .profiles
+        .iter()
+        .find(|row| row.name == "research")
+        .unwrap();
+    assert_eq!(research.model.as_deref(), Some("claude-opus-4.1"));
+
+    set_text(&mut rt, |state| {
+        state.pending_agent_model_confirmation = Some(crate::state::AgentModelConfirmation {
+            profile: "research".to_owned(),
+            provider: "opencode-go".to_owned(),
+            provider_label: "OpenCode Go".to_owned(),
+            model: "deepseek-v4-flash".to_owned(),
+            message: "This model can be expensive; confirm to pin it.".to_owned(),
+        });
+    });
+    click(&mut rt, "agent-model-confirm-yes");
+    let research = rt
+        .state
+        .profiles
+        .iter()
+        .find(|row| row.name == "research")
+        .unwrap();
+    assert_eq!(research.provider.as_deref(), Some("opencode-go"));
+    assert_eq!(research.model.as_deref(), Some("deepseek-v4-flash"));
+    assert!(rt.state.pending_agent_model_confirmation.is_none());
+    assert!(rt.find("agent-model-confirm-card").is_none());
+}
+
+#[test]
+fn agent_dialogs_create_duplicate_rename_and_delete_in_demo() {
+    let mut rt = runtime(State::demo_scene("agents"), true);
+
+    // New agent from a fresh profile with optional SOUL.md.
+    click(&mut rt, "agent-create");
+    assert!(rt.find("agent-create-dialog").is_some());
+    rt.update(|state, tx| {
+        state.agent_dialog_name = rune::TextEdit::new("scout");
+        state.agent_dialog_soul = rune::TextEdit::new("You are Scout.");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "agent-clone-source-none");
+    assert!(rt.state.agent_dialog_clone_from.is_none());
+    click(&mut rt, "agent-create-submit");
+    assert!(rt.state.profiles.iter().any(|row| row.name == "scout"));
+    assert_eq!(rt.state.agent_settings_profile.as_deref(), Some("scout"));
+    assert!(rt.find("agent-create-dialog").is_none());
+    click(&mut rt, "agent-tab-instructions");
+    assert_eq!(rt.state.agent_soul_draft.text, "You are Scout.");
+
+    // Invalid/duplicate names stay in the dialog with a readable error.
+    click(&mut rt, "agent-create");
+    rt.update(|state, tx| {
+        state.agent_dialog_name = rune::TextEdit::new("Bad Name");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "agent-create-submit");
+    assert!(rt.find("agent-create-dialog").is_some());
+    assert!(
+        rt.state
+            .agent_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("lowercase")
+    );
+    click(&mut rt, "agent-create-cancel");
+    assert!(rt.find("agent-create-dialog").is_none());
+
+    // Duplicate an existing agent; the copy inherits its model/provider pin.
+    let research_index = rt
+        .state
+        .profiles
+        .iter()
+        .position(|row| row.name == "research")
+        .unwrap();
+    click(&mut rt, &format!("agent-row-{research_index}"));
+    click(&mut rt, "agent-duplicate");
+    assert_eq!(
+        rt.state.agent_dialog_clone_from.as_deref(),
+        Some("research")
+    );
+    rt.update(|state, tx| {
+        state.agent_dialog_name = rune::TextEdit::new("research-copy");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "agent-create-submit");
+    let copy = rt
+        .state
+        .profiles
+        .iter()
+        .find(|row| row.name == "research-copy")
+        .expect("duplicated agent");
+    assert_eq!(copy.provider.as_deref(), Some("opencode-go"));
+    assert_eq!(copy.model.as_deref(), Some("deepseek-v4-flash"));
+
+    // Canonical rename of a non-default agent.
+    click(&mut rt, "agent-tab-general");
+    click(&mut rt, "agent-rename");
+    assert!(rt.find("agent-rename-dialog").is_some());
+    rt.update(|state, tx| {
+        state.agent_dialog_name = rune::TextEdit::new("research-2");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "agent-rename-submit");
+    assert!(
+        rt.state
+            .profiles
+            .iter()
+            .all(|row| row.name != "research-copy")
+    );
+    assert!(rt.state.profiles.iter().any(|row| row.name == "research-2"));
+    assert_eq!(
+        rt.state.agent_settings_profile.as_deref(),
+        Some("research-2")
+    );
+
+    // Default agent presentation rename keeps the canonical id `default`.
+    click(&mut rt, "agent-row-0");
+    click(&mut rt, "agent-rename");
+    rt.update(|state, tx| {
+        state.agent_dialog_name = rune::TextEdit::new("Hermes Prime");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "agent-rename-submit");
+    let default = rt
+        .state
+        .profiles
+        .iter()
+        .find(|row| row.name == "default")
+        .unwrap();
+    assert_eq!(default.display_name, "Hermes Prime");
+    assert_eq!(crate::state::profile_label_for(default), "Hermes Prime");
+
+    // Default agents cannot be deleted; a normal agent asks for confirmation first.
+    rt.state.open_delete_agent_dialog();
+    assert!(rt.state.agent_dialog == crate::state::AgentDialog::None);
+    assert!(
+        rt.state
+            .agent_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("cannot be deleted")
+    );
+    rt.frame(1.0 / 60.0);
+    let programmer_index = rt
+        .state
+        .profiles
+        .iter()
+        .position(|row| row.name == "programmer")
+        .unwrap();
+    click(&mut rt, &format!("agent-row-{programmer_index}"));
+    click(&mut rt, "agent-delete");
+    assert!(rt.find("agent-delete-dialog").is_some());
+    click(&mut rt, "agent-delete-cancel");
+    assert!(rt.state.profiles.iter().any(|row| row.name == "programmer"));
+    click(&mut rt, "agent-delete");
+    click(&mut rt, "agent-delete-submit");
+    assert!(rt.state.profiles.iter().all(|row| row.name != "programmer"));
+    assert!(rt.find("agent-delete-dialog").is_none());
+
+    // Making another agent the default protects it from deletion too.
+    let scout_index = rt
+        .state
+        .profiles
+        .iter()
+        .position(|row| row.name == "scout")
+        .unwrap();
+    click(&mut rt, &format!("agent-row-{scout_index}"));
+    click(&mut rt, "agent-make-default");
+    assert_eq!(rt.state.default_profile.as_deref(), Some("scout"));
+    assert!(rt.state.is_default_agent("scout"));
+    assert!(rt.find("agent-default-badge").is_some());
+    rt.state.open_delete_agent_dialog();
+    assert!(rt.state.agent_dialog == crate::state::AgentDialog::None);
+    assert!(
+        rt.state
+            .agent_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("cannot be deleted")
+    );
+}
+
+#[test]
+fn agent_settings_empty_roster_and_model_catalog_states_render() {
+    let mut state = State::demo_scene("agents");
+    state.profiles.clear();
+    state.agent_settings_profile = None;
+    state.agent_describe = None;
+    state.agent_model_providers.clear();
+    let rt = runtime(state, true);
+    assert!(rt.find("agent-empty-detail").is_some());
+    assert!(rt.find("agent-create").is_some());
 }

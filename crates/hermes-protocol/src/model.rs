@@ -419,6 +419,23 @@ pub struct ProfilesListResult {
     pub profiles: Vec<ProfileRow>,
 }
 
+/// Answer of `profiles.create` (WS create/duplicate).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProfilesCreateResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "string_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub path: String,
+    #[serde(default)]
+    pub soul_written: bool,
+    #[serde(default)]
+    pub model_set: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
 /// Per-key conflict reported by `profiles.configure`'s compare-and-swap.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct UiMetaConflict {

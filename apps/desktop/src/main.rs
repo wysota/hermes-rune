@@ -199,6 +199,11 @@ fn main() {
             ("session-menu", |s| *s = State::demo_scene("session-menu")),
             ("profiles", |s| *s = State::demo_scene("profiles")),
             ("agents", |s| *s = State::demo_scene("agents")),
+            ("agent-instructions", |s| {
+                *s = State::demo_scene("agent-instructions")
+            }),
+            ("agent-model", |s| *s = State::demo_scene("agent-model")),
+            ("agent-create", |s| *s = State::demo_scene("agent-create")),
             ("attachments", |s| *s = State::demo_scene("attachments")),
             ("media", |s| *s = State::demo_scene("media")),
             ("streaming", |s| *s = State::demo_scene("streaming")),

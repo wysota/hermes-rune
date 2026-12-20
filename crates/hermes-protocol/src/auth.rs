@@ -220,6 +220,36 @@ impl RemoteSession {
         Err(auth_expired())
     }
 
+    /// Profile management REST call (`PATCH`/`DELETE /api/profiles/{name}`) with the retained
+    /// cookie session and transparent in-memory re-login on a rejected cookie.
+    pub fn profile_rest(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, ProtocolError> {
+        for attempt in 0..2 {
+            let client = self.current_client();
+            match rest_json_with(
+                &client,
+                &self.base_url,
+                &self.display_host,
+                method,
+                path,
+                body,
+                RestAuth::None,
+            ) {
+                Ok(value) => return Ok(value),
+                Err(HttpFailure::Auth) if attempt == 0 && self.login.is_some() => {
+                    self.reauthenticate()?;
+                }
+                Err(HttpFailure::Auth) => return Err(auth_expired()),
+                Err(HttpFailure::Other(error)) => return Err(error),
+            }
+        }
+        Err(auth_expired())
+    }
+
     /// Read a file from the gateway host as bytes for inline rendering (`/api/fs/read-data-url`).
     /// Cookies are renewed from the retained in-memory login when the gateway rejects them.
     pub fn read_media_file(
@@ -699,6 +729,14 @@ pub fn mint_local_native_ticket(
     access: &LocalGatewayAccess,
     profile_home: Option<&str>,
 ) -> Result<String, ProtocolError> {
+    mint_local_ticket_for(access, profile_home, "native-http")
+}
+
+fn mint_local_ticket_for(
+    access: &LocalGatewayAccess,
+    profile_home: Option<&str>,
+    purpose: &str,
+) -> Result<String, ProtocolError> {
     let profile = profile_home
         .map(str::trim)
         .filter(|profile| !profile.is_empty())
@@ -726,7 +764,7 @@ pub fn mint_local_native_ticket(
         "params": {
             "profile_id": profile,
             "instance_id": access.instance_id,
-            "purpose": "native-http"
+            "purpose": purpose
         }
     });
     let response = query_local_control(Path::new(control_home), &request)?;
@@ -802,6 +840,161 @@ pub fn list_local_gateway_sessions(
     Err(ProtocolError::Auth(
         "Local gateway rejected the session-list ticket. Retry connecting.".to_owned(),
     ))
+}
+
+enum RestAuth<'a> {
+    None,
+    Token(&'a str),
+    GatewayTicket(&'a str),
+}
+
+fn rest_json_with(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    display_host: &str,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+    auth: RestAuth<'_>,
+) -> Result<serde_json::Value, HttpFailure> {
+    let url = format!("{base_url}{path}");
+    let method =
+        reqwest::Method::from_bytes(method.to_ascii_uppercase().as_bytes()).map_err(|_| {
+            HttpFailure::Other(ProtocolError::Config("Invalid HTTP method.".to_owned()))
+        })?;
+    let mut request = client
+        .request(method, url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .timeout(Duration::from_secs(30));
+    match auth {
+        RestAuth::None => {}
+        RestAuth::Token(token) => {
+            request = request.header("X-Hermes-Session-Token", token);
+        }
+        RestAuth::GatewayTicket(ticket) => {
+            request = request.header("X-Hermes-Gateway-Ticket", ticket);
+        }
+    }
+    if let Some(body) = body {
+        request = request.json(body);
+    }
+    let response = request.send().map_err(|error| {
+        HttpFailure::Other(ProtocolError::Transport(format!(
+            "Could not reach gateway {display_host}: {}",
+            transport_reason(&error)
+        )))
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let message = error_message(response);
+        return Err(match code {
+            300..=399 | 401 | 403 => HttpFailure::Auth,
+            408 | 429 | 500..=599 => HttpFailure::Other(ProtocolError::Transport(format!(
+                "Gateway is temporarily unavailable (HTTP {code}): {message}"
+            ))),
+            _ => HttpFailure::Other(ProtocolError::Rejected(format!(
+                "Gateway refused the request (HTTP {code}): {message}"
+            ))),
+        });
+    }
+    response.json::<serde_json::Value>().map_err(|error| {
+        HttpFailure::Other(ProtocolError::Transport(format!(
+            "Gateway returned an invalid JSON response: {error}"
+        )))
+    })
+}
+
+fn local_ticket_purpose(method: &str, path: &str) -> &'static str {
+    let method = method.to_ascii_uppercase();
+    let clean = path.split(['?', '#']).next().unwrap_or(path);
+    if method == "POST" && clean.trim_end_matches('/') == "/api/profiles" {
+        return "native-profile-create";
+    }
+    if matches!(method.as_str(), "PATCH" | "DELETE") && clean.starts_with("/api/profiles/") {
+        return "native-profile-registry";
+    }
+    "native-http"
+}
+
+/// Profile-management REST call shared by remote and local attach:
+/// `PATCH/DELETE /api/profiles/{name}` and friends. `profile_home` names the profile directory
+/// whose local `native-profile-registry` ticket should authorize a rename/delete; defaults to the
+/// attached profile.
+pub fn profile_rest_request(
+    endpoint: &Endpoint,
+    local_http: Option<&LocalGatewayAccess>,
+    profile_home: Option<&str>,
+    method: &str,
+    path: &str,
+    body: Option<&serde_json::Value>,
+) -> Result<serde_json::Value, ProtocolError> {
+    let map_failure = |failure: HttpFailure| match failure {
+        HttpFailure::Auth => ProtocolError::Auth(
+            "Gateway rejected the profile request (authentication missing or not allowed)."
+                .to_owned(),
+        ),
+        HttpFailure::Other(error) => error,
+    };
+    match endpoint {
+        Endpoint::RemoteSignIn { session } => session.profile_rest(method, path, body),
+        Endpoint::Remote { url, token } => {
+            let (_parsed, base_url, display_host) = http_base(url)?;
+            let client = http_client()?;
+            let auth = match token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
+                Some(token) => RestAuth::Token(token),
+                None => RestAuth::None,
+            };
+            rest_json_with(&client, &base_url, &display_host, method, path, body, auth)
+                .map_err(map_failure)
+        }
+        Endpoint::LocalAttach { .. } => {
+            let Some(access) = local_http else {
+                return Err(ProtocolError::Config(
+                    "Local gateway HTTP access metadata is unavailable.".to_owned(),
+                ));
+            };
+            let base_url = local_api_base(&access.api_origin)?;
+            let home = profile_home
+                .map(str::trim)
+                .filter(|home| !home.is_empty())
+                .unwrap_or(access.profile_id.as_str());
+            let purpose = local_ticket_purpose(method, path);
+            let client = http_client()?;
+            for attempt in 0..2 {
+                let ticket = mint_local_ticket_for(access, Some(home), purpose)?;
+                match rest_json_with(
+                    &client,
+                    &base_url,
+                    &base_url,
+                    method,
+                    path,
+                    body,
+                    RestAuth::GatewayTicket(&ticket),
+                ) {
+                    Ok(value) => return Ok(value),
+                    Err(HttpFailure::Auth) if attempt == 0 => continue,
+                    Err(failure) => return Err(map_failure(failure)),
+                }
+            }
+            Err(ProtocolError::Auth(
+                "Local gateway rejected the profile request.".to_owned(),
+            ))
+        }
+    }
+}
+
+/// Percent-encode one URL path segment (profile ids are usually already ASCII-safe).
+pub fn encode_path_segment(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(*byte));
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
 }
 
 /// Ask a remote gateway whether it requires auth and which interactive providers it offers.
@@ -1488,6 +1681,33 @@ mod tests {
                     .starts_with("data:application/octet-stream;base64,")
             );
         }
+    }
+
+    #[test]
+    fn local_profile_rest_tickets_use_the_profile_management_purposes() {
+        assert_eq!(
+            local_ticket_purpose("POST", "/api/profiles"),
+            "native-profile-create"
+        );
+        assert_eq!(
+            local_ticket_purpose("POST", "/api/profiles/"),
+            "native-profile-create"
+        );
+        assert_eq!(
+            local_ticket_purpose("PATCH", "/api/profiles/research"),
+            "native-profile-registry"
+        );
+        assert_eq!(
+            local_ticket_purpose("DELETE", "/api/profiles/research?force=1"),
+            "native-profile-registry"
+        );
+        assert_eq!(local_ticket_purpose("GET", "/api/profiles"), "native-http");
+        assert_eq!(
+            local_ticket_purpose("GET", "/api/profiles/research/soul"),
+            "native-http"
+        );
+        assert_eq!(encode_path_segment("scout_2"), "scout_2");
+        assert_eq!(encode_path_segment("a/b c"), "a%2Fb%20c");
     }
 
     #[test]
