@@ -33,10 +33,12 @@ pub use hermes_config::{
 pub use model::{
     ApprovalRequest, AttachInfo, AttachedImageResult, CapabilitiesResult, ClientIdentity,
     ConfigSetReceipt, FileAttachResult, GatewayEvent, ModelCapabilities, ModelMutationReceipt,
-    ModelOptionsResult, ModelProvider, PaginatedSessions, ProfileRow, ProfilesListResult,
-    ProjectsTreeResult, PromptSubmitResult, SessionCompressResult, SessionCorrectionResult,
-    SessionCreateResult, SessionEventsSinceResult, SessionHistoryResult, SessionInfoLite,
-    SessionListResult, SessionResumeResult, SessionRow, TranscriptMessage, count_tree_sessions,
+    ModelOptionsResult, ModelProvider, PaginatedSessions, ProfileModelPin, ProfileRow,
+    ProfilesConfigureApplied, ProfilesConfigureResult, ProfilesDescribeResult,
+    ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult, ProjectsTreeResult,
+    PromptSubmitResult, SessionCompressResult, SessionCorrectionResult, SessionCreateResult,
+    SessionEventsSinceResult, SessionHistoryResult, SessionInfoLite, SessionListResult,
+    SessionResumeResult, SessionRow, TranscriptMessage, UiMetaConflict, count_tree_sessions,
     flatten_project_sessions,
 };
 pub use requests::{
@@ -49,4 +51,4 @@ pub use requests::{
     resume_session_params, rewind_mutate_params, scoped_params, session_delete_params,
     session_list_params, steer_params, submit_prompt_params,
 };
-pub use timeline::{Entry, EntryRole, EntryStatus, Timeline};
+pub use timeline::{Entry, EntryRole, EntryStatus, Timeline, ToolGroup};

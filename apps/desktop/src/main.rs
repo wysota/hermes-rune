@@ -6,6 +6,7 @@
 
 #![forbid(unsafe_code)]
 
+mod agent_avatar;
 mod markdown;
 mod media;
 mod preferences;
@@ -197,6 +198,7 @@ fn main() {
             ("settings", |s| *s = State::demo_scene("settings")),
             ("session-menu", |s| *s = State::demo_scene("session-menu")),
             ("profiles", |s| *s = State::demo_scene("profiles")),
+            ("agents", |s| *s = State::demo_scene("agents")),
             ("attachments", |s| *s = State::demo_scene("attachments")),
             ("media", |s| *s = State::demo_scene("media")),
             ("streaming", |s| *s = State::demo_scene("streaming")),

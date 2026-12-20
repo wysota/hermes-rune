@@ -180,6 +180,39 @@ pub fn profiles_list_params(include_sessions: bool) -> Value {
     json!({"include_sessions": include_sessions})
 }
 
+/// `profiles.configure` appearance/name write: sends the merged `hermes-bots` object under
+/// `ui_meta`, fenced by its per-key CAS revision when the roster supplied one.
+pub fn profile_bot_meta_params(
+    name: &str,
+    bot_meta: Value,
+    expected_revision: Option<i64>,
+) -> Value {
+    let mut params = json!({
+        "name": name,
+        "ui_meta": {"hermes-bots": bot_meta},
+    });
+    if let Some(revision) = expected_revision {
+        params["ui_meta_expected_revisions"] = json!({"hermes-bots": revision});
+    }
+    params
+}
+
+pub fn profile_describe_params(name: &str) -> Value {
+    json!({"name": name})
+}
+
+pub fn profile_get_asset_params(name: &str, asset: &str) -> Value {
+    json!({"name": name, "asset": asset})
+}
+
+pub fn profile_set_asset_params(name: &str, asset: &str, data: &str) -> Value {
+    json!({"name": name, "asset": asset, "data": data})
+}
+
+pub fn profile_clear_asset_params(name: &str, asset: &str) -> Value {
+    json!({"name": name, "asset": asset, "clear": true})
+}
+
 /// `session.events.since` replay request after reconnect (profile scope is added by the client).
 pub fn events_since_params(
     runtime_session_id: &str,
@@ -689,6 +722,34 @@ mod tests {
         assert_eq!(
             events_since_params("rt-1", Some(17), Some("epoch-1")),
             json!({"session_id": "rt-1", "last_seen": 17, "replay_epoch": "epoch-1"})
+        );
+        assert_eq!(
+            profile_bot_meta_params(
+                "karolina",
+                json!({"color": "#6d28d9", "shape": "orb:30"}),
+                Some(4)
+            ),
+            json!({
+                "name": "karolina",
+                "ui_meta": {"hermes-bots": {"color": "#6d28d9", "shape": "orb:30"}},
+                "ui_meta_expected_revisions": {"hermes-bots": 4}
+            })
+        );
+        assert_eq!(
+            profile_set_asset_params("karolina", "avatar", "data:image/png;base64,AA=="),
+            json!({
+                "name": "karolina",
+                "asset": "avatar",
+                "data": "data:image/png;base64,AA=="
+            })
+        );
+        assert_eq!(
+            profile_clear_asset_params("karolina", "avatar"),
+            json!({"name": "karolina", "asset": "avatar", "clear": true})
+        );
+        assert_eq!(
+            profile_get_asset_params("karolina", "avatar"),
+            json!({"name": "karolina", "asset": "avatar"})
         );
         assert_eq!(
             delete_mutate_params("rt-1", 7, 3, "req-del"),

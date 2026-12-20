@@ -528,6 +528,45 @@ fn load_more_button_appears_when_the_remote_reports_more_rows() {
 }
 
 #[test]
+fn profile_picker_opens_the_agent_appearance_editor_in_demo() {
+    let mut rt = runtime(State::demo_scene("demo"), true);
+    click(&mut rt, "profile-pill");
+    assert!(rt.find("manage-agents-button").is_some());
+    click(&mut rt, "manage-agents-button");
+    assert!(rt.state.agents_open);
+    assert!(rt.find("agents-panel").is_some());
+    assert!(rt.find("agent-row-0").is_some());
+    assert!(rt.find("agent-row-1").is_some());
+    assert!(rt.find("agent-avatar-preview").is_some());
+    assert!(rt.find("agent-title-input").is_some());
+    assert!(rt.find("agent-color-blue").is_some());
+    assert!(rt.find("agent-color-pink").is_some());
+    assert!(rt.find("agent-orb-grid").is_some());
+    assert!(rt.find("agent-orb-5").is_some());
+
+    click(&mut rt, "agent-row-1");
+    assert_eq!(rt.state.agent_settings_profile.as_deref(), Some("research"));
+    click(&mut rt, "agent-color-pink");
+    click(&mut rt, "agent-orb-5");
+    click(&mut rt, "agent-invert");
+    let row = rt
+        .state
+        .profiles
+        .iter()
+        .find(|row| row.name == "research")
+        .unwrap();
+    assert_eq!(
+        row.bot_meta().get("color").and_then(|v| v.as_str()),
+        Some("#b0124f")
+    );
+    assert_eq!(
+        row.bot_meta().get("shape").and_then(|v| v.as_str()),
+        Some("orb:5:inv")
+    );
+    assert!(rt.find("agent-artwork-label").is_some());
+}
+
+#[test]
 fn transcript_has_a_visible_scroll_bar_on_long_conversations() {
     let rt = runtime(State::demo_scene("demo"), true);
     let (x, _) = rt
@@ -541,6 +580,71 @@ fn transcript_has_a_visible_scroll_bar_on_long_conversations() {
         rt.find("thumb").is_some(),
         "scroll bar thumb should be mounted"
     );
+}
+
+#[test]
+fn markdown_tables_render_as_a_grid_of_aligned_cells() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.timeline.apply_event(&GatewayEvent::new(
+        "message.complete",
+        None,
+        json!({
+            "text": "| Plan | Price |\n|:---|---:|\n| **Basic** | 10 zł |\n| Pro | 20 zł |"
+        }),
+    ));
+    let id = state.timeline.entries()[0].id.clone();
+    let rt = runtime(state, true);
+    let table_key = format!("entry-0-{id}-b0");
+    assert!(rt.find(&table_key).is_some(), "table grid missing");
+    assert!(rt.find(&format!("{table_key}-r0c0")).is_some());
+    assert!(rt.find(&format!("{table_key}-r2c1")).is_some());
+}
+
+#[test]
+fn tool_action_groups_collapse_and_expand_with_animation() {
+    let state = State::demo_scene("demo");
+    let tool_id = state
+        .timeline
+        .entries()
+        .iter()
+        .find(|entry| entry.role == hermes_protocol::EntryRole::Tool)
+        .expect("demo timeline has a tool action")
+        .id
+        .clone();
+    let toggle_key = format!("tool-group-toggle-{tool_id}");
+    let group_state_key = format!("{}:{tool_id}", state.transcript_epoch());
+    let mut rt = runtime(state, true);
+    assert!(rt.find(&toggle_key).is_some());
+    assert!(
+        rt.find_by_role(
+            "button",
+            "Worked for 4m 41s, 1 action. Collapse agent actions"
+        )
+        .is_ok(),
+        "group header should expose its duration and count"
+    );
+    assert!(rt.state.tool_group_expanded(&group_state_key));
+
+    click(&mut rt, &toggle_key);
+    assert!(!rt.state.tool_group_expanded(&group_state_key));
+    assert!(rt.animating, "collapsing the group should animate");
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find_by_role(
+            "button",
+            "Worked for 4m 41s, 1 action. Expand agent actions"
+        )
+        .is_ok()
+    );
+
+    click(&mut rt, &toggle_key);
+    assert!(rt.state.tool_group_expanded(&group_state_key));
+    assert!(rt.animating, "expanding the group should animate");
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find(&toggle_key).is_some());
 }
 
 #[test]

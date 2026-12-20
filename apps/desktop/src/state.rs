@@ -3,7 +3,7 @@
 //! Every blocking RPC runs on a `rune::task::spawn` worker and lands back through
 //! `AppHandle::update`. State is only mutated on the UI thread.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,17 +14,20 @@ use hermes_protocol::requests::{
     compress_mutate_params, create_session_params_with_selection, delete_mutate_params,
     events_since_params, fast_config_set_params, file_attach_data_url_params, fresh_id,
     image_attach_bytes_params, interrupt_params, model_mutate_confirm_params, model_mutate_params,
-    model_options_params, profiles_list_params, reasoning_mutate_params, reattach_session_params,
-    rename_mutate_params, resume_session_params, rewind_mutate_params, session_delete_params,
-    session_list_params, steer_params, submit_prompt_params,
+    model_options_params, profile_bot_meta_params, profile_clear_asset_params,
+    profile_get_asset_params, profile_set_asset_params, profiles_list_params,
+    reasoning_mutate_params, reattach_session_params, rename_mutate_params, resume_session_params,
+    rewind_mutate_params, session_delete_params, session_list_params, steer_params,
+    submit_prompt_params,
 };
 use hermes_protocol::{
     ApprovalRequest, AttachedImageResult, AuthProvider, ClientIdentity, ConfigSetReceipt,
     Connection, Endpoint, FileAttachResult, GatewayClient, GatewayEvent, LocalGatewayAccess,
     ModelCapabilities, ModelMutationReceipt, ModelOptionsResult, ModelProvider, Notice, ProfileRow,
-    ProfilesListResult, PromptSubmitResult, ProtocolError, SessionCompressResult,
-    SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult, SessionHistoryResult,
-    SessionInfoLite, SessionListResult, SessionResumeResult, SessionRow, Timeline, base64_data_url,
+    ProfilesConfigureResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
+    PromptSubmitResult, ProtocolError, SessionCompressResult, SessionCorrectionResult,
+    SessionCreateResult, SessionEventsSinceResult, SessionHistoryResult, SessionInfoLite,
+    SessionListResult, SessionResumeResult, SessionRow, Timeline, base64_data_url, decode_data_url,
     encode_base64, flatten_project_sessions, import_hermes_session, list_local_gateway_sessions,
     list_remote_sessions, probe_remote_auth, read_gateway_media_for, resolve_target,
     sign_in_remote_with_provider,
@@ -248,6 +251,8 @@ pub struct State {
     pub execution_generation: Option<i64>,
     pub title: String,
     pub timeline: Timeline,
+    /// Tool-action groups the user collapsed, keyed by transcript epoch + first tool id.
+    pub collapsed_tool_groups: HashSet<String>,
     pub draft: TextEdit,
     /// A send/resume/turn is in flight; session switching and another send wait for it.
     pub busy: bool,
@@ -272,6 +277,14 @@ pub struct State {
     pub api_origin: Option<String>,
     /// Loopback local gateway metadata for minting one-request native HTTP tickets.
     pub local_http: Option<LocalGatewayAccess>,
+    // ── agents / bot appearance ─────────────────────────────────────────────────────────────
+    pub agents_open: bool,
+    pub agent_settings_profile: Option<String>,
+    pub agent_title_draft: TextEdit,
+    pub agent_busy: bool,
+    pub agent_error: Option<String>,
+    agent_seq: u64,
+    pub avatar_photos: crate::media::MediaStore,
     // ── model / provider picker ─────────────────────────────────────────────────────────────
     pub model_providers: Vec<ModelProvider>,
     pub model_catalog_loading: bool,
@@ -356,6 +369,7 @@ impl State {
             execution_generation: None,
             title: "Hermes".to_owned(),
             timeline: Timeline::new(),
+            collapsed_tool_groups: HashSet::new(),
             draft: TextEdit::new(""),
             busy: false,
             can_stop: false,
@@ -373,6 +387,13 @@ impl State {
             settings_open: false,
             api_origin: None,
             local_http: None,
+            agents_open: false,
+            agent_settings_profile: None,
+            agent_title_draft: TextEdit::new(""),
+            agent_busy: false,
+            agent_error: None,
+            agent_seq: 0,
+            avatar_photos: crate::media::MediaStore::default(),
             model_providers: Vec::new(),
             model_catalog_loading: false,
             default_model: None,
@@ -448,6 +469,7 @@ impl State {
                 }
                 if let Ok(list) = result {
                     s.profiles = list.profiles;
+                    s.sync_avatar_photos();
                     if !s.profiles.is_empty() && !s.profiles.iter().any(|row| row.name == s.profile)
                     {
                         let fallback = s
@@ -671,6 +693,337 @@ impl State {
         self.note = Some("Refreshing gateway profiles…".to_owned());
     }
 
+    // ── Agents / bot appearance ─────────────────────────────────────────────────────────────
+
+    pub fn agent_profile(&self) -> Option<&ProfileRow> {
+        let name = self.agent_settings_profile.as_deref()?;
+        self.profiles.iter().find(|row| row.name == name)
+    }
+
+    pub fn open_agents_panel(&mut self) {
+        if self.busy || self.agent_busy || (self.phase != Phase::Ready && !self.demo) {
+            return;
+        }
+        self.profile_picker_open = false;
+        self.session_menu_open = false;
+        self.settings_open = false;
+        self.model_picker_open = false;
+        self.model_options_open = false;
+        self.rename_open = false;
+        self.confirm_delete = None;
+        let target = if self.profiles.iter().any(|row| row.name == self.profile) {
+            self.profile.clone()
+        } else if let Some(first) = self.profiles.first() {
+            first.name.clone()
+        } else {
+            self.profile.clone()
+        };
+        self.agent_settings_profile = Some(target.clone());
+        self.agent_title_draft = TextEdit::new(
+            self.profiles
+                .iter()
+                .find(|row| row.name == target)
+                .map(profile_label_for)
+                .unwrap_or_else(|| profile_label_for_name(&target)),
+        );
+        self.agent_error = None;
+        self.agents_open = true;
+        self.sync_avatar_photos();
+    }
+
+    pub fn close_agents_panel(&mut self) {
+        if self.agent_busy {
+            return;
+        }
+        self.agents_open = false;
+        self.agent_error = None;
+    }
+
+    pub fn select_agent_for_settings(&mut self, name: &str) {
+        if self.agent_busy {
+            return;
+        }
+        let Some(row) = self.profiles.iter().find(|row| row.name == name) else {
+            return;
+        };
+        self.agent_settings_profile = Some(name.to_owned());
+        self.agent_title_draft = TextEdit::new(profile_label_for(row));
+        self.agent_error = None;
+        self.sync_avatar_photos();
+    }
+
+    pub fn save_agent_title(&mut self) {
+        let title = self.agent_title_draft.text.trim().to_owned();
+        self.apply_agent_look(AgentLookPatch::Title(title));
+    }
+
+    pub fn set_agent_color(&mut self, color: &str) {
+        let color = color.trim();
+        if color.is_empty() {
+            return;
+        }
+        self.apply_agent_look(AgentLookPatch::Color(color.to_owned()));
+    }
+
+    pub fn set_agent_orb(&mut self, index: u8, inverted: bool) {
+        let index = crate::agent_avatar::clamp_avatar_index(i64::from(index));
+        self.apply_agent_look(AgentLookPatch::Shape { index, inverted });
+    }
+
+    pub fn toggle_agent_invert(&mut self) {
+        let Some(row) = self.agent_profile() else {
+            return;
+        };
+        let resolved = crate::agent_avatar::resolve_avatar(row);
+        self.set_agent_orb(resolved.index, !resolved.inverted);
+    }
+
+    pub fn randomize_agent_orb(&mut self) {
+        let Some(row) = self.agent_profile() else {
+            return;
+        };
+        let resolved = crate::agent_avatar::resolve_avatar(row);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|duration| duration.subsec_nanos())
+            .unwrap_or(0);
+        let mut next = (nanos % crate::agent_avatar::AVATAR_COUNT as u32) as u8;
+        if next == resolved.index {
+            next = ((u16::from(next) + 1) % crate::agent_avatar::AVATAR_COUNT as u16) as u8;
+        }
+        self.set_agent_orb(next, resolved.inverted);
+    }
+
+    pub fn remove_agent_photo(&mut self) {
+        self.apply_agent_look(AgentLookPatch::RemovePhoto);
+    }
+
+    pub fn upload_agent_photo_path(&mut self, path: PathBuf) {
+        if self.agent_busy {
+            return;
+        }
+        let Some(name) = self.agent_settings_profile.clone() else {
+            return;
+        };
+        let Some(index) = self.profiles.iter().position(|row| row.name == name) else {
+            return;
+        };
+        let snapshot = self.profiles[index].clone();
+        let mut optimistic = snapshot.clone();
+        mark_agent_photo_optimistic(&mut optimistic);
+        self.profiles[index] = optimistic;
+        self.agent_error = None;
+        self.agent_busy = true;
+        self.agent_seq = self.agent_seq.wrapping_add(1);
+        let seq = self.agent_seq;
+        if self.demo {
+            let result = (|| -> Result<Vec<u8>, String> {
+                let metadata = std::fs::metadata(&path)
+                    .map_err(|error| format!("Could not read image: {error}"))?;
+                if metadata.len() > crate::agent_avatar::MAX_AVATAR_UPLOAD_BYTES as u64 {
+                    return Err("Image too large (max 15 MB).".to_owned());
+                }
+                let bytes = std::fs::read(&path)
+                    .map_err(|error| format!("Could not read image: {error}"))?;
+                crate::agent_avatar::normalize_avatar_photo(&bytes).map(|(png, _, _)| png)
+            })();
+            self.agent_busy = false;
+            match result {
+                Ok(png) => {
+                    self.avatar_photos.insert_ready(&name, png);
+                }
+                Err(error) => {
+                    if let Some(slot) = self.profiles.iter_mut().find(|row| row.name == name) {
+                        *slot = snapshot;
+                    }
+                    self.agent_error = Some(format!("Could not save agent photo: {error}"));
+                }
+            }
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            if let Some(slot) = self.profiles.iter_mut().find(|row| row.name == name) {
+                *slot = snapshot;
+            }
+            self.agent_busy = false;
+            self.agent_error = Some("Not connected to a gateway.".to_owned());
+            return;
+        };
+        let generation = self.connect_gen;
+        let _ = rune::task::spawn("hermes agent photo", move || {
+            let result = (|| -> Result<(ProfileRow, Arc<[u8]>), String> {
+                let metadata = std::fs::metadata(&path)
+                    .map_err(|error| format!("Could not read image: {error}"))?;
+                if metadata.len() > crate::agent_avatar::MAX_AVATAR_UPLOAD_BYTES as u64 {
+                    return Err("Image too large (max 15 MB).".to_owned());
+                }
+                let bytes = std::fs::read(&path)
+                    .map_err(|error| format!("Could not read image: {error}"))?;
+                let (png, _, _) = crate::agent_avatar::normalize_avatar_photo(&bytes)?;
+                let data_url = base64_data_url("image/png", &png);
+                let patch = AgentLookPatch::Photo {
+                    data_url,
+                    bytes: Arc::from(png),
+                };
+                let row = configure_agent_look_blocking(&client, &name, &patch)
+                    .map_err(|error| friendly_error(&error))?;
+                let bytes = match patch {
+                    AgentLookPatch::Photo { bytes, .. } => bytes,
+                    _ => unreachable!(),
+                };
+                Ok((row, bytes))
+            })();
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.agent_seq != seq {
+                    return;
+                }
+                s.agent_busy = false;
+                match result {
+                    Ok((row, bytes)) => {
+                        if let Some(slot) = s.profiles.iter_mut().find(|row| row.name == name) {
+                            *slot = row;
+                        }
+                        s.avatar_photos.insert_ready(&name, bytes);
+                        s.agent_error = None;
+                    }
+                    Err(error) => {
+                        if let Some(slot) = s.profiles.iter_mut().find(|row| row.name == name) {
+                            *slot = snapshot;
+                        }
+                        s.agent_error = Some(format!("Could not save agent photo: {error}"));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    fn apply_agent_look(&mut self, patch: AgentLookPatch) {
+        if self.agent_busy {
+            return;
+        }
+        let Some(name) = self.agent_settings_profile.clone() else {
+            return;
+        };
+        let Some(index) = self.profiles.iter().position(|row| row.name == name) else {
+            return;
+        };
+        let snapshot = self.profiles[index].clone();
+        apply_agent_look_optimistic(&mut self.profiles[index], &patch);
+        self.agent_error = None;
+        if matches!(patch, AgentLookPatch::Title(_))
+            && let Some(row) = self.profiles.get(index)
+        {
+            self.agent_title_draft = TextEdit::new(profile_label_for(row));
+        }
+        if self.demo {
+            if matches!(
+                patch,
+                AgentLookPatch::Shape { .. } | AgentLookPatch::RemovePhoto
+            ) {
+                self.avatar_photos.remove(&name);
+            }
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            self.profiles[index] = snapshot;
+            self.agent_error = Some("Not connected to a gateway.".to_owned());
+            return;
+        };
+        self.agent_busy = true;
+        self.agent_seq = self.agent_seq.wrapping_add(1);
+        let seq = self.agent_seq;
+        let generation = self.connect_gen;
+        let patch_for_ui = patch.clone();
+        let _ = rune::task::spawn("hermes agent appearance", move || {
+            let result = configure_agent_look_blocking(&client, &name, &patch);
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.agent_seq != seq {
+                    return;
+                }
+                s.agent_busy = false;
+                match result {
+                    Ok(row) => {
+                        if let Some(slot) = s.profiles.iter_mut().find(|row| row.name == name) {
+                            *slot = row;
+                        }
+                        if matches!(
+                            patch_for_ui,
+                            AgentLookPatch::Shape { .. } | AgentLookPatch::RemovePhoto
+                        ) {
+                            s.avatar_photos.remove(&name);
+                        }
+                        if matches!(patch_for_ui, AgentLookPatch::Title(_))
+                            && let Some(row) = s.profiles.iter().find(|row| row.name == name)
+                        {
+                            s.agent_title_draft = TextEdit::new(profile_label_for(row));
+                        }
+                        s.agent_error = None;
+                    }
+                    Err(error) => {
+                        if let Some(slot) = s.profiles.iter_mut().find(|row| row.name == name) {
+                            *slot = snapshot;
+                        }
+                        s.agent_error =
+                            Some(format!("Could not save agent: {}", friendly_error(&error)));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    fn sync_avatar_photos(&mut self) {
+        if self.demo {
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
+        let generation = self.connect_gen;
+        for profile in self.profiles.clone() {
+            let resolved = crate::agent_avatar::resolve_avatar(&profile);
+            if !resolved.wants_photo || self.avatar_photos.contains(&profile.name) {
+                continue;
+            }
+            let name = profile.name.clone();
+            self.avatar_photos.mark_loading(&name);
+            let client = client.clone();
+            let handle = handle.clone();
+            let _ = rune::task::spawn("hermes agent avatar asset", move || {
+                let result = client
+                    .request_for_profile(
+                        &name,
+                        "profiles.get_asset",
+                        profile_get_asset_params(&name, "avatar"),
+                    )
+                    .and_then(|value| {
+                        parse_value::<ProfilesGetAssetResult>(value, "profiles.get_asset")
+                    });
+                let bytes = match result {
+                    Ok(asset) if asset.found => asset
+                        .data
+                        .as_deref()
+                        .filter(|data| crate::agent_avatar::is_safe_avatar_data_url(data))
+                        .and_then(|data| decode_data_url(data).ok()),
+                    _ => None,
+                };
+                handle.update(move |s, tx| {
+                    if s.connect_gen != generation {
+                        return;
+                    }
+                    match bytes {
+                        Some(bytes) => s.avatar_photos.insert_ready(&name, bytes),
+                        None => s
+                            .avatar_photos
+                            .insert_failed(&name, "No avatar asset available".to_owned()),
+                    }
+                    tx.instant();
+                });
+            });
+        }
+    }
+
     pub fn attachments_ready(&self) -> bool {
         self.attachments
             .iter()
@@ -869,7 +1222,8 @@ impl State {
 
     /// Attach Rune's repaint waker to the inline media image cache (called by app setup).
     pub fn attach_media_waker(&mut self, waker: rune::Waker) {
-        self.media.attach_waker(waker);
+        self.media.attach_waker(waker.clone());
+        self.avatar_photos.attach_waker(waker);
     }
 
     /// Start background fetches for image `MEDIA:` directives in the current transcript.
@@ -954,6 +1308,16 @@ impl State {
     /// starts a new chat, so the view remounts the scroll viewport at the bottom.
     pub fn transcript_epoch(&self) -> u64 {
         self.history_seq
+    }
+
+    pub fn tool_group_expanded(&self, group_id: &str) -> bool {
+        !self.collapsed_tool_groups.contains(group_id)
+    }
+
+    pub fn toggle_tool_group(&mut self, group_id: &str) {
+        if !self.collapsed_tool_groups.remove(group_id) {
+            self.collapsed_tool_groups.insert(group_id.to_owned());
+        }
     }
 
     /// True while waiting between automatic reconnect attempts for a previously selected session.
@@ -2308,6 +2672,10 @@ impl State {
         self.session_menu_open = false;
         self.confirm_delete = None;
         self.rename_open = false;
+        self.agents_open = false;
+        self.agent_busy = false;
+        self.agent_error = None;
+        self.agent_seq = self.agent_seq.wrapping_add(1);
         self.pending_model = None;
         self.active_model = None;
         self.session_revision = None;
@@ -2315,6 +2683,7 @@ impl State {
         self.model_search.clear();
         self.reset_session_policy_state();
         let row = self.sessions.iter().find(|row| row.id == id).cloned();
+        self.collapsed_tool_groups.clear();
         if self.demo {
             self.selected = Some(id.to_owned());
             self.title = row
@@ -2397,6 +2766,7 @@ impl State {
         self.model_search.clear();
         self.title = "New chat".to_owned();
         self.timeline = Timeline::new();
+        self.collapsed_tool_groups.clear();
         self.draft.clear();
         self.pending_approval = None;
         self.error = None;
@@ -3645,7 +4015,7 @@ impl State {
                 }
                 self.note_generation(event_generation);
                 let completes = event.kind == "message.complete";
-                self.timeline.apply_event(&event);
+                self.timeline.apply_event_at(&event, Some(unix_now()));
                 if completes {
                     self.busy = false;
                     self.can_stop = false;
@@ -3926,6 +4296,15 @@ impl State {
             state.timeline = demo_timeline();
             state.draft = TextEdit::new("Explain the approval bridge");
             state.profile_picker_open = true;
+        }
+        if name == "agents" {
+            state.selected = Some("demo-rust".to_owned());
+            state.title = "Agent appearance".to_owned();
+            state.timeline = demo_timeline();
+            state.draft = TextEdit::new("Explain the approval bridge");
+            state.agents_open = true;
+            state.agent_settings_profile = Some("research".to_owned());
+            state.agent_title_draft = TextEdit::new("Research");
         }
         if name == "attachments" {
             state.selected = Some("demo-rust".to_owned());
@@ -4621,44 +5000,219 @@ pub fn profile_label_for_name(name: &str) -> String {
 }
 
 pub fn profile_label_for(profile: &ProfileRow) -> String {
-    let display = profile.display_name.trim();
-    if !display.is_empty() {
-        display.to_owned()
-    } else {
-        profile_label_for_name(&profile.name)
+    crate::agent_avatar::profile_title(profile)
+}
+
+#[derive(Debug, Clone)]
+enum AgentLookPatch {
+    Title(String),
+    Color(String),
+    Shape { index: u8, inverted: bool },
+    Photo { data_url: String, bytes: Arc<[u8]> },
+    RemovePhoto,
+}
+
+fn mark_agent_photo_optimistic(row: &mut ProfileRow) {
+    let mut meta = crate::agent_avatar::writable_bot_meta(row);
+    meta.insert("imageKind".to_owned(), json!("photo"));
+    meta.insert("custom".to_owned(), json!(true));
+    row.ui_meta
+        .insert("hermes-bots".to_owned(), Value::Object(meta));
+    row.has_avatar = true;
+}
+
+fn apply_agent_look_optimistic(row: &mut ProfileRow, patch: &AgentLookPatch) {
+    let mut meta = crate::agent_avatar::writable_bot_meta(row);
+    match patch {
+        AgentLookPatch::Title(title) => {
+            let title = title.trim();
+            if title.is_empty() {
+                meta.remove("title");
+            } else {
+                meta.insert("title".to_owned(), json!(title));
+            }
+        }
+        AgentLookPatch::Color(color) => {
+            meta.insert("color".to_owned(), json!(color));
+            meta.insert("custom".to_owned(), json!(true));
+        }
+        AgentLookPatch::Shape { index, inverted } => {
+            meta.insert(
+                "shape".to_owned(),
+                json!(crate::agent_avatar::format_orb_shape(*index, *inverted)),
+            );
+            meta.insert("imageKind".to_owned(), json!("shape"));
+            meta.insert("custom".to_owned(), json!(true));
+            row.has_avatar = false;
+        }
+        AgentLookPatch::Photo { .. } => {
+            meta.insert("imageKind".to_owned(), json!("photo"));
+            meta.insert("custom".to_owned(), json!(true));
+            row.has_avatar = true;
+        }
+        AgentLookPatch::RemovePhoto => {
+            meta.insert("imageKind".to_owned(), json!("shape"));
+            meta.insert("custom".to_owned(), json!(true));
+            row.has_avatar = false;
+        }
     }
+    row.ui_meta
+        .insert("hermes-bots".to_owned(), Value::Object(meta));
+}
+
+fn fetch_profile_row_blocking(
+    client: &GatewayClient,
+    name: &str,
+) -> Result<ProfileRow, ProtocolError> {
+    let value = client.request("profiles.list", profiles_list_params(false))?;
+    let list: ProfilesListResult = parse_value(value, "profiles.list")?;
+    list.profiles
+        .into_iter()
+        .find(|row| row.name == name)
+        .ok_or_else(|| {
+            ProtocolError::Rejected(format!("Profile `{name}` is not in the gateway roster."))
+        })
+}
+
+fn configure_agent_look_blocking(
+    client: &GatewayClient,
+    name: &str,
+    patch: &AgentLookPatch,
+) -> Result<ProfileRow, ProtocolError> {
+    let mut row = fetch_profile_row_blocking(client, name)?;
+    for attempt in 0..3 {
+        let mut bot = crate::agent_avatar::writable_bot_meta(&row);
+        let mut clear_avatar = false;
+        match patch {
+            AgentLookPatch::Title(title) => {
+                let title = title.trim();
+                if title.is_empty() {
+                    bot.remove("title");
+                } else {
+                    bot.insert("title".to_owned(), json!(title));
+                }
+            }
+            AgentLookPatch::Color(color) => {
+                bot.insert("color".to_owned(), json!(color));
+                bot.insert("custom".to_owned(), json!(true));
+            }
+            AgentLookPatch::Shape { index, inverted } => {
+                bot.insert(
+                    "shape".to_owned(),
+                    json!(crate::agent_avatar::format_orb_shape(*index, *inverted)),
+                );
+                bot.insert("imageKind".to_owned(), json!("shape"));
+                bot.insert("custom".to_owned(), json!(true));
+                clear_avatar = row.has_avatar;
+            }
+            AgentLookPatch::Photo { .. } => {
+                bot.insert("imageKind".to_owned(), json!("photo"));
+                bot.insert("custom".to_owned(), json!(true));
+            }
+            AgentLookPatch::RemovePhoto => {
+                bot.insert("imageKind".to_owned(), json!("shape"));
+                bot.insert("custom".to_owned(), json!(true));
+                clear_avatar = row.has_avatar;
+            }
+        }
+        let expected = row.bot_meta_revision();
+        let params = profile_bot_meta_params(name, Value::Object(bot), expected);
+        let value = client.request_for_profile(name, "profiles.configure", params)?;
+        let result: ProfilesConfigureResult = parse_value(value, "profiles.configure")?;
+        if result
+            .applied
+            .ui_meta_conflicts
+            .as_ref()
+            .is_some_and(|conflicts| !conflicts.is_empty())
+        {
+            if attempt == 2 {
+                return Err(ProtocolError::Rejected(
+                    "This agent changed on another client; try saving again.".to_owned(),
+                ));
+            }
+            row = fetch_profile_row_blocking(client, name)?;
+            continue;
+        }
+        if result.applied.ui_meta != Some(true) {
+            return Err(ProtocolError::Rejected(
+                "The gateway did not save the agent appearance.".to_owned(),
+            ));
+        }
+        if let AgentLookPatch::Photo { data_url, .. } = patch {
+            let value = client.request_for_profile(
+                name,
+                "profiles.set_asset",
+                profile_set_asset_params(name, "avatar", data_url),
+            )?;
+            let _: ProfilesSetAssetResult = parse_value(value, "profiles.set_asset")?;
+        } else if clear_avatar {
+            let _ = client.request_for_profile(
+                name,
+                "profiles.set_asset",
+                profile_clear_asset_params(name, "avatar"),
+            );
+        }
+        return fetch_profile_row_blocking(client, name);
+    }
+    unreachable!("CAS loop returns on the last attempt")
 }
 
 fn demo_profiles() -> Vec<ProfileRow> {
-    vec![
-        ProfileRow {
-            name: "default".to_owned(),
-            path: "/home/agent/.hermes".to_owned(),
-            is_default: true,
-            model: Some("claude-sonnet-4.5".to_owned()),
-            provider: Some("anthropic".to_owned()),
-            description: "Main Hermes assistant".to_owned(),
-            display_name: "Hermes".to_owned(),
-        },
-        ProfileRow {
-            name: "research".to_owned(),
-            path: "/home/agent/.hermes/profiles/research".to_owned(),
-            is_default: false,
-            model: Some("deepseek-v4-flash".to_owned()),
-            provider: Some("opencode-go".to_owned()),
-            description: "Research and summaries".to_owned(),
-            display_name: "Research".to_owned(),
-        },
-        ProfileRow {
-            name: "programmer".to_owned(),
-            path: "/home/agent/.hermes/profiles/programmer".to_owned(),
-            is_default: false,
-            model: Some("claude-opus-4.1".to_owned()),
-            provider: Some("anthropic".to_owned()),
-            description: "Coding and review".to_owned(),
-            display_name: "Programmer".to_owned(),
-        },
-    ]
+    let mut default = ProfileRow {
+        name: "default".to_owned(),
+        path: "/home/agent/.hermes".to_owned(),
+        is_default: true,
+        model: Some("claude-sonnet-4.5".to_owned()),
+        provider: Some("anthropic".to_owned()),
+        description: "Main Hermes assistant".to_owned(),
+        display_name: "Hermes".to_owned(),
+        ..ProfileRow::default()
+    };
+    crate::agent_avatar::set_demo_look(
+        &mut default,
+        Some("#0000f2"),
+        Some("orb:30"),
+        Some("Hermes"),
+    );
+    let mut research = ProfileRow {
+        name: "research".to_owned(),
+        path: "/home/agent/.hermes/profiles/research".to_owned(),
+        is_default: false,
+        model: Some("deepseek-v4-flash".to_owned()),
+        provider: Some("opencode-go".to_owned()),
+        description: "Research and summaries".to_owned(),
+        display_name: "Research".to_owned(),
+        ..ProfileRow::default()
+    };
+    crate::agent_avatar::set_demo_look(
+        &mut research,
+        Some("#6d28d9"),
+        Some(&crate::agent_avatar::format_orb_shape(
+            crate::agent_avatar::default_avatar_index("research"),
+            false,
+        )),
+        Some("Research"),
+    );
+    let mut programmer = ProfileRow {
+        name: "programmer".to_owned(),
+        path: "/home/agent/.hermes/profiles/programmer".to_owned(),
+        is_default: false,
+        model: Some("claude-opus-4.1".to_owned()),
+        provider: Some("anthropic".to_owned()),
+        description: "Coding and review".to_owned(),
+        display_name: "Programmer".to_owned(),
+        ..ProfileRow::default()
+    };
+    crate::agent_avatar::set_demo_look(
+        &mut programmer,
+        Some("#00f279"),
+        Some(&crate::agent_avatar::format_orb_shape(
+            crate::agent_avatar::default_avatar_index("programmer"),
+            true,
+        )),
+        Some("Programmer"),
+    );
+    vec![default, research, programmer]
 }
 
 fn demo_capabilities(entries: &[(&str, bool, bool)]) -> Option<HashMap<String, ModelCapabilities>> {
@@ -4782,30 +5336,38 @@ fn demo_approval() -> ApprovalRequest {
 }
 
 fn demo_timeline() -> Timeline {
+    let now = unix_now();
+    let tool_start = now - 300.0;
     let mut timeline = Timeline::new();
     timeline.add_user_message(
         "Can you sketch how the Rune client should stream a reply and still show approvals?",
-        Some(unix_now() - 600.0),
+        Some(now - 600.0),
     );
-    timeline.apply_event(&GatewayEvent::new(
-        "tool.start",
-        Some("demo-runtime"),
-        json!({
-            "tool_id": "demo-tool-1",
-            "name": "read_file",
-            "context": "Read gateway-contract.openrpc.json",
-            "preview": "session.resume → prompt.submit → message.delta"
-        }),
-    ));
-    timeline.apply_event(&GatewayEvent::new(
-        "tool.complete",
-        Some("demo-runtime"),
-        json!({
-            "tool_id": "demo-tool-1",
-            "name": "read_file",
-            "summary": "Found message.delta, tool.start/complete and the approval server request."
-        }),
-    ));
+    timeline.apply_event_at(
+        &GatewayEvent::new(
+            "tool.start",
+            Some("demo-runtime"),
+            json!({
+                "tool_id": "demo-tool-1",
+                "name": "read_file",
+                "context": "Read gateway-contract.openrpc.json",
+                "preview": "session.resume → prompt.submit → message.delta"
+            }),
+        ),
+        Some(tool_start),
+    );
+    timeline.apply_event_at(
+        &GatewayEvent::new(
+            "tool.complete",
+            Some("demo-runtime"),
+            json!({
+                "tool_id": "demo-tool-1",
+                "name": "read_file",
+                "summary": "Found message.delta, tool.start/complete and the approval server request."
+            }),
+        ),
+        Some(tool_start + 281.0),
+    );
     timeline.apply_event(&GatewayEvent::new(
         "message.start",
         Some("demo-runtime"),
@@ -5681,6 +6243,125 @@ mod tests {
                 .unwrap_or("")
                 .contains("replay unavailable")
         );
+    }
+
+    #[test]
+    fn agent_appearance_edits_update_the_profile_in_demo() {
+        let mut state = State::demo_scene("profiles");
+        state.open_agents_panel();
+        assert!(state.agents_open);
+        assert_eq!(state.agent_settings_profile.as_deref(), Some("default"));
+        state.select_agent_for_settings("research");
+        assert_eq!(state.agent_title_draft.text, "Research");
+
+        state.set_agent_color("#b0124f");
+        let row = state
+            .profiles
+            .iter()
+            .find(|row| row.name == "research")
+            .unwrap();
+        assert_eq!(
+            row.bot_meta().get("color").and_then(Value::as_str),
+            Some("#b0124f")
+        );
+        assert_eq!(crate::agent_avatar::resolve_avatar(row).mask.id, "pink");
+
+        state.set_agent_orb(77, true);
+        let row = state
+            .profiles
+            .iter()
+            .find(|row| row.name == "research")
+            .unwrap();
+        assert_eq!(
+            row.bot_meta().get("shape").and_then(Value::as_str),
+            Some("orb:77:inv")
+        );
+        assert_eq!(
+            row.bot_meta().get("imageKind").and_then(Value::as_str),
+            Some("shape")
+        );
+        assert_eq!(crate::agent_avatar::resolve_avatar(row).index, 77);
+        assert!(crate::agent_avatar::resolve_avatar(row).inverted);
+
+        state.toggle_agent_invert();
+        let row = state
+            .profiles
+            .iter()
+            .find(|row| row.name == "research")
+            .unwrap();
+        assert_eq!(
+            row.bot_meta().get("shape").and_then(Value::as_str),
+            Some("orb:77")
+        );
+
+        state.agent_title_draft = TextEdit::new("Scout");
+        state.save_agent_title();
+        let row = state
+            .profiles
+            .iter()
+            .find(|row| row.name == "research")
+            .unwrap();
+        assert_eq!(profile_label_for(row), "Scout");
+        assert_eq!(state.agent_title_draft.text, "Scout");
+
+        state.close_agents_panel();
+        assert!(!state.agents_open);
+        state.open_agents_panel();
+        assert_eq!(state.agent_settings_profile.as_deref(), Some("default"));
+    }
+
+    #[test]
+    fn agent_photo_upload_crops_caches_and_removes_in_demo() {
+        let mut state = State::demo_scene("agents");
+        let mut rgba = vec![0u8; 4 * 2 * 4];
+        for (i, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let color = if i % 2 == 0 { 255 } else { 40 };
+            pixel.copy_from_slice(&[color, 80, 255 - color, 255]);
+        }
+        let png = rune::encode_png_rgba8(4, 2, &rgba).expect("encode fixture");
+        let path = std::env::temp_dir().join(format!(
+            "hermes-rune-avatar-test-{}-{}.png",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&path, &png).expect("write fixture");
+
+        state.upload_agent_photo_path(path.clone());
+        let row = state
+            .profiles
+            .iter()
+            .find(|row| row.name == "research")
+            .unwrap();
+        assert!(row.has_avatar);
+        assert_eq!(
+            row.bot_meta().get("imageKind").and_then(Value::as_str),
+            Some("photo")
+        );
+        assert!(matches!(
+            state
+                .avatar_photos
+                .get("research")
+                .map(|entry| &entry.status),
+            Some(crate::media::MediaStatus::Ready(_))
+        ));
+        assert!(crate::agent_avatar::resolve_avatar(row).wants_photo);
+
+        state.remove_agent_photo();
+        let row = state
+            .profiles
+            .iter()
+            .find(|row| row.name == "research")
+            .unwrap();
+        assert!(!row.has_avatar);
+        assert_eq!(
+            row.bot_meta().get("imageKind").and_then(Value::as_str),
+            Some("shape")
+        );
+        assert!(!state.avatar_photos.contains("research"));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

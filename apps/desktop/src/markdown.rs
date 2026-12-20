@@ -1,13 +1,20 @@
-//! Small Markdown reader for the Rune transcript: headings, paragraphs, lists, quotes and fenced
-//! code (including an unterminated fence while a reply is still streaming), plus inline
-//! emphasis/code spans. It is deliberately block-level and side-effect free so it can be tested
-//! without Rune.
+//! Small Markdown reader for the Rune transcript: headings, paragraphs, lists, quotes, pipe
+//! tables and fenced code (including an unterminated fence while a reply is still streaming),
+//! plus inline emphasis/code spans. It is deliberately block-level and side-effect free so it
+//! can be tested without Rune.
 
 use std::cell::RefCell;
 
 use rune_highlights::{Highlighter, Lang, Token};
 
 use crate::media::{LinePart, split_media_line};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TableAlign {
+    Left,
+    Center,
+    Right,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
@@ -29,6 +36,11 @@ pub enum Block {
         text: String,
     },
     Quote(String),
+    Table {
+        headers: Vec<String>,
+        alignments: Vec<TableAlign>,
+        rows: Vec<Vec<String>>,
+    },
     Rule,
 }
 
@@ -175,6 +187,31 @@ pub fn parse_blocks(source: &str) -> Vec<Block> {
             continue;
         }
 
+        // GFM-style pipe table: header row followed by a delimiter row (`|---|:---:|---:|`).
+        if let Some((headers, alignments)) = table_start(&lines, index) {
+            index += 2;
+            let mut rows = Vec::new();
+            while index < lines.len() {
+                let row_line = lines[index].trim();
+                if row_line.is_empty() || !row_line.contains('|') {
+                    break;
+                }
+                let cells = split_table_row(row_line);
+                let mut row = Vec::with_capacity(headers.len());
+                for column in 0..headers.len() {
+                    row.push(cells.get(column).cloned().unwrap_or_default());
+                }
+                rows.push(row);
+                index += 1;
+            }
+            blocks.push(Block::Table {
+                headers,
+                alignments,
+                rows,
+            });
+            continue;
+        }
+
         // Paragraph: join soft-wrapped lines with spaces until a blank line or another block.
         let mut paragraph = trimmed.trim_end().to_owned();
         index += 1;
@@ -188,6 +225,7 @@ pub fn parse_blocks(source: &str) -> Vec<Block> {
                 || is_rule(next_trimmed)
                 || next_trimmed.starts_with('>')
                 || list_item(next_trimmed).is_some()
+                || table_start(&lines, index).is_some()
             {
                 break;
             }
@@ -198,6 +236,79 @@ pub fn parse_blocks(source: &str) -> Vec<Block> {
         blocks.push(Block::Paragraph(paragraph));
     }
     blocks
+}
+
+fn table_start(lines: &[&str], index: usize) -> Option<(Vec<String>, Vec<TableAlign>)> {
+    let header_line = lines.get(index)?.trim();
+    let delimiter_line = lines.get(index + 1)?.trim();
+    if !header_line.contains('|') || !delimiter_line.contains('|') {
+        return None;
+    }
+    let headers = split_table_row(header_line);
+    if headers.is_empty() {
+        return None;
+    }
+    let alignments = split_table_row(delimiter_line)
+        .iter()
+        .map(|cell| delimiter_align(cell))
+        .collect::<Option<Vec<_>>>()?;
+    (headers.len() == alignments.len()).then_some((headers, alignments))
+}
+
+fn delimiter_align(cell: &str) -> Option<TableAlign> {
+    let cell = cell.trim();
+    if cell.is_empty() {
+        return None;
+    }
+    let left = cell.starts_with(':');
+    let right = cell.ends_with(':');
+    let inner = cell.strip_prefix(':').unwrap_or(cell);
+    let inner = inner.strip_suffix(':').unwrap_or(inner);
+    if inner.is_empty() || !inner.chars().all(|c| c == '-') {
+        return None;
+    }
+    Some(match (left, right) {
+        (true, true) => TableAlign::Center,
+        (false, true) => TableAlign::Right,
+        _ => TableAlign::Left,
+    })
+}
+
+fn split_table_row(line: &str) -> Vec<String> {
+    let trimmed = line.trim();
+    let body = trimmed.strip_prefix('|').unwrap_or(trimmed);
+    let body = if ends_with_table_pipe(body) {
+        &body[..body.len() - 1]
+    } else {
+        body
+    };
+    let mut cells = Vec::new();
+    let mut cell = String::new();
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if chars.peek() == Some(&'|') {
+                chars.next();
+                cell.push('|');
+            } else {
+                cell.push('\\');
+            }
+        } else if c == '|' {
+            cells.push(cell.trim().to_owned());
+            cell.clear();
+        } else {
+            cell.push(c);
+        }
+    }
+    cells.push(cell.trim().to_owned());
+    cells
+}
+
+fn ends_with_table_pipe(body: &str) -> bool {
+    let Some(prefix) = body.strip_suffix('|') else {
+        return false;
+    };
+    prefix.chars().rev().take_while(|c| *c == '\\').count() % 2 == 0
 }
 
 fn fence_marker(trimmed: &str) -> Option<usize> {
@@ -239,6 +350,12 @@ fn list_item(trimmed: &str) -> Option<(&str, &str)> {
     for marker in ["- ", "* ", "+ "] {
         if let Some(text) = trimmed.strip_prefix(marker) {
             return Some((&marker[..1], text));
+        }
+    }
+    // Models often emit Unicode bullet characters instead of ASCII Markdown markers.
+    for marker in ["•", "◦", "▪", "▫", "‣", "∙", "●", "○"] {
+        if let Some(text) = trimmed.strip_prefix(marker) {
+            return Some((marker, text.trim_start_matches([' ', '\t'])));
         }
     }
     let digits = trimmed.chars().take_while(|c| c.is_ascii_digit()).count();
@@ -446,6 +563,34 @@ mod tests {
     }
 
     #[test]
+    fn unicode_bullet_lines_parse_as_list_items() {
+        let blocks = parse_blocks(
+            "Trzy drogi:\n• A — usunąć wpis\n• B — przestawić na MQTT 5\n  ◦ nested detail\n",
+        );
+        assert_eq!(
+            blocks,
+            vec![
+                Block::Paragraph("Trzy drogi:".to_owned()),
+                Block::ListItem {
+                    marker: "•".to_owned(),
+                    indent: 0,
+                    text: "A — usunąć wpis".to_owned(),
+                },
+                Block::ListItem {
+                    marker: "•".to_owned(),
+                    indent: 0,
+                    text: "B — przestawić na MQTT 5".to_owned(),
+                },
+                Block::ListItem {
+                    marker: "◦".to_owned(),
+                    indent: 2,
+                    text: "nested detail".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
     fn unclosed_fence_renders_remaining_text_as_code_while_streaming() {
         let blocks = parse_blocks("Before\n\n```rust\nfn main() {\n    println!(\"hi\");\n");
         assert_eq!(blocks.len(), 2);
@@ -545,6 +690,51 @@ mod tests {
         let code = inline.spans.iter().find(|s| s.style.code).unwrap();
         assert!(code.style.bold);
         assert_eq!(&inline.text[code.start..code.end], "code");
+    }
+
+    #[test]
+    fn parses_pipe_tables_with_alignment_and_cell_padding() {
+        let blocks = parse_blocks(
+            "| Name | Score | Note |\n|:---|:---:|---:|\n| **Ada** | 10 | ok |\n| Bob | 9 |\n",
+        );
+        assert_eq!(
+            blocks,
+            vec![Block::Table {
+                headers: vec!["Name".to_owned(), "Score".to_owned(), "Note".to_owned()],
+                alignments: vec![TableAlign::Left, TableAlign::Center, TableAlign::Right,],
+                rows: vec![
+                    vec!["**Ada**".to_owned(), "10".to_owned(), "ok".to_owned()],
+                    vec!["Bob".to_owned(), "9".to_owned(), String::new()],
+                ],
+            }]
+        );
+    }
+
+    #[test]
+    fn tables_handle_escaped_pipes_and_interrupt_paragraphs() {
+        let blocks = parse_blocks(
+            "Before\n| A | B |\n| --- | --- |\n| x \\| y | z |\n\nAfter | not a table",
+        );
+        assert_eq!(blocks[0], Block::Paragraph("Before".to_owned()));
+        assert_eq!(
+            blocks[1],
+            Block::Table {
+                headers: vec!["A".to_owned(), "B".to_owned()],
+                alignments: vec![TableAlign::Left, TableAlign::Left],
+                rows: vec![vec!["x | y".to_owned(), "z".to_owned()]],
+            }
+        );
+        assert_eq!(
+            blocks[2],
+            Block::Paragraph("After | not a table".to_owned())
+        );
+
+        // A partial table while streaming still renders as soon as the delimiter row arrives.
+        let streaming = parse_blocks("| A | B |\n| --- | --- |\n| 1 |");
+        assert!(matches!(
+            &streaming[0],
+            Block::Table { rows, .. } if rows == &vec![vec!["1".to_owned(), String::new()]]
+        ));
     }
 
     #[test]

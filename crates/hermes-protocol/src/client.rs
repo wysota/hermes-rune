@@ -288,21 +288,48 @@ impl GatewayClient {
         self.request_with_timeout(method, params, DEFAULT_REQUEST_TIMEOUT)
     }
 
+    /// Send a request scoped explicitly to `profile` (for example `profiles.configure` editing a
+    /// bot that is not the active chat profile). Overrides the shared active profile for this one
+    /// request without changing it.
+    pub fn request_for_profile(
+        &self,
+        profile: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, ProtocolError> {
+        self.request_inner(method, params, Some(profile), DEFAULT_REQUEST_TIMEOUT)
+    }
+
     pub fn request_with_timeout(
         &self,
         method: &str,
         params: Value,
         timeout: Duration,
     ) -> Result<Value, ProtocolError> {
+        self.request_inner(method, params, None, timeout)
+    }
+
+    fn request_inner(
+        &self,
+        method: &str,
+        params: Value,
+        explicit_profile: Option<&str>,
+        timeout: Duration,
+    ) -> Result<Value, ProtocolError> {
         if self.closed.load(Ordering::Acquire) {
             return Err(ProtocolError::Disconnected("connection closed".to_owned()));
         }
         let params = {
-            let profile = self
-                .profile
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            apply_profile(method, params, profile.as_deref())
+            let profile = match explicit_profile.map(str::trim).filter(|p| !p.is_empty()) {
+                Some(profile) => profile.to_owned(),
+                None => self
+                    .profile
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone()
+                    .unwrap_or_default(),
+            };
+            apply_profile(method, params, Some(profile.as_str()))
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (reply_tx, reply_rx) = sync_channel(1);
@@ -448,6 +475,12 @@ fn apply_profile(method: &str, params: Value, profile: Option<&str>) -> Value {
             | "image.detach"
             | "file.attach"
             | "profiles.list"
+            | "profiles.describe"
+            | "profiles.configure"
+            | "profiles.set_asset"
+            | "profiles.get_asset"
+            | "profiles.create"
+            | "config.get"
             | "projects.tree"
     );
     if !accepts_profile {

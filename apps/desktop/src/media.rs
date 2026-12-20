@@ -231,6 +231,7 @@ pub struct MediaEntry {
 pub struct MediaStore {
     cache: Option<ImageCache>,
     items: HashMap<String, MediaEntry>,
+    generation: u64,
 }
 
 impl MediaStore {
@@ -261,13 +262,26 @@ impl MediaStore {
         self.items.len()
     }
 
+    pub fn remove(&mut self, source: &str) {
+        self.generation = self.generation.wrapping_add(1);
+        self.items.remove(source);
+    }
+
+    /// Monotonic change counter used by view memos to invalidate media cards when an image
+    /// finishes decoding or fails.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
     pub fn mark_loading(&mut self, source: &str) {
+        self.generation = self.generation.wrapping_add(1);
         self.items.entry(source.to_owned()).or_insert(MediaEntry {
             status: MediaStatus::Loading,
         });
     }
 
     pub fn insert_ready(&mut self, source: &str, bytes: impl Into<Arc<[u8]>>) {
+        self.generation = self.generation.wrapping_add(1);
         let image = self.ensure_cache().load(bytes.into());
         self.items.insert(
             source.to_owned(),
@@ -278,6 +292,7 @@ impl MediaStore {
     }
 
     pub fn insert_failed(&mut self, source: &str, message: String) {
+        self.generation = self.generation.wrapping_add(1);
         self.items.insert(
             source.to_owned(),
             MediaEntry {
@@ -288,6 +303,7 @@ impl MediaStore {
 
     /// Load inline fixture bytes synchronously for deterministic demo scenes and headless tests.
     pub fn preload_fixture(&mut self, source: &str, bytes: &[u8]) {
+        self.generation = self.generation.wrapping_add(1);
         let cache = ImageCache::new(Arc::new(|| {}));
         let image = cache.load(bytes.to_vec());
         let _ = image.wait();

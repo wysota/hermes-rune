@@ -16,6 +16,15 @@ where
     Ok(Option::<String>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn map_default<'de, D>(deserializer: D) -> Result<Map<String, Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<Value>::deserialize(deserializer)?
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default())
+}
+
 /// Events arrive as a JSON-RPC notification whose params carry this envelope.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct GatewayEvent {
@@ -377,12 +386,132 @@ pub struct ProfileRow {
     pub description: String,
     #[serde(default, deserialize_with = "string_default")]
     pub display_name: String,
+    /// Bot Mode presentation metadata from `profile.yaml` (`ui_meta["hermes-bots"]`).
+    #[serde(default, deserialize_with = "map_default")]
+    pub ui_meta: Map<String, Value>,
+    /// Per-ui_meta-key compare-and-swap revisions.
+    #[serde(default)]
+    pub ui_meta_revisions: HashMap<String, i64>,
+    /// Whether the profile has a gateway-side `avatar` asset.
+    #[serde(default)]
+    pub has_avatar: bool,
+}
+
+impl ProfileRow {
+    /// The merged `ui_meta["hermes-bots"]` object, if the roster included one.
+    pub fn bot_meta(&self) -> Map<String, Value> {
+        self.ui_meta
+            .get("hermes-bots")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Revision of the `hermes-bots` CAS key when the gateway reported revisions.
+    pub fn bot_meta_revision(&self) -> Option<i64> {
+        self.ui_meta_revisions.get("hermes-bots").copied()
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ProfilesListResult {
     #[serde(default)]
     pub profiles: Vec<ProfileRow>,
+}
+
+/// Per-key conflict reported by `profiles.configure`'s compare-and-swap.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct UiMetaConflict {
+    #[serde(default)]
+    pub expected: Value,
+    #[serde(default)]
+    pub actual: i64,
+}
+
+/// Per-section outcome of `profiles.configure`; only sent sections appear.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProfilesConfigureApplied {
+    #[serde(default)]
+    pub ui_meta: Option<bool>,
+    #[serde(default)]
+    pub ui_meta_revisions: Option<HashMap<String, i64>>,
+    #[serde(default)]
+    pub ui_meta_conflicts: Option<HashMap<String, UiMetaConflict>>,
+    #[serde(default)]
+    pub soul: Option<bool>,
+    #[serde(default)]
+    pub description: Option<bool>,
+    #[serde(default)]
+    pub model: Option<bool>,
+    #[serde(default)]
+    pub skills: Option<bool>,
+    #[serde(default)]
+    pub toolsets: Option<bool>,
+    #[serde(default)]
+    pub mcp_servers: Option<bool>,
+}
+
+/// Answer of `profiles.configure`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProfilesConfigureResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub applied: ProfilesConfigureApplied,
+    #[serde(default)]
+    pub confirm_required: Option<bool>,
+    #[serde(default)]
+    pub confirm_message: Option<String>,
+}
+
+/// Answer of `profiles.set_asset`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProfilesSetAssetResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, deserialize_with = "string_default")]
+    pub asset: String,
+    #[serde(default)]
+    pub size: i64,
+    #[serde(default)]
+    pub removed: Option<i64>,
+}
+
+/// Answer of `profiles.get_asset`; absent asset is `found: false`, not an error.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProfilesGetAssetResult {
+    #[serde(default)]
+    pub found: bool,
+    #[serde(default)]
+    pub mime: Option<String>,
+    #[serde(default)]
+    pub size: Option<i64>,
+    #[serde(default)]
+    pub data: Option<String>,
+}
+
+/// Answer of `profiles.describe` (editor snapshot; Phase 2 uses more sections).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProfilesDescribeResult {
+    #[serde(default, deserialize_with = "string_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub description: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub soul: String,
+    #[serde(default)]
+    pub model: ProfileModelPin,
+    #[serde(default)]
+    pub toolsets_pinned: bool,
+}
+
+/// Per-profile default model pin.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProfileModelPin {
+    #[serde(default, deserialize_with = "string_default")]
+    pub provider: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub default: String,
 }
 
 /// WebSocket `session.list` answer used for profile-scoped session listings.

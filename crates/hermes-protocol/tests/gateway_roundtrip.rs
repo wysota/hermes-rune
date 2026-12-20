@@ -5,10 +5,13 @@ use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
-use hermes_protocol::requests::events_since_params;
+use hermes_protocol::requests::{
+    events_since_params, profile_bot_meta_params, profile_set_asset_params,
+};
 use hermes_protocol::{
-    ClientIdentity, GatewayClient, Notice, ProtocolError, SessionEventsSinceResult,
-    SessionResumeResult, SessionRow, flatten_project_sessions, resolve_remote,
+    ClientIdentity, GatewayClient, Notice, ProfilesConfigureResult, ProfilesSetAssetResult,
+    ProtocolError, SessionEventsSinceResult, SessionResumeResult, SessionRow,
+    flatten_project_sessions, resolve_remote,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -522,4 +525,116 @@ async fn reconnect_after_socket_drop_replays_missed_events_with_profile_scope() 
     assert!(matches!(closed, Notice::Closed { .. }));
     server.await.unwrap();
     second.join();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn profile_appearance_rpcs_route_to_the_explicit_profile_and_parse() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        mock_handshake(&mut ws).await;
+
+        let configure = read_json(&mut ws).await;
+        assert_eq!(configure["method"], "profiles.configure");
+        assert_eq!(configure["params"]["profile"], "karolina");
+        assert_eq!(configure["params"]["name"], "karolina");
+        assert_eq!(
+            configure["params"]["ui_meta"]["hermes-bots"],
+            json!({"color": "#b0124f", "shape": "orb:77:inv", "imageKind": "shape", "custom": true})
+        );
+        assert_eq!(
+            configure["params"]["ui_meta_expected_revisions"],
+            json!({"hermes-bots": 4})
+        );
+        send_text(
+            &mut ws,
+            json!({
+                "jsonrpc": "2.0",
+                "id": configure["id"],
+                "result": {
+                    "ok": true,
+                    "applied": {
+                        "ui_meta": true,
+                        "ui_meta_revisions": {"hermes-bots": 5}
+                    }
+                }
+            }),
+        )
+        .await;
+
+        let set_asset = read_json(&mut ws).await;
+        assert_eq!(set_asset["method"], "profiles.set_asset");
+        assert_eq!(set_asset["params"]["profile"], "karolina");
+        assert_eq!(set_asset["params"]["asset"], "avatar");
+        assert_eq!(set_asset["params"]["data"], "data:image/png;base64,AA==");
+        send_text(
+            &mut ws,
+            json!({
+                "jsonrpc": "2.0",
+                "id": set_asset["id"],
+                "result": {"ok": true, "asset": "avatar", "size": 1}
+            }),
+        )
+        .await;
+        let _ = ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "done".into(),
+            }))
+            .await;
+    });
+
+    let target = resolve_remote(&format!("ws://{addr}"), None).unwrap();
+    let mut connection = GatewayClient::connect(target, ClientIdentity::default()).unwrap();
+    let _notices = connection.take_notices().unwrap();
+    connection.client.set_profile(Some("default"));
+    let configure: ProfilesConfigureResult = serde_json::from_value(
+        connection
+            .client
+            .request_for_profile(
+                "karolina",
+                "profiles.configure",
+                profile_bot_meta_params(
+                    "karolina",
+                    json!({
+                        "color": "#b0124f",
+                        "shape": "orb:77:inv",
+                        "imageKind": "shape",
+                        "custom": true
+                    }),
+                    Some(4),
+                ),
+            )
+            .expect("configure succeeds"),
+    )
+    .unwrap();
+    assert!(configure.ok);
+    assert_eq!(configure.applied.ui_meta, Some(true));
+    assert_eq!(
+        configure
+            .applied
+            .ui_meta_revisions
+            .as_ref()
+            .and_then(|map| map.get("hermes-bots")),
+        Some(&5)
+    );
+
+    let asset: ProfilesSetAssetResult = serde_json::from_value(
+        connection
+            .client
+            .request_for_profile(
+                "karolina",
+                "profiles.set_asset",
+                profile_set_asset_params("karolina", "avatar", "data:image/png;base64,AA=="),
+            )
+            .expect("set_asset succeeds"),
+    )
+    .unwrap();
+    assert!(asset.ok);
+    assert_eq!(asset.asset, "avatar");
+    assert_eq!(asset.size, 1);
+    server.await.unwrap();
+    connection.join();
 }

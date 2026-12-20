@@ -31,7 +31,10 @@ pub struct Entry {
     pub detail: Option<String>,
     pub status: EntryStatus,
     pub streaming: bool,
+    /// Start timestamp in Unix seconds when known (history rows or live event arrival).
     pub timestamp: Option<f64>,
+    /// Completion timestamp for a tool action when known.
+    pub finished_at: Option<f64>,
     /// Durable transcript row id (history rows and user submits) — the target for rewind/edit.
     pub row_id: Option<i64>,
     /// Attachment labels shown with a user turn.
@@ -49,10 +52,22 @@ impl Entry {
             status: EntryStatus::Done,
             streaming: false,
             timestamp,
+            finished_at: None,
             row_id: None,
             attachments: Vec::new(),
         }
     }
+}
+
+/// One consecutive run of tool actions in the transcript, with the time the agent spent on it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToolGroup {
+    pub start: usize,
+    /// Exclusive end index into [`Timeline::entries`].
+    pub end: usize,
+    pub started_at: Option<f64>,
+    pub duration_seconds: Option<f64>,
+    pub running: bool,
 }
 
 /// One conversation's rendered timeline plus the delivery cursor for the in-flight reply.
@@ -78,6 +93,72 @@ impl Timeline {
 
     pub fn is_streaming(&self) -> bool {
         self.streaming_index.is_some()
+    }
+
+    /// The consecutive tool-action run starting at `start`, including its duration when the
+    /// entries carry timestamps. Returns `None` when `start` is not a tool entry.
+    pub fn tool_group_at(&self, start: usize) -> Option<ToolGroup> {
+        if self.entries.get(start)?.role != EntryRole::Tool {
+            return None;
+        }
+        let mut end = start + 1;
+        while end < self.entries.len() && self.entries[end].role == EntryRole::Tool {
+            end += 1;
+        }
+        let group = &self.entries[start..end];
+        let running = group
+            .iter()
+            .any(|entry| entry.status == EntryStatus::Running);
+        let started_at = group.iter().find_map(|entry| entry.timestamp);
+        let mut finished_at = group
+            .iter()
+            .rev()
+            .find_map(|entry| entry.finished_at.or(entry.timestamp));
+        // A history group with only one timestamp can end at the following assistant row's
+        // timestamp so a single-action history group still reports a duration.
+        let reached_end =
+            started_at.is_some_and(|start| finished_at.is_none_or(|finish| finish <= start));
+        if group.iter().all(|entry| entry.finished_at.is_none())
+            && reached_end
+            && let Some(next) = self
+                .entries
+                .get(end)
+                .filter(|entry| entry.role == EntryRole::Assistant)
+                .and_then(|entry| entry.finished_at.or(entry.timestamp))
+            && finished_at.is_none_or(|current| next > current)
+        {
+            finished_at = Some(next);
+        }
+        let duration_seconds = if running {
+            None
+        } else {
+            started_at
+                .zip(finished_at)
+                .filter(|(start, end)| end >= start)
+                .map(|(start, end)| end - start)
+        };
+        Some(ToolGroup {
+            start,
+            end,
+            started_at,
+            duration_seconds,
+            running,
+        })
+    }
+
+    /// Every consecutive tool-action run in transcript order.
+    pub fn tool_groups(&self) -> Vec<ToolGroup> {
+        let mut groups = Vec::new();
+        let mut index = 0;
+        while index < self.entries.len() {
+            if let Some(group) = self.tool_group_at(index) {
+                index = group.end;
+                groups.push(group);
+            } else {
+                index += 1;
+            }
+        }
+        groups
     }
 
     /// Replace the timeline with a durable transcript. Empty assistant rows (reasoning-only
@@ -122,6 +203,7 @@ impl Timeline {
                         status: EntryStatus::Done,
                         streaming: false,
                         timestamp: message.timestamp,
+                        finished_at: None,
                         row_id: message.row_id,
                         attachments: Vec::new(),
                     };
@@ -198,6 +280,7 @@ impl Timeline {
             status: EntryStatus::Done,
             streaming: false,
             timestamp: None,
+            finished_at: None,
             row_id: None,
             attachments: Vec::new(),
         });
@@ -220,6 +303,12 @@ impl Timeline {
     /// Reduce one gateway event. The caller is responsible for checking that the event belongs
     /// to the currently displayed session before calling this.
     pub fn apply_event(&mut self, event: &GatewayEvent) {
+        self.apply_event_at(event, None);
+    }
+
+    /// Reduce one gateway event, stamping entries with the local arrival time `now` (Unix
+    /// seconds) so live tool groups can report how long the agent worked.
+    pub fn apply_event_at(&mut self, event: &GatewayEvent, now: Option<f64>) {
         let payload = &event.payload;
         match event.kind.as_str() {
             "message.start" => {
@@ -230,7 +319,7 @@ impl Timeline {
                 if let Some(text) = payload.get("text").and_then(Value::as_str)
                     && !text.is_empty()
                 {
-                    self.append_delta(text);
+                    self.append_delta(text, now);
                 }
             }
             "message.complete" => {
@@ -242,10 +331,11 @@ impl Timeline {
                     if let Some(index) = self.streaming_index {
                         if let Some(entry) = self.entries.get_mut(index) {
                             entry.text = text.to_owned();
+                            entry.finished_at = now;
                         }
                         self.finalize_streaming();
                     } else {
-                        self.push_message(EntryRole::Assistant, text.to_owned(), None);
+                        let _ = self.push_message(EntryRole::Assistant, text.to_owned(), now);
                     }
                 } else {
                     self.finalize_streaming();
@@ -274,6 +364,8 @@ impl Timeline {
                     entry.title = Some(title);
                     entry.detail = detail;
                     entry.status = EntryStatus::Running;
+                    entry.timestamp = entry.timestamp.or(now);
+                    entry.finished_at = None;
                 } else {
                     self.entries.push(Entry {
                         id: tool_id.clone(),
@@ -283,7 +375,8 @@ impl Timeline {
                         detail,
                         status: EntryStatus::Running,
                         streaming: false,
-                        timestamp: None,
+                        timestamp: now,
+                        finished_at: None,
                         row_id: None,
                         attachments: Vec::new(),
                     });
@@ -300,6 +393,7 @@ impl Timeline {
                         entry.detail = Some(format!("{percent}%"));
                     }
                     entry.status = EntryStatus::Running;
+                    entry.timestamp = entry.timestamp.or(now);
                 }
             }
             "tool.complete" => {
@@ -321,6 +415,8 @@ impl Timeline {
                     {
                         entry.text = summary;
                     }
+                    entry.timestamp = entry.timestamp.or(now);
+                    entry.finished_at = entry.finished_at.or(now);
                 } else {
                     let name = str_field(payload, "name").unwrap_or_else(|| "Tool".to_owned());
                     self.entries.push(Entry {
@@ -331,7 +427,8 @@ impl Timeline {
                         detail: None,
                         status,
                         streaming: false,
-                        timestamp: None,
+                        timestamp: now,
+                        finished_at: now,
                         row_id: None,
                         attachments: Vec::new(),
                     });
@@ -348,7 +445,7 @@ impl Timeline {
         }
     }
 
-    fn append_delta(&mut self, delta: &str) {
+    fn append_delta(&mut self, delta: &str, now: Option<f64>) {
         if let Some(index) = self.streaming_index
             && let Some(entry) = self.entries.get_mut(index)
         {
@@ -364,7 +461,8 @@ impl Timeline {
             detail: None,
             status: EntryStatus::Done,
             streaming: true,
-            timestamp: None,
+            timestamp: now,
+            finished_at: None,
             row_id: None,
             attachments: Vec::new(),
         });
@@ -548,6 +646,81 @@ mod tests {
         timeline.apply_event(&event("message.delta", json!({"text":null})));
         timeline.apply_event(&event("session.title", json!({"title":"x"})));
         assert!(timeline.entries().is_empty());
+    }
+
+    #[test]
+    fn tool_groups_span_consecutive_actions_and_report_live_duration() {
+        let mut timeline = Timeline::new();
+        timeline.add_user_message("run things", Some(9.0));
+        timeline.apply_event_at(
+            &event(
+                "tool.start",
+                json!({"tool_id":"t1","name":"terminal","context":"First"}),
+            ),
+            Some(10.0),
+        );
+        timeline.apply_event_at(
+            &event("tool.complete", json!({"tool_id":"t1","summary":"done"})),
+            Some(12.5),
+        );
+        timeline.apply_event_at(
+            &event(
+                "tool.start",
+                json!({"tool_id":"t2","name":"terminal","context":"Second"}),
+            ),
+            Some(13.5),
+        );
+        timeline.apply_event_at(
+            &event("tool.complete", json!({"tool_id":"t2","summary":"done"})),
+            Some(15.0),
+        );
+        timeline.apply_event_at(
+            &event("message.complete", json!({"text":"Finished"})),
+            Some(16.0),
+        );
+
+        let groups = timeline.tool_groups();
+        assert_eq!(groups.len(), 1);
+        let group = groups[0];
+        assert_eq!((group.start, group.end), (1, 3));
+        assert_eq!(group.started_at, Some(10.0));
+        assert_eq!(group.duration_seconds, Some(5.0));
+        assert!(!group.running);
+
+        // Non-tool entries split groups, and a running group has no final duration yet.
+        timeline.apply_event_at(
+            &event("tool.start", json!({"tool_id":"t3","name":"terminal"})),
+            Some(20.0),
+        );
+        let groups = timeline.tool_groups();
+        assert_eq!(groups.len(), 2);
+        assert_eq!((groups[1].start, groups[1].end), (4, 5));
+        assert!(groups[1].running);
+        assert_eq!(groups[1].duration_seconds, None);
+        assert_eq!(groups[1].started_at, Some(20.0));
+    }
+
+    #[test]
+    fn history_tool_groups_use_available_row_timestamps() {
+        let mut timeline = Timeline::new();
+        timeline.load_history(&[
+            serde_json::from_value(json!({"role":"tool","name":"a","timestamp":100.0})).unwrap(),
+            serde_json::from_value(json!({"role":"tool","name":"b","timestamp":112.0})).unwrap(),
+            serde_json::from_value(json!({"role":"assistant","text":"Done","timestamp":113.0}))
+                .unwrap(),
+        ]);
+        let groups = timeline.tool_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].duration_seconds, Some(12.0));
+
+        // A single history tool row can end at the following assistant row's timestamp.
+        let mut single = Timeline::new();
+        single.load_history(&[
+            serde_json::from_value(json!({"role":"tool","name":"a","timestamp":100.0})).unwrap(),
+            serde_json::from_value(json!({"role":"assistant","text":"Done","timestamp":104.0}))
+                .unwrap(),
+        ]);
+        assert_eq!(single.tool_groups()[0].duration_seconds, Some(4.0));
     }
 
     #[test]

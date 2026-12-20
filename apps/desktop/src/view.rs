@@ -2,15 +2,18 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hermes_protocol::{Entry, EntryRole, EntryStatus, SessionRow};
+use hermes_protocol::{Entry, EntryRole, EntryStatus, ProfileRow, SessionRow, ToolGroup};
 use rune::{
-    Align, Color, Cx, El, FileDialogOptions, HasPopup, ScrollSpec, Side, Span, SurfaceFit,
-    TextEdit, TextStyle, col, el, rich, row, text, text_input,
+    Align, Color, Curve, Cx, Easing, El, FileDialogOptions, GridTrack, HasPopup, ScrollSpec, Side,
+    Span, Spring, SurfaceFit, TextEdit, TextStyle, col, el, icon, memo, rich, row, text,
+    text_input,
 };
-use rune_kit_core::{ScrollBar, ScrollBarStyle};
+use rune_kit_core::{ScrollBar, ScrollBarStyle, glyphs};
+
+use crate::agent_avatar::{self, AGENT_MASKS, AVATAR_GRID, AgentMask};
 
 use crate::markdown::{
-    Block, Inline, SyntaxClass, SyntaxSpan, highlight_code, parse_blocks, parse_inline,
+    Block, Inline, SyntaxClass, SyntaxSpan, TableAlign, highlight_code, parse_blocks, parse_inline,
 };
 use crate::media::{self, MediaStatus};
 use crate::state::{AttachmentKind, ComposerAttachment};
@@ -32,6 +35,8 @@ const H1: TextStyle = TextStyle::new(20.0, 700.0).lh(27.0);
 const H2: TextStyle = TextStyle::new(17.0, 650.0).lh(24.0);
 const H3: TextStyle = TextStyle::new(15.0, 600.0).lh(21.5);
 const BULLET: TextStyle = TextStyle::new(13.5, 600.0).lh(21.5);
+const TABLE_TEXT: TextStyle = TextStyle::new(13.0, 400.0).lh(19.0);
+const TABLE_HEADER: TextStyle = TextStyle::new(13.0, 650.0).lh(19.0);
 
 pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let dark = state.appearance.unwrap_or_else(|| cx.system_dark());
@@ -59,12 +64,13 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             tx.instant();
         })
         .child(sidebar(state, &p))
-        .child(main(state, &p));
+        .child(main(state, &p, dark));
     if state.model_picker_open
         || state.model_options_open
         || state.profile_picker_open
         || state.session_menu_open
         || state.settings_open
+        || state.agents_open
     {
         let mut root = col()
             .key("app-root")
@@ -86,6 +92,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         }
         if state.settings_open {
             root = root.child(settings_popup(state, &p));
+        }
+        if state.agents_open {
+            root = root.child(agents_panel(state, &p));
         }
         root
     } else {
@@ -486,7 +495,7 @@ fn connection_footer(state: &State, p: &Palette) -> El {
     footer
 }
 
-fn main(state: &State, p: &Palette) -> El {
+fn main(state: &State, p: &Palette, dark: bool) -> El {
     if state.phase == Phase::SignInRequired
         && let Some(sign_in) = &state.sign_in
     {
@@ -527,7 +536,7 @@ fn main(state: &State, p: &Palette) -> El {
         content = content.child(model_confirm_card(state, p));
     }
     content = content
-        .child(transcript(state, p))
+        .child(transcript(state, p, dark))
         .child(composer(state, p));
     col()
         .key("main")
@@ -1583,7 +1592,12 @@ fn sign_in_view(sign_in: &SignInState, p: &Palette) -> El {
         .child(card)
 }
 
-fn transcript(state: &State, p: &Palette) -> El {
+fn transcript(state: &State, p: &Palette, dark: bool) -> El {
+    let transcript_key = format!(
+        "transcript-{}-{}",
+        state.selected.as_deref().unwrap_or("new"),
+        state.transcript_epoch()
+    );
     let mut column = col()
         .key("transcript-column")
         .w_full()
@@ -1601,20 +1615,84 @@ fn transcript(state: &State, p: &Palette) -> El {
     } else if state.timeline.is_empty() {
         column = column.child(welcome(state, p));
     } else {
-        for (index, entry) in state.timeline.entries().iter().enumerate() {
-            column = column.child(render_entry(index, entry, state, p));
+        let entries = state.timeline.entries();
+        let last_user = entries
+            .iter()
+            .rposition(|entry| entry.role == EntryRole::User);
+        let media_generation = state.media.generation();
+        let active_profile = state.profiles.iter().find(|row| row.name == state.profile);
+        let avatar_version =
+            agent_avatar::avatar_visual_version(active_profile, state.avatar_photos.generation());
+        let mut index = 0;
+        while index < entries.len() {
+            let entry = &entries[index];
+            if entry.role == EntryRole::Tool
+                && let Some(group) = state.timeline.tool_group_at(index)
+            {
+                let first_id = entry.id.clone();
+                let group_state_key = format!("{}:{first_id}", state.transcript_epoch());
+                let open = state.tool_group_expanded(&group_state_key);
+                let version = (
+                    dark,
+                    open,
+                    group.running,
+                    group.started_at.map(f64::to_bits),
+                    group.duration_seconds.map(f64::to_bits),
+                    entries[index..group.end]
+                        .iter()
+                        .map(|entry| {
+                            (
+                                entry.role as u8,
+                                entry.status as u8,
+                                entry.streaming,
+                                entry.text.as_str(),
+                                entry.title.as_deref(),
+                                entry.detail.as_deref(),
+                                entry.attachments.as_slice(),
+                                entry.timestamp.map(f64::to_bits),
+                                entry.finished_at.map(f64::to_bits),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                );
+                let memo_id = format!("{transcript_key}-tool-group-{first_id}");
+                let widget_key = memo_id.clone();
+                let slots = &entries[index..group.end];
+                column = column.child(memo(memo_id, version, || {
+                    tool_group(widget_key, group_state_key, open, group, slots, p)
+                }));
+                index = group.end;
+                continue;
+            }
+            let show_edit = last_user == Some(index) && !state.busy;
+            let show_regenerate = last_user.is_some_and(|user| index > user) && !state.busy;
+            // Unchanged entries reuse their built Rune subtree instead of re-parsing Markdown,
+            // re-highlighting code and recreating widgets on every keystroke or token delta.
+            let version = (
+                dark,
+                entry.role as u8,
+                entry.status as u8,
+                entry.streaming,
+                entry.text.as_str(),
+                entry.title.as_deref(),
+                entry.detail.as_deref(),
+                entry.attachments.as_slice(),
+                show_edit,
+                show_regenerate,
+                media_generation,
+                avatar_version,
+            );
+            let memo_id = format!("{transcript_key}-entry-{index}-{}", entry.id);
+            column = column.child(memo(memo_id, version, || {
+                render_entry(index, entry, state, p, show_edit, show_regenerate)
+            }));
+            index += 1;
         }
     }
 
     if let Some(pending) = &state.pending_approval {
         column = column.child(approval_card(pending, p));
     }
-
-    let transcript_key = format!(
-        "transcript-{}-{}",
-        state.selected.as_deref().unwrap_or("new"),
-        state.transcript_epoch()
-    );
     let viewport = col()
         .key(transcript_key)
         .w_full()
@@ -1723,13 +1801,15 @@ fn welcome(state: &State, p: &Palette) -> El {
         .child(suggestions)
 }
 
-fn render_entry(index: usize, entry: &Entry, state: &State, p: &Palette) -> El {
+fn render_entry(
+    index: usize,
+    entry: &Entry,
+    state: &State,
+    p: &Palette,
+    show_edit: bool,
+    show_regenerate: bool,
+) -> El {
     let key = format!("entry-{index}-{}", entry.id);
-    let last_user = state
-        .timeline
-        .entries()
-        .iter()
-        .rposition(|entry| entry.role == EntryRole::User);
     match entry.role {
         EntryRole::User => {
             let mut content = col().gap(6.0).max_w(640.0);
@@ -1762,7 +1842,7 @@ fn render_entry(index: usize, entry: &Entry, state: &State, p: &Palette) -> El {
                 entry_action_button(format!("copy-entry-{index}"), "Copy", p)
                     .on_press(move |_: &mut State, tx: &mut rune::Tx| tx.copy(&copy_text)),
             );
-            if last_user == Some(index) && !state.busy {
+            if show_edit {
                 actions = actions.child(
                     entry_action_button(format!("edit-entry-{index}"), "Edit", p)
                         .on_press(move |s: &mut State| s.begin_edit(index)),
@@ -1787,13 +1867,7 @@ fn render_entry(index: usize, entry: &Entry, state: &State, p: &Palette) -> El {
             )
         }
         EntryRole::Assistant => {
-            let avatar = el()
-                .size(28.0, 28.0)
-                .radius(14.0)
-                .fill(p.accent_soft)
-                .border(1.0, p.accent)
-                .center()
-                .child(text("H").font(SMALL_STRONG).color(p.accent));
+            let avatar = agent_avatar_for_name(state, &state.profile, 28.0, p);
             let mut bubbles = col().grow(1.0).min_w(0.0).gap(7.0).child(
                 col()
                     .key(format!("{key}-body"))
@@ -1821,10 +1895,7 @@ fn render_entry(index: usize, entry: &Entry, state: &State, p: &Palette) -> El {
                     entry_action_button(format!("copy-entry-{index}"), "Copy", p)
                         .on_press(move |_: &mut State, tx: &mut rune::Tx| tx.copy(&copy_text)),
                 );
-                if let Some(last_user) = last_user
-                    && index > last_user
-                    && !state.busy
-                {
+                if show_regenerate {
                     actions = actions.child(
                         entry_action_button(format!("regenerate-entry-{index}"), "Regenerate", p)
                             .on_press(move |s: &mut State| s.regenerate_at(index)),
@@ -1840,55 +1911,7 @@ fn render_entry(index: usize, entry: &Entry, state: &State, p: &Palette) -> El {
                 .child(avatar)
                 .child(bubbles)
         }
-        EntryRole::Tool => {
-            let (dot, status_label, status_color) = match entry.status {
-                EntryStatus::Running => (p.accent, "running", p.accent),
-                EntryStatus::Done => (p.success, "done", p.text_faint),
-                EntryStatus::Failed => (p.danger, "failed", p.danger),
-            };
-            let mut card = col()
-                .key(key)
-                .w_full()
-                .gap(5.0)
-                .px(12.0)
-                .py(9.0)
-                .radius(10.0)
-                .fill(p.tool_bg)
-                .border(1.0, p.border_soft)
-                .child(
-                    row()
-                        .w_full()
-                        .items_center()
-                        .gap(8.0)
-                        .child(el().size(7.0, 7.0).radius(3.5).fill(dot))
-                        .child(
-                            text(entry.title.clone().unwrap_or_else(|| "Tool".to_owned()))
-                                .font(SMALL_STRONG)
-                                .color(p.text)
-                                .truncate(),
-                        )
-                        .child(
-                            text(entry.detail.clone().unwrap_or_default())
-                                .font(SMALL)
-                                .color(p.text_muted)
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .truncate(),
-                        )
-                        .child(text(status_label).font(SMALL).color(status_color)),
-                );
-            if !entry.text.trim().is_empty() {
-                card = card.child(
-                    text(entry.text.clone())
-                        .w_full()
-                        .wrap()
-                        .font(SMALL)
-                        .color(p.text_muted)
-                        .selectable(true),
-                );
-            }
-            card
-        }
+        EntryRole::Tool => tool_row(key, entry, p),
         EntryRole::System => row().key(key).w_full().justify_center().child(
             col()
                 .max_w(680.0)
@@ -1992,6 +2015,11 @@ fn render_markdown(prefix: &str, source: &str, state: &State, p: &Palette) -> El
                             p.text_muted,
                         )),
                 ),
+            Block::Table {
+                headers,
+                alignments,
+                rows,
+            } => table_view(&key, headers, alignments, rows, p),
             Block::Rule => el()
                 .key(key)
                 .w_full()
@@ -2006,6 +2034,240 @@ fn render_markdown(prefix: &str, source: &str, state: &State, p: &Palette) -> El
         column = column.child(text("").font(BODY).color(p.text));
     }
     column
+}
+
+fn table_view(
+    key: &str,
+    headers: &[String],
+    alignments: &[TableAlign],
+    rows: &[Vec<String>],
+    p: &Palette,
+) -> El {
+    if headers.is_empty() {
+        return el().key(key);
+    }
+    let columns = headers.len();
+    let mut weights = vec![4.0_f32; columns];
+    for row in std::iter::once(headers).chain(rows.iter().map(Vec::as_slice)) {
+        for (column, cell) in row.iter().take(columns).enumerate() {
+            let chars = cell.chars().count().min(40) as f32;
+            weights[column] = weights[column].max(chars);
+        }
+    }
+    let tracks: Vec<GridTrack> = weights
+        .iter()
+        .map(|weight| GridTrack::new(0.0, *weight))
+        .collect();
+    let mut grid = col()
+        .key(key)
+        .w_full()
+        .gap(1.0)
+        .fill(p.border_soft)
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .border(1.0, p.border_soft)
+        .grid_columns(&tracks);
+    for (column, header) in headers.iter().enumerate() {
+        let align = alignments.get(column).copied().unwrap_or(TableAlign::Left);
+        grid = grid.child(table_cell(
+            format!("{key}-r0c{column}"),
+            header,
+            align,
+            TABLE_HEADER,
+            p.panel_alt,
+            p,
+        ));
+    }
+    for (row_index, row) in rows.iter().enumerate() {
+        for column in 0..columns {
+            let content = row.get(column).map(String::as_str).unwrap_or("");
+            let align = alignments.get(column).copied().unwrap_or(TableAlign::Left);
+            grid = grid.child(table_cell(
+                format!("{key}-r{}c{column}", row_index + 1),
+                content,
+                align,
+                TABLE_TEXT,
+                p.panel,
+                p,
+            ));
+        }
+    }
+    grid
+}
+
+fn table_cell(
+    key: String,
+    content: &str,
+    align: TableAlign,
+    style: TextStyle,
+    fill: Color,
+    p: &Palette,
+) -> El {
+    let body = inline_text(parse_inline(content), style, p, p.text).align(match align {
+        TableAlign::Left => Align::Start,
+        TableAlign::Center => Align::Center,
+        TableAlign::Right => Align::End,
+    });
+    col()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .py(7.0)
+        .fill(fill)
+        .child(body)
+}
+
+fn tool_group(
+    widget_key: String,
+    toggle_state_key: String,
+    open: bool,
+    group: ToolGroup,
+    entries: &[Entry],
+    p: &Palette,
+) -> El {
+    let first_id = &entries[0].id;
+    let summary = tool_group_summary(group);
+    let count = entries.len();
+    let count_label = if count == 1 {
+        "1 action".to_owned()
+    } else {
+        format!("{count} actions")
+    };
+    let toggle = row()
+        .key(format!("tool-group-toggle-{first_id}"))
+        .role("button")
+        .label(format!(
+            "{summary}, {count_label}. {}",
+            if open {
+                "Collapse agent actions"
+            } else {
+                "Expand agent actions"
+            }
+        ))
+        .expanded(open)
+        .focusable(true)
+        .press_on_return()
+        .items_center()
+        .gap(6.0)
+        .h(28.0)
+        .px(4.0)
+        .radius(7.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(p.hover)
+        .press_fill(p.selected)
+        .on_press(move |s: &mut State| s.toggle_tool_group(&toggle_state_key))
+        .child(
+            icon(&glyphs::CHEVRON_DOWN, 14.0)
+                .color(p.text_muted)
+                .icon_rotation(if open {
+                    0.0
+                } else {
+                    -std::f32::consts::FRAC_PI_2
+                })
+                .motion(Spring::new(0.22, 0.0))
+                .a11y_hidden(),
+        )
+        .child(text(summary).font(SMALL_STRONG).color(p.text_muted));
+    let mut body = col()
+        .key(format!("tool-group-body-{first_id}"))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0);
+    for (offset, entry) in entries.iter().enumerate() {
+        body = body.child(tool_row(
+            format!("tool-group-row-{}-{offset}", entry.id),
+            entry,
+            p,
+        ));
+    }
+    let body = body.animated_height_auto(open, Curve::tween_proportional(0.22, Easing::EASE_OUT));
+    col()
+        .key(widget_key)
+        .w_full()
+        .gap(3.0)
+        .child(toggle)
+        .child(body)
+}
+
+fn tool_row(key: String, entry: &Entry, p: &Palette) -> El {
+    let (dot, status_label, status_color) = match entry.status {
+        EntryStatus::Running => (p.accent, "running", p.accent),
+        EntryStatus::Done => (p.success, "done", p.text_faint),
+        EntryStatus::Failed => (p.danger, "failed", p.danger),
+    };
+    let mut card = col()
+        .key(key)
+        .w_full()
+        .gap(5.0)
+        .px(12.0)
+        .py(9.0)
+        .radius(10.0)
+        .fill(p.tool_bg)
+        .border(1.0, p.border_soft)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(el().size(7.0, 7.0).radius(3.5).fill(dot))
+                .child(
+                    text(entry.title.clone().unwrap_or_else(|| "Tool".to_owned()))
+                        .font(SMALL_STRONG)
+                        .color(p.text)
+                        .truncate(),
+                )
+                .child(
+                    text(entry.detail.clone().unwrap_or_default())
+                        .font(SMALL)
+                        .color(p.text_muted)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                )
+                .child(text(status_label).font(SMALL).color(status_color)),
+        );
+    if !entry.text.trim().is_empty() {
+        card = card.child(
+            text(entry.text.clone())
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted)
+                .selectable(true),
+        );
+    }
+    card
+}
+
+fn tool_group_summary(group: ToolGroup) -> String {
+    if group.running {
+        match group.started_at {
+            Some(started) => format!(
+                "Working for {}",
+                format_work_duration((unix_now_seconds() - started).max(0.0))
+            ),
+            None => "Working…".to_owned(),
+        }
+    } else {
+        match group.duration_seconds {
+            Some(seconds) => format!("Worked for {}", format_work_duration(seconds)),
+            None => "Worked".to_owned(),
+        }
+    }
+}
+
+fn format_work_duration(seconds: f64) -> String {
+    let total = seconds.max(0.0).round() as u64;
+    if total < 60 {
+        format!("{total}s")
+    } else if total < 3_600 {
+        format!("{}m {}s", total / 60, total % 60)
+    } else if total < 86_400 {
+        format!("{}h {}m", total / 3_600, (total % 3_600) / 60)
+    } else {
+        format!("{}d {}h", total / 86_400, (total % 86_400) / 3_600)
+    }
 }
 
 fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
@@ -2650,12 +2912,6 @@ fn sidebar_management(state: &State, p: &Palette) -> El {
 fn profile_pill(state: &State, p: &Palette) -> El {
     let label = state.profile_label();
     let enabled = !state.busy && (state.phase == Phase::Ready || state.demo);
-    let initial = label
-        .chars()
-        .next()
-        .unwrap_or('H')
-        .to_uppercase()
-        .to_string();
     let open = state.profile_picker_open;
     let mut pill = row()
         .key("profile-pill")
@@ -2674,13 +2930,7 @@ fn profile_pill(state: &State, p: &Palette) -> El {
         .radius(10.0)
         .fill(if open { p.selected } else { p.panel })
         .border(1.0, if open { p.border } else { p.border_soft })
-        .child(
-            el().size(28.0, 28.0)
-                .radius(8.0)
-                .fill(p.accent_soft)
-                .center()
-                .child(text(initial).font(SMALL_STRONG).color(p.accent)),
-        )
+        .child(agent_avatar_for_name(state, &state.profile, 28.0, p))
         .child(
             col()
                 .grow(1.0)
@@ -2737,6 +2987,7 @@ fn profile_picker(state: &State, p: &Palette) -> El {
         let selected = profile.name == state.profile;
         let name = profile.name.clone();
         let label = profile_label_for(profile);
+        let description = agent_avatar::profile_description(profile);
         let mut detail = String::new();
         if label != profile.name {
             detail.push_str(&profile.name);
@@ -2747,14 +2998,40 @@ fn profile_picker(state: &State, p: &Palette) -> El {
             }
             detail.push_str(&format!("{provider}/{model}"));
         }
-        let mut option = col()
+        let mut info = col().grow(1.0).min_w(0.0).gap(1.0).child(
+            text(label.clone())
+                .font(if selected { SMALL_STRONG } else { BODY })
+                .color(p.text)
+                .w_full()
+                .truncate(),
+        );
+        if !description.is_empty() {
+            info = info.child(
+                text(description)
+                    .w_full()
+                    .truncate()
+                    .font(SMALL)
+                    .color(p.text_muted),
+            );
+        }
+        if !detail.is_empty() {
+            info = info.child(
+                text(detail)
+                    .w_full()
+                    .truncate()
+                    .font(SMALL)
+                    .color(p.text_faint),
+            );
+        }
+        let option = row()
             .key(format!("profile-option-{index}"))
             .role("button")
             .label(format!("Switch to profile {label}"))
             .focusable(true)
             .press_on_return()
             .w_full()
-            .gap(1.0)
+            .items_center()
+            .gap(8.0)
             .px(9.0)
             .py(8.0)
             .radius(9.0)
@@ -2762,69 +3039,17 @@ fn profile_picker(state: &State, p: &Palette) -> El {
             .border(1.0, if selected { p.accent } else { p.panel })
             .hover_fill(p.hover)
             .press_fill(p.selected)
-            .on_press(move |s: &mut State| s.select_profile(&name));
-        if !profile.description.trim().is_empty() {
-            option = option.child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .gap(7.0)
-                    .child(text(label).font(SMALL_STRONG).color(p.text).truncate())
-                    .child(el().grow(1.0))
-                    .child(if selected {
-                        text("✓").font(SMALL_STRONG).color(p.accent)
-                    } else {
-                        text("").font(SMALL).color(p.text_faint)
-                    }),
-            );
-            option = option.child(
-                text(profile.description.clone())
-                    .w_full()
-                    .wrap()
-                    .font(SMALL)
-                    .color(p.text_muted),
-            );
-            if !detail.is_empty() {
-                option = option.child(
-                    text(detail)
-                        .w_full()
-                        .truncate()
-                        .font(SMALL)
-                        .color(p.text_faint),
-                );
-            }
-        } else {
-            option = option.child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .gap(7.0)
-                    .child(
-                        text(label)
-                            .font(if selected { SMALL_STRONG } else { BODY })
-                            .color(p.text)
-                            .grow(1.0)
-                            .truncate(),
-                    )
-                    .child(if selected {
-                        text("✓").font(SMALL_STRONG).color(p.accent)
-                    } else {
-                        text("").font(SMALL).color(p.text_faint)
-                    }),
-            );
-            if !detail.is_empty() {
-                option = option.child(
-                    text(detail)
-                        .w_full()
-                        .truncate()
-                        .font(SMALL)
-                        .color(p.text_faint),
-                );
-            }
-        }
+            .on_press(move |s: &mut State| s.select_profile(&name))
+            .child(agent_avatar(state, profile, 32.0, p))
+            .child(info)
+            .child(if selected {
+                text("✓").font(SMALL_STRONG).color(p.accent)
+            } else {
+                text("").font(SMALL).color(p.text_faint)
+            });
         rows = rows.child(option);
     }
-    let list_height = ((state.profiles.len().max(1) as f32) * 64.0).clamp(70.0, 360.0);
+    let list_height = ((state.profiles.len().max(1) as f32) * 68.0).clamp(74.0, 360.0);
     col()
         .key("profile-picker")
         .role("dialog")
@@ -2875,12 +3100,633 @@ fn profile_picker(state: &State, p: &Palette) -> El {
                 .child(rows),
         )
         .child(
+            button(
+                "manage-agents-button",
+                "Manage agents…",
+                p,
+                ButtonKind::Secondary,
+                !state.busy && !state.agent_busy && (state.phase == Phase::Ready || state.demo),
+                |s| s.open_agents_panel(),
+            )
+            .w_full(),
+        )
+        .child(
             text("Switching profiles reloads sessions, model catalog and media for that bot.")
                 .w_full()
                 .wrap()
                 .font(SMALL)
                 .color(p.text_faint),
         )
+}
+
+fn avatar_scroll_bar(p: &Palette) -> ScrollBarStyle {
+    ScrollBarStyle::native(p.text_faint, p.text_muted)
+        .inside()
+        .always_visible()
+        .width(6.0)
+        .hover_width(8.0)
+        .track_inset(6.0)
+        .min_thumb(36.0)
+        .track(p.panel_alt)
+        .track_hover(p.hover)
+}
+
+fn orb_art(
+    _state: &State,
+    index: u8,
+    inverted: bool,
+    mask: AgentMask,
+    size: f32,
+    p: &Palette,
+) -> El {
+    let pixels = agent_avatar::orb_pixels(mask, index, inverted);
+    el().size(size, size)
+        .radius(size / 2.0)
+        .clip_rounded(size / 2.0)
+        .fill(p.panel_alt)
+        .pixels_fit(&pixels, SurfaceFit::Fill)
+}
+
+fn agent_avatar(state: &State, profile: &ProfileRow, size: f32, p: &Palette) -> El {
+    let resolved = agent_avatar::resolve_avatar(profile);
+    if resolved.wants_photo
+        && let Some(entry) = state.avatar_photos.get(&profile.name)
+        && let MediaStatus::Ready(image) = &entry.status
+    {
+        return el()
+            .size(size, size)
+            .radius(size / 2.0)
+            .clip_rounded(size / 2.0)
+            .fill(p.panel_alt)
+            .pixels_fit(image.pixels(), SurfaceFit::Fill)
+            .border(1.0, p.border);
+    }
+    orb_art(
+        state,
+        resolved.index,
+        resolved.inverted,
+        resolved.mask,
+        size,
+        p,
+    )
+    .border(1.0, p.border)
+}
+
+fn agent_avatar_for_name(state: &State, name: &str, size: f32, p: &Palette) -> El {
+    if let Some(profile) = state.profiles.iter().find(|row| row.name == name) {
+        return agent_avatar(state, profile, size, p);
+    }
+    let index = agent_avatar::default_avatar_index(name);
+    let mask = agent_avatar::resolve_agent_mask(name, None);
+    orb_art(state, index, false, mask, size, p).border(1.0, p.border)
+}
+
+fn agent_action_button(
+    key: &str,
+    label: &str,
+    enabled: bool,
+    p: &Palette,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut button = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(enabled)
+        .press_on_return()
+        .h(30.0)
+        .px(10.0)
+        .center()
+        .radius(8.0)
+        .fill(if enabled { p.panel_alt } else { p.panel })
+        .border(1.0, p.border_soft)
+        .child(
+            text(label)
+                .font(SMALL_STRONG)
+                .color(if enabled { p.text } else { p.text_faint }),
+        );
+    if enabled {
+        button = button
+            .hover_fill(p.hover)
+            .press_fill(p.selected)
+            .on_press(move |s: &mut State| on_press(s));
+    } else {
+        button = button.disabled(true);
+    }
+    button
+}
+
+fn agent_toggle_button(
+    key: &str,
+    label: &str,
+    on: bool,
+    enabled: bool,
+    p: &Palette,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut button = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .checked(on)
+        .focusable(enabled)
+        .press_on_return()
+        .h(30.0)
+        .px(10.0)
+        .center()
+        .radius(8.0)
+        .fill(if on { p.accent_soft } else { p.panel_alt })
+        .border(1.0, if on { p.accent } else { p.border_soft })
+        .child(text(label).font(SMALL_STRONG).color(if !enabled {
+            p.text_faint
+        } else if on {
+            p.accent
+        } else {
+            p.text
+        }));
+    if enabled {
+        button = button
+            .hover_fill(p.hover)
+            .press_fill(p.selected)
+            .on_press(move |s: &mut State| on_press(s));
+    } else {
+        button = button.disabled(true);
+    }
+    button
+}
+
+fn agents_panel(state: &State, p: &Palette) -> El {
+    let mut directory = col().key("agent-directory-list").w_full().gap(4.0);
+    if state.profiles.is_empty() {
+        directory = directory.child(
+            text("No agent roster was reported by this gateway.")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted)
+                .padding(8.0),
+        );
+    }
+    for (index, profile) in state.profiles.iter().enumerate() {
+        let selected = state.agent_settings_profile.as_deref() == Some(profile.name.as_str());
+        let name = profile.name.clone();
+        let label = profile_label_for(profile);
+        let description = agent_avatar::profile_description(profile);
+        let mut row_el = row()
+            .key(format!("agent-row-{index}"))
+            .role("button")
+            .label(format!("Edit agent {label}"))
+            .checked(selected)
+            .focusable(!state.agent_busy)
+            .press_on_return()
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .px(8.0)
+            .py(7.0)
+            .radius(9.0)
+            .fill(if selected { p.accent_soft } else { p.panel })
+            .border(1.0, if selected { p.accent } else { p.border_soft })
+            .hover_fill(p.hover)
+            .press_fill(p.selected)
+            .child(agent_avatar(state, profile, 30.0, p))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(
+                        text(label)
+                            .w_full()
+                            .truncate()
+                            .font(if selected { SMALL_STRONG } else { BODY })
+                            .color(p.text),
+                    )
+                    .child(
+                        text(if description.is_empty() {
+                            profile.name.clone()
+                        } else {
+                            description
+                        })
+                        .w_full()
+                        .truncate()
+                        .font(SMALL)
+                        .color(p.text_muted),
+                    ),
+            );
+        if state.agent_busy {
+            row_el = row_el.disabled(true);
+        } else {
+            row_el = row_el.on_press(move |s: &mut State| s.select_agent_for_settings(&name));
+        }
+        directory = directory.child(row_el);
+    }
+
+    let directory_pane = col()
+        .key("agent-directory")
+        .w(238.0)
+        .h_full()
+        .min_h(0.0)
+        .gap(6.0)
+        .child(
+            text("AGENTS")
+                .font(TextStyle::new(10.5, 700.0).lh(14.0))
+                .color(p.text_faint),
+        )
+        .child(
+            col()
+                .key("agent-directory-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(directory)
+                .scroll_bar_styled(avatar_scroll_bar(p)),
+        );
+
+    let detail: El = if let Some(profile) = state.agent_profile() {
+        agent_identity_editor(state, profile, p)
+    } else {
+        col()
+            .key("agent-empty-detail")
+            .w_full()
+            .grow(1.0)
+            .items_center()
+            .justify_center()
+            .child(
+                text("Select an agent to edit its artwork and name.")
+                    .font(BODY)
+                    .color(p.text_muted),
+            )
+    };
+
+    let body = row()
+        .w_full()
+        .h(452.0)
+        .min_h(0.0)
+        .gap(14.0)
+        .child(directory_pane)
+        .child(
+            col()
+                .key("agent-detail-scroll")
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(detail)
+                .scroll_bar_styled(avatar_scroll_bar(p)),
+        );
+
+    col()
+        .key("agents-panel")
+        .role("dialog")
+        .labelled_by("agents-title")
+        .w(840.0)
+        .padding(14.0)
+        .gap(10.0)
+        .radius(14.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .shadow(
+            16.0,
+            32.0,
+            Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.42,
+            },
+        )
+        .anchored("profile-pill", Side::Bottom, Align::Start, 6.0)
+        .modal(true, State::close_agents_panel)
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_agents_panel())
+        .focus_return("profile-pill")
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text("Agents & bots")
+                        .key("agents-title")
+                        .font(TITLE)
+                        .color(p.text),
+                )
+                .child(el().grow(1.0))
+                .child(if state.agent_busy {
+                    text("Saving…")
+                        .key("agent-saving")
+                        .font(SMALL)
+                        .color(p.accent)
+                } else {
+                    text("Esc").font(SMALL).color(p.text_faint)
+                }),
+        )
+        .child(body)
+        .child(
+            text("Appearance is stored on the gateway in profile.yaml and synchronizes across clients.")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_faint),
+        )
+}
+
+fn agent_identity_editor(state: &State, profile: &ProfileRow, p: &Palette) -> El {
+    let resolved = agent_avatar::resolve_avatar(profile);
+    let label = profile_label_for(profile);
+    let busy = state.agent_busy;
+    let description = agent_avatar::profile_description(profile);
+    let mut identity = col()
+        .key("agent-identity")
+        .w_full()
+        .gap(12.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(10.0)
+                .child(agent_avatar(state, profile, 56.0, p).key("agent-avatar-preview"))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text(label).font(H2).color(p.text))
+                        .child(
+                            text(format!("{} · {}", profile.name, profile.path))
+                                .w_full()
+                                .truncate()
+                                .font(SMALL)
+                                .color(p.text_faint),
+                        )
+                        .child(if description.is_empty() {
+                            text("No description").font(SMALL).color(p.text_faint)
+                        } else {
+                            text(description)
+                                .w_full()
+                                .wrap()
+                                .font(SMALL)
+                                .color(p.text_muted)
+                        }),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(text("NAME").font(SMALL_STRONG).color(p.text_faint))
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            text_input(
+                                &state.agent_title_draft,
+                                TextStyle::new(13.0, 400.0).lh(18.0),
+                            )
+                            .key("agent-title-input")
+                            .label("Agent name")
+                            .placeholder("Agent name", p.text_faint)
+                            .single_line()
+                            .color(p.text)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .h(34.0)
+                            .px(9.0)
+                            .radius(8.0)
+                            .fill(p.panel_alt)
+                            .border(1.0, p.border_soft)
+                            .focus_border(p.accent)
+                            .on_edit(|s: &mut State| &mut s.agent_title_draft)
+                            .on_submit(|s: &mut State, _| s.save_agent_title()),
+                        )
+                        .child(agent_action_button(
+                            "agent-title-save",
+                            "Save",
+                            !busy,
+                            p,
+                            |s| s.save_agent_title(),
+                        )),
+                ),
+        );
+
+    let mut swatches = row()
+        .key("agent-color-swatches")
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .flex_wrap();
+    for mask in AGENT_MASKS {
+        let selected = resolved.mask.id == mask.id;
+        let mut swatch = el()
+            .key(format!("agent-color-{}", mask.id))
+            .role("button")
+            .label(format!("Color {}", mask.label))
+            .checked(selected)
+            .focusable(!busy)
+            .press_on_return()
+            .size(26.0, 26.0)
+            .radius(13.0)
+            .fill(rune::hex(mask.solid).unwrap_or(p.accent))
+            .border(2.0, if selected { p.text } else { p.border });
+        if busy {
+            swatch = swatch.disabled(true);
+        } else {
+            swatch = swatch.on_press(move |s: &mut State| s.set_agent_color(mask.hue));
+        }
+        swatches = swatches.child(swatch);
+    }
+    identity = identity.child(
+        col()
+            .w_full()
+            .gap(5.0)
+            .child(text("COLOR").font(SMALL_STRONG).color(p.text_faint))
+            .child(swatches),
+    );
+
+    let artwork_label = if resolved.wants_photo {
+        "Custom photo".to_owned()
+    } else if resolved.inverted {
+        format!("Orb artwork {} / 256 · inverted", resolved.index as u16 + 1)
+    } else {
+        format!("Orb artwork {} / 256", resolved.index as u16 + 1)
+    };
+    let inverted = resolved.inverted;
+    let upload_available = !busy;
+    let mut actions = row()
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .flex_wrap()
+        .child(agent_toggle_button(
+            "agent-invert",
+            "Invert",
+            inverted,
+            !busy,
+            p,
+            |s| s.toggle_agent_invert(),
+        ))
+        .child(agent_action_button(
+            "agent-random",
+            "Random",
+            !busy,
+            p,
+            |s| s.randomize_agent_orb(),
+        ));
+    let mut upload = row()
+        .key("agent-upload")
+        .role("button")
+        .label("Upload avatar photo")
+        .focusable(upload_available)
+        .press_on_return()
+        .h(30.0)
+        .px(10.0)
+        .center()
+        .radius(8.0)
+        .fill(if upload_available {
+            p.panel_alt
+        } else {
+            p.panel
+        })
+        .border(1.0, p.border_soft)
+        .child(
+            text("Upload photo")
+                .font(SMALL_STRONG)
+                .color(if upload_available {
+                    p.text
+                } else {
+                    p.text_faint
+                }),
+        );
+    if upload_available {
+        upload = upload.hover_fill(p.hover).press_fill(p.selected).on_press(
+            |_: &mut State, tx: &mut rune::Tx| {
+                let options = FileDialogOptions {
+                    title: "Choose an avatar image".into(),
+                    ..Default::default()
+                };
+                tx.open_files(
+                    options,
+                    |s: &mut State, result, tx: &mut rune::Tx| match result {
+                        Ok(Some(paths)) => {
+                            if let Some(path) = paths.into_iter().next() {
+                                s.upload_agent_photo_path(path);
+                                tx.instant();
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            s.agent_error = Some(format!("File dialog unavailable: {error}"));
+                            tx.instant();
+                        }
+                    },
+                );
+            },
+        );
+    } else {
+        upload = upload.disabled(true);
+    }
+    actions = actions.child(upload);
+    if resolved.wants_photo {
+        actions = actions.child(agent_action_button(
+            "agent-remove-photo",
+            "Remove photo",
+            !busy,
+            p,
+            |s| s.remove_agent_photo(),
+        ));
+    }
+
+    let mut grid_rows = col().key("agent-orb-grid").w_full().gap(3.0);
+    for row_index in 0..AVATAR_GRID {
+        let mut grid_row = row().w_full().gap(3.0);
+        for col_index in 0..AVATAR_GRID {
+            let index = (row_index * AVATAR_GRID + col_index) as u8;
+            let selected = resolved.index == index && !resolved.wants_photo;
+            let mask = resolved.mask;
+            let preview_inverted = resolved.inverted;
+            let mut cell = el()
+                .key(format!("agent-orb-{index}"))
+                .role("button")
+                .label(format!("Avatar {}", u16::from(index) + 1))
+                .checked(selected)
+                .focusable(!busy)
+                .press_on_return()
+                .size(32.0, 32.0)
+                .center()
+                .radius(16.0)
+                .fill(if selected {
+                    p.accent_soft
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(
+                    2.0,
+                    if selected {
+                        p.accent
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .child(orb_art(state, index, preview_inverted, mask, 26.0, p));
+            if busy {
+                cell = cell.disabled(true);
+            } else {
+                cell = cell.on_press(move |s: &mut State| {
+                    s.set_agent_orb(index, preview_inverted);
+                });
+            }
+            grid_row = grid_row.child(cell);
+        }
+        grid_rows = grid_rows.child(grid_row);
+    }
+    let grid = col()
+        .key("agent-orb-scroll")
+        .w_full()
+        .h(178.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(grid_rows)
+        .scroll_bar_styled(avatar_scroll_bar(p));
+
+    identity = identity.child(
+        col()
+            .w_full()
+            .gap(5.0)
+            .child(text("ARTWORK").font(SMALL_STRONG).color(p.text_faint))
+            .child(
+                text(artwork_label)
+                    .key("agent-artwork-label")
+                    .font(SMALL)
+                    .color(p.text_muted),
+            )
+            .child(actions)
+            .child(grid),
+    );
+    if let Some(error) = &state.agent_error {
+        identity = identity.child(
+            text(error.clone())
+                .key("agent-error-banner")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.danger)
+                .px(10.0)
+                .py(8.0)
+                .radius(8.0)
+                .fill(p.danger_bg)
+                .border(1.0, p.danger),
+        );
+    }
+    identity
 }
 
 fn model_confirm_card(state: &State, p: &Palette) -> El {
@@ -3421,14 +4267,18 @@ fn badge(label: &str, p: &Palette) -> El {
         )
 }
 
+fn unix_now_seconds() -> f64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
 fn relative_time(timestamp: f64) -> String {
     if timestamp <= 0.0 {
         return String::new();
     }
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs_f64())
-        .unwrap_or(0.0);
+    let now = unix_now_seconds();
     let seconds = (now - timestamp).max(0.0);
     if seconds < 60.0 {
         "now".to_owned()
