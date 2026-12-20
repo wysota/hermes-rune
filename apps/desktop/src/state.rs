@@ -132,22 +132,6 @@ pub fn effort_short_label(level: &str) -> &'static str {
     }
 }
 
-/// Per-model options remembered for this app run (restored when the model is picked again).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ModelPreset {
-    pub effort: Option<String>,
-    pub fast: Option<bool>,
-}
-
-/// The row whose model-options popup is open, and the key of its options button to anchor to.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ModelOptionsTarget {
-    pub provider: String,
-    pub provider_label: String,
-    pub model: String,
-    pub anchor_key: String,
-}
-
 /// UI-only fields for the remote password sign-in card. Password input uses a secure `TextEdit`
 /// and the entered string is moved into one background sign-in call, never persisted or logged.
 pub struct SignInState {
@@ -233,10 +217,8 @@ pub struct State {
     pub model_search: TextEdit,
     /// Most-recently used models, newest first (this run only).
     pub recent_models: Vec<ModelChoice>,
-    /// Secondary model-options popup anchored beside the chooser row.
-    pub model_options_target: Option<ModelOptionsTarget>,
-    /// Per-model effort/fast presets remembered for this run.
-    pub model_presets: HashMap<(String, String), ModelPreset>,
+    /// Secondary model-options popup for the currently chosen model.
+    pub model_options_open: bool,
     /// Current context's reasoning effort (`none` = thinking off, empty = inherit).
     pub reasoning_effort: String,
     /// The level the gateway route actually sends when it clamps the pick (from session.info).
@@ -299,8 +281,7 @@ impl State {
             model_picker_open: false,
             model_search: TextEdit::new(""),
             recent_models: Vec::new(),
-            model_options_target: None,
-            model_presets: HashMap::new(),
+            model_options_open: false,
             reasoning_effort: String::new(),
             reasoning_effort_wire: String::new(),
             fast_mode: false,
@@ -332,7 +313,7 @@ impl State {
         self.reasoning_effort_wire.clear();
         self.fast_mode = false;
         self.service_tier.clear();
-        self.model_options_target = None;
+        self.model_options_open = false;
         self.model_option_busy = false;
     }
 
@@ -687,7 +668,7 @@ impl State {
             return;
         }
         self.model_picker_open = true;
-        self.model_options_target = None;
+        self.model_options_open = false;
         self.model_search.clear();
         if !self.demo && self.model_providers.is_empty() {
             self.fetch_model_defaults(false);
@@ -707,7 +688,7 @@ impl State {
 
     pub fn close_model_picker(&mut self) {
         self.model_picker_open = false;
-        self.model_options_target = None;
+        self.model_options_open = false;
         self.model_search.clear();
     }
 
@@ -719,65 +700,34 @@ impl State {
             .and_then(|row| row.capabilities_for(model))
     }
 
-    pub fn model_is_displayed(&self, provider: &str, model: &str) -> bool {
-        self.displayed_model().is_some_and(|choice| {
-            choice.model == model && (choice.provider == provider || choice.provider.is_empty())
-        })
+    pub fn displayed_model_capabilities(&self) -> Option<&ModelCapabilities> {
+        let choice = self.displayed_model()?;
+        self.model_capabilities(&choice.provider, &choice.model)
     }
 
-    pub fn preset_for(&self, provider: &str, model: &str) -> Option<&ModelPreset> {
-        self.model_presets
-            .get(&(provider.to_owned(), model.to_owned()))
+    pub fn displayed_model_has_options(&self) -> bool {
+        self.displayed_model_capabilities()
+            .is_some_and(|caps| caps.reasoning || caps.fast)
     }
 
-    /// Raw effort shown for a row: the live/draft value for the active model, else its remembered
-    /// preset (empty = inherit the profile default).
-    pub fn effort_for_model(&self, provider: &str, model: &str) -> String {
-        if self.model_is_displayed(provider, model) {
-            self.reasoning_effort.clone()
-        } else {
-            self.preset_for(provider, model)
-                .and_then(|preset| preset.effort.clone())
-                .unwrap_or_default()
-        }
-    }
-
-    pub fn fast_for_model(&self, provider: &str, model: &str) -> bool {
-        if self.model_is_displayed(provider, model) {
-            self.fast_mode
-        } else {
-            self.preset_for(provider, model)
-                .and_then(|preset| preset.fast)
-                .unwrap_or(false)
-        }
-    }
-
-    /// Open (or toggle closed) the secondary options popup anchored beside a model row.
-    pub fn open_model_options(
-        &mut self,
-        provider: &str,
-        provider_label: &str,
-        model: &str,
-        anchor_key: &str,
-    ) {
-        if self.busy || self.model_option_busy || (self.phase != Phase::Ready && !self.demo) {
+    /// Toggle the secondary options combo for the currently chosen model.
+    pub fn toggle_model_options(&mut self) {
+        if self.busy
+            || self.model_option_busy
+            || (self.phase != Phase::Ready && !self.demo)
+            || !self.displayed_model_has_options()
+        {
             return;
         }
-        let target = ModelOptionsTarget {
-            provider: provider.to_owned(),
-            provider_label: provider_label.to_owned(),
-            model: model.to_owned(),
-            anchor_key: anchor_key.to_owned(),
-        };
-        if self.model_options_target.as_ref() == Some(&target) {
-            self.model_options_target = None;
-        } else {
-            self.model_options_target = Some(target);
+        self.model_options_open = !self.model_options_open;
+        if self.model_options_open {
+            self.model_picker_open = false;
+            self.model_search.clear();
         }
     }
 
     pub fn close_model_options(&mut self) {
-        self.model_options_target = None;
+        self.model_options_open = false;
     }
 
     fn apply_local_policy(&mut self, effort: Option<&str>, fast: Option<bool>) {
@@ -791,10 +741,6 @@ impl State {
         }
     }
 
-    fn apply_local_preset(&mut self, preset: &ModelPreset) {
-        self.apply_local_policy(preset.effort.as_deref(), preset.fast);
-    }
-
     pub fn set_model_effort(&mut self, effort: &str) {
         let level = normalize_effort(effort);
         if !REASONING_EFFORTS.contains(&level.as_str()) {
@@ -804,44 +750,48 @@ impl State {
     }
 
     pub fn toggle_model_thinking(&mut self) {
-        let Some(target) = self.model_options_target.clone() else {
+        let Some(caps) = self.displayed_model_capabilities().cloned() else {
             return;
         };
-        let current = resolved_effort(&self.effort_for_model(&target.provider, &target.model));
+        if !caps.reasoning || caps.can_disable_reasoning == Some(false) {
+            return;
+        }
+        let current = resolved_effort(&self.reasoning_effort);
         let next = if current == "none" { "medium" } else { "none" };
         self.apply_model_option_patch(Some(next.to_owned()), None);
     }
 
     pub fn toggle_model_fast(&mut self) {
-        let Some(target) = self.model_options_target.clone() else {
+        let Some(caps) = self.displayed_model_capabilities().cloned() else {
             return;
         };
-        let next = !self.fast_for_model(&target.provider, &target.model);
-        self.apply_model_option_patch(None, Some(next));
+        if !caps.fast && !self.fast_mode {
+            return;
+        }
+        self.apply_model_option_patch(None, Some(!self.fast_mode));
     }
 
     fn apply_model_option_patch(&mut self, effort: Option<String>, fast: Option<bool>) {
         if self.busy || self.model_option_busy || (self.phase != Phase::Ready && !self.demo) {
             return;
         }
-        let Some(target) = self.model_options_target.clone() else {
+        let Some(choice) = self.displayed_model() else {
             return;
         };
-        let target_current = self.model_is_displayed(&target.provider, &target.model);
-        let key = (target.provider.clone(), target.model.clone());
-
-        if !target_current || self.demo || self.selected.is_none() && self.runtime_session.is_none()
-        {
-            let entry = self.model_presets.entry(key).or_default();
-            if let Some(effort) = &effort {
-                entry.effort = Some(effort.clone());
-            }
-            if let Some(fast) = fast {
-                entry.fast = Some(fast);
-            }
-            if target_current {
-                self.apply_local_policy(effort.as_deref(), fast);
-            }
+        let Some(caps) = self
+            .model_capabilities(&choice.provider, &choice.model)
+            .cloned()
+        else {
+            return;
+        };
+        if effort.is_some() && !caps.reasoning {
+            return;
+        }
+        if fast.is_some() && !caps.fast && !self.fast_mode {
+            return;
+        }
+        if self.demo || self.selected.is_none() && self.runtime_session.is_none() {
+            self.apply_local_policy(effort.as_deref(), fast);
             return;
         }
 
@@ -905,15 +855,6 @@ impl State {
                                 outcome.applied.service_tier.clone().unwrap_or_else(|| {
                                     if fast { "priority" } else { "normal" }.to_owned()
                                 });
-                        }
-                        let entry = s.model_presets.entry(key).or_default();
-                        if let Some(effort) =
-                            outcome.applied.effort.clone().or_else(|| effort.clone())
-                        {
-                            entry.effort = Some(effort);
-                        }
-                        if let Some(fast) = outcome.applied.fast.or(fast) {
-                            entry.fast = Some(fast);
                         }
                         if outcome.applied.deferred {
                             s.note = Some(
@@ -1083,7 +1024,7 @@ impl State {
     /// existing conversation is resumed (if it was only being viewed from history) and switched
     /// through the canonical, revision/generation-fenced `session.mutate{operation:"model"}`.
     pub fn choose_model(&mut self, provider: String, model: String) {
-        if self.busy || (self.phase != Phase::Ready && !self.demo) {
+        if self.busy || self.model_option_busy || (self.phase != Phase::Ready && !self.demo) {
             return;
         }
         let provider = provider.trim().to_owned();
@@ -1097,12 +1038,8 @@ impl State {
             provider_label,
             model,
         };
-        let preset = self
-            .model_presets
-            .get(&(choice.provider.clone(), choice.model.clone()))
-            .cloned();
         self.model_picker_open = false;
-        self.model_options_target = None;
+        self.model_options_open = false;
         self.model_search.clear();
         self.error = None;
         // Any in-flight session-model refresh must not overwrite the pick we are applying now.
@@ -1112,18 +1049,12 @@ impl State {
             self.pending_model = Some(choice.clone());
             self.preferred_model = Some(choice.clone());
             self.record_recent_model(&choice);
-            if let Some(preset) = &preset {
-                self.apply_local_preset(preset);
-            }
             return;
         }
         if self.demo {
             self.active_model = Some(choice.clone());
             self.preferred_model = Some(choice.clone());
             self.record_recent_model(&choice);
-            if let Some(preset) = &preset {
-                self.apply_local_preset(preset);
-            }
             if let Some(row) = self
                 .selected
                 .as_deref()
@@ -1156,7 +1087,6 @@ impl State {
                 revision,
                 execution_generation,
                 &chosen,
-                preset.as_ref(),
             );
             handle.update(move |s, tx| {
                 if s.connect_gen != generation || s.model_switch_seq != seq {
@@ -1177,16 +1107,6 @@ impl State {
                         if let Some(info) = outcome.info {
                             s.apply_session_info(&info);
                         }
-                        if let Some(effort) = outcome.effort {
-                            s.reasoning_effort = normalize_effort(&effort);
-                            s.reasoning_effort_wire.clear();
-                        }
-                        if let Some(fast) = outcome.fast {
-                            s.fast_mode = fast;
-                            s.service_tier = outcome.service_tier.clone().unwrap_or_else(|| {
-                                if fast { "priority" } else { "normal" }.to_owned()
-                            });
-                        }
                         s.active_model = Some(choice.clone());
                         s.preferred_model = Some(choice.clone());
                         s.record_recent_model(&choice);
@@ -1203,13 +1123,7 @@ impl State {
                                     .to_owned(),
                             );
                         }
-                        if let Some(error) = outcome.option_error {
-                            s.error = Some(format!(
-                                "Model switched, but its options could not be applied: {error}"
-                            ));
-                        } else {
-                            s.error = None;
-                        }
+                        s.error = None;
                     }
                     Err(error) => {
                         s.error = Some(format!(
@@ -1474,7 +1388,7 @@ impl State {
                 .unwrap_or_else(|| requested.to_owned()),
         );
         self.pending_model = None;
-        self.model_options_target = None;
+        self.model_options_open = false;
         self.session_revision = revision;
         self.note_generation(execution_generation);
         if let Some(info) = info {
@@ -1598,7 +1512,7 @@ impl State {
         self.active_model = None;
         self.pending_model = None;
         self.model_picker_open = false;
-        self.model_options_target = None;
+        self.model_options_open = false;
         self.model_search.clear();
         self.title = "New chat".to_owned();
         self.timeline = Timeline::new();
@@ -1888,7 +1802,7 @@ impl State {
             Notice::Closed { reason } => {
                 // Keep the section visible; reconnecting reattaches it from a fresh snapshot.
                 self.model_picker_open = false;
-                self.model_options_target = None;
+                self.model_options_open = false;
                 self.model_option_busy = false;
                 self.model_search.clear();
                 if self.selected.is_some() {
@@ -2278,16 +2192,11 @@ impl State {
         state.reasoning_effort_wire = "medium".to_owned();
         state.fast_mode = false;
         state.service_tier = "normal".to_owned();
-        if name == "models" || name == "model-options" {
+        if name == "models" {
             state.model_picker_open = true;
         }
         if name == "model-options" {
-            state.model_options_target = Some(ModelOptionsTarget {
-                provider: default_model.provider.clone(),
-                provider_label: default_model.provider_label.clone(),
-                model: default_model.model.clone(),
-                anchor_key: "model-row-options-0-0".to_owned(),
-            });
+            state.model_options_open = true;
         }
         state
     }
@@ -2471,10 +2380,6 @@ struct ModelSwitchOutcome {
     execution_generation: i64,
     deferred: bool,
     info: Option<SessionInfoLite>,
-    effort: Option<String>,
-    fast: Option<bool>,
-    service_tier: Option<String>,
-    option_error: Option<String>,
 }
 
 fn switch_model_blocking(
@@ -2484,7 +2389,6 @@ fn switch_model_blocking(
     revision: Option<i64>,
     execution_generation: Option<i64>,
     choice: &ModelChoice,
-    preset: Option<&ModelPreset>,
 ) -> Result<ModelSwitchOutcome, ProtocolError> {
     let fence =
         ensure_live_session_blocking(client, selected, runtime, revision, execution_generation)?;
@@ -2507,48 +2411,15 @@ fn switch_model_blocking(
             }),
         ));
     }
-    let mut revision = receipt.revision.unwrap_or(fence.revision);
-    let mut execution_generation = receipt
-        .execution_generation
-        .unwrap_or(fence.execution_generation);
-    let mut deferred = receipt.status.as_deref() == Some("deferred");
-    let mut effort = None;
-    let mut fast = None;
-    let mut service_tier = None;
-    let mut option_error = None;
-
-    if let Some(preset) = preset.filter(|preset| preset.effort.is_some() || preset.fast.is_some()) {
-        match apply_options_blocking(
-            client,
-            &fence.runtime_id,
-            revision,
-            execution_generation,
-            preset.effort.as_deref(),
-            preset.fast,
-        ) {
-            Ok(applied) => {
-                revision = applied.revision;
-                execution_generation = applied.generation;
-                deferred |= applied.deferred;
-                effort = applied.effort;
-                fast = applied.fast;
-                service_tier = applied.service_tier;
-            }
-            Err(error) => option_error = Some(friendly_error(&error)),
-        }
-    }
-
     Ok(ModelSwitchOutcome {
         runtime_id: fence.runtime_id,
         stored_session_id: fence.stored_session_id,
-        revision,
-        execution_generation,
-        deferred,
+        revision: receipt.revision.unwrap_or(fence.revision),
+        execution_generation: receipt
+            .execution_generation
+            .unwrap_or(fence.execution_generation),
+        deferred: receipt.status.as_deref() == Some("deferred"),
         info: fence.info,
-        effort,
-        fast,
-        service_tier,
-        option_error,
     })
 }
 
@@ -2769,10 +2640,21 @@ fn demo_model_providers() -> Vec<ModelProvider> {
             is_current: Some(false),
             authenticated: Some(false),
             warning: Some("API key expired".to_owned()),
-            capabilities: demo_capabilities(&[
-                ("deepseek-v4-flash", true, true),
-                ("qwen3-coder", false, false),
-            ]),
+            capabilities: {
+                let mut caps = demo_capabilities(&[
+                    ("deepseek-v4-flash", true, true),
+                    ("qwen3-coder", false, false),
+                ])
+                .expect("demo capabilities");
+                if let Some(flash) = caps.get_mut("deepseek-v4-flash") {
+                    flash.reasoning_efforts = Some(vec![
+                        "low".to_owned(),
+                        "medium".to_owned(),
+                        "high".to_owned(),
+                    ]);
+                }
+                Some(caps)
+            },
         },
     ]
 }
@@ -2952,15 +2834,10 @@ mod tests {
     }
 
     #[test]
-    fn model_options_update_draft_policy_and_remember_per_model_presets() {
+    fn model_options_update_the_current_model_draft_policy() {
         let mut state = State::demo_scene("empty");
-        state.model_picker_open = true;
-        state.model_options_target = Some(ModelOptionsTarget {
-            provider: "anthropic".to_owned(),
-            provider_label: "Anthropic".to_owned(),
-            model: "claude-sonnet-4.5".to_owned(),
-            anchor_key: "model-row-options-0-0".to_owned(),
-        });
+        state.toggle_model_options();
+        assert!(state.model_options_open);
         state.set_model_effort("xhigh");
         assert_eq!(state.reasoning_effort, "xhigh");
         assert_eq!(resolved_effort(&state.reasoning_effort), "xhigh");
@@ -2971,61 +2848,37 @@ mod tests {
         state.toggle_model_fast();
         assert!(state.fast_mode);
         assert_eq!(state.service_tier, "priority");
-        assert_eq!(
-            state
-                .preset_for("anthropic", "claude-sonnet-4.5")
-                .and_then(|preset| preset.effort.as_deref()),
-            Some("medium")
-        );
-        assert_eq!(
-            state
-                .preset_for("anthropic", "claude-sonnet-4.5")
-                .and_then(|preset| preset.fast),
-            Some(true)
-        );
 
-        // Choosing another model with no preset keeps the current draft; setting its preset and
-        // switching to it restores the saved effort/fast.
+        state.choose_model("opencode-go".to_owned(), "qwen3-coder".to_owned());
+        assert!(!state.displayed_model_has_options());
+        state.toggle_model_options();
+        assert!(!state.model_options_open);
+        assert_eq!(state.reasoning_effort, "medium");
+
         state.choose_model("opencode-go".to_owned(), "deepseek-v4-flash".to_owned());
-        assert_eq!(
-            state.pending_model.as_ref().map(|c| c.model.as_str()),
-            Some("deepseek-v4-flash")
-        );
-        state.open_model_options(
-            "opencode-go",
-            "OpenCode Go",
-            "deepseek-v4-flash",
-            "model-row-options-1-0",
-        );
+        assert!(state.displayed_model_has_options());
         state.set_model_effort("high");
-        state.toggle_model_fast();
         assert_eq!(state.reasoning_effort, "high");
-        state.choose_model("anthropic".to_owned(), "claude-opus-4.1".to_owned());
-        state.choose_model("opencode-go".to_owned(), "deepseek-v4-flash".to_owned());
-        assert_eq!(state.reasoning_effort, "high");
-        assert!(!state.fast_mode);
+        let caps = state
+            .displayed_model_capabilities()
+            .expect("deepseek capabilities");
+        assert_eq!(
+            caps.reasoning_efforts.as_deref(),
+            Some(&["low".to_owned(), "medium".to_owned(), "high".to_owned()][..])
+        );
     }
 
     #[test]
-    fn options_for_an_inactive_model_only_save_a_preset() {
+    fn model_options_follow_the_currently_chosen_model() {
         let mut state = State::demo_scene("demo");
-        state.open_model_options(
-            "anthropic",
-            "Anthropic",
-            "claude-opus-4.1",
-            "model-row-options-0-1",
-        );
-        state.set_model_effort("high");
-        assert_eq!(state.reasoning_effort, "medium");
-        assert_eq!(
-            state
-                .preset_for("anthropic", "claude-opus-4.1")
-                .and_then(|preset| preset.effort.as_deref()),
-            Some("high")
-        );
-        // Selecting the model restores that preset on the conversation.
-        state.choose_model("anthropic".to_owned(), "claude-opus-4.1".to_owned());
-        assert_eq!(state.reasoning_effort, "high");
+        assert!(state.displayed_model_has_options());
+        let caps = state.displayed_model_capabilities().unwrap();
+        assert!(caps.reasoning && caps.fast);
+        state.choose_model("opencode-go".to_owned(), "qwen3-coder".to_owned());
+        assert!(!state.displayed_model_has_options());
+        assert!(state.displayed_model_capabilities().is_some());
+        state.choose_model("opencode-go".to_owned(), "deepseek-v4-flash".to_owned());
+        assert!(state.displayed_model_has_options());
     }
 
     #[test]
@@ -3048,8 +2901,8 @@ mod tests {
     #[test]
     fn model_options_cannot_open_while_a_turn_is_busy() {
         let mut state = State::demo_scene("streaming");
-        state.open_model_options("anthropic", "Anthropic", "claude-sonnet-4.5", "row");
-        assert!(state.model_options_target.is_none());
+        state.toggle_model_options();
+        assert!(!state.model_options_open);
     }
 
     #[test]

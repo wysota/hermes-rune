@@ -154,15 +154,13 @@ fn clicking_outside_the_model_popup_dismisses_it() {
 }
 
 #[test]
-fn model_options_popup_edits_thinking_fast_and_effort() {
-    let mut state = State::demo_scene("models");
-    state.open_model_options(
-        "anthropic",
-        "Anthropic",
-        "claude-sonnet-4.5",
-        "model-row-options-0-0",
-    );
-    let mut rt = runtime(state, true);
+fn model_options_combo_in_the_composer_edits_thinking_fast_and_effort() {
+    let mut rt = runtime(State::demo_scene("empty"), true);
+    assert!(rt.find("composer-controls").is_some());
+    assert!(rt.find("options-pill").is_some());
+    assert!(rt.find("model-options-popup").is_none());
+
+    click(&mut rt, "options-pill");
     for key in [
         "model-options-popup",
         "option-thinking",
@@ -176,7 +174,7 @@ fn model_options_popup_edits_thinking_fast_and_effort() {
 
     click(&mut rt, "model-option-effort-high");
     assert_eq!(rt.state.reasoning_effort, "high");
-    assert!(rt.state.model_options_target.is_some(), "options stay open");
+    assert!(rt.state.model_options_open, "options stay open");
 
     click(&mut rt, "option-fast");
     assert!(rt.state.fast_mode);
@@ -187,21 +185,64 @@ fn model_options_popup_edits_thinking_fast_and_effort() {
     click(&mut rt, "option-thinking");
     assert_eq!(rt.state.reasoning_effort, "medium");
 
-    // The options popup is anchored beside the model chooser, above the composer.
-    let (picker_x, _) = rt.find("model-picker").expect("chooser");
-    let (options_x, _) = rt.find("model-options-popup").expect("options popup");
-    assert!(options_x > picker_x);
+    let (_, shell_y) = rt.find("composer-shell").expect("composer shell");
+    let (_, popup_y) = rt.find("model-options-popup").expect("options popup");
+    assert!(
+        popup_y < shell_y,
+        "the options popup should float above the composer, popup_y={popup_y} shell_y={shell_y}"
+    );
 }
 
 #[test]
-fn dismissing_the_model_options_popup_keeps_the_model_chooser_open() {
+fn options_combo_updates_when_the_chosen_model_changes() {
+    let mut rt = runtime(State::demo_scene("empty"), true);
+    // Pick DeepSeek V4 Flash: it declares only low/medium/high efforts.
+    click(&mut rt, "model-pill");
+    click(&mut rt, "model-option-1-0");
+    assert_eq!(
+        rt.state.displayed_model().map(|choice| choice.model),
+        Some("deepseek-v4-flash".to_owned())
+    );
+    click(&mut rt, "options-pill");
+    assert!(rt.find("model-options-popup").is_some());
+    assert!(rt.find("option-thinking").is_some());
+    assert!(rt.find("option-fast").is_some());
+    assert!(rt.find("model-option-effort-low").is_some());
+    assert!(rt.find("model-option-effort-minimal").is_none());
+    assert!(rt.find("model-option-effort-ultra").is_none());
+
+    // Dismiss the options popup, then pick a model whose capabilities report no options.
+    click(&mut rt, "composer");
+    assert!(!rt.state.model_options_open);
+    click(&mut rt, "model-pill");
+    rt.update(|state, tx| {
+        state.model_search = rune::TextEdit::new("qwen");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "model-option-1-1");
+    assert_eq!(
+        rt.state.displayed_model().map(|choice| choice.model),
+        Some("qwen3-coder".to_owned())
+    );
+    assert!(!rt.state.displayed_model_has_options());
+    click(&mut rt, "options-pill");
+    assert!(
+        !rt.state.model_options_open,
+        "an options-less model cannot open the popup"
+    );
+    assert!(rt.find("model-options-popup").is_none());
+}
+
+#[test]
+fn dismissing_the_model_options_popup_keeps_the_chat_usable() {
     let mut rt = runtime(State::demo_scene("model-options"), true);
     assert!(rt.find("model-options-popup").is_some());
-    click(&mut rt, "model-search");
-    assert!(rt.state.model_options_target.is_none());
+    click(&mut rt, "composer");
+    assert!(!rt.state.model_options_open);
     assert!(rt.find("model-options-popup").is_none());
-    assert!(rt.state.model_picker_open);
-    assert!(rt.find("model-picker").is_some());
+    assert!(rt.find("composer").is_some());
+    assert!(!rt.state.model_picker_open);
 }
 
 #[test]
