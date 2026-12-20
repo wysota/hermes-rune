@@ -9,7 +9,8 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use hermes_protocol::{
-    ProtocolError, probe_remote_auth, sign_in_remote, sign_in_remote_with_provider,
+    ProtocolError, list_remote_sessions, probe_remote_auth, sign_in_remote,
+    sign_in_remote_with_provider,
 };
 
 #[derive(Debug, Clone)]
@@ -155,13 +156,27 @@ fn happy_route(request: &RecordedRequest) -> MockResponse {
             );
             MockResponse::json(200, r#"{"ticket":"ticket-123","ttl_seconds":30}"#)
         }
+        ("GET", path) if path.starts_with("/hermes/api/sessions?") => {
+            let cookie = request.headers.get("cookie").cloned().unwrap_or_default();
+            assert!(
+                cookie.contains("hermes_session_at=test-access"),
+                "session list must use the session cookie, got {cookie:?}"
+            );
+            MockResponse::json(
+                200,
+                r#"{"sessions":[
+                    {"id":"rest-1","title":"First REST","source":"desktop","message_count":3,"started_at":10.0,"last_active":20.0},
+                    {"id":"rest-2","title":"Second REST","source":"desktop","message_count":1,"started_at":5.0,"last_active":6.0}
+                ],"total":24,"limit":40,"offset":0}"#,
+            )
+        }
         other => MockResponse::json(500, &format!("unexpected route {other:?}")),
     }
 }
 
 #[test]
 fn probe_then_password_sign_in_then_ticket_with_proxy_prefix() {
-    let (base, requests, server) = spawn_mock(4, happy_route);
+    let (base, requests, server) = spawn_mock(5, happy_route);
 
     let info = probe_remote_auth(&format!("{base}/hermes/")).expect("probe succeeds");
     assert!(info.auth_required);
@@ -194,15 +209,24 @@ fn probe_then_password_sign_in_then_ticket_with_proxy_prefix() {
     );
     assert!(target.protocols.is_empty());
 
+    let page = session
+        .list_sessions(40, 0)
+        .expect("REST session list succeeds");
+    assert_eq!(page.total, 24);
+    assert_eq!(page.limit, 40);
+    assert_eq!(page.offset, 0);
+    let ids: Vec<&str> = page.sessions.iter().map(|row| row.id.as_str()).collect();
+    assert_eq!(ids, ["rest-1", "rest-2"]);
+    assert_eq!(page.sessions[0].display_title(), "First REST");
+
     server.join().expect("mock server");
+    let requests = requests.lock().expect("lock");
     let paths: Vec<String> = requests
-        .lock()
-        .expect("lock")
         .iter()
         .map(|request| format!("{} {}", request.method, request.path))
         .collect();
     assert_eq!(
-        paths,
+        paths[..4],
         [
             "GET /hermes/api/status",
             "GET /hermes/api/auth/providers",
@@ -210,11 +234,40 @@ fn probe_then_password_sign_in_then_ticket_with_proxy_prefix() {
             "POST /hermes/api/webapp/socket-ticket?socket=gateway",
         ]
     );
+    assert_eq!(
+        paths[4],
+        "GET /hermes/api/sessions?limit=40&offset=0&min_messages=0&archived=exclude&order=recent&exclude_sources=cron"
+    );
 
     // The password is never part of the session's debug output, and cookies are not logged.
     let debug = format!("{session:?}");
     assert!(!debug.contains("correct horse"));
     assert!(!debug.contains("test-access"));
+}
+
+#[test]
+fn token_remote_session_list_sends_the_session_token_header() {
+    let (base, _requests, server) = spawn_mock(1, |request| {
+        assert_eq!(request.method, "GET");
+        assert_eq!(
+            request.path,
+            "/api/sessions?limit=40&offset=40&min_messages=0&archived=exclude&order=recent&exclude_sources=cron"
+        );
+        assert_eq!(
+            request
+                .headers
+                .get("x-hermes-session-token")
+                .map(String::as_str),
+            Some("static-token")
+        );
+        assert!(!request.headers.contains_key("cookie"));
+        MockResponse::json(200, r#"{"sessions":[],"total":0,"limit":40,"offset":40}"#)
+    });
+    let page = list_remote_sessions(&base, Some("static-token"), 40, 40)
+        .expect("token REST list succeeds");
+    assert_eq!(page.total, 0);
+    assert!(page.sessions.is_empty());
+    server.join().expect("mock server");
 }
 
 #[test]

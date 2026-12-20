@@ -106,6 +106,27 @@ fn sidebar(state: &State, p: &Palette) -> El {
             list = list.child(session_row(index, session, state, p));
         }
     }
+    if state.loading_more_sessions {
+        list = list.child(
+            row().w_full().center().py(9.0).child(
+                text("Loading more sessions…")
+                    .font(SMALL)
+                    .color(p.text_faint),
+            ),
+        );
+    } else if state.can_load_more() {
+        list = list.child(
+            button(
+                "load-more-sessions",
+                "Load more sessions",
+                p,
+                ButtonKind::Secondary,
+                !state.busy,
+                |s| s.load_more_sessions(),
+            )
+            .w_full(),
+        );
+    }
     let list = col()
         .key("session-scroll")
         .w_full()

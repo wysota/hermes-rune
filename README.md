@@ -14,11 +14,12 @@ A native Rust desktop client for **Hermes Agent**, built on [Rune](https://githu
   - **Static deployment token:** pass `--token` / `--token-env` / `HERMES_RUNE_TOKEN` for a gateway configured with `HERMES_DASHBOARD_SESSION_TOKEN`; the token rides `?token=` on the WebSocket.
   - OAuth/OIDC browser sign-in is not implemented in the Rune client; a gateway offering only those providers gets a clear error suggesting a session token or Hermes Desktop.
 - Speaks the gateway's current **canonical session-authority contract**: `gateway.ready`, `client.capabilities`, heartbeat ping/pong, request/response correlation, notifications, and execution-generation-fenced prompts. The exact request shapes are centralised in `crates/hermes-protocol/src/requests.rs` and tested, because the canonical dispatcher rejects unknown keys with `4001 invalid_params`.
-- Lists stored sessions, loads a durable transcript with `session.history`, and creates/resumes a live session lazily only when you send the first prompt.
+- Lists stored sessions from the authoritative paginated REST endpoint on remote gateways (`/api/sessions?order=recent&exclude_sources=cron`, with a **Load more sessions** control driven by the returned total). Local attach, which has no REST session credential, falls back to the WebSocket `projects.tree` preview. Selecting a session loads the durable transcript with `session.history`; the live agent is built lazily only when you send the first prompt.
 - Streams an assistant reply from `message.delta` / `message.complete`, renders Markdown natively (headings, paragraphs, emphasis, inline code, lists, quotes, fenced code with syntax highlighting) and shows tool activity as compact `tool.start` / `tool.progress` / `tool.complete` rows.
 - Handles approvals in both gateway dialects: the canonical `approval.request` event is answered with `approval.respond` using its `prompt_id` and `execution_generation`; a legacy `approval` server request is answered on its JSON-RPC id. Unsupported prompts that could otherwise hang the owner are answered safely (canonical clarify questions are skipped with an empty answer; unsupported server requests get `-32601`; stale/duplicate canonical approvals are denied).
 - Stops an admitted turn with generation-fenced `session.interrupt`.
-- Shows connection errors, session errors up to a 320-character message, and a manual **Retry** that mints a fresh attach ticket. A dropped socket never leaves a spinner claiming to be connected.
+- Reconnects automatically after an unexpected socket drop: three bounded backoff attempts (0.5 s, 1 s, 2 s). On a successful reconnect the selected conversation is reattached with a full canonical `session.resume` snapshot — transcript, running state, execution generation, outstanding approval/clarify prompts — instead of leaving a stale view. If attempts are exhausted, **Retry** reconnects and reattaches the same session.
+- Shows connection errors, session errors up to a 320-character message, and a manual **Retry** that mints a fresh attach/ticket. A dropped socket never leaves a spinner claiming to be connected.
 - Ships deterministic demo scenes and headless tests (PNG snapshots, element tree, scripted clicks, accessibility-key lookups).
 
 ## Quick start
@@ -107,7 +108,7 @@ apps/desktop  (binary: hermes-rune)
         ▼
 crates/hermes-protocol  (no Rune dependency)
   attach.rs   hermes gateway attach / remote URL + token resolution
-  auth.rs     remote status/providers probe, password sign-in, cookie session, socket-ticket mint
+  auth.rs     remote status/providers probe, password sign-in, cookie session, socket tickets, REST session list
   requests.rs canonical JSON-RPC param builders
   client.rs   Tokio task on a dedicated thread; JSON-RPC over WebSocket; notices
   model.rs    serde models for the contract subset used by Phase 0
@@ -134,10 +135,10 @@ Hermes host gateway (unchanged)  ──  hermes serve / gateway process
 
 | Check | How | Result |
 |---|---|---|
-| Protocol, canonical param + transcript unit tests | `cargo test -p hermes-protocol` | 23 tests: endpoint resolution/redaction, canonical request shapes, DTO tolerance, tree flattening, transcript reduction, streaming/tool/approval parsing |
+| Protocol, canonical param + transcript unit tests | `cargo test -p hermes-protocol` | 24 tests: endpoint resolution/redaction, canonical create/resume/submit/interrupt/reattach params, DTO tolerance, tree flattening, transcript reduction, streaming/tool/approval parsing |
 | Live-socket mock gateway | `crates/hermes-protocol/tests/gateway_roundtrip.rs` | 3 tests: full handshake → event → RPC while streaming → legacy server `approval` request answered → close; unsupported request auto-refusal; close before ready |
-| Remote sign-in HTTP flow | `crates/hermes-protocol/tests/remote_sign_in.rs` | 5 tests against a local mock Webapp: status/provider probe, password login with proxy prefix, cookie-bound ticket mint, invalid credentials message, OAuth-only refusal, open-gateway skip |
-| Markdown/highlighter + state + Rune layout tests | `cargo test -p hermes-rune` | 26 tests: 7 Markdown/highlighter, 10 state/reducer (approvals, stale generation, sign-in validation, turn completion), 9 headless Rune interaction tests (including the sign-in card) |
+| Remote sign-in + REST session flow | `crates/hermes-protocol/tests/remote_sign_in.rs` | 6 tests against a local mock Webapp: status/provider probe, password login with proxy prefix, cookie-bound ticket mint, paginated REST session list with cookies, token-header session list, invalid credentials message, OAuth-only refusal, open-gateway skip |
+| Markdown/highlighter + state + Rune layout tests | `cargo test -p hermes-rune` | 30 tests: 7 Markdown/highlighter, 14 state/reducer (approvals, stale generation, sign-in validation, snapshot reattach, load-more gating, connection-loss resume intent, turn completion), 9 headless Rune interaction tests (including sign-in and Load more) |
 | Live local attach | `cargo run -p hermes-protocol --example probe` | verified against the running gateway on this machine; 20 server-request capabilities, 5 rows from `projects.tree` |
 | Live canonical turn | `cargo run -p hermes-protocol --example live_smoke -- --confirm` | verified: hidden session created through `session.create`, one prompt admitted (`queued`), 16 events received, `message.complete` arrived, hidden row pruned (`deleted=1`). The configured provider rejected the request with **HTTP 401 (expired API key)**, so the completed message was the provider error, not a model answer. |
 | Live app window | release/debug binary launched under the session's Wayland display, for both demo and live attach | process stayed alive; the live window showed an established TCP connection to the gateway; no error output. Visual states were checked through headless renders, not by GUI automation. |
@@ -146,7 +147,7 @@ Hermes host gateway (unchanged)  ──  hermes serve / gateway process
 | Visual states | `--snap` for every scene; see `docs/assets/` | reviewed: dark demo, light, approval card, streaming, empty, sign-in, disconnected, plus an interaction strip |
 | Performance smoke | `docs/phase0-benchmark.md` and `scripts/bench.sh` | measured, small sample; not a controlled benchmark |
 
-The benchmark note records headless-render cost and window footprint samples, clearly labelled; it does not compare a feature-complete Electron app against a vertical slice as if they were equivalent. Headline numbers on this machine: 73 MB release binary, 0.54 s median for a headless 1240×800 demo render, and **108–118 MB PSS / 22–25 threads in one process** for the demo, live-attached and remote sign-in windows (the running Electron app measured ~830 MB PSS across 12 processes).
+The benchmark note records headless-render cost and window footprint samples, clearly labelled; it does not compare a feature-complete Electron app against a vertical slice as if they were equivalent. Headline numbers on this machine: 73 MB release binary, 0.50 s median for a headless 1240×800 demo render, and **108–118 MB PSS / 22–25 threads in one process** for the demo, live-attached and remote sign-in windows (the running Electron app measured ~830 MB PSS across 12 processes).
 
 ## Scope and known gaps
 
@@ -155,9 +156,9 @@ This is deliberately narrower than Hermes Desktop:
 - **No web content.** No artifact/browser previews, Office previews, remote desktop, or CEF sidecar. Those need a separate embedded-browser design (OpenCode Rune uses a lazily fetched CEF sidecar).
 - **No terminal, file browser, editor, diff view, settings/provider management, onboarding, profiles, multi-connection aggregation, bots/groups, cron/routines, voice, HUD/pet overlays, billing, plugins, themes/skins or localization.** Only the chat vertical slice is implemented.
 - **No runtime lifecycle management.** Local install, bootstrap, repair, update, packaging and service supervision are out of scope; the spike requires an already reachable gateway.
-- **Session list is `projects.tree`,** flattened and capped at 80 rows. On the live gateway here, `session.list` returned live sessions only, and `projects.tree` exposed project preview rows. Some preview rows can be stale or absent from `session.history`; the client shows an error banner rather than inventing a transcript. The REST `/api/sessions` endpoint is the authoritative paged list and is the next transport addition.
+- **Session list fallback on local attach.** Signed-in and token remote gateways use REST `/api/sessions` (excluding cron/archived rows) with pagination. Local attach still uses `projects.tree`, which on the live local gateway exposed only preview rows (5 of 24) and some rows stale against `session.history`; a REST credential for local attach is the next step for parity. Selecting a bad row shows an error banner rather than inventing a transcript.
 - **One active turn at a time.** Session switching is disabled while a send or turn is in flight, to avoid cross-session event races. Prompt queue/steer/redirect, edits, regenerate, branching, revert, attachments and inline images are not exposed.
-- **Reconnect is manual.** The client closes stale state, shows an error banner and offers Retry (or Cmd/Ctrl+R after a drop); it does not loop reconnects or replay `session.events.since` yet.
+- **Reconnect is snapshot-based, not event-replay-based.** After a drop the client retries up to three times and, on success, reattaches the selected session from a full `session.resume` snapshot. It does not yet call `session.events.since` to replay every missed event for an unselected background session. The reconnect state machine and snapshot restore have unit coverage, but no fault-injection run against a live gateway has exercised the socket drop and backoff timer end to end.
 - **Markdown is a useful subset,** not CommonMark: headings, paragraphs, soft line joins, emphasis/strong, inline code, links (rendered as their label, not clickable), blockquotes, lists, horizontal rules and fenced code. Nested lists, tables, images, task lists, footnotes, HTML, math, Mermaid and clickable links are absent. Code wraps rather than scrolling horizontally.
 - **Accessibility and keyboard coverage are partial.** The composer, buttons, session rows, suggestions and approval choices have roles/labels and focus handling; a full screen-reader pass and full shortcut map are Phase 1 work. Plain Enter inserts a newline; Cmd/Ctrl+Enter submits (the field uses Rune's `return_inserts_newline` + primary-Return submit).
 - **Rune is pre-release.** Its API moves between `dev` revisions. Bumping Rune means bumping both git pins and re-running the headless checks. Desktop native menus and embedded native views have Linux gaps upstream; this spike does not depend on them.
@@ -201,8 +202,8 @@ docs/assets/                         deterministic snapshots from demo scenes an
 
 ## Recommended next steps after this spike
 
-1. Replace the `projects.tree` session discovery with the REST session list + pagination/archival filters, keeping `session.history` as the transcript reader.
-2. Run a live turn + interrupt + approval smoke in a throwaway session; add reconnect with `session.events.since` replay and `client.hello` capabilities.
-3. Add an approval question and permission fixture to the live-socket tests, including an answer arriving after a slow tool.
-4. Decide the Phase 1 scope: settings + provider/model selection + attachments first, or terminal/file/preview sidecars first. Each is larger than this entire Phase 0 slice.
+1. Run one live fault-injection reconnect check (drop the socket during/after a turn, verify snapshot reattach and open-approval restore), then add `session.events.since` replay for events missed before reconnect.
+2. Give local attach a REST session-list credential (or otherwise move it off the `projects.tree` preview), and finish the REST path against a real signed-in remote.
+3. Exercise a full turn with a working provider: streamed output, a tool call, an interrupt and a real approval card; add the approval fixture to the live-socket tests.
+4. Build the next user-facing Phase 1 surface: settings + provider/model selection + attachments + prompt queue/edit, or terminal/file/preview sidecars. Each is larger than the reliability work above.
 5. Only after that evaluate packaging (Linux/macOS/Windows), runtime bootstrap/update reuse, and the CEF sidecar boundary.

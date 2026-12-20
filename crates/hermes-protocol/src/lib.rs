@@ -18,19 +18,19 @@ pub use attach::{
     Endpoint, GatewayTarget, attach_local, redact_url, resolve_remote, resolve_target,
 };
 pub use auth::{
-    AuthProvider, RemoteAuthInfo, RemoteSession, http_base, probe_remote_auth, sign_in_remote,
-    sign_in_remote_with_provider,
+    AuthProvider, RemoteAuthInfo, RemoteSession, http_base, list_remote_sessions,
+    probe_remote_auth, sign_in_remote, sign_in_remote_with_provider,
 };
 pub use client::{Connection, DEFAULT_REQUEST_TIMEOUT, GatewayClient, Notice};
 pub use error::ProtocolError;
 pub use model::{
     ApprovalRequest, AttachInfo, CapabilitiesResult, ClientIdentity, GatewayEvent,
-    ProjectsTreeResult, PromptSubmitResult, SessionCreateResult, SessionHistoryResult,
-    SessionResumeResult, SessionRow, TranscriptMessage, count_tree_sessions,
+    PaginatedSessions, ProjectsTreeResult, PromptSubmitResult, SessionCreateResult,
+    SessionHistoryResult, SessionResumeResult, SessionRow, TranscriptMessage, count_tree_sessions,
     flatten_project_sessions,
 };
 pub use requests::{
     approval_respond_params, clarify_skip_params, create_session_params, fresh_id,
-    interrupt_params, resume_session_params, submit_prompt_params,
+    interrupt_params, reattach_session_params, resume_session_params, submit_prompt_params,
 };
 pub use timeline::{Entry, EntryRole, EntryStatus, Timeline};

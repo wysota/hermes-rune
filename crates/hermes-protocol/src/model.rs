@@ -197,6 +197,19 @@ impl SessionRow {
     }
 }
 
+/// Response of the REST session list (`GET /api/sessions`), the authoritative paged listing.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PaginatedSessions {
+    #[serde(default)]
+    pub sessions: Vec<SessionRow>,
+    #[serde(default)]
+    pub total: i64,
+    #[serde(default)]
+    pub limit: i64,
+    #[serde(default)]
+    pub offset: i64,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ProjectsTreeResult {
     #[serde(default)]
@@ -369,6 +382,13 @@ pub struct SessionResumeResult {
     pub pending_approval: Option<Value>,
     #[serde(default)]
     pub execution_generation: Option<i64>,
+    /// Canonical snapshots include outstanding approval/clarify prompts and the replay watermark.
+    #[serde(default)]
+    pub prompts: Vec<Value>,
+    #[serde(default)]
+    pub last_sequence: Option<i64>,
+    #[serde(default)]
+    pub replay_epoch: Option<String>,
 }
 
 /// Result of `prompt.submit`; only the fields Phase 0 acts on are typed.

@@ -48,6 +48,18 @@ pub fn resume_session_params(stored_session_id: &str) -> Value {
     })
 }
 
+/// `session.resume` used when reattaching after a dropped socket: take the full canonical
+/// snapshot (display transcript, running flag, generation and pending prompts) instead of the
+/// send-path's history-omitted resume.
+pub fn reattach_session_params(stored_session_id: &str) -> Value {
+    json!({
+        "session_id": stored_session_id,
+        "source": "gui",
+        "defer_history": false,
+        "omit_messages": false,
+    })
+}
+
 /// `prompt.submit` on the canonical owner. `submission_id` is required for identified input
 /// (the adapter otherwise invents one); `source` is not a submit parameter.
 pub fn submit_prompt_params(runtime_session_id: &str, text: &str, submission_id: &str) -> Value {
@@ -131,6 +143,20 @@ mod tests {
                 "legacy key {forbidden} leaked"
             );
         }
+    }
+
+    #[test]
+    fn reattach_requests_the_full_snapshot() {
+        let params = reattach_session_params("stored-1");
+        assert_eq!(
+            params,
+            json!({
+                "session_id": "stored-1",
+                "source": "gui",
+                "defer_history": false,
+                "omit_messages": false
+            })
+        );
     }
 
     #[test]

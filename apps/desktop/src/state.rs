@@ -5,17 +5,17 @@
 
 use std::ops::ControlFlow;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hermes_protocol::requests::{
     approval_respond_params, clarify_skip_params, create_session_params, fresh_id,
-    interrupt_params, resume_session_params, submit_prompt_params,
+    interrupt_params, reattach_session_params, resume_session_params, submit_prompt_params,
 };
 use hermes_protocol::{
     ApprovalRequest, AuthProvider, ClientIdentity, Connection, Endpoint, GatewayClient,
     GatewayEvent, Notice, PromptSubmitResult, ProtocolError, SessionCreateResult,
     SessionHistoryResult, SessionResumeResult, SessionRow, Timeline, flatten_project_sessions,
-    probe_remote_auth, resolve_target, sign_in_remote_with_provider,
+    list_remote_sessions, probe_remote_auth, resolve_target, sign_in_remote_with_provider,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -113,6 +113,8 @@ pub struct State {
     pub phase: Phase,
     pub host: String,
     pub sessions: Vec<SessionRow>,
+    pub sessions_total: i64,
+    pub loading_more_sessions: bool,
     pub selected: Option<String>,
     /// Runtime id the gateway uses in events; differs from the durable session id.
     pub runtime_session: Option<String>,
@@ -138,6 +140,12 @@ pub struct State {
     history_seq: u64,
     send_seq: u64,
     auto_selected: bool,
+    /// Set when an established connection drops with a selected session; the next successful
+    /// connection reattaches it from a fresh snapshot instead of showing a stale transcript.
+    pending_resume: bool,
+    reconnect_attempt: u32,
+    /// True while start_connect is running an attempt scheduled by the reconnect backoff.
+    auto_reconnect: bool,
 }
 
 impl State {
@@ -149,6 +157,8 @@ impl State {
             phase: Phase::Connecting,
             host: "Connecting…".to_owned(),
             sessions: Vec::new(),
+            sessions_total: 0,
+            loading_more_sessions: false,
             selected: None,
             runtime_session: None,
             execution_generation: None,
@@ -170,6 +180,9 @@ impl State {
             history_seq: 0,
             send_seq: 0,
             auto_selected: false,
+            pending_resume: false,
+            reconnect_attempt: 0,
+            auto_reconnect: false,
         }
     }
 
@@ -193,6 +206,10 @@ impl State {
         let Some(handle) = self.handle.clone() else {
             return;
         };
+        let is_auto = std::mem::take(&mut self.auto_reconnect);
+        if !is_auto {
+            self.reconnect_attempt = 0;
+        }
         self.connect_gen += 1;
         let generation = self.connect_gen;
         // Invalidate all in-flight work from the previous connection.
@@ -211,6 +228,7 @@ impl State {
         self.busy = false;
         self.can_stop = false;
         self.loading_history = false;
+        self.loading_more_sessions = false;
         self.pending_approval = None;
         self.runtime_session = None;
         self.execution_generation = None;
@@ -244,6 +262,8 @@ impl State {
                                 s.host = host.clone();
                                 s.error = None;
                                 s.note = None;
+                                s.auto_reconnect = false;
+                                s.reconnect_attempt = 0;
                                 s.sign_in =
                                     Some(SignInState::new(url, host, providers, provider_name));
                                 tx.instant();
@@ -261,6 +281,10 @@ impl State {
                                 s.phase = Phase::Disconnected;
                                 s.host = info.display_host.clone();
                                 s.error = Some(message);
+                                s.note = None;
+                                s.auto_reconnect = false;
+                                s.reconnect_attempt = 0;
+                                s.client = None;
                                 tx.instant();
                             });
                         }
@@ -273,9 +297,7 @@ impl State {
                             if s.connect_gen != generation {
                                 return;
                             }
-                            s.phase = Phase::Disconnected;
-                            s.host = "Not connected".to_owned();
-                            s.error = Some(message);
+                            s.fail_connect_attempt(is_auto, message);
                             tx.instant();
                         });
                         return;
@@ -300,19 +322,23 @@ impl State {
                             if let Some(url) = fallback_remote {
                                 s.endpoint = Endpoint::Remote { url, token: None };
                             }
+                            s.client = None;
+                            s.host = "Not connected".to_owned();
+                            s.phase = Phase::Disconnected;
                             s.error = Some(format!(
                                 "{message} The remote sign-in is no longer valid; press Retry to sign in again."
                             ));
+                            s.note = None;
+                            s.busy = false;
+                            s.can_stop = false;
+                            s.loading_history = false;
+                            s.loading_more_sessions = false;
+                            s.auto_reconnect = false;
+                            s.reconnect_attempt = 0;
+                            s.timeline.finalize_streaming();
                         } else {
-                            s.error = Some(message);
+                            s.fail_connect_attempt(is_auto, message);
                         }
-                        s.phase = Phase::Disconnected;
-                        s.client = None;
-                        s.host = "Not connected".to_owned();
-                        s.busy = false;
-                        s.can_stop = false;
-                        s.loading_history = false;
-                        s.timeline.finalize_streaming();
                         tx.instant();
                     });
                     return;
@@ -330,13 +356,24 @@ impl State {
                 s.phase = Phase::Ready;
                 s.host = host;
                 s.error = None;
+                s.note = None;
+                s.sign_in = None;
+                s.auto_reconnect = false;
+                s.reconnect_attempt = 0;
                 s.runtime_session = None;
                 s.execution_generation = None;
                 s.busy = false;
                 s.can_stop = false;
                 s.loading_history = false;
+                s.loading_more_sessions = false;
                 s.pending_approval = None;
+                s.timeline.finalize_streaming();
+                let should_resume = s.pending_resume && s.selected.is_some();
+                s.pending_resume = false;
                 s.refresh_sessions();
+                if should_resume {
+                    s.resume_active_session();
+                }
                 tx.instant();
             });
 
@@ -355,8 +392,60 @@ impl State {
             });
         });
         if let Err(error) = task {
+            self.fail_connect_attempt(is_auto, format!("Could not start connection task: {error}"));
+        }
+    }
+
+    /// A failed initial or automatic connect attempt. Automatic reconnect attempts are retried
+    /// with bounded backoff; a first manual attempt surfaces the error immediately.
+    fn fail_connect_attempt(&mut self, is_auto: bool, message: String) {
+        const MAX_RECONNECT_ATTEMPTS: u32 = 3;
+        self.client = None;
+        self.busy = false;
+        self.can_stop = false;
+        self.loading_history = false;
+        self.loading_more_sessions = false;
+        self.pending_approval = None;
+        self.timeline.finalize_streaming();
+        if is_auto
+            && self.reconnect_attempt < MAX_RECONNECT_ATTEMPTS
+            && self.handle.is_some()
+            && !self.demo
+        {
+            self.reconnect_attempt += 1;
+            let attempt = self.reconnect_attempt;
+            let delay = Duration::from_millis(500 << (attempt - 1));
+            self.phase = Phase::Connecting;
+            self.error = None;
+            self.note = Some(format!(
+                "{message} Retrying ({attempt}/{MAX_RECONNECT_ATTEMPTS})…"
+            ));
+            let generation = self.connect_gen;
+            if let Some(handle) = self.handle.clone() {
+                let _ = rune::task::spawn_after("hermes auto reconnect", delay, move || {
+                    handle.update(move |s, tx| {
+                        if s.connect_gen == generation
+                            && s.phase == Phase::Connecting
+                            && s.reconnect_attempt == attempt
+                        {
+                            s.auto_reconnect = true;
+                            s.start_connect();
+                        }
+                        tx.instant();
+                    });
+                });
+            }
+        } else {
             self.phase = Phase::Disconnected;
-            self.error = Some(format!("Could not start connection task: {error}"));
+            self.host = "Not connected".to_owned();
+            self.note = None;
+            self.auto_reconnect = false;
+            self.reconnect_attempt = 0;
+            self.error = Some(if is_auto {
+                format!("{message} Automatic reconnect failed. Press Retry.")
+            } else {
+                message
+            });
         }
     }
 
@@ -429,39 +518,99 @@ impl State {
     }
 
     fn refresh_sessions(&mut self) {
+        self.request_sessions(40, 0, false);
+    }
+
+    /// Whether the authoritative list reports more rows than are currently loaded.
+    pub fn can_load_more(&self) -> bool {
+        !self.demo
+            && self.phase == Phase::Ready
+            && !self.loading_more_sessions
+            && (self.sessions.len() as i64) < self.sessions_total
+    }
+
+    /// Append the next page of sessions. Remote (REST) lists paginate; the local `projects.tree`
+    /// fallback has no paging, so it reports no more rows.
+    pub fn load_more_sessions(&mut self) {
+        if !self.can_load_more() {
+            return;
+        }
+        let offset = self.sessions.len();
+        self.request_sessions(40, offset, true);
+    }
+
+    fn request_sessions(&mut self, limit: usize, offset: usize, append: bool) {
         let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
             return;
         };
+        let endpoint = self.endpoint.clone();
         self.sessions_seq += 1;
         let seq = self.sessions_seq;
         let generation = self.connect_gen;
-        let _ = rune::task::spawn("hermes projects.tree", move || {
-            let result = client
-                .request("projects.tree", json!({}))
-                .and_then(|value| {
-                    parse_value::<hermes_protocol::ProjectsTreeResult>(value, "projects.tree")
-                });
+        if append {
+            self.loading_more_sessions = true;
+        }
+        let _ = rune::task::spawn("hermes session list", move || {
+            // Signed-in and token remotes use the authoritative REST list (all rows, paging).
+            // Local attach falls back to the WebSocket project tree preview.
+            let rest = match &endpoint {
+                Endpoint::LocalAttach { .. } => None,
+                Endpoint::Remote { url, token } => {
+                    Some(list_remote_sessions(url, token.as_deref(), limit, offset))
+                }
+                Endpoint::RemoteSignIn { session } => Some(session.list_sessions(limit, offset)),
+            };
+            let result: Result<(Vec<SessionRow>, Option<i64>), ProtocolError> = match rest {
+                Some(Ok(page)) => Ok((page.sessions, Some(page.total))),
+                Some(Err(error)) => {
+                    if append {
+                        Err(error)
+                    } else {
+                        match fetch_tree_sessions(&client) {
+                            Ok(rows) => Ok((rows, None)),
+                            // The REST error is the more useful one when the WebSocket fallback
+                            // also fails (e.g. a remote without the older tree shape).
+                            Err(_) => Err(error),
+                        }
+                    }
+                }
+                None => fetch_tree_sessions(&client).map(|rows| (rows, None)),
+            };
             handle.update(move |s, tx| {
                 if s.connect_gen != generation || s.sessions_seq != seq {
                     return;
                 }
+                s.loading_more_sessions = false;
                 match result {
-                    Ok(tree) => {
-                        s.sessions = flatten_project_sessions(&tree, 80);
-                        if !s.auto_selected {
-                            s.auto_selected = true;
-                            if s.selected.is_none() && !s.busy {
-                                let next = s
-                                    .sessions
-                                    .iter()
-                                    .find(|row| row.source != "cron" && !row.archived)
-                                    .or_else(|| s.sessions.first())
-                                    .map(|row| row.id.clone());
-                                if let Some(id) = next {
-                                    s.select_session(&id);
+                    Ok((rows, total)) => {
+                        if append {
+                            for row in rows {
+                                if !s.sessions.iter().any(|existing| existing.id == row.id) {
+                                    s.sessions.push(row);
+                                }
+                            }
+                            let total = total.unwrap_or(s.sessions.len() as i64);
+                            s.sessions_total = total.max(s.sessions.len() as i64);
+                        } else {
+                            s.sessions = rows;
+                            let total = total.unwrap_or(s.sessions.len() as i64);
+                            s.sessions_total = total.max(s.sessions.len() as i64);
+                            if !s.auto_selected {
+                                s.auto_selected = true;
+                                if s.selected.is_none() && !s.busy && !s.pending_resume {
+                                    let next = s
+                                        .sessions
+                                        .iter()
+                                        .find(|row| row.source != "cron" && !row.archived)
+                                        .or_else(|| s.sessions.first())
+                                        .map(|row| row.id.clone());
+                                    if let Some(id) = next {
+                                        s.select_session(&id);
+                                    }
                                 }
                             }
                         }
+                        s.error = None;
                     }
                     Err(error) => {
                         s.error = Some(format!(
@@ -475,12 +624,119 @@ impl State {
         });
     }
 
+    /// Reattach the selected session after a reconnect from a full canonical snapshot: transcript,
+    /// running state, execution generation and any still-open prompts. Called once per successful
+    /// reconnect before events resume flowing.
+    fn resume_active_session(&mut self) {
+        if self.phase != Phase::Ready {
+            self.pending_resume = false;
+            return;
+        }
+        let Some(stored) = self.selected.clone() else {
+            self.pending_resume = false;
+            return;
+        };
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            self.pending_resume = false;
+            return;
+        };
+        self.pending_resume = false;
+        self.loading_history = true;
+        self.loading_more_sessions = false;
+        self.runtime_session = None;
+        self.execution_generation = None;
+        self.pending_approval = None;
+        self.busy = false;
+        self.can_stop = false;
+        self.error = None;
+        self.note = Some("Reattaching session…".to_owned());
+        self.history_seq += 1;
+        let seq = self.history_seq;
+        let generation = self.connect_gen;
+        let requested = stored.clone();
+        let _ = rune::task::spawn("hermes session reattach", move || {
+            let result = client
+                .request("session.resume", reattach_session_params(&requested))
+                .and_then(|value| parse_value::<SessionResumeResult>(value, "session.resume"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.history_seq != seq
+                    || s.selected.as_deref() != Some(requested.as_str())
+                {
+                    return;
+                }
+                s.loading_history = false;
+                match result {
+                    Ok(snapshot) => s.apply_resumed_session(snapshot, &requested),
+                    Err(error) => {
+                        s.note = None;
+                        s.error = Some(format!(
+                            "Reconnected, but the session could not be reattached: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    fn apply_resumed_session(&mut self, snapshot: SessionResumeResult, requested: &str) {
+        let SessionResumeResult {
+            session_id,
+            stored_session_id,
+            messages,
+            running,
+            execution_generation,
+            prompts,
+            ..
+        } = snapshot;
+        self.runtime_session = Some(session_id.clone());
+        self.selected = Some(
+            stored_session_id
+                .filter(|stored| !stored.is_empty())
+                .unwrap_or_else(|| requested.to_owned()),
+        );
+        self.note_generation(execution_generation);
+        self.timeline.load_history(&messages);
+        self.loading_history = false;
+        self.error = None;
+        self.note = None;
+        let running = running.unwrap_or(false);
+        self.busy = running;
+        self.can_stop = running && self.execution_generation.is_some();
+        self.pending_approval = None;
+        // Outstanding prompts arrive inside the snapshot on canonical owners; feed them through
+        // the same handler as live events so an approval card is restored (or a clarify skipped).
+        for prompt in prompts {
+            let Some(kind) = prompt
+                .get("kind")
+                .and_then(Value::as_str)
+                .filter(|kind| matches!(*kind, "approval" | "clarify"))
+            else {
+                continue;
+            };
+            let event = GatewayEvent {
+                kind: format!("{kind}.request"),
+                session_id: Some(session_id.clone()),
+                execution_generation: prompt.get("execution_generation").and_then(Value::as_i64),
+                payload: prompt,
+                ..GatewayEvent::default()
+            };
+            self.handle_event(event);
+        }
+    }
+
     /// Open a stored session's durable transcript. Does not build a live agent; that happens on
     /// the first send through `session.resume`.
     pub fn select_session(&mut self, id: &str) {
         if self.busy || self.phase == Phase::SignInRequired {
             return;
         }
+        self.pending_resume = false;
+        self.reconnect_attempt = 0;
+        self.auto_reconnect = false;
+        self.loading_more_sessions = false;
         let row = self.sessions.iter().find(|row| row.id == id).cloned();
         if self.demo {
             self.selected = Some(id.to_owned());
@@ -540,6 +796,10 @@ impl State {
         if self.busy || self.phase == Phase::SignInRequired {
             return;
         }
+        self.pending_resume = false;
+        self.reconnect_attempt = 0;
+        self.auto_reconnect = false;
+        self.loading_more_sessions = false;
         self.selected = None;
         self.runtime_session = None;
         self.execution_generation = None;
@@ -801,15 +1061,14 @@ impl State {
                 ));
             }
             Notice::Closed { reason } => {
-                self.phase = Phase::Disconnected;
-                self.client = None;
-                self.busy = false;
-                self.can_stop = false;
-                self.loading_history = false;
+                // Keep the section visible; reconnecting reattaches it from a fresh snapshot.
+                if self.selected.is_some() {
+                    self.pending_resume = true;
+                }
                 self.pending_approval = None;
-                self.note = None;
                 self.timeline.finalize_streaming();
-                self.error = Some(format!("Connection closed: {}", clip(&reason, 180)));
+                let message = format!("Connection lost: {}", clip(&reason, 160));
+                self.fail_connect_attempt(true, message);
             }
         }
     }
@@ -1127,6 +1386,11 @@ impl State {
                 state.draft = TextEdit::new("Explain the approval bridge");
             }
         }
+        state.sessions_total = state.sessions.len() as i64;
+        state.loading_more_sessions = false;
+        state.pending_resume = false;
+        state.reconnect_attempt = 0;
+        state.auto_reconnect = false;
         state
     }
 
@@ -1146,6 +1410,15 @@ impl State {
         self.note =
             Some("Demo mode: the reply was generated locally and nothing was sent.".to_owned());
     }
+}
+
+fn fetch_tree_sessions(client: &GatewayClient) -> Result<Vec<SessionRow>, ProtocolError> {
+    let value = client.request("projects.tree", json!({}))?;
+    let tree: hermes_protocol::ProjectsTreeResult = parse_value(value, "projects.tree")?;
+    let mut rows = flatten_project_sessions(&tree, 80);
+    // Match the REST recents filter, which excludes scheduled cron runs and archived rows.
+    rows.retain(|row| row.source != "cron" && !row.archived);
+    Ok(rows)
 }
 
 fn parse_value<T: DeserializeOwned>(value: Value, what: &str) -> Result<T, ProtocolError> {
@@ -1521,6 +1794,129 @@ mod tests {
                 .as_deref()
                 .unwrap_or("")
                 .contains("second approval")
+        );
+    }
+
+    #[test]
+    fn reattach_snapshot_restores_transcript_running_turn_and_open_approval() {
+        let snapshot: SessionResumeResult = serde_json::from_value(json!({
+            "session_id": "rt-1",
+            "stored_session_id": "stored-1",
+            "message_count": 2,
+            "messages": [
+                {"role": "user", "text": "Hello"},
+                {"role": "assistant", "text": "Hi there"}
+            ],
+            "running": true,
+            "execution_generation": 4,
+            "last_sequence": 17,
+            "replay_epoch": "epoch-1",
+            "prompts": [{
+                "kind": "approval",
+                "prompt_id": "prompt-9",
+                "execution_generation": 4,
+                "choices": ["once", "deny"],
+                "command": "rm -rf build",
+                "description": "Clean build output"
+            }]
+        }))
+        .expect("snapshot parses");
+        let mut state = State::new(Endpoint::default(), None);
+        state.phase = Phase::Ready;
+        state.selected = Some("stored-1".to_owned());
+        state.apply_resumed_session(snapshot, "stored-1");
+
+        assert_eq!(state.runtime_session.as_deref(), Some("rt-1"));
+        assert_eq!(state.selected.as_deref(), Some("stored-1"));
+        assert_eq!(state.execution_generation, Some(4));
+        assert!(
+            state.busy,
+            "a turn still running at reconnect keeps the composer locked"
+        );
+        assert!(state.can_stop);
+        let texts: Vec<&str> = state
+            .timeline
+            .entries()
+            .iter()
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(texts, ["Hello", "Hi there"]);
+        let pending = state
+            .pending_approval
+            .as_ref()
+            .expect("open approval restored");
+        assert!(matches!(
+            &pending.reply,
+            ApprovalReply::Canonical { prompt_id, execution_generation }
+                if prompt_id == "prompt-9" && *execution_generation == 4
+        ));
+        assert_eq!(pending.request.command, "rm -rf build");
+
+        // A later idle snapshot clears the running state and leaves no approval card.
+        let idle: SessionResumeResult = serde_json::from_value(json!({
+            "session_id": "rt-1",
+            "stored_session_id": "stored-1",
+            "message_count": 3,
+            "messages": [
+                {"role": "user", "text": "Hello"},
+                {"role": "assistant", "text": "Hi there"},
+                {"role": "assistant", "text": "Finished"}
+            ],
+            "running": false,
+            "execution_generation": 5,
+            "prompts": []
+        }))
+        .unwrap();
+        state.apply_resumed_session(idle, "stored-1");
+        assert!(!state.busy);
+        assert!(!state.can_stop);
+        assert!(state.pending_approval.is_none());
+        assert_eq!(state.timeline.entries().len(), 3);
+        assert_eq!(state.execution_generation, Some(5));
+    }
+
+    #[test]
+    fn load_more_is_offered_only_when_more_remote_rows_exist() {
+        let mut state = State::new(Endpoint::default(), None);
+        state.phase = Phase::Ready;
+        state.sessions = (0..40)
+            .map(|index| SessionRow {
+                id: format!("s-{index}"),
+                ..SessionRow::default()
+            })
+            .collect();
+        state.sessions_total = 55;
+        assert!(state.can_load_more());
+        state.loading_more_sessions = true;
+        assert!(!state.can_load_more());
+        state.loading_more_sessions = false;
+        state.phase = Phase::Connecting;
+        assert!(!state.can_load_more());
+        // Demo fixtures never advertise a remote page.
+        assert!(!State::demo_scene("demo").can_load_more());
+    }
+
+    #[test]
+    fn connection_loss_keeps_the_selected_session_for_reattach() {
+        let mut state = live_state("rt-1", 2);
+        state.phase = Phase::Ready;
+        state.selected = Some("stored-1".to_owned());
+        state.handle = None; // no scheduler in a unit test -> terminal disconnect path
+        state.handle_notice(Notice::Closed {
+            reason: "gateway closed the socket".to_owned(),
+        });
+        assert_eq!(state.phase, Phase::Disconnected);
+        assert!(
+            state.pending_resume,
+            "selected session must be reattached on retry"
+        );
+        assert!(!state.busy);
+        assert!(
+            state
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Connection lost")
         );
     }
 

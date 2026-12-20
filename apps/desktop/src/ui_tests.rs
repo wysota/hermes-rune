@@ -147,6 +147,22 @@ fn signin_submit_without_runtime_reports_a_preview_error() {
 }
 
 #[test]
+fn load_more_button_appears_when_the_remote_reports_more_rows() {
+    let mut state = State::demo_scene("demo");
+    state.demo = false;
+    state.sessions.truncate(1);
+    state.sessions_total = 25;
+    let rt = runtime(state, true);
+    assert!(rt.find("load-more-sessions").is_some());
+
+    let mut complete = State::demo_scene("demo");
+    complete.demo = false;
+    complete.sessions_total = complete.sessions.len() as i64;
+    let rt = runtime(complete, true);
+    assert!(rt.find("load-more-sessions").is_none());
+}
+
+#[test]
 fn light_scene_uses_the_light_palette() {
     let rt = runtime(State::demo_scene("light"), false);
     assert_eq!(rt.state.appearance, Some(false));

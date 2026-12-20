@@ -37,10 +37,10 @@ The Python Hermes agent/gateway is a separate process and is not included in tho
 | Metric | Value | Notes |
 |---|---:|---|
 | Release binary size | **73 MB** | single ELF; release + Rune `tooling` feature, with the HTTP client for remote sign-in |
-| Headless render, wall time | **0.54 s median** (0.50–0.62 s) | `--scene demo --snap … --size 1240x800`, five warm runs |
-| Headless render, peak RSS | **~367 MB** (376,152 KB) | `/usr/bin/time -v`; offscreen renderer initialises GPU/text/highlighter tables, so this is not window idle memory |
+| Headless render, wall time | **0.50 s median** (0.48–0.57 s) | `--scene demo --snap … --size 1240x800`, five warm runs |
+| Headless render, peak RSS | **~368 MB** (376,424 KB) | `/usr/bin/time -v`; offscreen renderer initialises GPU/text/highlighter tables, so this is not window idle memory |
 | Demo window, PSS | **118 MB** | 8 s dwell under Wayland |
-| Demo window, RSS | **228 MB** | same run |
+| Demo window, RSS | **227 MB** | same run |
 | Live-attached window, PSS | **108 MB** | 10 s dwell, release build; one established WS connection to `127.0.0.1:37291`, session state loaded |
 | Live-attached window, RSS | **213 MB** | same run |
 | Remote sign-in window, PSS | **108 MB** | 10 s dwell, release build, `--url http://192.168.1.146:9119` after the probe (waiting on the sign-in card, no WS yet) |
@@ -53,7 +53,7 @@ Rune's release build does not print the first-frame timing line (debug builds do
 ### Interpretation
 
 - The Rune slice settles at roughly **108–118 MB PSS** as one process with 22–25 threads on this machine, versus **~830 MB PSS across 12 processes** for the running Electron app. That is roughly a seventh of the PSS and 1 process instead of 12, **for this slice**.
-- Headless `--snap` is about a half-second process launch, but peak RSS (~367 MB) is higher than the window's PSS because the one-shot offscreen path sets up rendering/text/highlighting and exits without the idle trimming a resting window gets. Do not quote the headless peak as a live footprint.
+- Headless `--snap` is about a half-second process launch, but peak RSS (~368 MB) is higher than the window's PSS because the one-shot offscreen path sets up rendering/text/highlighting and exits without the idle trimming a resting window gets. Do not quote the headless peak as a live footprint.
 - The largest Rune cost is the Rust/Rune binary and its runtime libraries (73 MB on disk with tooling and remote sign-in support included); the Electron runtime directory is ~341 MB before Python payload. Packaging, signing and compression will change the on-disk comparison.
 - None of this proves the full Hermes feature set would stay at this footprint. Adding a terminal, CEF sidecar, Office previews, voice or protocol-heavy surfaces will raise it. The number to take forward is the **PSS ratio and single-core-process shape**, not a claim that a complete replacement is 7× lighter.
 
@@ -63,19 +63,19 @@ Rune's release build does not print the first-frame timing line (debug builds do
 
 ```text
 == binary ==
--rwxrwxr-x 2 wysota wysota 73M Dec 20 11:08 target/release/hermes-rune
+-rwxrwxr-x 2 wysota wysota 73M Dec 20 11:18 target/release/hermes-rune
 ELF 64-bit LSB pie executable, x86-64, ... dynamically linked ...
 == headless render (demo scene, 1240x800), five runs ==
-run 1: real 0,563 s  user 0,191 s  sys 0,292 s
-run 2: real 0,503 s  user 0,204 s  sys 0,238 s
-run 3: real 0,618 s  user 0,219 s  sys 0,236 s
-run 4: real 0,535 s  user 0,197 s  sys 0,251 s
-run 5: real 0,509 s  user 0,196 s  sys 0,240 s
-  Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.53
-  Maximum resident set size (kbytes): 376152
+run 1: real 0,569 s  user 0,210 s  sys 0,279 s
+run 2: real 0,490 s  user 0,183 s  sys 0,237 s
+run 3: real 0,499 s  user 0,180 s  sys 0,246 s
+run 4: real 0,506 s  user 0,206 s  sys 0,228 s
+run 5: real 0,483 s  user 0,198 s  sys 0,220 s
+  Elapsed (wall clock) time (h:mm:ss or m:ss): 0:00.49
+  Maximum resident set size (kbytes): 376424
   File system inputs: 0
 == live demo window (8s dwell) ==
-  pid=84371  VmRSS=228 MB  PSS=118 MB  Threads=22
+  pid=96505  VmRSS=227 MB  PSS=118 MB  Threads=22
 ```
 
 (Locale decimal commas in `time` output are preserved.)

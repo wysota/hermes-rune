@@ -20,6 +20,7 @@ use url::Url;
 
 use crate::attach::GatewayTarget;
 use crate::error::ProtocolError;
+use crate::model::PaginatedSessions;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
@@ -125,6 +126,15 @@ impl RemoteSession {
 
     pub fn display_host(&self) -> &str {
         &self.display_host
+    }
+
+    /// Read one page of the authoritative session list through the signed-in HTTP session.
+    pub fn list_sessions(
+        &self,
+        limit: usize,
+        offset: usize,
+    ) -> Result<PaginatedSessions, ProtocolError> {
+        list_sessions_with(&self.client, &self.base_url, None, limit, offset)
     }
 
     /// Mint a fresh one-use gateway socket ticket and return the browser-compatible dial target.
@@ -255,6 +265,58 @@ fn http_client() -> Result<reqwest::blocking::Client, ProtocolError> {
         .map_err(|error| {
             ProtocolError::Auth(format!("Could not initialize the HTTP client: {error}"))
         })
+}
+
+/// Read one page of sessions from a remote using a deployment token (or no credential for an
+/// open gateway). Uses the REST list with `X-Hermes-Session-Token`, which Hermes accepts for
+/// static-token deployments.
+pub fn list_remote_sessions(
+    url: &str,
+    token: Option<&str>,
+    limit: usize,
+    offset: usize,
+) -> Result<PaginatedSessions, ProtocolError> {
+    let (_parsed, base_url, _host) = http_base(url)?;
+    let client = http_client()?;
+    list_sessions_with(&client, &base_url, token, limit, offset)
+}
+
+fn list_sessions_with(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    token: Option<&str>,
+    limit: usize,
+    offset: usize,
+) -> Result<PaginatedSessions, ProtocolError> {
+    let url = format!(
+        "{base_url}/api/sessions?limit={limit}&offset={offset}&min_messages=0&archived=exclude&order=recent&exclude_sources=cron"
+    );
+    let mut request = client
+        .get(&url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .timeout(Duration::from_secs(30));
+    if let Some(token) = token.map(str::trim).filter(|token| !token.is_empty()) {
+        request = request.header("X-Hermes-Session-Token", token);
+    }
+    let response = request.send().map_err(|error| {
+        ProtocolError::Auth(format!(
+            "Could not list remote sessions: {}",
+            transport_reason(&error)
+        ))
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(ProtocolError::Auth(format!(
+            "Remote session list failed (HTTP {}): {}",
+            status.as_u16(),
+            error_message(response)
+        )));
+    }
+    response.json::<PaginatedSessions>().map_err(|error| {
+        ProtocolError::Auth(format!(
+            "Remote gateway returned an invalid session list: {error}"
+        ))
+    })
 }
 
 /// Ask a remote gateway whether it requires auth and which interactive providers it offers.
