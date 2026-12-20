@@ -29,6 +29,16 @@ pub struct Entry {
     pub title: Option<String>,
     /// Secondary tool line (context, arguments preview, completion summary).
     pub detail: Option<String>,
+    /// Tool registry name (`terminal`, `vision_analyze`, ...), when known.
+    pub tool_name: Option<String>,
+    /// Tool arguments as sent by the model, when the gateway included them.
+    pub args: Option<Value>,
+    /// Provider tool-call id, used to pair projected history rows with their stored result.
+    pub tool_call_id: Option<String>,
+    /// Full tool result payload (string or JSON), when available.
+    pub result: Option<Value>,
+    /// Tool failure text, when reported separately.
+    pub error: Option<String>,
     pub status: EntryStatus,
     pub streaming: bool,
     /// Start timestamp in Unix seconds when known (history rows or live event arrival).
@@ -49,6 +59,11 @@ impl Entry {
             text,
             title: None,
             detail: None,
+            tool_name: None,
+            args: None,
+            tool_call_id: None,
+            result: None,
+            error: None,
             status: EntryStatus::Done,
             streaming: false,
             timestamp,
@@ -194,12 +209,20 @@ impl Timeline {
                     let detail = non_empty(message.context.as_deref())
                         .filter(|context| context.as_str() != title_text.as_str())
                         .or_else(|| non_empty(message.name.as_deref()));
+                    let tool_name = non_empty(message.name.as_deref());
                     let mut entry = Entry {
                         id: format!("history-{:03}", self.entries.len()),
                         role: EntryRole::Tool,
                         text: String::new(),
                         title: Some(title),
                         detail,
+                        tool_name,
+                        args: message.args.clone(),
+                        tool_call_id: message.tool_call_id.clone(),
+                        result: message.content.clone().or_else(|| {
+                            (!text.trim().is_empty()).then(|| Value::String(text.clone()))
+                        }),
+                        error: None,
                         status: EntryStatus::Done,
                         streaming: false,
                         timestamp: message.timestamp,
@@ -249,6 +272,46 @@ impl Timeline {
         }
     }
 
+    /// Attach tool results from raw REST transcript rows to tool entries whose compact history
+    /// projection omitted their content. Live results already present are never overwritten.
+    pub fn apply_tool_results(&mut self, messages: &[TranscriptMessage]) -> bool {
+        let mut changed = false;
+        for message in messages {
+            if message.role != "tool" {
+                continue;
+            }
+            let Some(content) = message.content.as_ref().filter(|value| !value.is_null()) else {
+                continue;
+            };
+            let call_id = non_empty(message.tool_call_id.as_deref());
+            let row_id = message.row_id;
+            let name = non_empty(message.name.as_deref());
+            let Some(entry) = self.entries.iter_mut().find(|entry| {
+                entry.role == EntryRole::Tool
+                    && entry.result.is_none()
+                    && ((call_id.is_some() && entry.tool_call_id.as_deref() == call_id.as_deref())
+                        || (row_id.is_some() && entry.row_id == row_id))
+            }) else {
+                continue;
+            };
+            entry.result = Some(content.clone());
+            changed = true;
+            if entry.tool_name.is_none()
+                && let Some(name) = name
+            {
+                entry.tool_name = Some(name);
+                changed = true;
+            }
+            if entry.row_id.is_none()
+                && let Some(row_id) = row_id
+            {
+                entry.row_id = Some(row_id);
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// Drop every entry from `index` onward (used after a committed rewind).
     pub fn truncate_from(&mut self, index: usize) {
         self.entries.truncate(index);
@@ -277,6 +340,11 @@ impl Timeline {
             text: text.into(),
             title: None,
             detail: None,
+            tool_name: None,
+            args: None,
+            tool_call_id: None,
+            result: None,
+            error: None,
             status: EntryStatus::Done,
             streaming: false,
             timestamp: None,
@@ -343,8 +411,16 @@ impl Timeline {
             }
             "tool.start" => {
                 self.finalize_streaming();
-                let tool_id = str_field(payload, "tool_id").unwrap_or_else(|| self.next_id("tool"));
-                let name = str_field(payload, "name").unwrap_or_else(|| "tool".to_owned());
+                let tool_id = str_field(payload, "tool_id")
+                    .or_else(|| str_field(payload, "tool_call_id"))
+                    .unwrap_or_else(|| self.next_id("tool"));
+                let name = str_field(payload, "name")
+                    .or_else(|| str_field(payload, "tool_name"))
+                    .unwrap_or_else(|| "tool".to_owned());
+                let args = payload
+                    .get("args")
+                    .or_else(|| payload.get("arguments"))
+                    .cloned();
                 let title = str_field(payload, "context")
                     .or_else(|| {
                         payload
@@ -363,6 +439,11 @@ impl Timeline {
                 if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == tool_id) {
                     entry.title = Some(title);
                     entry.detail = detail;
+                    entry.tool_name = Some(name);
+                    if entry.tool_call_id.is_none() {
+                        entry.tool_call_id = Some(tool_id.clone());
+                    }
+                    entry.args = args.or(entry.args.take());
                     entry.status = EntryStatus::Running;
                     entry.timestamp = entry.timestamp.or(now);
                     entry.finished_at = None;
@@ -373,6 +454,11 @@ impl Timeline {
                         text: String::new(),
                         title: Some(title),
                         detail,
+                        tool_name: Some(name),
+                        args,
+                        tool_call_id: Some(tool_id.clone()),
+                        result: None,
+                        error: None,
                         status: EntryStatus::Running,
                         streaming: false,
                         timestamp: now,
@@ -383,7 +469,9 @@ impl Timeline {
                 }
             }
             "tool.progress" => {
-                let Some(tool_id) = str_field(payload, "tool_id") else {
+                let Some(tool_id) =
+                    str_field(payload, "tool_id").or_else(|| str_field(payload, "tool_call_id"))
+                else {
                     return;
                 };
                 if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == tool_id) {
@@ -397,18 +485,52 @@ impl Timeline {
                 }
             }
             "tool.complete" => {
-                let Some(tool_id) = str_field(payload, "tool_id") else {
+                let Some(tool_id) =
+                    str_field(payload, "tool_id").or_else(|| str_field(payload, "tool_call_id"))
+                else {
                     return;
                 };
-                let status = if payload.get("error").is_some_and(|value| !value.is_null()) {
+                let error = str_field(payload, "error");
+                let status = if payload
+                    .get("is_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || payload.get("error").is_some_and(|value| !value.is_null())
+                {
                     EntryStatus::Failed
                 } else {
                     EntryStatus::Done
                 };
+                let args = payload
+                    .get("args")
+                    .or_else(|| payload.get("arguments"))
+                    .cloned();
+                let result = payload.get("result").cloned().or_else(|| {
+                    payload
+                        .get("result_text")
+                        .filter(|value| !value.is_null())
+                        .cloned()
+                });
                 let summary = str_field(payload, "summary")
                     .or_else(|| str_field(payload, "result_text").map(|text| clip(&text, 280)))
                     .or_else(|| str_field(payload, "context"));
+                let name = str_field(payload, "name").or_else(|| str_field(payload, "tool_name"));
                 if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == tool_id) {
+                    if let Some(name) = name {
+                        entry.tool_name = Some(name);
+                    }
+                    if entry.tool_call_id.is_none() {
+                        entry.tool_call_id = Some(tool_id.clone());
+                    }
+                    if let Some(args) = args {
+                        entry.args = Some(args);
+                    }
+                    if let Some(result) = result {
+                        entry.result = Some(result);
+                    }
+                    if let Some(error) = error {
+                        entry.error = Some(error);
+                    }
                     entry.status = status;
                     if let Some(summary) = summary
                         && !summary.trim().is_empty()
@@ -418,13 +540,18 @@ impl Timeline {
                     entry.timestamp = entry.timestamp.or(now);
                     entry.finished_at = entry.finished_at.or(now);
                 } else {
-                    let name = str_field(payload, "name").unwrap_or_else(|| "Tool".to_owned());
+                    let name = name.unwrap_or_else(|| "Tool".to_owned());
                     self.entries.push(Entry {
-                        id: tool_id,
+                        id: tool_id.clone(),
                         role: EntryRole::Tool,
                         text: summary.unwrap_or_default(),
-                        title: Some(name),
+                        title: Some(name.clone()),
                         detail: None,
+                        tool_name: Some(name),
+                        args,
+                        tool_call_id: Some(tool_id.clone()),
+                        result,
+                        error,
                         status,
                         streaming: false,
                         timestamp: now,
@@ -459,6 +586,11 @@ impl Timeline {
             text: delta.to_owned(),
             title: None,
             detail: None,
+            tool_name: None,
+            args: None,
+            tool_call_id: None,
+            result: None,
+            error: None,
             status: EntryStatus::Done,
             streaming: true,
             timestamp: now,
@@ -698,6 +830,149 @@ mod tests {
         assert!(groups[1].running);
         assert_eq!(groups[1].duration_seconds, None);
         assert_eq!(groups[1].started_at, Some(20.0));
+    }
+
+    #[test]
+    fn tool_events_keep_args_result_and_error_for_expansion() {
+        let mut timeline = Timeline::new();
+        timeline.apply_event_at(
+            &event(
+                "tool.start",
+                json!({"tool_id":"t1","tool_name":"terminal","args":{"command":"echo hi"}}),
+            ),
+            Some(1.0),
+        );
+        timeline.apply_event_at(
+            &event(
+                "tool.complete",
+                json!({
+                    "tool_id":"t1",
+                    "tool_name":"terminal",
+                    "args":{"command":"echo hi"},
+                    "result":{"stdout":"hi\n","exit_code":0},
+                    "is_error":false
+                }),
+            ),
+            Some(2.0),
+        );
+        let entry = &timeline.entries()[0];
+        assert_eq!(entry.tool_name.as_deref(), Some("terminal"));
+        assert_eq!(
+            entry.args.as_ref().and_then(|value| value.get("command")),
+            Some(&json!("echo hi"))
+        );
+        assert_eq!(
+            entry.result.as_ref().and_then(|value| value.get("stdout")),
+            Some(&json!("hi\n"))
+        );
+        assert_eq!(entry.status, EntryStatus::Done);
+        assert_eq!(entry.error, None);
+
+        let mut history = Timeline::new();
+        history.load_history(&[serde_json::from_value(json!({
+            "role":"tool",
+            "tool_name":"vision_analyze",
+            "args":{"image_url":"/tmp/a.png"},
+            "content":{"success":true,"analysis":"ok"},
+            "timestamp":1.0
+        }))
+        .unwrap()]);
+        let entry = &history.entries()[0];
+        assert_eq!(entry.tool_name.as_deref(), Some("vision_analyze"));
+        assert_eq!(
+            entry.args.as_ref().and_then(|value| value.get("image_url")),
+            Some(&json!("/tmp/a.png"))
+        );
+        assert_eq!(
+            entry
+                .result
+                .as_ref()
+                .and_then(|value| value.get("analysis")),
+            Some(&json!("ok"))
+        );
+    }
+
+    #[test]
+    fn rest_tool_results_hydrate_compact_history_entries() {
+        let mut timeline = Timeline::new();
+        timeline.load_history(&[serde_json::from_value(json!({
+            "role": "tool",
+            "name": "vision_analyze",
+            "tool_call_id": "call_v1",
+            "args": {"image_url": "/tmp/photo.png", "question": "What is it?"},
+            "timestamp": 10.0
+        }))
+        .unwrap()]);
+        assert!(timeline.entries()[0].result.is_none());
+
+        let changed = timeline.apply_tool_results(&[
+            serde_json::from_value(json!({
+                "id": 42,
+                "role": "tool",
+                "tool_name": "vision_analyze",
+                "tool_call_id": "call_v1",
+                "content": "{\"success\": true, \"analysis\": \"A rocket lifting off.\"}",
+                "timestamp": 10.0
+            }))
+            .unwrap(),
+            // A live result already present must not be overwritten by an older stored row.
+            serde_json::from_value(json!({
+                "id": 43,
+                "role": "tool",
+                "tool_call_id": "call_other",
+                "content": "ignored"
+            }))
+            .unwrap(),
+        ]);
+        assert!(changed);
+        let entry = &timeline.entries()[0];
+        assert_eq!(entry.tool_name.as_deref(), Some("vision_analyze"));
+        assert!(matches!(entry.result.as_ref(), Some(Value::String(_))));
+        assert_eq!(entry.row_id, Some(42));
+
+        let mut live = Timeline::new();
+        live.apply_event_at(
+            &event(
+                "tool.complete",
+                json!({
+                    "tool_id": "call_live",
+                    "name": "vision_analyze",
+                    "result": {"success": true, "analysis": "fresh"}
+                }),
+            ),
+            Some(20.0),
+        );
+        assert!(
+            !live.apply_tool_results(&[serde_json::from_value(json!({
+                "id": 99,
+                "role": "tool",
+                "tool_call_id": "call_live",
+                "content": "{\"success\": true, \"analysis\": \"stale\"}"
+            }))
+            .unwrap()])
+        );
+        let result = live.entries()[0].result.as_ref().unwrap();
+        assert_eq!(
+            result.get("analysis").and_then(Value::as_str),
+            Some("fresh")
+        );
+
+        let mut unchanged = Timeline::new();
+        unchanged.load_history(&[serde_json::from_value(json!({
+            "role": "tool",
+            "name": "read_file",
+            "tool_call_id": "call_1"
+        }))
+        .unwrap()]);
+        assert!(
+            !unchanged.apply_tool_results(&[serde_json::from_value(json!({
+                "id": 7,
+                "role": "tool",
+                "tool_call_id": "call_missing",
+                "content": "body"
+            }))
+            .unwrap()])
+        );
     }
 
     #[test]

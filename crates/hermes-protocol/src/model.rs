@@ -25,6 +25,14 @@ where
         .unwrap_or_default())
 }
 
+fn vec_default<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Events arrive as a JSON-RPC notification whose params carry this envelope.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct GatewayEvent {
@@ -507,7 +515,42 @@ pub struct ProfilesGetAssetResult {
     pub data: Option<String>,
 }
 
-/// Answer of `profiles.describe` (editor snapshot; Phase 2 uses more sections).
+/// One installed skill in the profile editor snapshot.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SkillEntry {
+    #[serde(default, deserialize_with = "string_default")]
+    pub name: String,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+/// One configurable CLI toolset in the profile editor snapshot.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ToolsetEntry {
+    #[serde(default, deserialize_with = "string_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub label: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub description: String,
+    #[serde(default)]
+    pub tool_count: i64,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+/// One MCP server configured for the profile.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct McpServerEntry {
+    #[serde(default, deserialize_with = "string_default")]
+    pub name: String,
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, deserialize_with = "string_default")]
+    pub transport: String,
+}
+
+/// Answer of `profiles.describe` (editor snapshot with soul, model pin, capabilities and tools).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ProfilesDescribeResult {
     #[serde(default, deserialize_with = "string_default")]
@@ -518,8 +561,54 @@ pub struct ProfilesDescribeResult {
     pub soul: String,
     #[serde(default)]
     pub model: ProfileModelPin,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub skills: Vec<SkillEntry>,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub toolsets: Vec<ToolsetEntry>,
     #[serde(default)]
     pub toolsets_pinned: bool,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub mcp_servers: Vec<McpServerEntry>,
+}
+
+/// One field in `GET /api/config/schema`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ConfigFieldSchema {
+    #[serde(default)]
+    pub category: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub options: Vec<Value>,
+    #[serde(default)]
+    pub searchable: Option<bool>,
+    #[serde(default)]
+    pub clearable: Option<bool>,
+    #[serde(rename = "type", default)]
+    pub kind: Option<String>,
+}
+
+/// Answer of `GET /api/config/schema`: field metadata keyed by dotted config path.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ConfigSchemaResponse {
+    #[serde(default, deserialize_with = "map_default")]
+    pub fields: Map<String, Value>,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub category_order: Vec<String>,
+}
+
+impl ConfigSchemaResponse {
+    /// Typed fields after tolerating malformed or unknown per-field entries.
+    pub fn fields_map(&self) -> HashMap<String, ConfigFieldSchema> {
+        self.fields
+            .iter()
+            .filter_map(|(key, value)| {
+                serde_json::from_value::<ConfigFieldSchema>(value.clone())
+                    .ok()
+                    .map(|field| (key.clone(), field))
+            })
+            .collect()
+    }
 }
 
 /// Per-profile default model pin.
@@ -689,9 +778,10 @@ pub struct TranscriptMessage {
     pub tool_call_id: Option<String>,
     #[serde(default)]
     pub timestamp: Option<f64>,
-    #[serde(default)]
+    /// Durable row id: `row_id` in `session.history`, `id` in raw REST transcript rows.
+    #[serde(default, alias = "id")]
     pub row_id: Option<i64>,
-    #[serde(default)]
+    #[serde(default, alias = "tool_name")]
     pub name: Option<String>,
     #[serde(default)]
     pub context: Option<String>,
@@ -723,6 +813,16 @@ pub struct ToolLabel {
 pub struct SessionHistoryResult {
     #[serde(default)]
     pub count: i64,
+    #[serde(default)]
+    pub messages: Vec<TranscriptMessage>,
+}
+
+/// Response of the REST transcript endpoint (`GET /api/sessions/{id}/messages`). Unlike the
+/// compact `session.history` projection, these display rows retain each tool result in `content`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionMessagesResult {
+    #[serde(default)]
+    pub session_id: String,
     #[serde(default)]
     pub messages: Vec<TranscriptMessage>,
 }
@@ -960,6 +1060,59 @@ mod tests {
         assert_eq!(info.reasoning_effort.as_deref(), Some("high"));
         assert_eq!(info.fast, Some(true));
         assert_eq!(info.service_tier.as_deref(), Some("priority"));
+    }
+
+    #[test]
+    fn profile_describe_capabilities_and_config_schema_parse_tolerantly() {
+        let desc: ProfilesDescribeResult = serde_json::from_str(
+            r#"{
+              "name": "scout", "description": "Finds sources", "soul": "Be concise.",
+              "model": {"provider": "anthropic", "default": "claude-opus-4.1"},
+              "skills": [{"name": "browser", "enabled": false}, {"name": "research"}],
+              "toolsets": [{"name": "terminal", "label": "Terminal", "description": "Shell",
+                            "tool_count": 4, "enabled": true}],
+              "toolsets_pinned": true,
+              "mcp_servers": [{"name": "github", "enabled": true, "transport": "stdio"}]
+            }"#,
+        )
+        .expect("profile describe parses");
+        assert_eq!(desc.description, "Finds sources");
+        assert_eq!(desc.skills.len(), 2);
+        assert!(!desc.skills[0].enabled);
+        assert!(!desc.skills[1].enabled);
+        assert_eq!(desc.toolsets[0].label, "Terminal");
+        assert_eq!(desc.toolsets[0].tool_count, 4);
+        assert!(desc.toolsets_pinned);
+        assert_eq!(desc.mcp_servers[0].transport, "stdio");
+
+        let schema: ConfigSchemaResponse = serde_json::from_str(
+            r#"{
+              "fields": {
+                "display.personality": {"type": "select", "description": "Personality",
+                                        "options": ["", "concise"], "searchable": false},
+                "display.show_reasoning": {"type": "boolean", "options": null},
+                "timezone": {"description": "Timezone"},
+                "broken": null
+              },
+              "category_order": ["general", "display"]
+            }"#,
+        )
+        .expect("config schema parses");
+        let fields = schema.fields_map();
+        assert_eq!(fields.len(), 3, "null field entries are skipped");
+        assert_eq!(
+            fields["display.personality"].kind.as_deref(),
+            Some("select")
+        );
+        assert_eq!(
+            fields["display.personality"].options,
+            [
+                Value::String(String::new()),
+                Value::String("concise".to_owned())
+            ]
+        );
+        assert_eq!(fields["timezone"].kind, None);
+        assert_eq!(schema.category_order, ["general", "display"]);
     }
 
     #[test]

@@ -33,6 +33,14 @@ mkdir -p target/phase0
 "$CARGO" run -q -p hermes-rune -- --scene agent-instructions --snap target/phase0/agent-instructions.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene agent-model --snap target/phase0/agent-model.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene agent-create --snap target/phase0/agent-create.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene agent-chat --snap target/phase0/agent-chat.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene agent-memory --snap target/phase0/agent-memory.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene agent-workspace --snap target/phase0/agent-workspace.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene agent-limits --snap target/phase0/agent-limits.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene agent-safety --snap target/phase0/agent-safety.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene agent-skills --snap target/phase0/agent-skills.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene agent-toolsets --snap target/phase0/agent-toolsets.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene agent-mcp --snap target/phase0/agent-mcp.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene attachments --snap target/phase0/attachments.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene media --snap target/phase0/media.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene streaming --snap target/phase0/streaming.png --size 1240x800

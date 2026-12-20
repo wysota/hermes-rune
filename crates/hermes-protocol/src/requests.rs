@@ -233,6 +233,27 @@ pub fn profile_model_params(name: &str, provider: &str, model: &str, confirmed: 
     params
 }
 
+/// `profiles.configure` updating only the profile's description metadata.
+pub fn profile_description_params(name: &str, description: &str) -> Value {
+    json!({"name": name, "description": description})
+}
+
+/// `profiles.configure` replacing the profile's disabled skills list.
+pub fn profile_skills_params(name: &str, disabled_skills: &[String]) -> Value {
+    json!({"name": name, "disabled_skills": disabled_skills})
+}
+
+/// `profiles.configure` replacing the profile's enabled toolsets pin. An empty list clears the
+/// pin so the platform default applies again.
+pub fn profile_toolsets_params(name: &str, enabled_toolsets: &[String]) -> Value {
+    json!({"name": name, "enabled_toolsets": enabled_toolsets})
+}
+
+/// `profiles.configure` replacing the profile's enabled MCP server names.
+pub fn profile_mcp_servers_params(name: &str, enabled_mcp_servers: &[String]) -> Value {
+    json!({"name": name, "enabled_mcp_servers": enabled_mcp_servers})
+}
+
 pub fn profile_describe_params(name: &str) -> Value {
     json!({"name": name})
 }
@@ -774,6 +795,26 @@ mod tests {
         assert_eq!(
             profile_model_params("scout", "anthropic", "claude-opus-4.1", false),
             json!({"name": "scout", "provider": "anthropic", "model": "claude-opus-4.1"})
+        );
+        assert_eq!(
+            profile_description_params("scout", "Finds sources."),
+            json!({"name": "scout", "description": "Finds sources."})
+        );
+        assert_eq!(
+            profile_skills_params("scout", &["browser".to_owned()]),
+            json!({"name": "scout", "disabled_skills": ["browser"]})
+        );
+        assert_eq!(
+            profile_toolsets_params("scout", &["terminal".to_owned(), "files".to_owned()]),
+            json!({"name": "scout", "enabled_toolsets": ["terminal", "files"]})
+        );
+        assert_eq!(
+            profile_toolsets_params("scout", &[]),
+            json!({"name": "scout", "enabled_toolsets": []})
+        );
+        assert_eq!(
+            profile_mcp_servers_params("scout", &["github".to_owned()]),
+            json!({"name": "scout", "enabled_mcp_servers": ["github"]})
         );
         assert_eq!(
             profile_model_params("scout", "anthropic", "claude-opus-4.1", true),

@@ -7,7 +7,8 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use hermes_protocol::requests::{
     events_since_params, profile_bot_meta_params, profile_create_params, profile_describe_params,
-    profile_model_params, profile_set_asset_params, profile_soul_params,
+    profile_description_params, profile_mcp_servers_params, profile_model_params,
+    profile_set_asset_params, profile_skills_params, profile_soul_params, profile_toolsets_params,
 };
 use hermes_protocol::{
     ClientIdentity, GatewayClient, Notice, ProfilesConfigureResult, ProfilesCreateResult,
@@ -724,6 +725,68 @@ async fn profile_management_and_model_pin_rpcs_route_and_parse() {
         )
         .await;
 
+        let description = read_json(&mut ws).await;
+        assert_eq!(description["method"], "profiles.configure");
+        assert_eq!(description["params"]["profile"], "scout");
+        assert_eq!(description["params"]["description"], "Finds sources");
+        send_text(
+            &mut ws,
+            json!({
+                "jsonrpc": "2.0",
+                "id": description["id"],
+                "result": {"ok": true, "applied": {"description": true}}
+            }),
+        )
+        .await;
+
+        let skills = read_json(&mut ws).await;
+        assert_eq!(skills["method"], "profiles.configure");
+        assert_eq!(skills["params"]["profile"], "scout");
+        assert_eq!(skills["params"]["disabled_skills"], json!(["browser"]));
+        send_text(
+            &mut ws,
+            json!({
+                "jsonrpc": "2.0",
+                "id": skills["id"],
+                "result": {"ok": true, "applied": {"skills": true}}
+            }),
+        )
+        .await;
+
+        let toolsets = read_json(&mut ws).await;
+        assert_eq!(toolsets["method"], "profiles.configure");
+        assert_eq!(toolsets["params"]["profile"], "scout");
+        assert_eq!(
+            toolsets["params"]["enabled_toolsets"],
+            json!(["terminal", "files"])
+        );
+        send_text(
+            &mut ws,
+            json!({
+                "jsonrpc": "2.0",
+                "id": toolsets["id"],
+                "result": {"ok": true, "applied": {"toolsets": true}}
+            }),
+        )
+        .await;
+
+        let mcp_servers = read_json(&mut ws).await;
+        assert_eq!(mcp_servers["method"], "profiles.configure");
+        assert_eq!(mcp_servers["params"]["profile"], "scout");
+        assert_eq!(
+            mcp_servers["params"]["enabled_mcp_servers"],
+            json!(["github"])
+        );
+        send_text(
+            &mut ws,
+            json!({
+                "jsonrpc": "2.0",
+                "id": mcp_servers["id"],
+                "result": {"ok": true, "applied": {"mcp_servers": true}}
+            }),
+        )
+        .await;
+
         let describe = read_json(&mut ws).await;
         assert_eq!(describe["method"], "profiles.describe");
         assert_eq!(describe["params"]["profile"], "scout");
@@ -738,7 +801,18 @@ async fn profile_management_and_model_pin_rpcs_route_and_parse() {
                     "description": "Scout desc",
                     "soul": "Be concise.",
                     "model": {"provider": "anthropic", "default": "claude-opus-4.1"},
-                    "toolsets_pinned": false
+                    "skills": [
+                        {"name": "browser", "enabled": false},
+                        {"name": "research", "enabled": true}
+                    ],
+                    "toolsets": [
+                        {"name": "terminal", "label": "Terminal", "description": "Run commands",
+                         "tool_count": 4, "enabled": true},
+                        {"name": "browser", "label": "Browser", "description": "Browse",
+                         "tool_count": 6, "enabled": false}
+                    ],
+                    "toolsets_pinned": true,
+                    "mcp_servers": [{"name": "github", "enabled": true, "transport": "stdio"}]
                 }
             }),
         )
@@ -814,6 +888,50 @@ async fn profile_management_and_model_pin_rpcs_route_and_parse() {
     .unwrap();
     assert_eq!(confirmed.applied.model, Some(true));
 
+    let description = connection
+        .client
+        .request_for_profile(
+            "scout",
+            "profiles.configure",
+            profile_description_params("scout", "Finds sources"),
+        )
+        .expect("description save succeeds");
+    let description: ProfilesConfigureResult = serde_json::from_value(description).unwrap();
+    assert_eq!(description.applied.description, Some(true));
+
+    let skills = connection
+        .client
+        .request_for_profile(
+            "scout",
+            "profiles.configure",
+            profile_skills_params("scout", &["browser".to_owned()]),
+        )
+        .expect("skills save succeeds");
+    let skills: ProfilesConfigureResult = serde_json::from_value(skills).unwrap();
+    assert_eq!(skills.applied.skills, Some(true));
+
+    let toolsets = connection
+        .client
+        .request_for_profile(
+            "scout",
+            "profiles.configure",
+            profile_toolsets_params("scout", &["terminal".to_owned(), "files".to_owned()]),
+        )
+        .expect("toolsets save succeeds");
+    let toolsets: ProfilesConfigureResult = serde_json::from_value(toolsets).unwrap();
+    assert_eq!(toolsets.applied.toolsets, Some(true));
+
+    let mcp_servers = connection
+        .client
+        .request_for_profile(
+            "scout",
+            "profiles.configure",
+            profile_mcp_servers_params("scout", &["github".to_owned()]),
+        )
+        .expect("mcp save succeeds");
+    let mcp_servers: ProfilesConfigureResult = serde_json::from_value(mcp_servers).unwrap();
+    assert_eq!(mcp_servers.applied.mcp_servers, Some(true));
+
     let described: ProfilesDescribeResult = serde_json::from_value(
         connection
             .client
@@ -830,7 +948,15 @@ async fn profile_management_and_model_pin_rpcs_route_and_parse() {
     assert_eq!(described.soul, "Be concise.");
     assert_eq!(described.model.provider, "anthropic");
     assert_eq!(described.model.default, "claude-opus-4.1");
-    assert!(!described.toolsets_pinned);
+    assert_eq!(described.skills.len(), 2);
+    assert!(!described.skills[0].enabled);
+    assert!(described.skills[1].enabled);
+    assert_eq!(described.toolsets.len(), 2);
+    assert_eq!(described.toolsets[0].label, "Terminal");
+    assert_eq!(described.toolsets[0].tool_count, 4);
+    assert!(described.toolsets_pinned);
+    assert_eq!(described.mcp_servers[0].name, "github");
+    assert_eq!(described.mcp_servers[0].transport, "stdio");
     server.await.unwrap();
     connection.join();
 }

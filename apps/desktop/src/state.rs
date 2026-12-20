@@ -15,23 +15,26 @@ use hermes_protocol::requests::{
     events_since_params, fast_config_set_params, file_attach_data_url_params, fresh_id,
     image_attach_bytes_params, interrupt_params, model_mutate_confirm_params, model_mutate_params,
     model_options_params, profile_bot_meta_params, profile_clear_asset_params,
-    profile_create_params, profile_describe_params, profile_get_asset_params, profile_model_params,
-    profile_set_asset_params, profile_soul_params, profiles_list_params, reasoning_mutate_params,
-    reattach_session_params, rename_mutate_params, resume_session_params, rewind_mutate_params,
-    session_delete_params, session_list_params, steer_params, submit_prompt_params,
+    profile_create_params, profile_describe_params, profile_description_params,
+    profile_get_asset_params, profile_mcp_servers_params, profile_model_params,
+    profile_set_asset_params, profile_skills_params, profile_soul_params, profile_toolsets_params,
+    profiles_list_params, reasoning_mutate_params, reattach_session_params, rename_mutate_params,
+    resume_session_params, rewind_mutate_params, session_delete_params, session_list_params,
+    steer_params, submit_prompt_params,
 };
 use hermes_protocol::{
-    ApprovalRequest, AttachedImageResult, AuthProvider, ClientIdentity, ConfigSetReceipt,
-    Connection, Endpoint, FileAttachResult, GatewayClient, GatewayEvent, LocalGatewayAccess,
-    ModelCapabilities, ModelMutationReceipt, ModelOptionsResult, ModelProvider, Notice,
-    ProfileModelPin, ProfileRow, ProfilesConfigureResult, ProfilesCreateResult,
-    ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
-    PromptSubmitResult, ProtocolError, SessionCompressResult, SessionCorrectionResult,
-    SessionCreateResult, SessionEventsSinceResult, SessionHistoryResult, SessionInfoLite,
-    SessionListResult, SessionResumeResult, SessionRow, Timeline, base64_data_url, decode_data_url,
-    encode_base64, encode_path_segment, flatten_project_sessions, import_hermes_session,
-    list_local_gateway_sessions, list_remote_sessions, probe_remote_auth, profile_rest_request,
-    read_gateway_media_for, resolve_target, sign_in_remote_with_provider,
+    ApprovalRequest, AttachedImageResult, AuthProvider, ClientIdentity, ConfigFieldSchema,
+    ConfigSchemaResponse, ConfigSetReceipt, Connection, Endpoint, FileAttachResult, GatewayClient,
+    GatewayEvent, LocalGatewayAccess, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
+    ModelOptionsResult, ModelProvider, Notice, ProfileModelPin, ProfileRow,
+    ProfilesConfigureResult, ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult,
+    ProfilesListResult, ProfilesSetAssetResult, PromptSubmitResult, ProtocolError,
+    SessionCompressResult, SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult,
+    SessionHistoryResult, SessionInfoLite, SessionListResult, SessionMessagesResult,
+    SessionResumeResult, SessionRow, SkillEntry, Timeline, ToolsetEntry, base64_data_url,
+    decode_data_url, encode_base64, encode_path_segment, flatten_project_sessions,
+    import_hermes_session, list_local_gateway_sessions, list_remote_sessions, probe_remote_auth,
+    profile_rest_request, read_gateway_media_for, resolve_target, sign_in_remote_with_provider,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -168,6 +171,14 @@ pub enum AgentSection {
     General,
     Instructions,
     Model,
+    Chat,
+    Memory,
+    Workspace,
+    Limits,
+    Safety,
+    Skills,
+    Toolsets,
+    McpServers,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -301,6 +312,8 @@ pub struct State {
     pub timeline: Timeline,
     /// Tool-action groups the user expanded; groups start collapsed.
     pub expanded_tool_groups: HashSet<String>,
+    /// Individual tool actions the user expanded to show their content (epoch + entry id).
+    pub expanded_tool_actions: HashSet<String>,
     /// How new live tool actions are previewed while their group is collapsed.
     pub tool_action_preview_mode: ToolActionPreview,
     /// Transient preview of the newest live action in a collapsed group.
@@ -348,6 +361,32 @@ pub struct State {
     pub agent_soul_baseline: String,
     pub agent_soul_busy: bool,
     agent_soul_seq: u64,
+    pub agent_description_draft: TextEdit,
+    pub agent_description_baseline: String,
+    pub agent_description_busy: bool,
+    agent_description_seq: u64,
+    pub agent_disabled_skills_draft: Vec<String>,
+    pub agent_disabled_skills_baseline: Vec<String>,
+    pub agent_toolsets_pinned_draft: bool,
+    pub agent_toolsets_pinned_baseline: bool,
+    pub agent_toolsets_enabled_draft: Vec<String>,
+    pub agent_toolsets_enabled_baseline: Vec<String>,
+    pub agent_mcp_enabled_draft: Vec<String>,
+    pub agent_mcp_enabled_baseline: Vec<String>,
+    pub agent_capabilities_busy: bool,
+    agent_capabilities_seq: u64,
+    pub agent_config_loading: bool,
+    pub agent_config_busy: bool,
+    agent_config_seq: u64,
+    pub agent_config_for: Option<String>,
+    pub agent_config_schema: HashMap<String, ConfigFieldSchema>,
+    pub agent_config_values: HashMap<String, Value>,
+    pub agent_config_drafts: HashMap<String, Value>,
+    pub agent_config_text_baseline: HashMap<String, String>,
+    pub agent_config_text: HashMap<String, TextEdit>,
+    pub agent_config_select_open: Option<String>,
+    pub agent_config_select_search: TextEdit,
+    demo_agent_configs: HashMap<String, Value>,
     pub agent_model_providers: Vec<ModelProvider>,
     pub agent_model_loading: bool,
     pub agent_model_busy: bool,
@@ -449,6 +488,7 @@ impl State {
             title: "Hermes".to_owned(),
             timeline: Timeline::new(),
             expanded_tool_groups: HashSet::new(),
+            expanded_tool_actions: HashSet::new(),
             tool_action_preview_mode: ToolActionPreview::default(),
             tool_action_preview: None,
             draft: TextEdit::new(""),
@@ -486,6 +526,32 @@ impl State {
             agent_soul_baseline: String::new(),
             agent_soul_busy: false,
             agent_soul_seq: 0,
+            agent_description_draft: TextEdit::new(""),
+            agent_description_baseline: String::new(),
+            agent_description_busy: false,
+            agent_description_seq: 0,
+            agent_disabled_skills_draft: Vec::new(),
+            agent_disabled_skills_baseline: Vec::new(),
+            agent_toolsets_pinned_draft: false,
+            agent_toolsets_pinned_baseline: false,
+            agent_toolsets_enabled_draft: Vec::new(),
+            agent_toolsets_enabled_baseline: Vec::new(),
+            agent_mcp_enabled_draft: Vec::new(),
+            agent_mcp_enabled_baseline: Vec::new(),
+            agent_capabilities_busy: false,
+            agent_capabilities_seq: 0,
+            agent_config_loading: false,
+            agent_config_busy: false,
+            agent_config_seq: 0,
+            agent_config_for: None,
+            agent_config_schema: HashMap::new(),
+            agent_config_values: HashMap::new(),
+            agent_config_drafts: HashMap::new(),
+            agent_config_text_baseline: HashMap::new(),
+            agent_config_text: HashMap::new(),
+            agent_config_select_open: None,
+            agent_config_select_search: TextEdit::new(""),
+            demo_agent_configs: HashMap::new(),
             agent_model_providers: Vec::new(),
             agent_model_loading: false,
             agent_model_busy: false,
@@ -679,12 +745,21 @@ impl State {
         self.agent_soul_draft = TextEdit::new("");
         self.agent_soul_baseline.clear();
         self.agent_soul_seq = self.agent_soul_seq.wrapping_add(1);
+        self.agent_description_draft = TextEdit::new("");
+        self.agent_description_baseline.clear();
+        self.agent_description_busy = false;
+        self.agent_description_seq = self.agent_description_seq.wrapping_add(1);
+        self.clear_agent_capability_drafts();
+        self.agent_capabilities_busy = false;
+        self.agent_capabilities_seq = self.agent_capabilities_seq.wrapping_add(1);
+        self.reset_agent_config();
         self.agent_model_providers.clear();
         self.agent_model_loading = false;
         self.agent_model_seq = self.agent_model_seq.wrapping_add(1);
         self.agent_manage_seq = self.agent_manage_seq.wrapping_add(1);
         self.pending_agent_model_confirmation = None;
         self.expanded_tool_groups.clear();
+        self.expanded_tool_actions.clear();
         self.clear_tool_action_preview();
         self.reset_event_replay();
         self.sessions.clear();
@@ -893,6 +968,16 @@ impl State {
         self.agent_describe_loading = false;
         self.agent_soul_draft = TextEdit::new("");
         self.agent_soul_baseline.clear();
+        self.agent_soul_busy = false;
+        self.agent_soul_seq = self.agent_soul_seq.wrapping_add(1);
+        self.agent_description_draft = TextEdit::new("");
+        self.agent_description_baseline.clear();
+        self.agent_description_busy = false;
+        self.agent_description_seq = self.agent_description_seq.wrapping_add(1);
+        self.clear_agent_capability_drafts();
+        self.agent_capabilities_busy = false;
+        self.agent_capabilities_seq = self.agent_capabilities_seq.wrapping_add(1);
+        self.reset_agent_config();
         self.agent_model_providers.clear();
         self.agent_model_loading = false;
         self.pending_agent_model_confirmation = None;
@@ -907,6 +992,9 @@ impl State {
             || self.agent_manage_busy
             || self.agent_soul_busy
             || self.agent_model_busy
+            || self.agent_description_busy
+            || self.agent_capabilities_busy
+            || self.agent_config_busy
         {
             return;
         }
@@ -923,6 +1011,9 @@ impl State {
             || self.agent_manage_busy
             || self.agent_soul_busy
             || self.agent_model_busy
+            || self.agent_description_busy
+            || self.agent_capabilities_busy
+            || self.agent_config_busy
         {
             return;
         }
@@ -953,12 +1044,74 @@ impl State {
     pub fn set_agent_section(&mut self, section: AgentSection) {
         self.agent_section = section;
         self.agent_error = None;
-        if matches!(section, AgentSection::Instructions | AgentSection::Model) {
+        self.agent_config_select_open = None;
+        self.agent_config_select_search = TextEdit::new("");
+        if matches!(
+            section,
+            AgentSection::Instructions
+                | AgentSection::Model
+                | AgentSection::Skills
+                | AgentSection::Toolsets
+                | AgentSection::McpServers
+        ) {
             self.load_agent_describe();
+        }
+        if crate::agent_config::is_config_section(section) {
+            self.load_agent_config();
         }
         if section == AgentSection::Model {
             self.load_agent_models();
         }
+    }
+
+    fn clear_agent_capability_drafts(&mut self) {
+        self.agent_disabled_skills_draft.clear();
+        self.agent_disabled_skills_baseline.clear();
+        self.agent_toolsets_pinned_draft = false;
+        self.agent_toolsets_pinned_baseline = false;
+        self.agent_toolsets_enabled_draft.clear();
+        self.agent_toolsets_enabled_baseline.clear();
+        self.agent_mcp_enabled_draft.clear();
+        self.agent_mcp_enabled_baseline.clear();
+    }
+
+    fn adopt_agent_describe(&mut self, desc: ProfilesDescribeResult, name: String) {
+        let soul_untouched = self.agent_soul_draft.text == self.agent_soul_baseline;
+        if soul_untouched {
+            self.agent_soul_baseline = desc.soul.clone();
+            self.agent_soul_draft = TextEdit::new(desc.soul.clone());
+        }
+        let description_untouched =
+            self.agent_description_draft.text == self.agent_description_baseline;
+        if description_untouched {
+            self.agent_description_baseline = desc.description.clone();
+            self.agent_description_draft = TextEdit::new(desc.description.clone());
+        }
+        self.agent_disabled_skills_baseline = desc
+            .skills
+            .iter()
+            .filter(|skill| !skill.enabled)
+            .map(|skill| skill.name.clone())
+            .collect();
+        self.agent_disabled_skills_draft = self.agent_disabled_skills_baseline.clone();
+        self.agent_toolsets_pinned_baseline = desc.toolsets_pinned;
+        self.agent_toolsets_pinned_draft = desc.toolsets_pinned;
+        self.agent_toolsets_enabled_baseline = desc
+            .toolsets
+            .iter()
+            .filter(|toolset| toolset.enabled)
+            .map(|toolset| toolset.name.clone())
+            .collect();
+        self.agent_toolsets_enabled_draft = self.agent_toolsets_enabled_baseline.clone();
+        self.agent_mcp_enabled_baseline = desc
+            .mcp_servers
+            .iter()
+            .filter(|server| server.enabled)
+            .map(|server| server.name.clone())
+            .collect();
+        self.agent_mcp_enabled_draft = self.agent_mcp_enabled_baseline.clone();
+        self.agent_describe_for = Some(name);
+        self.agent_describe = Some(desc);
     }
 
     pub fn load_agent_describe(&mut self) {
@@ -974,20 +1127,22 @@ impl State {
                 .get(&name)
                 .cloned()
                 .unwrap_or_else(|| demo_soul_for(&row));
-            self.agent_describe = Some(ProfilesDescribeResult {
+            let (skills, toolsets, mcp_servers) = demo_agent_capabilities();
+            let desc = ProfilesDescribeResult {
                 name: name.clone(),
                 description: row.description.clone(),
-                soul: soul.clone(),
+                soul,
                 model: ProfileModelPin {
                     provider: row.provider.clone().unwrap_or_default(),
                     default: row.model.clone().unwrap_or_default(),
                 },
+                skills,
+                toolsets,
                 toolsets_pinned: false,
-            });
-            self.agent_describe_for = Some(name);
+                mcp_servers,
+            };
             self.agent_describe_loading = false;
-            self.agent_soul_draft = TextEdit::new(soul.clone());
-            self.agent_soul_baseline = soul;
+            self.adopt_agent_describe(desc, name);
             return;
         }
         if self.agent_describe_loading {
@@ -1027,13 +1182,7 @@ impl State {
                 s.agent_describe_loading = false;
                 match result {
                     Ok(desc) => {
-                        let untouched = s.agent_soul_draft.text == s.agent_soul_baseline;
-                        s.agent_describe_for = Some(requested);
-                        if untouched {
-                            s.agent_soul_baseline = desc.soul.clone();
-                            s.agent_soul_draft = TextEdit::new(desc.soul.clone());
-                        }
-                        s.agent_describe = Some(desc);
+                        s.adopt_agent_describe(desc, requested);
                         s.agent_error = None;
                     }
                     Err(error) => {
@@ -1133,6 +1282,926 @@ impl State {
 
     pub fn agent_soul_dirty(&self) -> bool {
         self.agent_soul_draft.text != self.agent_soul_baseline
+    }
+
+    pub fn agent_description_dirty(&self) -> bool {
+        self.agent_description_draft.text != self.agent_description_baseline
+    }
+
+    pub fn cancel_agent_description(&mut self) {
+        if self.agent_description_busy {
+            return;
+        }
+        self.agent_description_draft = TextEdit::new(self.agent_description_baseline.clone());
+        self.agent_error = None;
+    }
+
+    pub fn save_agent_description(&mut self) {
+        if self.agent_description_busy {
+            return;
+        }
+        let Some(name) = self.agent_settings_profile.clone() else {
+            return;
+        };
+        let content = self.agent_description_draft.text.trim().to_owned();
+        if self.agent_describe_for.as_deref() == Some(name.as_str())
+            && content == self.agent_description_baseline
+        {
+            return;
+        }
+        self.agent_error = None;
+        if self.demo {
+            if let Some(row) = self.profiles.iter_mut().find(|row| row.name == name) {
+                row.description = content.clone();
+            }
+            if let Some(desc) = self.agent_describe.as_mut() {
+                desc.description = content.clone();
+            }
+            self.agent_description_baseline = content.clone();
+            self.agent_description_draft = TextEdit::new(content);
+            self.note = Some("Agent description saved.".to_owned());
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            self.agent_error = Some("Not connected to a gateway.".to_owned());
+            return;
+        };
+        self.agent_description_busy = true;
+        self.agent_description_seq = self.agent_description_seq.wrapping_add(1);
+        let seq = self.agent_description_seq;
+        let generation = self.connect_gen;
+        let _ = rune::task::spawn("hermes agent description save", move || {
+            let result = client
+                .request_for_profile(
+                    &name,
+                    "profiles.configure",
+                    profile_description_params(&name, &content),
+                )
+                .and_then(|value| {
+                    parse_value::<ProfilesConfigureResult>(value, "profiles.configure")
+                });
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.agent_description_seq != seq {
+                    return;
+                }
+                s.agent_description_busy = false;
+                match result {
+                    Ok(result) if result.applied.description == Some(true) => {
+                        if s.agent_settings_profile.as_deref() == Some(name.as_str()) {
+                            if let Some(row) = s.profiles.iter_mut().find(|row| row.name == name) {
+                                row.description = content.clone();
+                            }
+                            if let Some(desc) = s.agent_describe.as_mut() {
+                                desc.description = content.clone();
+                            }
+                            s.agent_description_baseline = content.clone();
+                            if s.agent_description_draft.text.trim() == content {
+                                s.agent_description_draft = TextEdit::new(content.clone());
+                            }
+                        }
+                        s.agent_error = None;
+                        s.note = Some("Agent description saved.".to_owned());
+                    }
+                    Ok(_) => {
+                        s.agent_error =
+                            Some("The gateway did not save the agent description.".to_owned());
+                    }
+                    Err(error) => {
+                        s.agent_error = Some(format!(
+                            "Could not save agent description: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn agent_skills_dirty(&self) -> bool {
+        !names_same_set(
+            &self.agent_disabled_skills_draft,
+            &self.agent_disabled_skills_baseline,
+        )
+    }
+
+    pub fn toggle_agent_skill(&mut self, index: usize) {
+        if self.agent_capabilities_busy || self.agent_describe_loading {
+            return;
+        }
+        let Some(name) = self
+            .agent_describe
+            .as_ref()
+            .and_then(|desc| desc.skills.get(index))
+            .map(|skill| skill.name.clone())
+        else {
+            return;
+        };
+        if let Some(position) = self
+            .agent_disabled_skills_draft
+            .iter()
+            .position(|candidate| candidate == &name)
+        {
+            self.agent_disabled_skills_draft.remove(position);
+        } else {
+            self.agent_disabled_skills_draft.push(name);
+        }
+        self.agent_error = None;
+    }
+
+    pub fn cancel_agent_skills(&mut self) {
+        if self.agent_capabilities_busy {
+            return;
+        }
+        self.agent_disabled_skills_draft = self.agent_disabled_skills_baseline.clone();
+        self.agent_error = None;
+    }
+
+    fn ordered_disabled_skills(&self) -> Vec<String> {
+        let mut ordered = Vec::new();
+        if let Some(desc) = &self.agent_describe {
+            for skill in &desc.skills {
+                if self.agent_disabled_skills_draft.contains(&skill.name) {
+                    ordered.push(skill.name.clone());
+                }
+            }
+        }
+        for name in &self.agent_disabled_skills_draft {
+            if !ordered.contains(name) {
+                ordered.push(name.clone());
+            }
+        }
+        ordered
+    }
+
+    fn submit_capability_save(
+        &mut self,
+        job: &'static str,
+        params: Value,
+        apply: impl Fn(&mut State, &ProfilesConfigureResult) -> bool + Send + 'static,
+    ) -> bool {
+        let Some(name) = self.agent_settings_profile.clone() else {
+            return false;
+        };
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            self.agent_error = Some("Not connected to a gateway.".to_owned());
+            return false;
+        };
+        self.agent_capabilities_busy = true;
+        self.agent_capabilities_seq = self.agent_capabilities_seq.wrapping_add(1);
+        let seq = self.agent_capabilities_seq;
+        let generation = self.connect_gen;
+        let _ = rune::task::spawn(job, move || {
+            let result = client
+                .request_for_profile(&name, "profiles.configure", params)
+                .and_then(|value| {
+                    parse_value::<ProfilesConfigureResult>(value, "profiles.configure")
+                });
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.agent_capabilities_seq != seq {
+                    return;
+                }
+                s.agent_capabilities_busy = false;
+                match result {
+                    Ok(result) => {
+                        if apply(s, &result) {
+                            s.agent_error = None;
+                        } else {
+                            s.agent_error =
+                                Some("The gateway did not save the agent capabilities.".to_owned());
+                        }
+                    }
+                    Err(error) => {
+                        s.agent_error = Some(format!(
+                            "Could not save agent capabilities: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+        true
+    }
+
+    pub fn save_agent_skills(&mut self) {
+        if self.agent_capabilities_busy || !self.agent_skills_dirty() {
+            return;
+        }
+        let Some(name) = self.agent_settings_profile.clone() else {
+            return;
+        };
+        let disabled = self.ordered_disabled_skills();
+        self.agent_error = None;
+        if self.demo {
+            if let Some(desc) = self.agent_describe.as_mut() {
+                for skill in &mut desc.skills {
+                    skill.enabled = !disabled.contains(&skill.name);
+                }
+            }
+            self.agent_disabled_skills_baseline = disabled;
+            self.agent_disabled_skills_draft = self.agent_disabled_skills_baseline.clone();
+            self.note = Some("Agent skills updated.".to_owned());
+            return;
+        }
+        let params = profile_skills_params(&name, &disabled);
+        let skill_name = name.clone();
+        let skill_disabled = disabled.clone();
+        let _ =
+            self.submit_capability_save("hermes agent skills save", params, move |s, result| {
+                if result.applied.skills != Some(true) {
+                    return false;
+                }
+                if s.agent_settings_profile.as_deref() == Some(skill_name.as_str()) {
+                    if let Some(desc) = s.agent_describe.as_mut() {
+                        for skill in &mut desc.skills {
+                            skill.enabled = !skill_disabled.contains(&skill.name);
+                        }
+                    }
+                    s.agent_disabled_skills_baseline = skill_disabled.clone();
+                    s.agent_disabled_skills_draft = skill_disabled.clone();
+                }
+                s.note = Some("Agent skills updated.".to_owned());
+                true
+            });
+    }
+
+    pub fn agent_toolsets_dirty(&self) -> bool {
+        self.agent_toolsets_pinned_draft != self.agent_toolsets_pinned_baseline
+            || (self.agent_toolsets_pinned_draft
+                && !names_same_set(
+                    &self.agent_toolsets_enabled_draft,
+                    &self.agent_toolsets_enabled_baseline,
+                ))
+    }
+
+    pub fn effective_toolset_enabled(&self, index: usize) -> bool {
+        let Some(toolset) = self
+            .agent_describe
+            .as_ref()
+            .and_then(|desc| desc.toolsets.get(index))
+        else {
+            return false;
+        };
+        if self.agent_toolsets_pinned_draft {
+            self.agent_toolsets_enabled_draft.contains(&toolset.name)
+        } else {
+            toolset.enabled
+        }
+    }
+
+    pub fn toggle_agent_toolset(&mut self, index: usize) {
+        if self.agent_capabilities_busy || self.agent_describe_loading {
+            return;
+        }
+        let Some(name) = self
+            .agent_describe
+            .as_ref()
+            .and_then(|desc| desc.toolsets.get(index).map(|toolset| toolset.name.clone()))
+        else {
+            return;
+        };
+        if !self.agent_toolsets_pinned_draft {
+            self.agent_toolsets_pinned_draft = true;
+            self.agent_toolsets_enabled_draft = self
+                .agent_describe
+                .as_ref()
+                .map(|desc| {
+                    desc.toolsets
+                        .iter()
+                        .filter(|toolset| toolset.enabled)
+                        .map(|toolset| toolset.name.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+        }
+        if let Some(position) = self
+            .agent_toolsets_enabled_draft
+            .iter()
+            .position(|candidate| candidate == &name)
+        {
+            self.agent_toolsets_enabled_draft.remove(position);
+        } else {
+            self.agent_toolsets_enabled_draft.push(name);
+        }
+        self.agent_error = None;
+    }
+
+    pub fn reset_agent_toolsets_to_default(&mut self) {
+        if self.agent_capabilities_busy || self.agent_describe_loading {
+            return;
+        }
+        self.agent_toolsets_pinned_draft = false;
+        self.agent_toolsets_enabled_draft.clear();
+        self.agent_error = None;
+    }
+
+    pub fn cancel_agent_toolsets(&mut self) {
+        if self.agent_capabilities_busy {
+            return;
+        }
+        self.agent_toolsets_pinned_draft = self.agent_toolsets_pinned_baseline;
+        self.agent_toolsets_enabled_draft = self.agent_toolsets_enabled_baseline.clone();
+        self.agent_error = None;
+    }
+
+    fn ordered_enabled_toolsets(&self) -> Vec<String> {
+        if !self.agent_toolsets_pinned_draft {
+            return Vec::new();
+        }
+        let mut ordered = Vec::new();
+        if let Some(desc) = &self.agent_describe {
+            for toolset in &desc.toolsets {
+                if self.agent_toolsets_enabled_draft.contains(&toolset.name) {
+                    ordered.push(toolset.name.clone());
+                }
+            }
+        }
+        for name in &self.agent_toolsets_enabled_draft {
+            if !ordered.contains(name) {
+                ordered.push(name.clone());
+            }
+        }
+        ordered
+    }
+
+    pub fn save_agent_toolsets(&mut self) {
+        if self.agent_capabilities_busy || !self.agent_toolsets_dirty() {
+            return;
+        }
+        let Some(name) = self.agent_settings_profile.clone() else {
+            return;
+        };
+        let pinned = self.agent_toolsets_pinned_draft;
+        let enabled = self.ordered_enabled_toolsets();
+        self.agent_error = None;
+        if self.demo {
+            if let Some(desc) = self.agent_describe.as_mut() {
+                desc.toolsets_pinned = pinned;
+                for toolset in &mut desc.toolsets {
+                    if pinned {
+                        toolset.enabled = enabled.contains(&toolset.name);
+                    } else {
+                        toolset.enabled = demo_default_toolset_enabled(&toolset.name);
+                    }
+                }
+            }
+            self.agent_toolsets_pinned_baseline = pinned;
+            self.agent_toolsets_enabled_baseline = if pinned {
+                enabled.clone()
+            } else {
+                self.agent_describe
+                    .as_ref()
+                    .map(|desc| {
+                        desc.toolsets
+                            .iter()
+                            .filter(|toolset| toolset.enabled)
+                            .map(|toolset| toolset.name.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+            self.agent_toolsets_enabled_draft = self.agent_toolsets_enabled_baseline.clone();
+            self.agent_toolsets_pinned_draft = pinned;
+            self.note = Some("Agent toolsets updated.".to_owned());
+            return;
+        }
+        let params = profile_toolsets_params(&name, &enabled);
+        let _ =
+            self.submit_capability_save("hermes agent toolsets save", params, move |s, result| {
+                if result.applied.toolsets != Some(true) {
+                    return false;
+                }
+                if s.agent_settings_profile.as_deref() == Some(name.as_str()) {
+                    if let Some(desc) = s.agent_describe.as_mut() {
+                        desc.toolsets_pinned = pinned;
+                        if pinned {
+                            for toolset in &mut desc.toolsets {
+                                toolset.enabled = enabled.contains(&toolset.name);
+                            }
+                        }
+                    }
+                    s.agent_toolsets_pinned_baseline = pinned;
+                    s.agent_toolsets_pinned_draft = pinned;
+                    if pinned {
+                        s.agent_toolsets_enabled_baseline = enabled.clone();
+                    } else {
+                        s.agent_toolsets_enabled_baseline = s
+                            .agent_describe
+                            .as_ref()
+                            .map(|desc| {
+                                desc.toolsets
+                                    .iter()
+                                    .filter(|toolset| toolset.enabled)
+                                    .map(|toolset| toolset.name.clone())
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                    }
+                    s.agent_toolsets_enabled_draft = s.agent_toolsets_enabled_baseline.clone();
+                    if !pinned {
+                        s.agent_describe_for = None;
+                        s.load_agent_describe();
+                    }
+                }
+                s.note = Some("Agent toolsets updated.".to_owned());
+                true
+            });
+    }
+
+    pub fn agent_mcp_dirty(&self) -> bool {
+        !names_same_set(
+            &self.agent_mcp_enabled_draft,
+            &self.agent_mcp_enabled_baseline,
+        )
+    }
+
+    pub fn toggle_agent_mcp(&mut self, index: usize) {
+        if self.agent_capabilities_busy || self.agent_describe_loading {
+            return;
+        }
+        let Some(name) = self
+            .agent_describe
+            .as_ref()
+            .and_then(|desc| desc.mcp_servers.get(index))
+            .map(|server| server.name.clone())
+        else {
+            return;
+        };
+        if let Some(position) = self
+            .agent_mcp_enabled_draft
+            .iter()
+            .position(|candidate| candidate == &name)
+        {
+            self.agent_mcp_enabled_draft.remove(position);
+        } else {
+            self.agent_mcp_enabled_draft.push(name);
+        }
+        self.agent_error = None;
+    }
+
+    pub fn cancel_agent_mcp(&mut self) {
+        if self.agent_capabilities_busy {
+            return;
+        }
+        self.agent_mcp_enabled_draft = self.agent_mcp_enabled_baseline.clone();
+        self.agent_error = None;
+    }
+
+    fn ordered_enabled_mcp(&self) -> Vec<String> {
+        let mut ordered = Vec::new();
+        if let Some(desc) = &self.agent_describe {
+            for server in &desc.mcp_servers {
+                if self.agent_mcp_enabled_draft.contains(&server.name) {
+                    ordered.push(server.name.clone());
+                }
+            }
+        }
+        for name in &self.agent_mcp_enabled_draft {
+            if !ordered.contains(name) {
+                ordered.push(name.clone());
+            }
+        }
+        ordered
+    }
+
+    pub fn save_agent_mcp(&mut self) {
+        if self.agent_capabilities_busy || !self.agent_mcp_dirty() {
+            return;
+        }
+        let Some(name) = self.agent_settings_profile.clone() else {
+            return;
+        };
+        let enabled = self.ordered_enabled_mcp();
+        self.agent_error = None;
+        if self.demo {
+            if let Some(desc) = self.agent_describe.as_mut() {
+                for server in &mut desc.mcp_servers {
+                    server.enabled = enabled.contains(&server.name);
+                }
+            }
+            self.agent_mcp_enabled_baseline = enabled.clone();
+            self.agent_mcp_enabled_draft = enabled;
+            self.note = Some("Agent MCP servers updated.".to_owned());
+            return;
+        }
+        let params = profile_mcp_servers_params(&name, &enabled);
+        let _ = self.submit_capability_save(
+            "hermes agent mcp servers save",
+            params,
+            move |s, result| {
+                if result.applied.mcp_servers != Some(true) {
+                    return false;
+                }
+                if s.agent_settings_profile.as_deref() == Some(name.as_str()) {
+                    if let Some(desc) = s.agent_describe.as_mut() {
+                        for server in &mut desc.mcp_servers {
+                            server.enabled = enabled.contains(&server.name);
+                        }
+                    }
+                    s.agent_mcp_enabled_baseline = enabled.clone();
+                    s.agent_mcp_enabled_draft = enabled.clone();
+                }
+                s.note = Some("Agent MCP servers updated.".to_owned());
+                true
+            },
+        );
+    }
+
+    // ── Schema-driven agent config sections (Chat/Memory/Workspace/Limits/Safety) ───────────
+
+    fn reset_agent_config(&mut self) {
+        self.agent_config_loading = false;
+        self.agent_config_busy = false;
+        self.agent_config_seq = self.agent_config_seq.wrapping_add(1);
+        self.agent_config_for = None;
+        self.agent_config_schema.clear();
+        self.agent_config_values.clear();
+        self.agent_config_drafts.clear();
+        self.agent_config_text_baseline.clear();
+        self.agent_config_text.clear();
+        self.agent_config_select_open = None;
+        self.agent_config_select_search = TextEdit::new("");
+    }
+
+    fn apply_agent_config_loaded(
+        &mut self,
+        schema: ConfigSchemaResponse,
+        config: &Value,
+        name: String,
+    ) {
+        self.agent_config_schema = schema.fields_map();
+        self.agent_config_values.clear();
+        self.agent_config_drafts.clear();
+        self.agent_config_text_baseline.clear();
+        self.agent_config_text.clear();
+        self.agent_config_select_open = None;
+        self.agent_config_select_search = TextEdit::new("");
+        for spec in crate::agent_config::all_fields() {
+            let kind =
+                crate::agent_config::effective_kind(spec, self.agent_config_schema.get(spec.key));
+            let value = crate::agent_config::get_dotted(config, spec.key)
+                .cloned()
+                .unwrap_or_else(|| default_agent_config_value(kind));
+            self.agent_config_values
+                .insert(spec.key.to_owned(), value.clone());
+            self.agent_config_drafts
+                .insert(spec.key.to_owned(), value.clone());
+            if matches!(
+                kind,
+                crate::agent_config::FieldKind::Number
+                    | crate::agent_config::FieldKind::String
+                    | crate::agent_config::FieldKind::Text
+                    | crate::agent_config::FieldKind::List
+            ) {
+                let text = crate::agent_config::text_for_value(kind, Some(&value));
+                self.agent_config_text_baseline
+                    .insert(spec.key.to_owned(), text.clone());
+                self.agent_config_text
+                    .insert(spec.key.to_owned(), TextEdit::new(text));
+            }
+        }
+        self.agent_config_for = Some(name);
+        self.agent_config_loading = false;
+    }
+
+    pub fn load_agent_config(&mut self) {
+        let Some(name) = self.agent_settings_profile.clone() else {
+            return;
+        };
+        if self.agent_config_for.as_deref() == Some(name.as_str())
+            && !self.agent_config_schema.is_empty()
+        {
+            self.agent_config_loading = false;
+            return;
+        }
+        if self.agent_config_loading {
+            return;
+        }
+        if self.demo {
+            let config = self
+                .demo_agent_configs
+                .entry(name.clone())
+                .or_insert_with(crate::agent_config::demo_config)
+                .clone();
+            self.apply_agent_config_loaded(crate::agent_config::demo_schema(), &config, name);
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            self.agent_error = Some("Not connected to a gateway.".to_owned());
+            return;
+        };
+        let Some(profile_home) = self
+            .profiles
+            .iter()
+            .find(|row| row.name == name)
+            .map(|row| row.path.clone())
+        else {
+            return;
+        };
+        let endpoint = self.endpoint.clone();
+        let local_http = self.local_http.clone();
+        self.agent_config_loading = true;
+        self.agent_config_seq = self.agent_config_seq.wrapping_add(1);
+        let seq = self.agent_config_seq;
+        let generation = self.connect_gen;
+        let requested = name.clone();
+        let _ = rune::task::spawn("hermes agent config load", move || {
+            let query = encode_path_segment(&requested);
+            let result = profile_rest_request(
+                &endpoint,
+                local_http.as_ref(),
+                Some(&profile_home),
+                "GET",
+                &format!("/api/config?profile={query}"),
+                None,
+            )
+            .and_then(|config| {
+                let schema = profile_rest_request(
+                    &endpoint,
+                    local_http.as_ref(),
+                    Some(&profile_home),
+                    "GET",
+                    &format!("/api/config/schema?profile={query}"),
+                    None,
+                )?;
+                let schema = parse_value::<ConfigSchemaResponse>(schema, "/api/config/schema")?;
+                Ok((schema, config))
+            });
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.agent_config_seq != seq
+                    || s.agent_settings_profile.as_deref() != Some(requested.as_str())
+                {
+                    return;
+                }
+                s.agent_config_loading = false;
+                match result {
+                    Ok((schema, config)) => {
+                        if config.is_object() {
+                            s.apply_agent_config_loaded(schema, &config, requested);
+                            s.agent_error = None;
+                        } else {
+                            s.agent_error = Some(
+                                "The gateway returned an invalid agent configuration.".to_owned(),
+                            );
+                        }
+                    }
+                    Err(error) => {
+                        s.agent_error = Some(format!(
+                            "Could not load agent configuration: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn agent_config_dirty(&self) -> bool {
+        for spec in crate::agent_config::all_fields() {
+            if !self.agent_config_values.contains_key(spec.key) {
+                continue;
+            }
+            let kind =
+                crate::agent_config::effective_kind(spec, self.agent_config_schema.get(spec.key));
+            match kind {
+                crate::agent_config::FieldKind::Bool | crate::agent_config::FieldKind::Select => {
+                    if self.agent_config_drafts.get(spec.key)
+                        != self.agent_config_values.get(spec.key)
+                    {
+                        return true;
+                    }
+                }
+                _ => {
+                    if let Some(edit) = self.agent_config_text.get(spec.key) {
+                        let baseline = self
+                            .agent_config_text_baseline
+                            .get(spec.key)
+                            .map(String::as_str)
+                            .unwrap_or("");
+                        if edit.text != baseline {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    pub fn toggle_agent_config_bool(&mut self, key: &str) {
+        if self.agent_config_busy || self.agent_config_loading {
+            return;
+        }
+        let current = crate::agent_config::value_bool(self.agent_config_drafts.get(key));
+        self.agent_config_drafts
+            .insert(key.to_owned(), Value::Bool(!current));
+        self.agent_error = None;
+    }
+
+    pub fn toggle_agent_config_select(&mut self, key: &str) {
+        if self.agent_config_busy || self.agent_config_loading {
+            return;
+        }
+        if self.agent_config_select_open.as_deref() == Some(key) {
+            self.agent_config_select_open = None;
+        } else {
+            self.agent_config_select_open = Some(key.to_owned());
+            self.agent_config_select_search = TextEdit::new("");
+        }
+        self.agent_error = None;
+    }
+
+    pub fn set_agent_config_option(&mut self, key: &str, value: &str) {
+        if self.agent_config_busy || self.agent_config_loading {
+            return;
+        }
+        self.agent_config_drafts
+            .insert(key.to_owned(), Value::String(value.to_owned()));
+        self.agent_config_select_open = None;
+        self.agent_config_select_search = TextEdit::new("");
+        self.agent_error = None;
+    }
+
+    pub fn cancel_agent_config(&mut self) {
+        if self.agent_config_busy || self.agent_config_loading {
+            return;
+        }
+        self.agent_config_drafts = self.agent_config_values.clone();
+        for spec in crate::agent_config::all_fields() {
+            let kind =
+                crate::agent_config::effective_kind(spec, self.agent_config_schema.get(spec.key));
+            if matches!(
+                kind,
+                crate::agent_config::FieldKind::Number
+                    | crate::agent_config::FieldKind::String
+                    | crate::agent_config::FieldKind::Text
+                    | crate::agent_config::FieldKind::List
+            ) {
+                let text = self
+                    .agent_config_text_baseline
+                    .get(spec.key)
+                    .cloned()
+                    .unwrap_or_default();
+                self.agent_config_text
+                    .insert(spec.key.to_owned(), TextEdit::new(text));
+            }
+        }
+        self.agent_config_select_open = None;
+        self.agent_config_select_search = TextEdit::new("");
+        self.agent_error = None;
+    }
+
+    fn apply_agent_config_updates(&mut self, updates: &[(String, Value)]) {
+        for (key, value) in updates {
+            self.agent_config_values.insert(key.clone(), value.clone());
+            self.agent_config_drafts.insert(key.clone(), value.clone());
+            if let Some(spec) = crate::agent_config::field_spec(key) {
+                let kind =
+                    crate::agent_config::effective_kind(spec, self.agent_config_schema.get(key));
+                if matches!(
+                    kind,
+                    crate::agent_config::FieldKind::Number
+                        | crate::agent_config::FieldKind::String
+                        | crate::agent_config::FieldKind::Text
+                        | crate::agent_config::FieldKind::List
+                ) {
+                    let text = crate::agent_config::text_for_value(kind, Some(value));
+                    self.agent_config_text_baseline
+                        .insert(key.clone(), text.clone());
+                    self.agent_config_text
+                        .insert(key.clone(), TextEdit::new(text));
+                }
+            }
+        }
+        self.agent_config_select_open = None;
+        self.agent_config_select_search = TextEdit::new("");
+    }
+
+    pub fn save_agent_config(&mut self) {
+        if self.agent_config_busy || self.agent_config_loading || !self.agent_config_dirty() {
+            return;
+        }
+        let Some(name) = self.agent_settings_profile.clone() else {
+            return;
+        };
+        let mut updates: Vec<(String, Value)> = Vec::new();
+        for spec in crate::agent_config::all_fields() {
+            if !self.agent_config_values.contains_key(spec.key) {
+                continue;
+            }
+            let kind =
+                crate::agent_config::effective_kind(spec, self.agent_config_schema.get(spec.key));
+            match kind {
+                crate::agent_config::FieldKind::Bool | crate::agent_config::FieldKind::Select => {
+                    let draft = self
+                        .agent_config_drafts
+                        .get(spec.key)
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    if Some(&draft) != self.agent_config_values.get(spec.key) {
+                        updates.push((spec.key.to_owned(), draft));
+                    }
+                }
+                _ => {
+                    let Some(edit) = self.agent_config_text.get(spec.key) else {
+                        continue;
+                    };
+                    let baseline = self
+                        .agent_config_text_baseline
+                        .get(spec.key)
+                        .map(String::as_str)
+                        .unwrap_or("");
+                    if edit.text == baseline {
+                        continue;
+                    }
+                    match crate::agent_config::parse_text(kind, &edit.text, spec.label) {
+                        Ok(value) => {
+                            if Some(&value) != self.agent_config_values.get(spec.key) {
+                                updates.push((spec.key.to_owned(), value));
+                            }
+                        }
+                        Err(message) => {
+                            self.agent_error = Some(message);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if updates.is_empty() {
+            self.agent_error = None;
+            return;
+        }
+        self.agent_error = None;
+        if self.demo {
+            self.apply_agent_config_updates(&updates);
+            let entry = self
+                .demo_agent_configs
+                .entry(name.clone())
+                .or_insert_with(crate::agent_config::demo_config);
+            for (key, value) in &updates {
+                crate::agent_config::set_dotted(entry, key, value.clone());
+            }
+            self.note = Some("Agent configuration saved.".to_owned());
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            self.agent_error = Some("Not connected to a gateway.".to_owned());
+            return;
+        };
+        let Some(profile_home) = self
+            .profiles
+            .iter()
+            .find(|row| row.name == name)
+            .map(|row| row.path.clone())
+        else {
+            return;
+        };
+        let endpoint = self.endpoint.clone();
+        let local_http = self.local_http.clone();
+        let partial = crate::agent_config::nested_partial(&updates);
+        let body = json!({"config": partial});
+        let path = format!("/api/config?profile={}", encode_path_segment(&name));
+        self.agent_config_busy = true;
+        self.agent_config_seq = self.agent_config_seq.wrapping_add(1);
+        let seq = self.agent_config_seq;
+        let generation = self.connect_gen;
+        let request_name = name.clone();
+        let _ = rune::task::spawn("hermes agent config save", move || {
+            let result = profile_rest_request(
+                &endpoint,
+                local_http.as_ref(),
+                Some(&profile_home),
+                "PUT",
+                &path,
+                Some(&body),
+            );
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.agent_config_seq != seq {
+                    return;
+                }
+                s.agent_config_busy = false;
+                match result {
+                    Ok(_) => {
+                        if s.agent_settings_profile.as_deref() == Some(request_name.as_str()) {
+                            s.apply_agent_config_updates(&updates);
+                        }
+                        s.agent_error = None;
+                        s.note = Some("Agent configuration saved.".to_owned());
+                    }
+                    Err(error) => {
+                        s.agent_error = Some(format!(
+                            "Could not save agent configuration: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
     }
 
     pub fn load_agent_models(&mut self) {
@@ -2455,24 +3524,39 @@ impl State {
         self.avatar_photos.attach_waker(avatar_waker);
     }
 
-    /// Start background fetches for image `MEDIA:` directives in the current transcript.
+    /// Start background fetches for image `MEDIA:` directives and tool-action images in the
+    /// current transcript.
     pub fn sync_media(&mut self) {
         let mut paths = Vec::new();
         for entry in self.timeline.entries() {
-            if entry.role != hermes_protocol::EntryRole::Assistant {
-                continue;
-            }
-            for block in crate::markdown::parse_blocks(&entry.text) {
-                if let crate::markdown::Block::Media { path } = block
-                    && crate::media::is_image_path(&path)
-                    && !paths.contains(&path)
-                {
-                    paths.push(path);
+            if entry.role == hermes_protocol::EntryRole::Assistant {
+                for block in crate::markdown::parse_blocks(&entry.text) {
+                    if let crate::markdown::Block::Media { path } = block
+                        && crate::media::is_image_path(&path)
+                        && !paths.contains(&path)
+                    {
+                        paths.push(path);
+                    }
                 }
+            } else if entry.role == hermes_protocol::EntryRole::Tool
+                && let Some(source) = crate::tool_content::image_source(entry)
+                && (crate::media::is_image_path(&source) || source.starts_with("data:image/"))
+                && !paths.contains(&source)
+            {
+                paths.push(source);
             }
         }
         for path in paths {
             if self.media.contains(&path) {
+                continue;
+            }
+            if path.starts_with("data:image/") {
+                match hermes_protocol::decode_data_url(&path) {
+                    Ok(bytes) => self.media.insert_ready(&path, bytes),
+                    Err(error) => self
+                        .media
+                        .insert_failed(&path, format!("Could not decode image data: {error}")),
+                }
                 continue;
             }
             self.media.mark_loading(&path);
@@ -2504,6 +3588,86 @@ impl State {
                 });
             });
         }
+    }
+
+    /// The gateway's compact `session.history` projection omits most tool result bodies. Fetch
+    /// raw REST transcript rows for the selected session and attach their `content` to tool
+    /// entries that still have no result (for example image-analysis text and terminal output).
+    /// Best effort: failures leave the projected transcript intact.
+    fn request_transcript_results(&mut self, session_id: &str) {
+        if self.demo
+            || !self.timeline.entries().iter().any(|entry| {
+                entry.role == hermes_protocol::EntryRole::Tool && entry.result.is_none()
+            })
+        {
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let endpoint = self.endpoint.clone();
+        let local_http = self.local_http.clone();
+        let profile = self.profile.clone();
+        let profile_home = self
+            .profiles
+            .iter()
+            .find(|row| row.name == profile)
+            .map(|row| row.path.trim().to_owned())
+            .filter(|path| !path.is_empty());
+        let local_storage = local_http
+            .clone()
+            .filter(|_| profile == "default" || profile_home.is_some());
+        let generation = self.connect_gen;
+        let history_seq = self.history_seq;
+        let requested = session_id.to_owned();
+        let mut path = format!(
+            "/api/sessions/{}/messages?limit=500&order=latest&include_compacted=true&tool_preview_chars=65536",
+            encode_path_segment(&requested)
+        );
+        if profile != "default" {
+            path.push_str("&profile=");
+            path.push_str(&encode_path_segment(&profile));
+        }
+        let _ = rune::task::spawn("hermes transcript results", move || {
+            let result = if matches!(endpoint, Endpoint::LocalAttach { .. }) {
+                let Some(access) = local_storage.as_ref() else {
+                    return;
+                };
+                profile_rest_request(
+                    &endpoint,
+                    Some(access),
+                    profile_home.as_deref(),
+                    "GET",
+                    &path,
+                    None,
+                )
+            } else {
+                profile_rest_request(
+                    &endpoint,
+                    local_http.as_ref(),
+                    profile_home.as_deref(),
+                    "GET",
+                    &path,
+                    None,
+                )
+            };
+            let result = result
+                .and_then(|value| parse_value::<SessionMessagesResult>(value, "session.messages"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.history_seq != history_seq
+                    || s.selected.as_deref() != Some(requested.as_str())
+                {
+                    return;
+                }
+                if let Ok(page) = result
+                    && s.timeline.apply_tool_results(&page.messages)
+                {
+                    s.sync_media();
+                    tx.instant();
+                }
+            });
+        });
     }
 
     fn reset_event_replay(&mut self) {
@@ -2553,6 +3717,16 @@ impl State {
             {
                 self.clear_tool_action_preview();
             }
+        }
+    }
+
+    pub fn tool_action_expanded(&self, action_id: &str) -> bool {
+        self.expanded_tool_actions.contains(action_id)
+    }
+
+    pub fn toggle_tool_action(&mut self, action_id: &str) {
+        if !self.expanded_tool_actions.remove(action_id) {
+            self.expanded_tool_actions.insert(action_id.to_owned());
         }
     }
 
@@ -3865,6 +5039,9 @@ impl State {
         }
         self.timeline.load_history(&messages);
         self.sync_media();
+        if let Some(id) = self.selected.clone() {
+            self.request_transcript_results(&id);
+        }
         self.loading_history = false;
         self.error = None;
         self.note = None;
@@ -4027,6 +5204,7 @@ impl State {
         self.reset_session_policy_state();
         let row = self.sessions.iter().find(|row| row.id == id).cloned();
         self.expanded_tool_groups.clear();
+        self.expanded_tool_actions.clear();
         self.clear_tool_action_preview();
         if self.demo {
             self.selected = Some(id.to_owned());
@@ -4068,6 +5246,7 @@ impl State {
                     Ok(history) => {
                         s.timeline.load_history(&history.messages);
                         s.sync_media();
+                        s.request_transcript_results(&requested);
                         s.error = None;
                     }
                     Err(error) => {
@@ -4111,6 +5290,7 @@ impl State {
         self.title = "New chat".to_owned();
         self.timeline = Timeline::new();
         self.expanded_tool_groups.clear();
+        self.expanded_tool_actions.clear();
         self.clear_tool_action_preview();
         self.draft.clear();
         self.pending_approval = None;
@@ -4375,6 +5555,9 @@ impl State {
                                 if let Some(messages) = result.messages {
                                     s.timeline.load_history(&messages);
                                     s.sync_media();
+                                    if let Some(id) = active_id.clone() {
+                                        s.request_transcript_results(&id);
+                                    }
                                 } else if let Some(id) = active_id.clone() {
                                     s.select_session(&id);
                                 }
@@ -5646,7 +6829,18 @@ impl State {
         }
         if matches!(
             name,
-            "agents" | "agent-instructions" | "agent-model" | "agent-create"
+            "agents"
+                | "agent-instructions"
+                | "agent-model"
+                | "agent-create"
+                | "agent-chat"
+                | "agent-memory"
+                | "agent-workspace"
+                | "agent-limits"
+                | "agent-safety"
+                | "agent-skills"
+                | "agent-toolsets"
+                | "agent-mcp"
         ) {
             state.selected = Some("demo-rust".to_owned());
             state.title = method_title_for_scene(name).to_owned();
@@ -5659,13 +6853,37 @@ impl State {
             state.load_agent_models();
             match name {
                 "agent-instructions" => {
-                    state.agent_section = AgentSection::Instructions;
+                    state.set_agent_section(AgentSection::Instructions);
                 }
                 "agent-model" => {
-                    state.agent_section = AgentSection::Model;
+                    state.set_agent_section(AgentSection::Model);
                 }
                 "agent-create" => {
                     state.open_create_agent_dialog(None);
+                }
+                "agent-chat" => {
+                    state.set_agent_section(AgentSection::Chat);
+                }
+                "agent-memory" => {
+                    state.set_agent_section(AgentSection::Memory);
+                }
+                "agent-workspace" => {
+                    state.set_agent_section(AgentSection::Workspace);
+                }
+                "agent-limits" => {
+                    state.set_agent_section(AgentSection::Limits);
+                }
+                "agent-safety" => {
+                    state.set_agent_section(AgentSection::Safety);
+                }
+                "agent-skills" => {
+                    state.set_agent_section(AgentSection::Skills);
+                }
+                "agent-toolsets" => {
+                    state.set_agent_section(AgentSection::Toolsets);
+                }
+                "agent-mcp" => {
+                    state.set_agent_section(AgentSection::McpServers);
                 }
                 _ => {}
             }
@@ -6537,8 +7755,100 @@ fn method_title_for_scene(scene: &str) -> &'static str {
         "agent-instructions" => "Agent instructions",
         "agent-model" => "Agent model pin",
         "agent-create" => "New agent dialog",
+        "agent-chat" => "Agent chat settings",
+        "agent-memory" => "Agent memory settings",
+        "agent-workspace" => "Agent workspace settings",
+        "agent-limits" => "Agent limits",
+        "agent-safety" => "Agent safety settings",
+        "agent-skills" => "Agent skills",
+        "agent-toolsets" => "Agent toolsets",
+        "agent-mcp" => "Agent MCP servers",
         _ => "Agent appearance",
     }
+}
+
+fn names_same_set(left: &[String], right: &[String]) -> bool {
+    left.len() == right.len() && left.iter().all(|name| right.contains(name))
+}
+
+fn default_agent_config_value(kind: crate::agent_config::FieldKind) -> Value {
+    use crate::agent_config::FieldKind;
+    match kind {
+        FieldKind::Bool => Value::Bool(false),
+        FieldKind::Number => json!(0),
+        FieldKind::List => Value::Array(Vec::new()),
+        FieldKind::Select | FieldKind::String | FieldKind::Text => Value::String(String::new()),
+    }
+}
+
+fn demo_default_toolset_enabled(name: &str) -> bool {
+    matches!(name, "terminal" | "files" | "web" | "memory")
+}
+
+fn demo_agent_capabilities() -> (Vec<SkillEntry>, Vec<ToolsetEntry>, Vec<McpServerEntry>) {
+    let skills = vec![
+        SkillEntry {
+            name: "browser".to_owned(),
+            enabled: false,
+        },
+        SkillEntry {
+            name: "code-review".to_owned(),
+            enabled: true,
+        },
+        SkillEntry {
+            name: "research".to_owned(),
+            enabled: true,
+        },
+        SkillEntry {
+            name: "writing".to_owned(),
+            enabled: true,
+        },
+    ];
+    let toolsets = [
+        (
+            "terminal",
+            "Terminal",
+            "Run shell commands inside the workspace.",
+            4,
+        ),
+        (
+            "files",
+            "Files",
+            "Read, write and search workspace files.",
+            5,
+        ),
+        ("web", "Web", "Search the web and fetch pages.", 3),
+        ("browser", "Browser", "Drive a real browser session.", 6),
+        ("memory", "Memory", "Store and recall durable memories.", 2),
+        (
+            "delegation",
+            "Delegation",
+            "Spawn sub-agents for parallel work.",
+            2,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, label, description, tool_count)| ToolsetEntry {
+        name: name.to_owned(),
+        label: label.to_owned(),
+        description: description.to_owned(),
+        tool_count,
+        enabled: demo_default_toolset_enabled(name),
+    })
+    .collect();
+    let mcp_servers = vec![
+        McpServerEntry {
+            name: "github".to_owned(),
+            enabled: true,
+            transport: "stdio".to_owned(),
+        },
+        McpServerEntry {
+            name: "postgres".to_owned(),
+            enabled: false,
+            transport: "http".to_owned(),
+        },
+    ];
+    (skills, toolsets, mcp_servers)
 }
 
 fn demo_soul_for(profile: &ProfileRow) -> String {
@@ -7949,6 +9259,210 @@ mod tests {
         assert!(
             !state.agents_open,
             "opening settings replaces an open agents page"
+        );
+    }
+
+    #[test]
+    fn agent_description_and_capabilities_edit_in_demo() {
+        let mut state = State::demo_scene("agents");
+        assert_eq!(state.agent_description_baseline, "Research and summaries");
+        state.agent_description_draft = TextEdit::new("Finds primary sources.");
+        assert!(state.agent_description_dirty());
+        state.cancel_agent_description();
+        assert!(!state.agent_description_dirty());
+        assert_eq!(state.agent_description_draft.text, "Research and summaries");
+
+        state.agent_description_draft = TextEdit::new("Finds primary sources.");
+        state.save_agent_description();
+        let research = state
+            .profiles
+            .iter()
+            .find(|row| row.name == "research")
+            .unwrap();
+        assert_eq!(research.description, "Finds primary sources.");
+        assert_eq!(
+            state
+                .agent_describe
+                .as_ref()
+                .map(|desc| desc.description.as_str()),
+            Some("Finds primary sources.")
+        );
+        assert_eq!(state.agent_description_baseline, "Finds primary sources.");
+        assert!(!state.agent_description_dirty());
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("description saved")
+        );
+
+        assert_eq!(state.agent_disabled_skills_baseline, ["browser"]);
+        assert!(!state.agent_describe.as_ref().unwrap().skills[0].enabled);
+        state.toggle_agent_skill(0);
+        assert!(state.agent_skills_dirty());
+        state.cancel_agent_skills();
+        assert!(!state.agent_skills_dirty());
+        state.toggle_agent_skill(0);
+        assert!(state.agent_skills_dirty());
+        state.save_agent_skills();
+        assert!(state.agent_describe.as_ref().unwrap().skills[0].enabled);
+        assert!(!state.agent_skills_dirty());
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("skills updated")
+        );
+
+        assert!(!state.agent_describe.as_ref().unwrap().toolsets_pinned);
+        assert!(!state.effective_toolset_enabled(3));
+        state.toggle_agent_toolset(3);
+        assert!(state.agent_toolsets_dirty());
+        assert!(state.effective_toolset_enabled(3));
+        state.save_agent_toolsets();
+        assert!(state.agent_describe.as_ref().unwrap().toolsets_pinned);
+        assert!(state.agent_describe.as_ref().unwrap().toolsets[3].enabled);
+        assert!(!state.agent_toolsets_dirty());
+        state.reset_agent_toolsets_to_default();
+        assert!(state.agent_toolsets_dirty());
+        state.save_agent_toolsets();
+        assert!(!state.agent_describe.as_ref().unwrap().toolsets_pinned);
+        assert!(!state.agent_describe.as_ref().unwrap().toolsets[3].enabled);
+        assert!(!state.agent_toolsets_dirty());
+
+        assert_eq!(state.agent_mcp_enabled_baseline, ["github"]);
+        state.toggle_agent_mcp(1);
+        assert!(state.agent_mcp_dirty());
+        state.save_agent_mcp();
+        assert!(state.agent_describe.as_ref().unwrap().mcp_servers[1].enabled);
+        assert!(!state.agent_mcp_dirty());
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("MCP servers updated")
+        );
+    }
+
+    #[test]
+    fn agent_config_sections_edit_persist_and_validate_in_demo() {
+        let mut state = State::demo_scene("agents");
+        state.set_agent_section(AgentSection::Chat);
+        assert!(!state.agent_config_loading);
+        assert_eq!(state.agent_config_for.as_deref(), Some("research"));
+        assert_eq!(
+            state.agent_config_values.get("display.personality"),
+            Some(&json!("default"))
+        );
+        assert_eq!(
+            state.agent_config_values.get("display.show_reasoning"),
+            Some(&json!(true))
+        );
+        assert!(!state.agent_config_dirty());
+
+        state.toggle_agent_config_bool("display.show_reasoning");
+        assert!(state.agent_config_dirty());
+        state.cancel_agent_config();
+        assert!(!state.agent_config_dirty());
+        assert_eq!(
+            state.agent_config_drafts.get("display.show_reasoning"),
+            Some(&json!(true))
+        );
+
+        state.toggle_agent_config_bool("display.show_reasoning");
+        state.toggle_agent_config_select("display.personality");
+        state.set_agent_config_option("display.personality", "concise");
+        assert_eq!(
+            state.agent_config_drafts.get("display.personality"),
+            Some(&json!("concise"))
+        );
+        state.save_agent_config();
+        assert_eq!(
+            state.agent_config_values.get("display.personality"),
+            Some(&json!("concise"))
+        );
+        assert_eq!(
+            state.agent_config_values.get("display.show_reasoning"),
+            Some(&json!(false))
+        );
+        assert!(!state.agent_config_dirty());
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("configuration saved")
+        );
+
+        state.set_agent_section(AgentSection::Memory);
+        state
+            .agent_config_text
+            .get_mut("compression.protect_last_n")
+            .unwrap()
+            .text = "12".to_owned();
+        assert!(state.agent_config_dirty());
+        state.save_agent_config();
+        assert_eq!(
+            state.agent_config_values.get("compression.protect_last_n"),
+            Some(&json!(12))
+        );
+
+        state
+            .agent_config_text
+            .get_mut("compression.threshold")
+            .unwrap()
+            .text = "not-a-number".to_owned();
+        state.save_agent_config();
+        assert!(
+            state
+                .agent_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Enter a number for Compression threshold")
+        );
+        assert_eq!(
+            state.agent_config_values.get("compression.threshold"),
+            Some(&json!(0.85))
+        );
+        assert!(state.agent_config_dirty());
+        state.cancel_agent_config();
+        assert!(state.agent_error.is_none());
+        assert!(!state.agent_config_dirty());
+
+        state.set_agent_section(AgentSection::Safety);
+        state
+            .agent_config_text
+            .get_mut("command_allowlist")
+            .unwrap()
+            .text = "git status\n cargo test \n\n".to_owned();
+        state.save_agent_config();
+        assert_eq!(
+            state.agent_config_values.get("command_allowlist"),
+            Some(&json!(["git status", "cargo test"]))
+        );
+
+        // Saved demo edits stay with the profile when another agent is selected and back.
+        state.select_agent_for_settings("default");
+        state.set_agent_section(AgentSection::Memory);
+        assert_eq!(
+            state.agent_config_values.get("compression.protect_last_n"),
+            Some(&json!(20))
+        );
+        state.select_agent_for_settings("research");
+        state.set_agent_section(AgentSection::Memory);
+        assert_eq!(
+            state.agent_config_values.get("compression.protect_last_n"),
+            Some(&json!(12))
+        );
+        assert_eq!(
+            state
+                .agent_config_text
+                .get("compression.protect_last_n")
+                .map(|edit| edit.text.as_str()),
+            Some("12")
         );
     }
 

@@ -783,3 +783,69 @@ fn profile_rest_request_renews_an_expired_cookie_session() {
     assert_eq!(patch_calls.load(Ordering::SeqCst), 2);
     server.join().expect("mock server");
 }
+
+#[test]
+fn profile_config_rest_reads_and_writes_scoped_partial_documents() {
+    let (base, requests, server) = spawn_mock(2, |request| {
+        assert_eq!(
+            request
+                .headers
+                .get("x-hermes-session-token")
+                .map(String::as_str),
+            Some("static-token")
+        );
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/config?profile=research") => MockResponse::json(
+                200,
+                r#"{"display":{"personality":"default","show_reasoning":true},"memory":{"memory_enabled":true}}"#,
+            ),
+            ("PUT", "/api/config?profile=research") => {
+                let body: serde_json::Value =
+                    serde_json::from_str(&request.body).expect("JSON body");
+                assert_eq!(
+                    body,
+                    serde_json::json!({
+                        "config": {
+                            "display": {"personality": "concise"},
+                            "memory": {"memory_enabled": false}
+                        }
+                    })
+                );
+                MockResponse::json(200, r#"{"ok":true}"#)
+            }
+            other => MockResponse::json(500, &format!("unexpected route {other:?}")),
+        }
+    });
+    let endpoint = hermes_protocol::Endpoint::Remote {
+        url: base.clone(),
+        token: Some("static-token".to_owned()),
+    };
+    let config = hermes_protocol::profile_rest_request(
+        &endpoint,
+        None,
+        None,
+        "GET",
+        "/api/config?profile=research",
+        None,
+    )
+    .expect("config read succeeds");
+    assert_eq!(config["display"]["personality"], "default");
+    let partial = serde_json::json!({
+        "config": {
+            "display": {"personality": "concise"},
+            "memory": {"memory_enabled": false}
+        }
+    });
+    let saved = hermes_protocol::profile_rest_request(
+        &endpoint,
+        None,
+        None,
+        "PUT",
+        "/api/config?profile=research",
+        Some(&partial),
+    )
+    .expect("config write succeeds");
+    assert_eq!(saved["ok"], true);
+    server.join().expect("mock server");
+    assert_eq!(requests.lock().expect("lock").len(), 2);
+}

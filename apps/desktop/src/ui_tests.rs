@@ -717,6 +717,188 @@ fn tool_action_groups_start_collapsed_by_default() {
 }
 
 #[test]
+fn sync_media_fetches_images_referenced_by_tool_actions() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.runtime_session = Some("live-runtime".to_owned());
+    state.handle_event(GatewayEvent::new(
+        "tool.start",
+        Some("live-runtime"),
+        json!({
+            "tool_id":"vision-1",
+            "name":"vision_analyze",
+            "args":{"image_url":"/tmp/tool-action-image.png","question":"What is this?"}
+        }),
+    ));
+    state.sync_media();
+    assert!(state.media.contains("/tmp/tool-action-image.png"));
+}
+
+#[test]
+fn tool_action_expands_to_show_terminal_command_output_and_exit_code() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.runtime_session = Some("live-runtime".to_owned());
+    state.handle_event(GatewayEvent::new(
+        "tool.start",
+        Some("live-runtime"),
+        json!({
+            "tool_id":"t1",
+            "name":"terminal",
+            "args":{"command":"curl -sL example.com"}
+        }),
+    ));
+    state.handle_event(GatewayEvent::new(
+        "tool.complete",
+        Some("live-runtime"),
+        json!({
+            "tool_id":"t1",
+            "name":"terminal",
+            "args":{"command":"curl -sL example.com"},
+            "result":{
+                "stdout":"200 image/jpeg 812476\nJPEG (2308, 2470)",
+                "stderr":"warn",
+                "exit_code":0
+            },
+            "is_error":false
+        }),
+    ));
+    state.clear_tool_action_preview();
+    let action_key = format!("{}:t1", state.transcript_epoch());
+    let mut rt = runtime(state, true);
+    assert!(!rt.state.tool_action_expanded(&action_key));
+    click(&mut rt, "tool-group-toggle-t1");
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find_by_role("button", "terminal. Show action details")
+            .is_ok(),
+        "expandable action should expose its toggle"
+    );
+
+    click(&mut rt, "tool-action-toggle-t1");
+    assert!(rt.state.tool_action_expanded(&action_key));
+    assert!(rt.animating, "expanding an action should animate");
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    let elements = rt.elements();
+    let text_of = |key: &str| {
+        elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .and_then(|element| element.text.as_deref())
+    };
+    assert_eq!(
+        text_of("tool-group-row-t1-0-output"),
+        Some("200 image/jpeg 812476\nJPEG (2308, 2470)")
+    );
+    assert!(
+        elements
+            .iter()
+            .any(|element| element.text.as_deref() == Some("exit 0"))
+    );
+    assert!(
+        elements
+            .iter()
+            .any(|element| element.text.as_deref() == Some("warn"))
+    );
+    assert!(
+        rt.find_by_role("button", "terminal. Hide action details")
+            .is_ok()
+    );
+}
+
+#[test]
+fn tool_action_expands_to_show_image_analysis_preview_and_text() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.runtime_session = Some("live-runtime".to_owned());
+    state.media.preload_fixture(
+        "/tmp/starship.jpg",
+        include_bytes!("../../../fixtures/demo-cat.png"),
+    );
+    state.handle_event(GatewayEvent::new(
+        "tool.start",
+        Some("live-runtime"),
+        json!({
+            "tool_id":"t1",
+            "name":"vision_analyze",
+            "args":{"image_url":"/tmp/starship.jpg","question":"What is this?"}
+        }),
+    ));
+    state.handle_event(GatewayEvent::new(
+        "tool.complete",
+        Some("live-runtime"),
+        json!({
+            "tool_id":"t1",
+            "name":"vision_analyze",
+            "args":{"image_url":"/tmp/starship.jpg","question":"What is this?"},
+            "result":{"success":true,"analysis":"A rocket lifting off."}
+        }),
+    ));
+    state.clear_tool_action_preview();
+    let mut rt = runtime(state, true);
+    click(&mut rt, "tool-group-toggle-t1");
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "tool-action-toggle-t1");
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("tool-group-row-t1-0-image-media-image").is_some());
+    assert!(rt.find("tool-group-row-t1-0-image-img").is_some());
+    let analysis = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("tool-group-row-t1-0-analysis"))
+        .and_then(|element| element.text);
+    assert_eq!(analysis.as_deref(), Some("Analysis: A rocket lifting off."));
+}
+
+#[test]
+fn historical_image_analysis_from_gateway_tool_result_is_shown() {
+    // session.history omits most tool result bodies; the REST transcript still carries the
+    // vision analysis JSON string. Hydrating it must render the analysis beside the image.
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.runtime_session = Some("live-runtime".to_owned());
+    state.timeline.load_history(&[serde_json::from_value(json!({
+        "role": "tool",
+        "name": "vision_analyze",
+        "tool_call_id": "call_vision",
+        "args": {"image_url": "/tmp/starship.jpg", "question": "What is this?"},
+        "timestamp": 10.0
+    }))
+    .unwrap()]);
+    assert!(
+        state
+            .timeline
+            .apply_tool_results(&[serde_json::from_value(json!({
+                "id": 42,
+                "role": "tool",
+                "tool_name": "vision_analyze",
+                "tool_call_id": "call_vision",
+                "content": "{\n  \"success\": true,\n  \"analysis\": \"A rocket lifting off.\"\n}",
+                "timestamp": 10.0
+            }))
+            .unwrap(),])
+    );
+    state.clear_tool_action_preview();
+    let mut rt = runtime(state, true);
+    click(&mut rt, "tool-group-toggle-history-000");
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "tool-action-toggle-history-000");
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    let analysis = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("tool-group-row-history-000-0-analysis"))
+        .and_then(|element| element.text);
+    assert_eq!(analysis.as_deref(), Some("Analysis: A rocket lifting off."));
+}
+
+#[test]
 fn tool_action_groups_collapse_and_expand_with_animation() {
     let mut state = State::demo_scene("empty");
     state.selected = Some("demo-rust".to_owned());
@@ -942,6 +1124,173 @@ fn new_live_actions_preview_inline_after_the_header_then_hide() {
 }
 
 #[test]
+fn agent_description_and_schema_driven_config_edit_in_demo() {
+    let mut rt = runtime(State::demo_scene("agents"), true);
+    rt.update(|state, tx| {
+        state.agent_description_draft = rune::TextEdit::new("Primary-source research.");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("agent-description-dirty").is_some());
+    click(&mut rt, "agent-description-save");
+    let research = rt
+        .state
+        .profiles
+        .iter()
+        .find(|row| row.name == "research")
+        .unwrap();
+    assert_eq!(research.description, "Primary-source research.");
+    assert!(rt.find("agent-description-dirty").is_none());
+
+    click(&mut rt, "agent-tab-chat");
+    assert!(rt.find("agent-config-section").is_some());
+    assert!(rt.find("agent-config-display-personality-select").is_some());
+    assert!(rt.find("agent-config-display-show_reasoning").is_some());
+    assert!(rt.find("agent-config-timezone-select").is_some());
+    assert!(
+        rt.find("agent-config-agent-image_input_mode-select")
+            .is_some()
+    );
+
+    click(&mut rt, "agent-config-display-personality-select");
+    assert!(
+        rt.find("agent-config-display-personality-option-2")
+            .is_some()
+    );
+    click(&mut rt, "agent-config-display-personality-option-2");
+    assert_eq!(
+        rt.state.agent_config_drafts.get("display.personality"),
+        Some(&json!("concise"))
+    );
+    click(&mut rt, "agent-config-display-show_reasoning");
+    assert_eq!(
+        rt.state.agent_config_drafts.get("display.show_reasoning"),
+        Some(&json!(false))
+    );
+    assert!(rt.find("agent-config-dirty").is_some());
+    click(&mut rt, "agent-config-save");
+    assert_eq!(
+        rt.state.agent_config_values.get("display.personality"),
+        Some(&json!("concise"))
+    );
+    assert_eq!(
+        rt.state.agent_config_values.get("display.show_reasoning"),
+        Some(&json!(false))
+    );
+    assert!(rt.find("agent-config-dirty").is_none());
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("configuration saved")
+    );
+
+    click(&mut rt, "agent-tab-memory");
+    assert!(rt.find("agent-config-memory-provider-select").is_some());
+    assert!(
+        rt.find("agent-config-compression-protect_last_n-input")
+            .is_some()
+    );
+    rt.update(|state, tx| {
+        state
+            .agent_config_text
+            .get_mut("compression.protect_last_n")
+            .unwrap()
+            .text = "12".to_owned();
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    for _ in 0..3 {
+        rt.wheel(800.0, 500.0, -2000.0);
+        rt.frame(1.0 / 60.0);
+    }
+    click(&mut rt, "agent-config-save");
+    assert_eq!(
+        rt.state
+            .agent_config_values
+            .get("compression.protect_last_n"),
+        Some(&json!(12))
+    );
+
+    rt.update(|state, tx| {
+        state
+            .agent_config_text
+            .get_mut("compression.threshold")
+            .unwrap()
+            .text = "oops".to_owned();
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "agent-config-save");
+    assert!(rt.find("agent-error-banner").is_some());
+    assert!(
+        rt.state
+            .agent_error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Enter a number for Compression threshold")
+    );
+    click(&mut rt, "agent-config-cancel");
+    assert!(!rt.state.agent_config_dirty());
+}
+
+#[test]
+fn agent_capability_pages_toggle_and_save_in_demo() {
+    let mut rt = runtime(State::demo_scene("agent-skills"), true);
+    assert!(rt.find("agent-skills").is_some());
+    assert!(rt.find("agent-skill-0").is_some());
+    assert!(rt.find("agent-skill-3").is_some());
+    click(&mut rt, "agent-skill-0");
+    click(&mut rt, "agent-skills-save");
+    let desc = rt.state.agent_describe.as_ref().unwrap();
+    assert!(desc.skills[0].enabled);
+    assert!(!rt.state.agent_skills_dirty());
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("skills updated")
+    );
+
+    let mut rt = runtime(State::demo_scene("agent-toolsets"), true);
+    assert!(rt.find("agent-toolsets").is_some());
+    assert!(rt.find("agent-toolset-0").is_some());
+    assert!(rt.find("agent-toolset-5").is_some());
+    click(&mut rt, "agent-toolset-3");
+    assert!(rt.find("agent-toolsets-mode").is_some());
+    click(&mut rt, "agent-toolsets-save");
+    let desc = rt.state.agent_describe.as_ref().unwrap();
+    assert!(desc.toolsets_pinned);
+    assert!(desc.toolsets[3].enabled);
+    assert!(!rt.state.agent_toolsets_dirty());
+    click(&mut rt, "agent-toolsets-reset-default");
+    click(&mut rt, "agent-toolsets-save");
+    let desc = rt.state.agent_describe.as_ref().unwrap();
+    assert!(!desc.toolsets_pinned);
+    assert!(!desc.toolsets[3].enabled);
+    assert!(!rt.state.agent_toolsets_dirty());
+
+    let mut rt = runtime(State::demo_scene("agent-mcp"), true);
+    assert!(rt.find("agent-mcp").is_some());
+    assert!(rt.find("agent-mcp-0").is_some());
+    assert!(rt.find("agent-mcp-1").is_some());
+    click(&mut rt, "agent-mcp-1");
+    click(&mut rt, "agent-mcp-save");
+    let desc = rt.state.agent_describe.as_ref().unwrap();
+    assert!(desc.mcp_servers[1].enabled);
+    assert!(!rt.state.agent_mcp_dirty());
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("MCP servers updated")
+    );
+}
+
+#[test]
 fn light_scene_uses_the_light_palette() {
     let rt = runtime(State::demo_scene("light"), false);
     assert_eq!(rt.state.appearance, Some(false));
@@ -972,9 +1321,21 @@ fn agents_panel_is_full_size_with_back_button_and_agent_search() {
     assert!(rt.find("agents-back-to-app").is_some());
     assert!(rt.find("agent-search").is_some());
     assert!(rt.find("agent-tabs").is_some());
-    assert!(rt.find("agent-tab-general").is_some());
-    assert!(rt.find("agent-tab-instructions").is_some());
-    assert!(rt.find("agent-tab-model").is_some());
+    for key in [
+        "agent-tab-general",
+        "agent-tab-instructions",
+        "agent-tab-model",
+        "agent-tab-chat",
+        "agent-tab-memory",
+        "agent-tab-workspace",
+        "agent-tab-limits",
+        "agent-tab-safety",
+        "agent-tab-skills",
+        "agent-tab-toolsets",
+        "agent-tab-mcp",
+    ] {
+        assert!(rt.find(key).is_some(), "missing agent page nav `{key}`");
+    }
 
     set_text(&mut rt, |state| {
         state.agent_search = rune::TextEdit::new("program");

@@ -7,11 +7,13 @@
 #![forbid(unsafe_code)]
 
 mod agent_avatar;
+mod agent_config;
 mod markdown;
 mod media;
 mod preferences;
 mod state;
 mod theme;
+mod tool_content;
 #[cfg(test)]
 mod ui_tests;
 mod view;
@@ -204,6 +206,18 @@ fn main() {
             }),
             ("agent-model", |s| *s = State::demo_scene("agent-model")),
             ("agent-create", |s| *s = State::demo_scene("agent-create")),
+            ("agent-chat", |s| *s = State::demo_scene("agent-chat")),
+            ("agent-memory", |s| *s = State::demo_scene("agent-memory")),
+            ("agent-workspace", |s| {
+                *s = State::demo_scene("agent-workspace")
+            }),
+            ("agent-limits", |s| *s = State::demo_scene("agent-limits")),
+            ("agent-safety", |s| *s = State::demo_scene("agent-safety")),
+            ("agent-skills", |s| *s = State::demo_scene("agent-skills")),
+            ("agent-toolsets", |s| {
+                *s = State::demo_scene("agent-toolsets")
+            }),
+            ("agent-mcp", |s| *s = State::demo_scene("agent-mcp")),
             ("attachments", |s| *s = State::demo_scene("attachments")),
             ("media", |s| *s = State::demo_scene("media")),
             ("streaming", |s| *s = State::demo_scene("streaming")),

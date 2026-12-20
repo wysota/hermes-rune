@@ -11,6 +11,7 @@ use rune::{
 use rune_kit_core::{ScrollBar, ScrollBarStyle, glyphs};
 
 use crate::agent_avatar::{self, AGENT_MASKS, AVATAR_GRID, AgentMask};
+use crate::agent_config::{self, FieldKind};
 
 use crate::markdown::{
     Block, Inline, SyntaxClass, SyntaxSpan, TableAlign, highlight_code, parse_blocks, parse_inline,
@@ -1657,6 +1658,11 @@ fn transcript(state: &State, p: &Palette, dark: bool) -> El {
                     None
                 };
                 let preview_id = preview_entry.map(|entry| entry.id.as_str());
+                let epoch = state.transcript_epoch();
+                let expanded_actions: Vec<bool> = slots
+                    .iter()
+                    .map(|entry| state.tool_action_expanded(&format!("{epoch}:{}", entry.id)))
+                    .collect();
                 let version = (
                     dark,
                     open,
@@ -1665,6 +1671,8 @@ fn transcript(state: &State, p: &Palette, dark: bool) -> El {
                     group.duration_seconds.map(f64::to_bits),
                     preview_mode,
                     preview_id,
+                    media_generation,
+                    expanded_actions,
                     slots
                         .iter()
                         .map(|entry| {
@@ -1673,9 +1681,17 @@ fn transcript(state: &State, p: &Palette, dark: bool) -> El {
                                 entry.status as u8,
                                 entry.streaming,
                                 entry.text.as_str(),
-                                entry.title.as_deref(),
-                                entry.detail.as_deref(),
-                                entry.attachments.as_slice(),
+                                (
+                                    entry.title.as_deref(),
+                                    entry.detail.as_deref(),
+                                    entry.tool_name.as_deref(),
+                                    entry.args.as_ref(),
+                                ),
+                                (
+                                    entry.result.as_ref(),
+                                    entry.error.as_deref(),
+                                    entry.attachments.as_slice(),
+                                ),
                                 entry.timestamp.map(f64::to_bits),
                                 entry.finished_at.map(f64::to_bits),
                             )
@@ -1692,6 +1708,7 @@ fn transcript(state: &State, p: &Palette, dark: bool) -> El {
                         (state.tool_action_preview_mode, preview_entry),
                         group,
                         slots,
+                        state,
                         p,
                     )
                 }));
@@ -1945,7 +1962,11 @@ fn render_entry(
                 .child(avatar)
                 .child(bubbles)
         }
-        EntryRole::Tool => tool_row(key, entry, p),
+        EntryRole::Tool => {
+            let action_key = format!("{}:{}", state.transcript_epoch(), entry.id);
+            let expanded = state.tool_action_expanded(&action_key);
+            tool_row(key, action_key, expanded, entry, state, p)
+        }
         EntryRole::System => row().key(key).w_full().justify_center().child(
             col()
                 .max_w(680.0)
@@ -2152,6 +2173,7 @@ fn table_cell(
         .child(body)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tool_group(
     widget_key: String,
     toggle_state_key: String,
@@ -2159,6 +2181,7 @@ fn tool_group(
     preview: (ToolActionPreview, Option<&Entry>),
     group: ToolGroup,
     entries: &[Entry],
+    state: &State,
     p: &Palette,
 ) -> El {
     let (preview_mode, preview_entry) = preview;
@@ -2229,10 +2252,16 @@ fn tool_group(
         .w_full()
         .min_w(0.0)
         .gap(6.0);
+    let epoch = state.transcript_epoch();
     for (offset, entry) in entries.iter().enumerate() {
+        let action_key = format!("{epoch}:{}", entry.id);
+        let expanded = state.tool_action_expanded(&action_key);
         body = body.child(tool_row(
             format!("tool-group-row-{}-{offset}", entry.id),
+            action_key,
+            expanded,
             entry,
+            state,
             p,
         ));
     }
@@ -2244,9 +2273,14 @@ fn tool_group(
             .w_full()
             .min_w(0.0);
         if let Some(entry) = preview_entry {
+            let action_key = format!("{epoch}:{}", entry.id);
+            let expanded = state.tool_action_expanded(&action_key);
             preview_body = preview_body.child(tool_row(
                 format!("tool-group-preview-row-{}", entry.id),
+                action_key,
+                expanded,
                 entry,
+                state,
                 p,
             ));
         }
@@ -2285,54 +2319,222 @@ fn tool_action_preview_label(entry: &Entry) -> String {
     }
 }
 
-fn tool_row(key: String, entry: &Entry, p: &Palette) -> El {
+fn tool_row(
+    key: String,
+    action_state_key: String,
+    expanded: bool,
+    entry: &Entry,
+    state: &State,
+    p: &Palette,
+) -> El {
     let (dot, status_label, status_color) = match entry.status {
         EntryStatus::Running => (p.accent, "running", p.accent),
         EntryStatus::Done => (p.success, "done", p.text_faint),
         EntryStatus::Failed => (p.danger, "failed", p.danger),
     };
-    let mut card = col()
-        .key(key)
+    let content = crate::tool_content::action_content(entry);
+    let expandable = content.has_content();
+    let title = entry.title.clone().unwrap_or_else(|| "Tool".to_owned());
+    let detail = entry.detail.clone().unwrap_or_default();
+    let mut header = row()
         .w_full()
-        .gap(5.0)
+        .items_center()
+        .gap(7.0)
+        .radius(6.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(p.hover)
+        .press_fill(p.selected)
+        .child(if expandable {
+            icon(&glyphs::CHEVRON_DOWN, 12.0)
+                .key(format!("{key}-caret"))
+                .color(p.text_faint)
+                .icon_rotation(if expanded {
+                    0.0
+                } else {
+                    -std::f32::consts::FRAC_PI_2
+                })
+                .motion(Spring::new(0.18, 0.0))
+                .a11y_hidden()
+        } else {
+            el().size(12.0, 12.0)
+        })
+        .child(el().size(7.0, 7.0).radius(3.5).fill(dot))
+        .child(
+            text(title.clone())
+                .font(SMALL_STRONG)
+                .color(p.text)
+                .truncate(),
+        )
+        .child(
+            text(detail.clone())
+                .font(SMALL)
+                .color(p.text_muted)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        )
+        .child(text(status_label).font(SMALL).color(status_color));
+    if expandable {
+        header = header
+            .key(format!("tool-action-toggle-{}", entry.id))
+            .role("button")
+            .label(format!(
+                "{title}{}{}. {}",
+                if detail.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" — {detail}")
+                },
+                if entry.status == EntryStatus::Running {
+                    " (running)"
+                } else {
+                    ""
+                },
+                if expanded {
+                    "Hide action details"
+                } else {
+                    "Show action details"
+                }
+            ))
+            .expanded(expanded)
+            .focusable(true)
+            .press_on_return()
+            .on_press(move |s: &mut State| s.toggle_tool_action(&action_state_key));
+    }
+    let mut card = col()
+        .key(key.clone())
+        .w_full()
+        .gap(6.0)
         .px(12.0)
         .py(9.0)
         .radius(10.0)
         .fill(p.tool_bg)
         .border(1.0, p.border_soft)
-        .child(
-            row()
+        .child(header);
+    if expandable {
+        let mut body = col()
+            .key(format!("{key}-details"))
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0);
+        if let Some(command) = content.command.as_deref() {
+            let mut command_row = row()
                 .w_full()
-                .items_center()
-                .gap(8.0)
-                .child(el().size(7.0, 7.0).radius(3.5).fill(dot))
+                .items_start()
+                .gap(7.0)
+                .child(text("$").font(CODE).color(p.text_faint))
                 .child(
-                    text(entry.title.clone().unwrap_or_else(|| "Tool".to_owned()))
-                        .font(SMALL_STRONG)
+                    text(command.to_owned())
+                        .font(CODE)
                         .color(p.text)
-                        .truncate(),
-                )
-                .child(
-                    text(entry.detail.clone().unwrap_or_default())
-                        .font(SMALL)
-                        .color(p.text_muted)
                         .grow(1.0)
                         .min_w(0.0)
-                        .truncate(),
-                )
-                .child(text(status_label).font(SMALL).color(status_color)),
-        );
-    if !entry.text.trim().is_empty() {
-        card = card.child(
-            text(entry.text.clone())
-                .w_full()
-                .wrap()
-                .font(SMALL)
-                .color(p.text_muted)
-                .selectable(true),
-        );
+                        .wrap()
+                        .selectable(true),
+                );
+            if let Some(code) = content.exit_code {
+                command_row = command_row.child(exit_code_chip(code, p));
+            }
+            body = body.child(
+                col()
+                    .w_full()
+                    .px(10.0)
+                    .py(8.0)
+                    .radius(8.0)
+                    .fill(p.code_bg)
+                    .border(1.0, p.border_soft)
+                    .child(command_row),
+            );
+        }
+        if let Some(output) = content.output.as_deref() {
+            body = body.child(
+                text(output.to_owned())
+                    .key(format!("{key}-output"))
+                    .w_full()
+                    .wrap()
+                    .font(CODE)
+                    .color(p.text_muted)
+                    .selectable(true),
+            );
+        }
+        if let Some(stderr) = content.stderr.as_deref() {
+            body = body.child(
+                col()
+                    .w_full()
+                    .gap(3.0)
+                    .child(
+                        text("stderr")
+                            .font(TextStyle::new(10.0, 700.0).lh(14.0))
+                            .color(p.text_faint),
+                    )
+                    .child(
+                        text(stderr.to_owned())
+                            .w_full()
+                            .wrap()
+                            .font(CODE)
+                            .color(p.text_muted)
+                            .selectable(true),
+                    ),
+            );
+        }
+        if let Some(source) = content.image_source.as_deref() {
+            body = body.child(media_card(&format!("{key}-image"), source, state, p));
+        }
+        if let Some(analysis) = content.analysis.as_deref() {
+            body = body.child(
+                row()
+                    .w_full()
+                    .items_start()
+                    .gap(6.0)
+                    .child(text("•").font(SMALL).color(p.text_faint))
+                    .child(
+                        text(format!("Analysis: {analysis}"))
+                            .key(format!("{key}-analysis"))
+                            .w_full()
+                            .wrap()
+                            .font(SMALL)
+                            .color(p.text_muted)
+                            .selectable(true),
+                    ),
+            );
+        }
+        if let Some(error) = content.error.as_deref() {
+            body = body.child(
+                text(format!("Error: {error}"))
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.danger)
+                    .selectable(true),
+            );
+        }
+        if let Some(text_body) = content.body.as_deref() {
+            body = body.child(
+                text(text_body.to_owned())
+                    .key(format!("{key}-text-body"))
+                    .w_full()
+                    .wrap()
+                    .font(CODE)
+                    .color(p.text_muted)
+                    .selectable(true),
+            );
+        }
+        let body =
+            body.animated_height_auto(expanded, Curve::tween_proportional(0.20, Easing::EASE_OUT));
+        card = card.child(body);
     }
     card.transition(Transition::opacity())
+}
+
+fn exit_code_chip(code: i64, p: &Palette) -> El {
+    let color = if code == 0 { p.success } else { p.warning };
+    row()
+        .px(6.0)
+        .py(2.0)
+        .radius(5.0)
+        .fill(p.code_header)
+        .border(1.0, p.border_soft)
+        .child(text(format!("exit {code}")).font(CODE_LABEL).color(color))
 }
 
 fn tool_group_summary(group: ToolGroup) -> String {
@@ -3568,8 +3770,6 @@ fn agents_panel(state: &State, p: &Palette) -> El {
     let directory_pane = col()
         .key("agent-directory")
         .w_full()
-        .grow(1.0)
-        .min_h(0.0)
         .gap(8.0)
         .child(
             row()
@@ -3590,23 +3790,15 @@ fn agents_panel(state: &State, p: &Palette) -> El {
                     |s| s.open_create_agent_dialog(None),
                 )),
         )
-        .child(
-            col()
-                .key("agent-directory-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(directory)
-                .scroll_bar_styled(avatar_scroll_bar(p)),
-        );
+        .child(directory);
 
     let can_back = !state.agent_busy
         && !state.agent_manage_busy
         && !state.agent_soul_busy
-        && !state.agent_model_busy;
+        && !state.agent_model_busy
+        && !state.agent_description_busy
+        && !state.agent_capabilities_busy
+        && !state.agent_config_busy;
     let search = row()
         .w_full()
         .items_center()
@@ -3655,20 +3847,38 @@ fn agents_panel(state: &State, p: &Palette) -> El {
             |s| s.close_agents_panel(),
         ))
         .child(search)
-        .child(directory_pane)
         .child(
-            row()
+            col()
+                .key("agent-sidebar-scroll")
                 .w_full()
-                .px(6.0)
-                .child(el().grow(1.0).h(1.0).fill(p.border_soft)),
-        )
-        .child(agent_section_tabs(state, p))
-        .child(
-            text("Profiles, SOUL.md and model pins are stored on the gateway.")
-                .w_full()
-                .wrap()
-                .font(SMALL)
-                .color(p.text_faint),
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .key("agent-sidebar-content")
+                        .w_full()
+                        .pr(8.0)
+                        .gap(14.0)
+                        .child(directory_pane)
+                        .child(
+                            row()
+                                .w_full()
+                                .px(6.0)
+                                .child(el().grow(1.0).h(1.0).fill(p.border_soft)),
+                        )
+                        .child(agent_section_tabs(state, p))
+                        .child(
+                            text("Profiles, SOUL.md, model pins and config are stored on the gateway.")
+                                .w_full()
+                                .wrap()
+                                .font(SMALL)
+                                .color(p.text_faint),
+                        ),
+                )
+                .scroll_bar_styled(avatar_scroll_bar(p)),
         );
 
     let subtitle = match state.agent_dialog {
@@ -3685,7 +3895,7 @@ fn agents_panel(state: &State, p: &Palette) -> El {
             .agent_profile()
             .map(|profile| {
                 format!(
-                    "Configure {} ({}) — identity, instructions, model and appearance.",
+                    "Configure {} ({}) — identity, model, behavior, safety and capabilities.",
                     profile_label_for(profile),
                     profile.name
                 )
@@ -3779,6 +3989,16 @@ fn agents_panel(state: &State, p: &Palette) -> El {
                     crate::state::AgentSection::General => agent_identity_editor(state, profile, p),
                     crate::state::AgentSection::Instructions => agent_instructions_editor(state, p),
                     crate::state::AgentSection::Model => agent_model_editor(state, profile, p),
+                    crate::state::AgentSection::Chat
+                    | crate::state::AgentSection::Memory
+                    | crate::state::AgentSection::Workspace
+                    | crate::state::AgentSection::Limits
+                    | crate::state::AgentSection::Safety => {
+                        agent_config_editor(state, state.agent_section, p)
+                    }
+                    crate::state::AgentSection::Skills => agent_skills_editor(state, p),
+                    crate::state::AgentSection::Toolsets => agent_toolsets_editor(state, p),
+                    crate::state::AgentSection::McpServers => agent_mcp_editor(state, p),
                 };
                 detail = detail.child(
                     col()
@@ -3987,6 +4207,8 @@ fn agent_identity_editor(state: &State, profile: &ProfileRow, p: &Palette) -> El
                         )),
                 ),
         );
+
+    identity = identity.child(agent_description_editor(state, p));
 
     let mut swatches = row()
         .key("agent-color-swatches")
@@ -4205,15 +4427,72 @@ fn agent_section_tabs(state: &State, p: &Palette) -> El {
             "agent-tab-model",
             &glyphs::SPARKLE,
         ),
+        (
+            crate::state::AgentSection::Chat,
+            "Chat",
+            "agent-tab-chat",
+            &glyphs::CHECK,
+        ),
+        (
+            crate::state::AgentSection::Memory,
+            "Memory",
+            "agent-tab-memory",
+            &glyphs::STAR,
+        ),
+        (
+            crate::state::AgentSection::Workspace,
+            "Workspace",
+            "agent-tab-workspace",
+            &glyphs::FOLDER,
+        ),
+        (
+            crate::state::AgentSection::Limits,
+            "Limits",
+            "agent-tab-limits",
+            &glyphs::CLOCK,
+        ),
+        (
+            crate::state::AgentSection::Safety,
+            "Safety",
+            "agent-tab-safety",
+            &glyphs::LOCK,
+        ),
+        (
+            crate::state::AgentSection::Skills,
+            "Skills",
+            "agent-tab-skills",
+            &glyphs::CHECK,
+        ),
+        (
+            crate::state::AgentSection::Toolsets,
+            "Toolsets",
+            "agent-tab-toolsets",
+            &glyphs::FILE_CODE,
+        ),
+        (
+            crate::state::AgentSection::McpServers,
+            "MCP servers",
+            "agent-tab-mcp",
+            &glyphs::INFO,
+        ),
     ];
-    let mut tabs = col().key("agent-tabs").w_full().gap(3.0).child(
-        text("CONFIGURATION")
-            .font(TextStyle::new(10.5, 700.0).lh(14.0))
-            .color(p.text_faint)
-            .px(10.0)
-            .pb(2.0),
-    );
-    for (section, label, key, glyph) in sections {
+    let mut tabs = col().key("agent-tabs").w_full().gap(3.0);
+    for (index, (section, label, key, glyph)) in sections.into_iter().enumerate() {
+        if index == 0 || index == 3 || index == 8 {
+            let heading = match index {
+                0 => "CONFIGURATION",
+                3 => "BEHAVIOR",
+                _ => "CAPABILITIES",
+            };
+            tabs = tabs.child(
+                text(heading)
+                    .font(TextStyle::new(10.5, 700.0).lh(14.0))
+                    .color(p.text_faint)
+                    .px(10.0)
+                    .pt(if index == 0 { 0.0 } else { 8.0 })
+                    .pb(2.0),
+            );
+        }
         let selected =
             state.agent_section == section && state.agent_dialog == crate::state::AgentDialog::None;
         let enabled = !state.agent_manage_busy
@@ -4230,6 +4509,877 @@ fn agent_section_tabs(state: &State, p: &Palette) -> El {
         ));
     }
     tabs
+}
+
+fn agent_description_editor(state: &State, p: &Palette) -> El {
+    let busy = state.agent_description_busy;
+    let loading = state.agent_describe_loading;
+    let editable = !busy && !loading;
+    let dirty = state.agent_description_dirty();
+    let char_count = state.agent_description_draft.text.chars().count();
+    col()
+        .key("agent-description-editor")
+        .w_full()
+        .gap(5.0)
+        .child(text("DESCRIPTION").font(SMALL_STRONG).color(p.text_faint))
+        .child(
+            text_input(
+                &state.agent_description_draft,
+                TextStyle::new(13.0, 400.0).lh(18.0),
+            )
+            .key("agent-description-input")
+            .label("Agent description")
+            .placeholder("Short description shown in the agent list", p.text_faint)
+            .disabled(!editable)
+            .color(p.text)
+            .w_full()
+            .min_h(58.0)
+            .max_h(110.0)
+            .px(9.0)
+            .py(7.0)
+            .radius(8.0)
+            .fill(p.panel_alt)
+            .border(1.0, p.border_soft)
+            .focus_border(p.accent)
+            .on_edit(|s: &mut State| &mut s.agent_description_draft),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(format!(
+                        "{char_count} characters · Shown in the agent list."
+                    ))
+                    .key("agent-description-count")
+                    .font(SMALL)
+                    .color(p.text_faint)
+                    .grow(1.0),
+                )
+                .child(if dirty {
+                    text("Unsaved changes")
+                        .key("agent-description-dirty")
+                        .font(SMALL_STRONG)
+                        .color(p.warning)
+                } else {
+                    text("").font(SMALL).color(p.text_faint)
+                })
+                .child(agent_action_button(
+                    "agent-description-cancel",
+                    "Cancel",
+                    dirty && editable,
+                    p,
+                    |s| s.cancel_agent_description(),
+                ))
+                .child(agent_action_button(
+                    "agent-description-save",
+                    if busy {
+                        "Saving…"
+                    } else {
+                        "Save description"
+                    },
+                    dirty && editable,
+                    p,
+                    |s| s.save_agent_description(),
+                )),
+        )
+}
+
+struct CapabilityFooter<'a> {
+    dirty: bool,
+    busy: bool,
+    editable: bool,
+    status: String,
+    save_key: &'a str,
+    cancel_key: &'a str,
+    save_label: &'a str,
+}
+
+fn agent_capability_footer(
+    footer: CapabilityFooter<'_>,
+    p: &Palette,
+    on_save: impl Fn(&mut State) + 'static,
+    on_cancel: impl Fn(&mut State) + 'static,
+) -> El {
+    let enabled = footer.dirty && footer.editable;
+    let dirty_key = format!(
+        "{}-dirty",
+        footer
+            .save_key
+            .strip_suffix("-save")
+            .unwrap_or(footer.save_key)
+    );
+    row()
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .pt(10.0)
+        .child(if footer.dirty {
+            text("Unsaved changes")
+                .key(dirty_key)
+                .font(SMALL_STRONG)
+                .color(p.warning)
+        } else {
+            text(footer.status).font(SMALL).color(p.text_faint)
+        })
+        .child(el().grow(1.0))
+        .child(agent_action_button(
+            footer.cancel_key,
+            "Cancel",
+            enabled,
+            p,
+            on_cancel,
+        ))
+        .child(agent_action_button(
+            footer.save_key,
+            if footer.busy {
+                "Saving…"
+            } else {
+                footer.save_label
+            },
+            enabled,
+            p,
+            on_save,
+        ))
+}
+
+fn agent_config_editor(state: &State, section: crate::state::AgentSection, p: &Palette) -> El {
+    let loading = state.agent_config_loading;
+    let busy = state.agent_config_busy;
+    let editable = !loading && !busy;
+    let intro = match section {
+        crate::state::AgentSection::Chat => {
+            "Conversation defaults for new chats with this agent: personality, timezone and how reasoning or images are handled."
+        }
+        crate::state::AgentSection::Memory => {
+            "What this agent remembers between chats and how long conversations are compressed to fit the context window."
+        }
+        crate::state::AgentSection::Workspace => {
+            "Repository discovery, the default working directory, shell environment and file read limits for this agent."
+        }
+        crate::state::AgentSection::Limits => {
+            "Retries, timeouts, execution backend and output limits used while this agent runs."
+        }
+        crate::state::AgentSection::Safety => {
+            "Approval policy, command allowlist, secret redaction and workspace checkpoints for this agent."
+        }
+        _ => "Agent configuration.",
+    };
+    let available: Vec<&agent_config::FieldSpec> = agent_config::section_fields(section)
+        .iter()
+        .filter(|spec| state.agent_config_values.contains_key(spec.key))
+        .collect();
+    let mut body = col().key("agent-config-section").w_full().gap(0.0).child(
+        text(intro)
+            .key("agent-config-intro")
+            .w_full()
+            .wrap()
+            .font(SMALL)
+            .color(p.text_muted)
+            .pb(8.0),
+    );
+    if loading {
+        body = body.child(
+            text("Loading agent configuration…")
+                .key("agent-config-loading")
+                .font(SMALL)
+                .color(p.text_faint)
+                .py(10.0),
+        );
+    } else if available.is_empty() {
+        body = body.child(
+            text("No configuration fields were reported for this section by the gateway.")
+                .key("agent-config-empty")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted)
+                .py(10.0),
+        );
+    } else {
+        for (index, spec) in available.iter().enumerate() {
+            if index > 0 {
+                body = body.child(
+                    row()
+                        .w_full()
+                        .child(el().grow(1.0).h(1.0).fill(p.border_soft)),
+                );
+            }
+            let schema = state.agent_config_schema.get(spec.key);
+            let kind = agent_config::effective_kind(spec, schema);
+            let description = agent_config::effective_description(spec, schema);
+            let widget_key = agent_config::field_widget_key(spec.key);
+            let mut dropdown: Option<El> = None;
+            let control: El = match kind {
+                FieldKind::Bool => {
+                    let current = agent_config::value_bool(state.agent_config_drafts.get(spec.key));
+                    let key_owned = spec.key.to_owned();
+                    let mut button = row()
+                        .key(widget_key.clone())
+                        .role("button")
+                        .label(format!(
+                            "{}: {}",
+                            spec.label,
+                            if current { "on" } else { "off" }
+                        ))
+                        .checked(current)
+                        .focusable(editable)
+                        .press_on_return()
+                        .items_center()
+                        .h(28.0)
+                        .px(2.0)
+                        .radius(7.0)
+                        .fill(Color::TRANSPARENT)
+                        .child(toggle_track(current, p));
+                    if editable {
+                        button = button
+                            .hover_fill(p.hover)
+                            .press_fill(p.selected)
+                            .on_press(move |s: &mut State| s.toggle_agent_config_bool(&key_owned));
+                    } else {
+                        button = button.disabled(true);
+                    }
+                    button
+                }
+                FieldKind::Select => {
+                    let current =
+                        agent_config::value_string(state.agent_config_drafts.get(spec.key));
+                    let display = if current.is_empty() {
+                        "Default".to_owned()
+                    } else {
+                        current.clone()
+                    };
+                    let open = state.agent_config_select_open.as_deref() == Some(spec.key);
+                    let key_toggle = spec.key.to_owned();
+                    let mut button = row()
+                        .key(format!("{widget_key}-select"))
+                        .role("button")
+                        .label(format!("{}: {display}", spec.label))
+                        .checked(open)
+                        .focusable(editable)
+                        .press_on_return()
+                        .h(32.0)
+                        .px(10.0)
+                        .items_center()
+                        .gap(8.0)
+                        .radius(8.0)
+                        .fill(p.panel_alt)
+                        .border(1.0, p.border_soft)
+                        .child(text(display).font(SMALL_STRONG).color(p.text))
+                        .child(
+                            text(if open { "▴" } else { "▾" })
+                                .font(SMALL)
+                                .color(p.text_faint),
+                        );
+                    if editable {
+                        button = button.hover_fill(p.hover).press_fill(p.selected).on_press(
+                            move |s: &mut State| s.toggle_agent_config_select(&key_toggle),
+                        );
+                    } else {
+                        button = button.disabled(true);
+                    }
+                    if open {
+                        let options = agent_config::effective_options(spec, schema);
+                        let query = state.agent_config_select_search.text.trim().to_lowercase();
+                        let mut list = col().key(format!("{widget_key}-options")).w_full().gap(2.0);
+                        let mut shown = 0usize;
+                        for (option_index, option) in options.iter().enumerate() {
+                            if !query.is_empty() && !option.to_lowercase().contains(&query) {
+                                continue;
+                            }
+                            shown += 1;
+                            let selected = option == &current;
+                            let option_label = if option.is_empty() {
+                                "(empty / default)".to_owned()
+                            } else {
+                                option.clone()
+                            };
+                            let key_option = spec.key.to_owned();
+                            let value_option = option.clone();
+                            let mut option_row = row()
+                                .key(format!("{widget_key}-option-{option_index}"))
+                                .role("button")
+                                .label(option_label.clone())
+                                .checked(selected)
+                                .focusable(editable)
+                                .press_on_return()
+                                .w_full()
+                                .items_center()
+                                .gap(8.0)
+                                .h(30.0)
+                                .px(8.0)
+                                .radius(6.0)
+                                .fill(if selected {
+                                    p.accent_soft
+                                } else {
+                                    Color::TRANSPARENT
+                                })
+                                .child(text(option_label).font(SMALL).color(if selected {
+                                    p.accent
+                                } else {
+                                    p.text
+                                }))
+                                .child(el().grow(1.0))
+                                .child(if selected {
+                                    text("✓").font(SMALL_STRONG).color(p.accent)
+                                } else {
+                                    text("").font(SMALL).color(p.text_faint)
+                                });
+                            if editable {
+                                option_row = option_row
+                                    .hover_fill(p.hover)
+                                    .press_fill(p.selected)
+                                    .on_press(move |s: &mut State| {
+                                        s.set_agent_config_option(&key_option, &value_option)
+                                    });
+                            } else {
+                                option_row = option_row.disabled(true);
+                            }
+                            list = list.child(option_row);
+                        }
+                        if shown == 0 {
+                            list = list.child(
+                                text("No matching options")
+                                    .font(SMALL)
+                                    .color(p.text_faint)
+                                    .px(8.0)
+                                    .py(6.0),
+                            );
+                        }
+                        let mut panel = col()
+                            .key(format!("{widget_key}-menu"))
+                            .w_full()
+                            .gap(4.0)
+                            .px(8.0)
+                            .py(6.0)
+                            .radius(8.0)
+                            .fill(p.panel_alt)
+                            .border(1.0, p.border_soft);
+                        if options.len() > 4 {
+                            panel = panel.child(
+                                row()
+                                    .w_full()
+                                    .items_center()
+                                    .gap(6.0)
+                                    .h(28.0)
+                                    .px(6.0)
+                                    .radius(6.0)
+                                    .fill(p.panel)
+                                    .border(1.0, p.border_soft)
+                                    .child(
+                                        text_input(
+                                            &state.agent_config_select_search,
+                                            TextStyle::new(12.0, 400.0).lh(16.0),
+                                        )
+                                        .key(format!("{widget_key}-filter"))
+                                        .label("Filter options")
+                                        .placeholder("Filter options", p.text_faint)
+                                        .single_line()
+                                        .disabled(!editable)
+                                        .color(p.text)
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .h(22.0)
+                                        .px(0.0)
+                                        .fill(Color::TRANSPARENT)
+                                        .border(0.0, Color::TRANSPARENT)
+                                        .focus_border(p.accent)
+                                        .on_edit(|s: &mut State| &mut s.agent_config_select_search),
+                                    ),
+                            );
+                        }
+                        let list_height = (shown.clamp(1, 7) as f32) * 30.0 + 4.0;
+                        panel = panel.child(
+                            col()
+                                .key(format!("{widget_key}-option-scroll"))
+                                .w_full()
+                                .h(list_height)
+                                .scroll(ScrollSpec {
+                                    stick_bottom: false,
+                                })
+                                .child(list)
+                                .scroll_bar_styled(avatar_scroll_bar(p)),
+                        );
+                        dropdown = Some(panel);
+                    }
+                    button
+                }
+                FieldKind::Number | FieldKind::String | FieldKind::Text | FieldKind::List => {
+                    let empty = TextEdit::new("");
+                    let draft = state.agent_config_text.get(spec.key).unwrap_or(&empty);
+                    let multiline = matches!(kind, FieldKind::Text | FieldKind::List);
+                    let edit_key = spec.key.to_owned();
+                    let mut input = text_input(draft, TextStyle::new(13.0, 400.0).lh(18.0))
+                        .key(format!("{widget_key}-input"))
+                        .label(spec.label)
+                        .placeholder(
+                            if multiline {
+                                "One item per line"
+                            } else if kind == FieldKind::Number {
+                                "0"
+                            } else {
+                                "Not set"
+                            },
+                            p.text_faint,
+                        )
+                        .disabled(!editable)
+                        .color(p.text)
+                        .fill(p.panel_alt)
+                        .border(1.0, p.border_soft)
+                        .focus_border(p.accent);
+                    if multiline {
+                        input = input.w_full().min_h(64.0).max_h(110.0).px(9.0).py(7.0);
+                    } else {
+                        input = input.single_line().w(260.0).h(32.0).px(9.0);
+                    }
+                    input.on_edit(move |s: &mut State| {
+                        s.agent_config_text
+                            .entry(edit_key.clone())
+                            .or_insert_with(|| TextEdit::new(""))
+                    })
+                }
+            };
+            let mut field = col()
+                .key(format!("agent-config-field-{}", spec.key.replace('.', "-")))
+                .w_full()
+                .gap(6.0)
+                .py(13.0)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(24.0)
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(3.0)
+                                .child(text(spec.label).font(BODY_STRONG).color(p.text))
+                                .child(
+                                    text(description)
+                                        .w_full()
+                                        .wrap()
+                                        .font(SMALL)
+                                        .color(p.text_muted),
+                                ),
+                        )
+                        .child(control),
+                );
+            if let Some(dropdown) = dropdown {
+                field = field.child(dropdown);
+            }
+            body = body.child(field);
+        }
+        let dirty = state.agent_config_dirty();
+        body = body
+            .child(
+                row()
+                    .w_full()
+                    .pt(4.0)
+                    .child(el().grow(1.0).h(1.0).fill(p.border_soft)),
+            )
+            .child(agent_capability_footer(
+                CapabilityFooter {
+                    dirty,
+                    busy,
+                    editable: !loading && !busy,
+                    status: format!(
+                        "{} fields · Stored in this agent's config.yaml",
+                        available.len()
+                    ),
+                    save_key: "agent-config-save",
+                    cancel_key: "agent-config-cancel",
+                    save_label: "Save changes",
+                },
+                p,
+                |s| s.save_agent_config(),
+                |s| s.cancel_agent_config(),
+            ));
+    }
+    body
+}
+
+fn agent_skills_editor(state: &State, p: &Palette) -> El {
+    let loading = state.agent_describe_loading;
+    let busy = state.agent_capabilities_busy;
+    let editable = !loading && !busy;
+    let skills = state
+        .agent_describe
+        .as_ref()
+        .map(|desc| desc.skills.clone())
+        .unwrap_or_default();
+    let mut body = col().key("agent-skills").w_full().gap(0.0).child(
+        text("Enable or disable skills installed in this agent's profile. Disabled skill names are saved to this agent's config.yaml.")
+            .w_full()
+            .wrap()
+            .font(SMALL)
+            .color(p.text_muted)
+            .pb(8.0),
+    );
+    if loading {
+        body = body.child(
+            text("Loading skills…")
+                .key("agent-skills-loading")
+                .font(SMALL)
+                .color(p.text_faint)
+                .py(8.0),
+        );
+    } else if skills.is_empty() {
+        body = body.child(
+            text("No skills are installed in this agent's profile.")
+                .key("agent-skills-empty")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted)
+                .py(8.0),
+        );
+    } else {
+        for (index, skill) in skills.iter().enumerate() {
+            if index > 0 {
+                body = body.child(
+                    row()
+                        .w_full()
+                        .child(el().grow(1.0).h(1.0).fill(p.border_soft)),
+                );
+            }
+            let enabled_now = !state.agent_disabled_skills_draft.contains(&skill.name);
+            let mut row_el = row()
+                .key(format!("agent-skill-{index}"))
+                .role("button")
+                .label(format!(
+                    "{}: {}",
+                    skill.name,
+                    if enabled_now { "enabled" } else { "disabled" }
+                ))
+                .checked(enabled_now)
+                .focusable(editable)
+                .press_on_return()
+                .w_full()
+                .items_center()
+                .gap(20.0)
+                .py(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text(skill.name.clone()).font(BODY_STRONG).color(p.text))
+                        .child(
+                            text(if enabled_now {
+                                "Installed and available to this agent."
+                            } else {
+                                "Installed but disabled for this agent."
+                            })
+                            .font(SMALL)
+                            .color(p.text_muted),
+                        ),
+                )
+                .child(toggle_track(enabled_now, p));
+            if editable {
+                row_el = row_el
+                    .hover_fill(p.hover)
+                    .press_fill(p.selected)
+                    .on_press(move |s: &mut State| s.toggle_agent_skill(index));
+            } else {
+                row_el = row_el.disabled(true);
+            }
+            body = body.child(row_el);
+        }
+    }
+    let dirty = state.agent_skills_dirty();
+    body = body
+        .child(
+            row()
+                .w_full()
+                .pt(4.0)
+                .child(el().grow(1.0).h(1.0).fill(p.border_soft)),
+        )
+        .child(agent_capability_footer(
+            CapabilityFooter {
+                dirty,
+                busy,
+                editable: !loading && !busy,
+                status: format!("{} installed skills", skills.len()),
+                save_key: "agent-skills-save",
+                cancel_key: "agent-skills-cancel",
+                save_label: "Save skills",
+            },
+            p,
+            |s| s.save_agent_skills(),
+            |s| s.cancel_agent_skills(),
+        ));
+    body
+}
+
+fn agent_toolsets_editor(state: &State, p: &Palette) -> El {
+    let loading = state.agent_describe_loading;
+    let busy = state.agent_capabilities_busy;
+    let editable = !loading && !busy;
+    let pinned = state.agent_toolsets_pinned_draft;
+    let toolsets = state
+        .agent_describe
+        .as_ref()
+        .map(|desc| desc.toolsets.clone())
+        .unwrap_or_default();
+    let mut body = col()
+        .key("agent-toolsets")
+        .w_full()
+        .gap(0.0)
+        .child(
+            text("Choose which toolsets this agent can use. Turning any tool on or off pins an explicit selection; resetting clears the pin so the platform default applies again.")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted)
+                .pb(6.0),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(10.0)
+                .pb(8.0)
+                .child(
+                    text(if pinned {
+                        "Custom selection (pinned)"
+                    } else {
+                        "Using the platform default selection"
+                    })
+                    .key("agent-toolsets-mode")
+                    .font(SMALL_STRONG)
+                    .color(if state.agent_toolsets_dirty() {
+                        p.warning
+                    } else {
+                        p.text_muted
+                    })
+                    .grow(1.0),
+                )
+                .child(agent_action_button(
+                    "agent-toolsets-reset-default",
+                    "Use platform default",
+                    pinned && editable,
+                    p,
+                    |s| s.reset_agent_toolsets_to_default(),
+                )),
+        );
+    if loading {
+        body = body.child(
+            text("Loading toolsets…")
+                .key("agent-toolsets-loading")
+                .font(SMALL)
+                .color(p.text_faint)
+                .py(8.0),
+        );
+    } else if toolsets.is_empty() {
+        body = body.child(
+            text("No configurable toolsets were reported for this agent.")
+                .key("agent-toolsets-empty")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted)
+                .py(8.0),
+        );
+    } else {
+        for (index, toolset) in toolsets.iter().enumerate() {
+            if index > 0 {
+                body = body.child(
+                    row()
+                        .w_full()
+                        .child(el().grow(1.0).h(1.0).fill(p.border_soft)),
+                );
+            }
+            let enabled_now = state.effective_toolset_enabled(index);
+            let title = if toolset.label.trim().is_empty() {
+                toolset.name.clone()
+            } else {
+                toolset.label.clone()
+            };
+            let detail = if toolset.description.trim().is_empty() {
+                format!("{} · {} tools", toolset.name, toolset.tool_count)
+            } else {
+                format!(
+                    "{} · {} · {} tools",
+                    toolset.name,
+                    toolset.description.trim(),
+                    toolset.tool_count
+                )
+            };
+            let mut row_el = row()
+                .key(format!("agent-toolset-{index}"))
+                .role("button")
+                .label(format!(
+                    "{title}: {}",
+                    if enabled_now { "enabled" } else { "disabled" }
+                ))
+                .checked(enabled_now)
+                .focusable(editable)
+                .press_on_return()
+                .w_full()
+                .items_center()
+                .gap(20.0)
+                .py(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text(title).font(BODY_STRONG).color(p.text))
+                        .child(text(detail).w_full().wrap().font(SMALL).color(p.text_muted)),
+                )
+                .child(toggle_track(enabled_now, p));
+            if editable {
+                row_el = row_el
+                    .hover_fill(p.hover)
+                    .press_fill(p.selected)
+                    .on_press(move |s: &mut State| s.toggle_agent_toolset(index));
+            } else {
+                row_el = row_el.disabled(true);
+            }
+            body = body.child(row_el);
+        }
+    }
+    let dirty = state.agent_toolsets_dirty();
+    body = body
+        .child(
+            row()
+                .w_full()
+                .pt(4.0)
+                .child(el().grow(1.0).h(1.0).fill(p.border_soft)),
+        )
+        .child(agent_capability_footer(
+            CapabilityFooter {
+                dirty,
+                busy,
+                editable: !loading && !busy,
+                status: format!("{} configurable toolsets", toolsets.len()),
+                save_key: "agent-toolsets-save",
+                cancel_key: "agent-toolsets-cancel",
+                save_label: "Save toolsets",
+            },
+            p,
+            |s| s.save_agent_toolsets(),
+            |s| s.cancel_agent_toolsets(),
+        ));
+    body
+}
+
+fn agent_mcp_editor(state: &State, p: &Palette) -> El {
+    let loading = state.agent_describe_loading;
+    let busy = state.agent_capabilities_busy;
+    let editable = !loading && !busy;
+    let servers = state
+        .agent_describe
+        .as_ref()
+        .map(|desc| desc.mcp_servers.clone())
+        .unwrap_or_default();
+    let mut body = col().key("agent-mcp").w_full().gap(0.0).child(
+        text("Enable or disable the MCP servers configured in this agent's config.yaml. Server definitions and credentials stay in the config; this only toggles which servers run for this agent.")
+            .w_full()
+            .wrap()
+            .font(SMALL)
+            .color(p.text_muted)
+            .pb(8.0),
+    );
+    if loading {
+        body = body.child(
+            text("Loading MCP servers…")
+                .key("agent-mcp-loading")
+                .font(SMALL)
+                .color(p.text_faint)
+                .py(8.0),
+        );
+    } else if servers.is_empty() {
+        body = body.child(
+            text("No MCP servers are configured for this agent.")
+                .key("agent-mcp-empty")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted)
+                .py(8.0),
+        );
+    } else {
+        for (index, server) in servers.iter().enumerate() {
+            if index > 0 {
+                body = body.child(
+                    row()
+                        .w_full()
+                        .child(el().grow(1.0).h(1.0).fill(p.border_soft)),
+                );
+            }
+            let enabled_now = state.agent_mcp_enabled_draft.contains(&server.name);
+            let transport = if server.transport.trim().is_empty() {
+                "unknown transport".to_owned()
+            } else {
+                format!("{} transport", server.transport.trim())
+            };
+            let mut row_el = row()
+                .key(format!("agent-mcp-{index}"))
+                .role("button")
+                .label(format!(
+                    "{}: {}",
+                    server.name,
+                    if enabled_now { "enabled" } else { "disabled" }
+                ))
+                .checked(enabled_now)
+                .focusable(editable)
+                .press_on_return()
+                .w_full()
+                .items_center()
+                .gap(20.0)
+                .py(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(text(server.name.clone()).font(BODY_STRONG).color(p.text))
+                        .child(
+                            text(transport)
+                                .w_full()
+                                .wrap()
+                                .font(SMALL)
+                                .color(p.text_muted),
+                        ),
+                )
+                .child(toggle_track(enabled_now, p));
+            if editable {
+                row_el = row_el
+                    .hover_fill(p.hover)
+                    .press_fill(p.selected)
+                    .on_press(move |s: &mut State| s.toggle_agent_mcp(index));
+            } else {
+                row_el = row_el.disabled(true);
+            }
+            body = body.child(row_el);
+        }
+    }
+    let dirty = state.agent_mcp_dirty();
+    body = body
+        .child(
+            row()
+                .w_full()
+                .pt(4.0)
+                .child(el().grow(1.0).h(1.0).fill(p.border_soft)),
+        )
+        .child(agent_capability_footer(
+            CapabilityFooter {
+                dirty,
+                busy,
+                editable: !loading && !busy,
+                status: format!("{} configured MCP servers", servers.len()),
+                save_key: "agent-mcp-save",
+                cancel_key: "agent-mcp-cancel",
+                save_label: "Save MCP servers",
+            },
+            p,
+            |s| s.save_agent_mcp(),
+            |s| s.cancel_agent_mcp(),
+        ));
+    body
 }
 
 fn agent_dialog_card(key: &str, title: &str, subtitle: &str, p: &Palette) -> El {
