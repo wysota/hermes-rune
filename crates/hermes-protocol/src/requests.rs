@@ -164,6 +164,124 @@ pub fn file_attach_data_url_params(runtime_session_id: &str, name: &str, data_ur
     })
 }
 
+/// Add the active profile to a profile-scoped request. Canonical methods accept `profile` on the
+/// envelope (and `session.create` includes it in its own allow-list).
+pub fn scoped_params(mut params: Value, profile: &str) -> Value {
+    if let Some(object) = params.as_object_mut() {
+        let profile = profile.trim();
+        if !profile.is_empty() {
+            object.insert("profile".to_owned(), json!(profile));
+        }
+    }
+    params
+}
+
+pub fn profiles_list_params(include_sessions: bool) -> Value {
+    json!({"include_sessions": include_sessions})
+}
+
+pub fn session_list_params(limit: usize) -> Value {
+    json!({"limit": limit})
+}
+
+pub fn rename_mutate_params(
+    session_id: &str,
+    expected_revision: i64,
+    title: &str,
+    request_id: &str,
+) -> Value {
+    json!({
+        "session_id": session_id,
+        "request_id": request_id,
+        "expected_revision": expected_revision,
+        "operation": "rename",
+        "payload": {"title": title},
+    })
+}
+
+pub fn archive_mutate_params(
+    session_id: &str,
+    expected_revision: i64,
+    archived: bool,
+    request_id: &str,
+) -> Value {
+    json!({
+        "session_id": session_id,
+        "request_id": request_id,
+        "expected_revision": expected_revision,
+        "operation": "archive",
+        "payload": {"archived": archived},
+    })
+}
+
+pub fn branch_mutate_params(
+    session_id: &str,
+    expected_revision: i64,
+    expected_generation: i64,
+    title: Option<&str>,
+    request_id: &str,
+) -> Value {
+    let mut payload = json!({});
+    if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
+        payload["title"] = json!(title);
+    }
+    json!({
+        "session_id": session_id,
+        "request_id": request_id,
+        "expected_revision": expected_revision,
+        "expected_generation": expected_generation,
+        "operation": "branch",
+        "payload": payload,
+    })
+}
+
+pub fn compress_mutate_params(
+    session_id: &str,
+    expected_revision: i64,
+    expected_generation: i64,
+    focus: Option<&str>,
+    request_id: &str,
+) -> Value {
+    let mut payload = json!({});
+    if let Some(focus) = focus.map(str::trim).filter(|focus| !focus.is_empty()) {
+        payload["focus"] = json!(focus);
+    }
+    json!({
+        "session_id": session_id,
+        "request_id": request_id,
+        "expected_revision": expected_revision,
+        "expected_generation": expected_generation,
+        "operation": "compress",
+        "payload": payload,
+    })
+}
+
+pub fn session_delete_params(session_id: &str) -> Value {
+    json!({"session_id": session_id})
+}
+
+/// Guarded model switch retry carrying the owner's one-time confirmation token.
+pub fn model_mutate_confirm_params(
+    runtime_session_id: &str,
+    expected_revision: i64,
+    expected_generation: i64,
+    provider: &str,
+    model: &str,
+    confirm: &str,
+    request_id: &str,
+) -> Value {
+    let mut params = model_mutate_params(
+        runtime_session_id,
+        expected_revision,
+        expected_generation,
+        provider,
+        model,
+        request_id,
+    );
+    params["payload"]["confirm"] = json!(confirm);
+    params
+}
+
 /// `session.mutate` switching the reasoning effort of a live session. The canonical owner fences
 /// policy edits on the session's current revision and execution generation.
 pub fn reasoning_mutate_params(
@@ -483,6 +601,52 @@ mod tests {
                 "name": "notes.md",
                 "data_url": "data:text/plain;base64,aGk="
             })
+        );
+    }
+    #[test]
+    fn profile_and_session_management_params_are_canonical() {
+        assert_eq!(
+            scoped_params(profiles_list_params(false), "karolina"),
+            json!({"include_sessions": false, "profile": "karolina"})
+        );
+        assert_eq!(
+            rename_mutate_params("s1", 3, "New title", "r1"),
+            json!({
+                "session_id": "s1",
+                "request_id": "r1",
+                "expected_revision": 3,
+                "operation": "rename",
+                "payload": {"title": "New title"}
+            })
+        );
+        assert_eq!(
+            archive_mutate_params("s1", 4, true, "r2"),
+            json!({
+                "session_id": "s1",
+                "request_id": "r2",
+                "expected_revision": 4,
+                "operation": "archive",
+                "payload": {"archived": true}
+            })
+        );
+        assert_eq!(
+            branch_mutate_params("s1", 5, 2, Some("Side branch"), "r3"),
+            json!({
+                "session_id": "s1",
+                "request_id": "r3",
+                "expected_revision": 5,
+                "expected_generation": 2,
+                "operation": "branch",
+                "payload": {"title": "Side branch"}
+            })
+        );
+        assert_eq!(
+            compress_mutate_params("s1", 6, 3, Some("decisions"), "r4")["payload"],
+            json!({"focus": "decisions"})
+        );
+        assert_eq!(
+            model_mutate_confirm_params("rt", 2, 1, "anthropic", "opus", "tok", "r5")["payload"],
+            json!({"provider": "anthropic", "model": "opus", "confirm": "tok"})
         );
     }
 }

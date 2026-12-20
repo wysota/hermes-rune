@@ -158,6 +158,8 @@ pub struct GatewayClient {
     commands: UnboundedSender<Command>,
     next_id: Arc<AtomicU64>,
     closed: Arc<AtomicBool>,
+    /// Active gateway profile/bot applied to profile-scoped RPC methods.
+    profile: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl std::fmt::Debug for GatewayClient {
@@ -216,6 +218,7 @@ impl GatewayClient {
             commands: command_tx,
             next_id: Arc::new(AtomicU64::new(0)),
             closed: Arc::new(AtomicBool::new(false)),
+            profile: Arc::new(std::sync::Mutex::new(None)),
         };
         let thread_client = client.clone();
         let thread_target = target.clone();
@@ -269,6 +272,18 @@ impl GatewayClient {
 
     /// Send one JSON-RPC request. Safe from any thread; do not call on the UI thread with a long
     /// timeout. Returns the raw `result` value.
+    /// Set the active profile/bot for profile-scoped RPCs (`None` sends no profile field).
+    pub fn set_profile(&self, profile: Option<&str>) {
+        let value = profile
+            .map(str::trim)
+            .filter(|profile| !profile.is_empty())
+            .map(str::to_owned);
+        *self
+            .profile
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = value;
+    }
+
     pub fn request(&self, method: &str, params: Value) -> Result<Value, ProtocolError> {
         self.request_with_timeout(method, params, DEFAULT_REQUEST_TIMEOUT)
     }
@@ -282,6 +297,13 @@ impl GatewayClient {
         if self.closed.load(Ordering::Acquire) {
             return Err(ProtocolError::Disconnected("connection closed".to_owned()));
         }
+        let params = {
+            let profile = self
+                .profile
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            apply_profile(method, params, profile.as_deref())
+        };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (reply_tx, reply_rx) = sync_channel(1);
         self.commands
@@ -393,6 +415,49 @@ async fn read_ready(
                 ));
             }
         }
+    }
+}
+
+/// Inject the active profile into the JSON-RPC methods whose contract accepts a `profile`
+/// envelope field (matching Hermes Desktop's profile-scoped routing).
+fn apply_profile(method: &str, params: Value, profile: Option<&str>) -> Value {
+    let Some(profile) = profile.map(str::trim).filter(|profile| !profile.is_empty()) else {
+        return params;
+    };
+    let accepts_profile = matches!(
+        method,
+        "session.create"
+            | "session.resume"
+            | "session.history"
+            | "session.list"
+            | "session.info"
+            | "session.delete"
+            | "session.title"
+            | "session.archive"
+            | "session.mutate"
+            | "prompt.submit"
+            | "session.steer"
+            | "session.redirect"
+            | "session.interrupt"
+            | "approval.respond"
+            | "config.set"
+            | "model.options"
+            | "image.attach"
+            | "image.attach_bytes"
+            | "image.detach"
+            | "file.attach"
+            | "profiles.list"
+            | "projects.tree"
+    );
+    if !accepts_profile {
+        return params;
+    }
+    match params {
+        Value::Object(mut object) => {
+            object.insert("profile".to_owned(), json!(profile));
+            Value::Object(object)
+        }
+        other => other,
     }
 }
 

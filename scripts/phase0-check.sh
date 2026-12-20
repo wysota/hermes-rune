@@ -26,6 +26,7 @@ mkdir -p target/phase0
 "$CARGO" run -q -p hermes-rune -- --scene approval --snap target/phase0/approval.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene models --snap target/phase0/models.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene model-options --snap target/phase0/model-options.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene profiles --snap target/phase0/profiles.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene attachments --snap target/phase0/attachments.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene media --snap target/phase0/media.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene streaming --snap target/phase0/streaming.png --size 1240x800

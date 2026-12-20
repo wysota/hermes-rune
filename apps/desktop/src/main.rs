@@ -194,6 +194,7 @@ fn main() {
             ("approval", |s| *s = State::demo_scene("approval")),
             ("models", |s| *s = State::demo_scene("models")),
             ("model-options", |s| *s = State::demo_scene("model-options")),
+            ("profiles", |s| *s = State::demo_scene("profiles")),
             ("attachments", |s| *s = State::demo_scene("attachments")),
             ("media", |s| *s = State::demo_scene("media")),
             ("streaming", |s| *s = State::demo_scene("streaming")),

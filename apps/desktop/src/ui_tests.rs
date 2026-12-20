@@ -380,6 +380,63 @@ fn busy_composer_offers_queue_steer_and_stop() {
 }
 
 #[test]
+fn profile_picker_switches_the_active_profile() {
+    let mut rt = runtime(State::demo_scene("demo"), true);
+    assert!(rt.find("profile-pill").is_some());
+    click(&mut rt, "profile-pill");
+    assert!(rt.find("profile-picker").is_some());
+    assert!(rt.find("profile-option-0").is_some());
+    assert!(rt.find("profile-option-1").is_some());
+    click(&mut rt, "profile-option-1");
+    assert!(!rt.state.profile_picker_open);
+    assert_eq!(rt.state.profile, "research");
+    assert!(rt.find("profile-picker").is_none());
+}
+
+#[test]
+fn sidebar_search_and_session_actions_are_wired() {
+    let mut state = State::demo_scene("demo");
+    state.session_search = rune::TextEdit::new("reconnect");
+    let rt = runtime(state, true);
+    assert!(rt.find("session-search").is_some());
+    assert!(rt.find("session-row-0").is_some());
+    assert!(rt.find("session-row-1").is_none());
+
+    let mut rt = runtime(State::demo_scene("demo"), true);
+    assert!(rt.find("session-action-rename").is_some());
+    assert!(rt.find("session-action-branch").is_some());
+    assert!(rt.find("session-action-compact").is_some());
+    assert!(rt.find("session-action-archive").is_some());
+    assert!(rt.find("session-action-delete").is_some());
+    click(&mut rt, "session-action-rename");
+    assert!(rt.find("session-rename-input").is_some());
+    click(&mut rt, "session-rename-cancel");
+    assert!(!rt.state.rename_open);
+    click(&mut rt, "session-action-delete");
+    assert!(rt.find("session-delete-panel").is_some());
+    assert!(rt.find("session-delete-confirm").is_some());
+    assert!(rt.find("session-delete-cancel").is_some());
+}
+
+#[test]
+fn guarded_model_confirmation_renders_confirm_and_cancel() {
+    let mut state = State::demo_scene("empty");
+    state.pending_model_confirmation = Some(crate::state::ModelConfirmation {
+        provider: "anthropic".to_owned(),
+        provider_label: "Anthropic".to_owned(),
+        model: "claude-opus-4.1".to_owned(),
+        message: "This switch needs confirmation.".to_owned(),
+        token: "tok".to_owned(),
+    });
+    let mut rt = runtime(state, true);
+    assert!(rt.find("model-confirm-card").is_some());
+    assert!(rt.find("model-confirm-yes").is_some());
+    click(&mut rt, "model-confirm-no");
+    assert!(rt.state.pending_model_confirmation.is_none());
+    assert!(rt.find("model-confirm-card").is_none());
+}
+
+#[test]
 fn signin_scene_renders_the_password_form() {
     let rt = runtime(State::demo_scene("signin"), true);
     for key in [

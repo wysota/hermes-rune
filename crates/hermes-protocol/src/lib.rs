@@ -21,7 +21,8 @@ pub use attach::{
 pub use auth::{
     AuthProvider, RemoteAuthInfo, RemoteSession, base64_data_url, decode_data_url, encode_base64,
     http_base, import_hermes_session, import_session_from_cookie_db, list_remote_sessions,
-    probe_remote_auth, read_gateway_media, sign_in_remote, sign_in_remote_with_provider,
+    probe_remote_auth, read_gateway_media, read_gateway_media_for, sign_in_remote,
+    sign_in_remote_with_provider,
 };
 pub use client::{Connection, DEFAULT_REQUEST_TIMEOUT, GatewayClient, Notice};
 pub use error::ProtocolError;
@@ -31,16 +32,19 @@ pub use hermes_config::{
 pub use model::{
     ApprovalRequest, AttachInfo, AttachedImageResult, CapabilitiesResult, ClientIdentity,
     ConfigSetReceipt, FileAttachResult, GatewayEvent, ModelCapabilities, ModelMutationReceipt,
-    ModelOptionsResult, ModelProvider, PaginatedSessions, ProjectsTreeResult, PromptSubmitResult,
-    SessionCorrectionResult, SessionCreateResult, SessionHistoryResult, SessionInfoLite,
+    ModelOptionsResult, ModelProvider, PaginatedSessions, ProfileRow, ProfilesListResult,
+    ProjectsTreeResult, PromptSubmitResult, SessionCompressResult, SessionCorrectionResult,
+    SessionCreateResult, SessionHistoryResult, SessionInfoLite, SessionListResult,
     SessionResumeResult, SessionRow, TranscriptMessage, count_tree_sessions,
     flatten_project_sessions,
 };
 pub use requests::{
-    approval_respond_params, clarify_skip_params, create_session_params,
-    create_session_params_with_model, create_session_params_with_selection, fast_config_set_params,
-    file_attach_data_url_params, fresh_id, image_attach_bytes_params, interrupt_params,
-    model_mutate_params, model_options_params, reasoning_mutate_params, reattach_session_params,
-    resume_session_params, rewind_mutate_params, steer_params, submit_prompt_params,
+    approval_respond_params, archive_mutate_params, branch_mutate_params, clarify_skip_params,
+    compress_mutate_params, create_session_params, create_session_params_with_model,
+    create_session_params_with_selection, fast_config_set_params, file_attach_data_url_params,
+    fresh_id, image_attach_bytes_params, interrupt_params, model_mutate_confirm_params,
+    model_mutate_params, model_options_params, profiles_list_params, reasoning_mutate_params,
+    reattach_session_params, rename_mutate_params, resume_session_params, rewind_mutate_params,
+    scoped_params, session_delete_params, session_list_params, steer_params, submit_prompt_params,
 };
 pub use timeline::{Entry, EntryRole, EntryStatus, Timeline};

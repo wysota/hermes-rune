@@ -10,20 +10,23 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hermes_protocol::requests::{
-    approval_respond_params, clarify_skip_params, create_session_params_with_selection,
-    fast_config_set_params, file_attach_data_url_params, fresh_id, image_attach_bytes_params,
-    interrupt_params, model_mutate_params, model_options_params, reasoning_mutate_params,
-    reattach_session_params, resume_session_params, rewind_mutate_params, steer_params,
+    approval_respond_params, archive_mutate_params, branch_mutate_params, clarify_skip_params,
+    compress_mutate_params, create_session_params_with_selection, fast_config_set_params,
+    file_attach_data_url_params, fresh_id, image_attach_bytes_params, interrupt_params,
+    model_mutate_confirm_params, model_mutate_params, model_options_params, profiles_list_params,
+    reasoning_mutate_params, reattach_session_params, rename_mutate_params, resume_session_params,
+    rewind_mutate_params, session_delete_params, session_list_params, steer_params,
     submit_prompt_params,
 };
 use hermes_protocol::{
     ApprovalRequest, AttachedImageResult, AuthProvider, ClientIdentity, ConfigSetReceipt,
     Connection, Endpoint, FileAttachResult, GatewayClient, GatewayEvent, ModelCapabilities,
-    ModelMutationReceipt, ModelOptionsResult, ModelProvider, Notice, PromptSubmitResult,
-    ProtocolError, SessionCorrectionResult, SessionCreateResult, SessionHistoryResult,
-    SessionInfoLite, SessionResumeResult, SessionRow, Timeline, base64_data_url, encode_base64,
+    ModelMutationReceipt, ModelOptionsResult, ModelProvider, Notice, ProfileRow,
+    ProfilesListResult, PromptSubmitResult, ProtocolError, SessionCompressResult,
+    SessionCorrectionResult, SessionCreateResult, SessionHistoryResult, SessionInfoLite,
+    SessionListResult, SessionResumeResult, SessionRow, Timeline, base64_data_url, encode_base64,
     flatten_project_sessions, import_hermes_session, list_remote_sessions, probe_remote_auth,
-    read_gateway_media, resolve_target, sign_in_remote_with_provider,
+    read_gateway_media_for, resolve_target, sign_in_remote_with_provider,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -122,6 +125,15 @@ pub struct AttachmentUpload {
 pub struct EditingMessage {
     pub entry_id: String,
     pub row_id: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelConfirmation {
+    pub provider: String,
+    pub provider_label: String,
+    pub model: String,
+    pub message: String,
+    pub token: String,
 }
 
 /// Canonical reasoning ladder (excluding `none`, which is the Thinking toggle).
@@ -243,6 +255,15 @@ pub struct State {
     pub loading_history: bool,
     pub pending_approval: Option<PendingApproval>,
     pub sign_in: Option<SignInState>,
+    // ── multi-profile / bots ────────────────────────────────────────────────────────────────
+    pub profile: String,
+    pub profiles: Vec<ProfileRow>,
+    pub profile_picker_open: bool,
+    // ── session management ─────────────────────────────────────────────────────────────────
+    pub session_search: TextEdit,
+    pub rename_open: bool,
+    pub rename_draft: TextEdit,
+    pub confirm_delete: Option<String>,
     // ── model / provider picker ─────────────────────────────────────────────────────────────
     pub model_providers: Vec<ModelProvider>,
     pub model_catalog_loading: bool,
@@ -254,6 +275,8 @@ pub struct State {
     pub preferred_model: Option<ModelChoice>,
     /// Explicit pick for the current unsent new chat.
     pub pending_model: Option<ModelChoice>,
+    /// Guarded model switch awaiting explicit confirmation.
+    pub pending_model_confirmation: Option<ModelConfirmation>,
     pub model_picker_open: bool,
     pub model_search: TextEdit,
     /// Most-recently used models, newest first (this run only).
@@ -298,6 +321,7 @@ pub struct State {
     model_switch_seq: u64,
     model_option_seq: u64,
     next_attachment_id: u64,
+    session_action_seq: u64,
 }
 
 impl State {
@@ -322,12 +346,20 @@ impl State {
             loading_history: false,
             pending_approval: None,
             sign_in: None,
+            profile: "default".to_owned(),
+            profiles: Vec::new(),
+            profile_picker_open: false,
+            session_search: TextEdit::new(""),
+            rename_open: false,
+            rename_draft: TextEdit::new(""),
+            confirm_delete: None,
             model_providers: Vec::new(),
             model_catalog_loading: false,
             default_model: None,
             active_model: None,
             preferred_model: None,
             pending_model: None,
+            pending_model_confirmation: None,
             model_picker_open: false,
             model_search: TextEdit::new(""),
             recent_models: Vec::new(),
@@ -360,7 +392,144 @@ impl State {
             model_switch_seq: 0,
             model_option_seq: 0,
             next_attachment_id: 0,
+            session_action_seq: 0,
         }
+    }
+
+    pub fn profile_label(&self) -> String {
+        self.profiles
+            .iter()
+            .find(|row| row.name == self.profile)
+            .map(profile_label_for)
+            .unwrap_or_else(|| profile_label_for_name(&self.profile))
+    }
+
+    pub fn fetch_profiles(&mut self) {
+        if self.demo {
+            self.profiles = demo_profiles();
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
+        let generation = self.connect_gen;
+        let _ = rune::task::spawn("hermes profiles.list", move || {
+            let result = client
+                .request("profiles.list", profiles_list_params(false))
+                .and_then(|value| parse_value::<ProfilesListResult>(value, "profiles.list"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation {
+                    return;
+                }
+                if let Ok(list) = result {
+                    s.profiles = list.profiles;
+                    if !s.profiles.is_empty() && !s.profiles.iter().any(|row| row.name == s.profile)
+                    {
+                        let fallback = s
+                            .profiles
+                            .iter()
+                            .find(|row| row.is_default)
+                            .or_else(|| s.profiles.first())
+                            .map(|row| row.name.clone());
+                        if let Some(name) = fallback {
+                            s.switch_profile_state(&name);
+                            if let Some(client) = &s.client {
+                                client.set_profile(Some(&s.profile));
+                            }
+                            s.fetch_model_defaults(false);
+                            s.refresh_sessions();
+                        }
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn toggle_profile_picker(&mut self) {
+        if self.busy || (self.phase != Phase::Ready && !self.demo) {
+            return;
+        }
+        self.profile_picker_open = !self.profile_picker_open;
+        if self.profile_picker_open {
+            self.model_picker_open = false;
+            self.model_options_open = false;
+        }
+    }
+
+    pub fn close_profile_picker(&mut self) {
+        self.profile_picker_open = false;
+    }
+
+    fn switch_profile_state(&mut self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() {
+            return;
+        }
+        self.profile = name.to_owned();
+        self.profile_picker_open = false;
+        self.selected = None;
+        self.runtime_session = None;
+        self.execution_generation = None;
+        self.session_revision = None;
+        self.title = "New chat".to_owned();
+        self.timeline = Timeline::new();
+        self.pending_approval = None;
+        self.pending_resume = false;
+        self.busy = false;
+        self.can_stop = false;
+        self.loading_history = false;
+        self.loading_more_sessions = false;
+        self.model_providers.clear();
+        self.model_catalog_loading = false;
+        self.default_model = None;
+        self.active_model = None;
+        self.preferred_model = None;
+        self.pending_model = None;
+        self.recent_models.clear();
+        self.model_picker_open = false;
+        self.model_options_open = false;
+        self.model_search.clear();
+        self.reasoning_effort.clear();
+        self.reasoning_effort_wire.clear();
+        self.fast_mode = false;
+        self.service_tier.clear();
+        self.attachments.clear();
+        self.editing = None;
+        self.session_search.clear();
+        self.rename_open = false;
+        self.confirm_delete = None;
+        self.sessions.clear();
+        self.sessions_total = 0;
+        self.auto_selected = false;
+        self.error = None;
+        self.note = Some(format!("Switched to {}", self.profile_label()));
+    }
+
+    pub fn select_profile(&mut self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() || name == self.profile || self.busy {
+            self.profile_picker_open = false;
+            return;
+        }
+        self.switch_profile_state(name);
+        self.persist_preferences();
+        if self.demo {
+            self.sessions = demo_sessions();
+            self.sessions_total = self.sessions.len() as i64;
+            self.default_model = Some(ModelChoice {
+                provider: "anthropic".to_owned(),
+                provider_label: "Anthropic".to_owned(),
+                model: "claude-sonnet-4.5".to_owned(),
+            });
+            self.reasoning_effort = "medium".to_owned();
+            return;
+        }
+        if let Some(client) = &self.client {
+            client.set_profile(Some(&self.profile));
+        }
+        self.fetch_model_defaults(false);
+        self.refresh_sessions();
     }
 
     pub fn load_preferences(&mut self) {
@@ -368,6 +537,11 @@ impl State {
     }
 
     pub fn apply_preferences(&mut self, prefs: crate::preferences::Preferences) {
+        if let Some(profile) = prefs.active_profile
+            && !profile.trim().is_empty()
+        {
+            self.profile = profile.trim().to_owned();
+        }
         if let Some(saved) = prefs.preferred_model
             && !saved.provider.trim().is_empty()
             && !saved.model.trim().is_empty()
@@ -389,6 +563,7 @@ impl State {
 
     fn persist_preferences(&self) {
         let prefs = crate::preferences::Preferences::from_state(
+            &self.profile,
             self.preferred_model.as_ref(),
             &self.reasoning_effort,
             self.fast_mode,
@@ -626,9 +801,15 @@ impl State {
                 .selected
                 .clone()
                 .or_else(|| self.runtime_session.clone());
+            let profile = self.profile.clone();
             let source = path.clone();
             let _ = rune::task::spawn("hermes inline media", move || {
-                let result = read_gateway_media(&endpoint, &source, session_id.as_deref());
+                let result = read_gateway_media_for(
+                    &endpoint,
+                    &source,
+                    session_id.as_deref(),
+                    Some(&profile),
+                );
                 handle.update(move |s, tx| {
                     match result {
                         Ok(bytes) => s.media.insert_ready(&source, bytes),
@@ -649,6 +830,7 @@ impl State {
         self.service_tier.clear();
         self.model_options_open = false;
         self.model_option_busy = false;
+        self.pending_model_confirmation = None;
     }
 
     /// Start connecting once the first frame exists. No-op in demo/scene states.
@@ -873,6 +1055,10 @@ impl State {
                 s.timeline.finalize_streaming();
                 let should_resume = s.pending_resume && s.selected.is_some();
                 s.pending_resume = false;
+                if let Some(client) = &s.client {
+                    client.set_profile(Some(&s.profile));
+                }
+                s.fetch_profiles();
                 s.fetch_model_defaults(false);
                 s.refresh_sessions();
                 if should_resume {
@@ -1377,6 +1563,7 @@ impl State {
         self.model_picker_open = false;
         self.model_options_open = false;
         self.model_search.clear();
+        self.pending_model_confirmation = None;
         self.error = None;
         // Any in-flight session-model refresh must not overwrite the pick we are applying now.
         self.active_model_seq += 1;
@@ -1403,9 +1590,36 @@ impl State {
             return;
         }
 
+        self.start_model_switch(choice, None);
+    }
+
+    pub fn cancel_model_confirmation(&mut self) {
+        self.pending_model_confirmation = None;
+        self.note = None;
+    }
+
+    pub fn confirm_model_switch(&mut self) {
+        let Some(pending) = self.pending_model_confirmation.take() else {
+            return;
+        };
+        if self.busy {
+            self.pending_model_confirmation = Some(pending);
+            return;
+        }
+        let choice = ModelChoice {
+            provider: pending.provider,
+            provider_label: pending.provider_label,
+            model: pending.model,
+        };
+        self.start_model_switch(choice, Some(pending.token));
+    }
+
+    fn start_model_switch(&mut self, choice: ModelChoice, confirm: Option<String>) {
         let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
             return;
         };
+        self.pending_model_confirmation = None;
+        self.error = None;
         self.busy = true;
         self.can_stop = false;
         self.note = Some("Switching model…".to_owned());
@@ -1425,6 +1639,7 @@ impl State {
                 revision,
                 execution_generation,
                 &chosen,
+                confirm.as_deref(),
             );
             handle.update(move |s, tx| {
                 if s.connect_gen != generation || s.model_switch_seq != seq {
@@ -1461,10 +1676,23 @@ impl State {
                                     .to_owned(),
                             );
                         }
+                        s.pending_model_confirmation = None;
                         s.persist_preferences();
                         s.error = None;
                     }
+                    Err(ProtocolError::ConfirmationRequired { message, token }) => {
+                        s.pending_model_confirmation = Some(ModelConfirmation {
+                            provider: choice.provider.clone(),
+                            provider_label: choice.provider_label.clone(),
+                            model: choice.model.clone(),
+                            message,
+                            token,
+                        });
+                        s.note = Some("Confirm the model switch to continue.".to_owned());
+                        s.error = None;
+                    }
                     Err(error) => {
+                        s.pending_model_confirmation = None;
                         s.error = Some(format!(
                             "Could not switch model: {}",
                             friendly_error(&error)
@@ -1571,6 +1799,7 @@ impl State {
             return;
         };
         let endpoint = self.endpoint.clone();
+        let profile = self.profile.clone();
         self.sessions_seq += 1;
         let seq = self.sessions_seq;
         let generation = self.connect_gen;
@@ -1578,31 +1807,47 @@ impl State {
             self.loading_more_sessions = true;
         }
         let _ = rune::task::spawn("hermes session list", move || {
-            // Signed-in and token remotes use the authoritative REST list (all rows, paging).
-            // Local attach falls back to the WebSocket project tree preview.
-            let rest = match &endpoint {
-                Endpoint::LocalAttach { .. } => None,
-                Endpoint::Remote { url, token } => {
-                    Some(list_remote_sessions(url, token.as_deref(), limit, offset))
-                }
-                Endpoint::RemoteSignIn { session } => Some(session.list_sessions(limit, offset)),
-            };
-            let result: Result<(Vec<SessionRow>, Option<i64>), ProtocolError> = match rest {
-                Some(Ok(page)) => Ok((page.sessions, Some(page.total))),
-                Some(Err(error)) => {
-                    if append {
-                        Err(error)
-                    } else {
-                        match fetch_tree_sessions(&client) {
-                            Ok(rows) => Ok((rows, None)),
-                            // The REST error is the more useful one when the WebSocket fallback
-                            // also fails (e.g. a remote without the older tree shape).
-                            Err(_) => Err(error),
+            let result: Result<(Vec<SessionRow>, Option<i64>), ProtocolError> =
+                if profile != "default" {
+                    // Named profiles list through the profile-scoped WebSocket method; the REST
+                    // /api/sessions endpoint serves only the launch profile.
+                    client
+                        .request("session.list", session_list_params(200))
+                        .and_then(|value| parse_value::<SessionListResult>(value, "session.list"))
+                        .map(|list| {
+                            let total = list.sessions.len() as i64;
+                            (list.sessions, Some(total))
+                        })
+                } else {
+                    // Signed-in and token remotes use the authoritative REST list (all rows, paging).
+                    // Local attach falls back to the WebSocket project tree preview.
+                    let rest = match &endpoint {
+                        Endpoint::LocalAttach { .. } => None,
+                        Endpoint::Remote { url, token } => {
+                            Some(list_remote_sessions(url, token.as_deref(), limit, offset))
                         }
+                        Endpoint::RemoteSignIn { session } => {
+                            Some(session.list_sessions(limit, offset))
+                        }
+                    };
+                    match rest {
+                        Some(Ok(page)) => Ok((page.sessions, Some(page.total))),
+                        Some(Err(error)) => {
+                            if append {
+                                Err(error)
+                            } else {
+                                match fetch_tree_sessions(&client) {
+                                    Ok(rows) => Ok((rows, None)),
+                                    // The REST error is the more useful one when the WebSocket
+                                    // fallback also fails (e.g. a remote without the older tree
+                                    // shape).
+                                    Err(_) => Err(error),
+                                }
+                            }
+                        }
+                        None => fetch_tree_sessions(&client).map(|rows| (rows, None)),
                     }
-                }
-                None => fetch_tree_sessions(&client).map(|rows| (rows, None)),
-            };
+                };
             handle.update(move |s, tx| {
                 if s.connect_gen != generation || s.sessions_seq != seq {
                     return;
@@ -1854,6 +2099,7 @@ impl State {
         self.pending_model = None;
         self.model_picker_open = false;
         self.model_options_open = false;
+        self.pending_model_confirmation = None;
         self.model_search.clear();
         self.title = "New chat".to_owned();
         self.timeline = Timeline::new();
@@ -1870,6 +2116,427 @@ impl State {
                 "New chat draft. Type a prompt; in live mode the session is created on first send."
                     .to_owned(),
             );
+        }
+    }
+
+    pub fn visible_sessions(&self) -> Vec<&SessionRow> {
+        let query = self.session_search.text.trim().to_lowercase();
+        self.sessions
+            .iter()
+            .filter(|row| {
+                query.is_empty()
+                    || row.id.to_lowercase().contains(&query)
+                    || row.title.to_lowercase().contains(&query)
+                    || row.preview.to_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    pub fn begin_rename_session(&mut self) {
+        if self.busy {
+            return;
+        }
+        let Some(row) = self
+            .selected
+            .as_deref()
+            .and_then(|id| self.sessions.iter().find(|row| row.id == id))
+        else {
+            self.error = Some("Select a session first.".to_owned());
+            return;
+        };
+        self.rename_draft = TextEdit::new(row.display_title());
+        self.rename_open = true;
+        self.confirm_delete = None;
+        self.error = None;
+    }
+
+    pub fn cancel_rename_session(&mut self) {
+        self.rename_open = false;
+        self.rename_draft.clear();
+    }
+
+    pub fn commit_rename_session(&mut self) {
+        let title = self.rename_draft.text.trim().to_owned();
+        if title.is_empty() {
+            self.error = Some("Enter a session title.".to_owned());
+            return;
+        }
+        self.rename_open = false;
+        self.rename_session(title);
+    }
+
+    fn rename_session(&mut self, title: String) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        self.title = title.clone();
+        if let Some(row) = self.sessions.iter_mut().find(|row| row.id == id) {
+            row.title = title.clone();
+        }
+        if self.demo {
+            self.note = Some("Demo: session renamed locally.".to_owned());
+            return;
+        }
+        self.start_session_action(SessionAction::Rename(title));
+    }
+
+    pub fn archive_current(&mut self) {
+        if self.busy || self.selected.is_none() {
+            return;
+        }
+        if self.demo {
+            if let Some(id) = self.selected.clone() {
+                self.sessions.retain(|row| row.id != id);
+                self.clear_active_after_removal();
+                self.note = Some("Demo: session archived locally.".to_owned());
+            }
+            return;
+        }
+        self.start_session_action(SessionAction::Archive(true));
+    }
+
+    pub fn branch_current(&mut self) {
+        if self.busy || self.selected.is_none() {
+            return;
+        }
+        if self.demo {
+            self.note = Some("Demo: branch created locally.".to_owned());
+            return;
+        }
+        self.start_session_action(SessionAction::Branch(None));
+    }
+
+    pub fn compress_current(&mut self, focus: Option<String>) {
+        if self.busy || self.selected.is_none() {
+            return;
+        }
+        if self.demo {
+            self.note = Some("Demo: compressed transcript locally.".to_owned());
+            return;
+        }
+        self.start_session_action(SessionAction::Compress(focus));
+    }
+
+    pub fn request_delete_current(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.confirm_delete = self.selected.clone();
+        self.rename_open = false;
+    }
+
+    pub fn cancel_delete_session(&mut self) {
+        self.confirm_delete = None;
+    }
+
+    pub fn confirm_delete_session(&mut self) {
+        let Some(id) = self.confirm_delete.take() else {
+            return;
+        };
+        if self.demo {
+            self.sessions.retain(|row| row.id != id);
+            if self.selected.as_deref() == Some(id.as_str()) {
+                self.clear_active_after_removal();
+            }
+            self.note = Some("Demo: session deleted locally.".to_owned());
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.busy = true;
+        self.note = Some("Deleting session…".to_owned());
+        self.session_action_seq += 1;
+        let seq = self.session_action_seq;
+        let generation = self.connect_gen;
+        let _ = rune::task::spawn("hermes session.delete", move || {
+            let result = client
+                .request("session.delete", session_delete_params(&id))
+                .and_then(|value| parse_value::<Value>(value, "session.delete"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.session_action_seq != seq {
+                    return;
+                }
+                s.busy = false;
+                s.note = None;
+                match result {
+                    Ok(_) => {
+                        s.sessions.retain(|row| row.id != id);
+                        if s.selected.as_deref() == Some(id.as_str()) {
+                            s.clear_active_after_removal();
+                        }
+                        s.sessions_total = s.sessions.len() as i64;
+                        s.note = Some("Session deleted.".to_owned());
+                        s.error = None;
+                        s.refresh_sessions();
+                    }
+                    Err(error) => {
+                        s.error = Some(format!(
+                            "Could not delete session: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    fn clear_active_after_removal(&mut self) {
+        self.selected = None;
+        self.runtime_session = None;
+        self.execution_generation = None;
+        self.session_revision = None;
+        self.title = "New chat".to_owned();
+        self.timeline = Timeline::new();
+        self.pending_approval = None;
+        self.pending_resume = false;
+        self.attachments.clear();
+        self.editing = None;
+        self.auto_selected = false;
+        self.media = crate::media::MediaStore::default();
+    }
+
+    fn start_session_action(&mut self, action: SessionAction) {
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
+        let selected = self.selected.clone();
+        let runtime = self.runtime_session.clone();
+        let revision = self.session_revision;
+        let execution_generation = self.execution_generation;
+        self.busy = true;
+        self.can_stop = false;
+        self.note = Some(
+            match &action {
+                SessionAction::Rename(_) => "Renaming session…",
+                SessionAction::Archive(_) => "Archiving session…",
+                SessionAction::Branch(_) => "Creating branch…",
+                SessionAction::Compress(_) => "Compressing conversation…",
+            }
+            .to_owned(),
+        );
+        self.session_action_seq += 1;
+        let seq = self.session_action_seq;
+        let connect_gen = self.connect_gen;
+        let action_for_blocking = action.clone();
+        let action_for_ui = action;
+        let _ = rune::task::spawn("hermes session action", move || {
+            let outcome = session_action_blocking(
+                &client,
+                selected,
+                runtime,
+                revision,
+                execution_generation,
+                action_for_blocking,
+            );
+            handle.update(move |s, tx| {
+                if s.connect_gen != connect_gen || s.session_action_seq != seq {
+                    return;
+                }
+                s.busy = false;
+                s.note = None;
+                match outcome {
+                    Ok(outcome) => {
+                        let active_id = s.selected.clone();
+                        s.runtime_session = Some(outcome.runtime_id.clone());
+                        s.session_revision = Some(outcome.revision);
+                        s.note_generation(Some(outcome.execution_generation));
+                        match action_for_ui {
+                            SessionAction::Rename(title) => {
+                                s.title = title;
+                                s.note = Some("Session renamed.".to_owned());
+                            }
+                            SessionAction::Archive(_) => {
+                                if let Some(id) = active_id.clone() {
+                                    s.sessions.retain(|row| row.id != id);
+                                    s.clear_active_after_removal();
+                                }
+                                s.sessions_total = s.sessions.len() as i64;
+                                s.note = Some("Session archived.".to_owned());
+                                s.refresh_sessions();
+                            }
+                            SessionAction::Branch(_) => {
+                                let receipt: ModelMutationReceipt =
+                                    parse_value(outcome.value.clone(), "session.mutate")
+                                        .unwrap_or_default();
+                                let branch_id = receipt
+                                    .branched_session_id
+                                    .unwrap_or_else(|| "new branch".to_owned());
+                                s.note = Some(format!(
+                                    "Branch created: {branch_id}. It appears in the session list."
+                                ));
+                                s.refresh_sessions();
+                            }
+                            SessionAction::Compress(_) => {
+                                let result: SessionCompressResult =
+                                    parse_value(outcome.value.clone(), "session.mutate")
+                                        .unwrap_or_default();
+                                if let Some(messages) = result.messages {
+                                    s.timeline.load_history(&messages);
+                                    s.sync_media();
+                                } else if let Some(id) = active_id.clone() {
+                                    s.select_session(&id);
+                                }
+                                s.note = Some(
+                                    result
+                                        .message
+                                        .filter(|message| !message.trim().is_empty())
+                                        .unwrap_or_else(|| {
+                                            format!(
+                                                "Conversation compacted ({} → {} messages).",
+                                                result.before_messages.unwrap_or_default(),
+                                                result.after_messages.unwrap_or_default()
+                                            )
+                                        }),
+                                );
+                            }
+                        }
+                        s.error = None;
+                    }
+                    Err(error) => {
+                        s.error =
+                            Some(format!("Session action failed: {}", friendly_error(&error)));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn undo_last_turn(&mut self) {
+        if self.busy {
+            return;
+        }
+        let Some((index, entry)) = self
+            .timeline
+            .entries()
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, entry)| entry.role == hermes_protocol::EntryRole::User)
+            .map(|(index, entry)| (index, entry.clone()))
+        else {
+            self.note = Some("Nothing to undo.".to_owned());
+            return;
+        };
+        if self.demo {
+            self.timeline.truncate_from(index);
+            self.note = Some("Demo: last turn undone.".to_owned());
+            return;
+        }
+        let Some(row_id) = entry.row_id else {
+            self.error = Some(
+                "The last turn has no durable row id yet; reopen the conversation and try again."
+                    .to_owned(),
+            );
+            return;
+        };
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
+        let selected = self.selected.clone();
+        let runtime = self.runtime_session.clone();
+        let revision = self.session_revision;
+        let execution_generation = self.execution_generation;
+        self.busy = true;
+        self.can_stop = false;
+        self.note = Some("Undoing last turn…".to_owned());
+        self.session_action_seq += 1;
+        let seq = self.session_action_seq;
+        let connect_gen = self.connect_gen;
+        let _ = rune::task::spawn("hermes session undo", move || {
+            let outcome = (|| -> Result<SessionActionResult, ProtocolError> {
+                let fence = ensure_live_session_blocking(
+                    &client,
+                    selected,
+                    runtime,
+                    revision,
+                    execution_generation,
+                )?;
+                let value = client.request(
+                    "session.mutate",
+                    rewind_mutate_params(
+                        &fence.runtime_id,
+                        fence.revision,
+                        fence.execution_generation,
+                        row_id,
+                        &fresh_id("rewind"),
+                    ),
+                )?;
+                let receipt: ModelMutationReceipt = parse_value(value.clone(), "session.mutate")?;
+                Ok(SessionActionResult {
+                    runtime_id: fence.runtime_id,
+                    stored_session_id: fence.stored_session_id,
+                    revision: receipt.revision.unwrap_or(fence.revision),
+                    execution_generation: receipt
+                        .execution_generation
+                        .unwrap_or(fence.execution_generation),
+                    value,
+                })
+            })();
+            handle.update(move |s, tx| {
+                if s.connect_gen != connect_gen || s.session_action_seq != seq {
+                    return;
+                }
+                s.busy = false;
+                s.note = None;
+                match outcome {
+                    Ok(outcome) => {
+                        s.runtime_session = Some(outcome.runtime_id);
+                        s.session_revision = Some(outcome.revision);
+                        s.note_generation(Some(outcome.execution_generation));
+                        s.timeline.truncate_from(index);
+                        s.note = Some("Undid the last turn.".to_owned());
+                        s.error = None;
+                    }
+                    Err(error) => {
+                        s.error = Some(format!("Undo failed: {}", friendly_error(&error)));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    fn handle_slash_command(&mut self, command: &str) {
+        let mut parts = command.splitn(2, char::is_whitespace);
+        let name = parts.next().unwrap_or("").to_lowercase();
+        let arg = parts.next().map(str::trim).filter(|arg| !arg.is_empty());
+        match name.as_str() {
+            "/help" => {
+                self.note = Some(
+                    "Commands: /undo · /retry · /branch · /compact [focus] · /rename <title> · /archive · /delete"
+                        .to_owned(),
+                );
+            }
+            "/undo" => self.undo_last_turn(),
+            "/retry" => {
+                if let Some(index) = self
+                    .timeline
+                    .entries()
+                    .iter()
+                    .rposition(|entry| entry.role == hermes_protocol::EntryRole::Assistant)
+                {
+                    self.regenerate_at(index);
+                } else {
+                    self.note = Some("Nothing to retry.".to_owned());
+                }
+            }
+            "/branch" => self.branch_current(),
+            "/compact" => self.compress_current(arg.map(str::to_owned)),
+            "/rename" => match arg {
+                Some(title) => self.rename_session(title.to_owned()),
+                None => self.error = Some("Usage: /rename <title>".to_owned()),
+            },
+            "/archive" => self.archive_current(),
+            "/delete" => self.request_delete_current(),
+            _ => {
+                self.error = Some(format!("Unknown command `{name}`. Try /help."));
+            }
         }
     }
 
@@ -1901,6 +2568,13 @@ impl State {
     pub fn send(&mut self) {
         if self.editing.is_some() {
             self.send_edit();
+            return;
+        }
+        let trimmed = self.draft.text.trim().to_owned();
+        if !self.busy && trimmed.starts_with('/') && (self.demo || self.phase == Phase::Ready) {
+            self.draft.clear();
+            self.error = None;
+            self.handle_slash_command(&trimmed);
             return;
         }
         if !self.can_send() {
@@ -2880,6 +3554,8 @@ impl State {
         state.pending_resume = false;
         state.reconnect_attempt = 0;
         state.auto_reconnect = false;
+        state.profiles = demo_profiles();
+        state.profile = "default".to_owned();
         state.model_providers = demo_model_providers();
         let default_model = ModelChoice {
             provider: "anthropic".to_owned(),
@@ -2907,6 +3583,13 @@ impl State {
         }
         if name == "model-options" {
             state.model_options_open = true;
+        }
+        if name == "profiles" {
+            state.selected = Some("demo-rust".to_owned());
+            state.title = "Multi-profile demo".to_owned();
+            state.timeline = demo_timeline();
+            state.draft = TextEdit::new("Explain the approval bridge");
+            state.profile_picker_open = true;
         }
         if name == "attachments" {
             state.selected = Some("demo-rust".to_owned());
@@ -3121,12 +3804,21 @@ fn switch_model_blocking(
     revision: Option<i64>,
     execution_generation: Option<i64>,
     choice: &ModelChoice,
+    confirm: Option<&str>,
 ) -> Result<ModelSwitchOutcome, ProtocolError> {
     let fence =
         ensure_live_session_blocking(client, selected, runtime, revision, execution_generation)?;
-    let value = client.request(
-        "session.mutate",
-        model_mutate_params(
+    let params = match confirm {
+        Some(token) => model_mutate_confirm_params(
+            &fence.runtime_id,
+            fence.revision,
+            fence.execution_generation,
+            &choice.provider,
+            &choice.model,
+            token,
+            &fresh_id("model"),
+        ),
+        None => model_mutate_params(
             &fence.runtime_id,
             fence.revision,
             fence.execution_generation,
@@ -3134,14 +3826,17 @@ fn switch_model_blocking(
             &choice.model,
             &fresh_id("model"),
         ),
-    )?;
+    };
+    let value = client.request("session.mutate", params)?;
     let receipt: ModelMutationReceipt = parse_value(value, "session.mutate")?;
     if receipt.confirm_required || receipt.status.as_deref() == Some("confirmation_required") {
-        return Err(ProtocolError::Rejected(
-            receipt.confirm_message.unwrap_or_else(|| {
-                "The gateway requires confirmation before switching to this model.".to_owned()
-            }),
-        ));
+        let message = receipt.confirm_message.unwrap_or_else(|| {
+            "The gateway requires confirmation before switching to this model.".to_owned()
+        });
+        return Err(match receipt.confirm {
+            Some(token) => ProtocolError::ConfirmationRequired { message, token },
+            None => ProtocolError::Rejected(message),
+        });
     }
     Ok(ModelSwitchOutcome {
         runtime_id: fence.runtime_id,
@@ -3167,6 +3862,81 @@ fn fetch_tree_sessions(client: &GatewayClient) -> Result<Vec<SessionRow>, Protoc
 fn parse_value<T: DeserializeOwned>(value: Value, what: &str) -> Result<T, ProtocolError> {
     serde_json::from_value(value)
         .map_err(|error| ProtocolError::InvalidFrame(format!("{what} result: {error}")))
+}
+
+#[derive(Clone)]
+enum SessionAction {
+    Rename(String),
+    Archive(bool),
+    Branch(Option<String>),
+    Compress(Option<String>),
+}
+
+struct SessionActionResult {
+    runtime_id: String,
+    #[allow(dead_code)]
+    stored_session_id: Option<String>,
+    revision: i64,
+    execution_generation: i64,
+    value: Value,
+}
+
+fn session_action_blocking(
+    client: &GatewayClient,
+    selected: Option<String>,
+    runtime: Option<String>,
+    revision: Option<i64>,
+    execution_generation: Option<i64>,
+    action: SessionAction,
+) -> Result<SessionActionResult, ProtocolError> {
+    let fence =
+        ensure_live_session_blocking(client, selected, runtime, revision, execution_generation)?;
+    let params = match action {
+        SessionAction::Rename(title) => rename_mutate_params(
+            &fence.runtime_id,
+            fence.revision,
+            &title,
+            &fresh_id("rename"),
+        ),
+        SessionAction::Archive(archived) => archive_mutate_params(
+            &fence.runtime_id,
+            fence.revision,
+            archived,
+            &fresh_id("archive"),
+        ),
+        SessionAction::Branch(title) => branch_mutate_params(
+            &fence.runtime_id,
+            fence.revision,
+            fence.execution_generation,
+            title.as_deref(),
+            &fresh_id("branch"),
+        ),
+        SessionAction::Compress(focus) => compress_mutate_params(
+            &fence.runtime_id,
+            fence.revision,
+            fence.execution_generation,
+            focus.as_deref(),
+            &fresh_id("compress"),
+        ),
+    };
+    let value = client.request("session.mutate", params)?;
+    let receipt: ModelMutationReceipt = parse_value(value.clone(), "session.mutate")?;
+    if receipt.confirm_required || receipt.status.as_deref() == Some("confirmation_required") {
+        return Err(ProtocolError::Rejected(
+            receipt
+                .confirm_message
+                .unwrap_or_else(|| "The gateway requires confirmation.".to_owned()),
+        ));
+    }
+    Ok(SessionActionResult {
+        runtime_id: fence.runtime_id,
+        stored_session_id: fence.stored_session_id,
+        revision: receipt.revision.unwrap_or(fence.revision),
+        execution_generation: receipt
+            .execution_generation
+            .unwrap_or(fence.execution_generation),
+        value,
+    })
 }
 
 struct TurnRequest {
@@ -3485,6 +4255,55 @@ fn unix_now() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+pub fn profile_label_for_name(name: &str) -> String {
+    if name.trim().eq_ignore_ascii_case("default") {
+        "Hermes".to_owned()
+    } else {
+        name.trim().to_owned()
+    }
+}
+
+pub fn profile_label_for(profile: &ProfileRow) -> String {
+    let display = profile.display_name.trim();
+    if !display.is_empty() {
+        display.to_owned()
+    } else {
+        profile_label_for_name(&profile.name)
+    }
+}
+
+fn demo_profiles() -> Vec<ProfileRow> {
+    vec![
+        ProfileRow {
+            name: "default".to_owned(),
+            path: "/home/agent/.hermes".to_owned(),
+            is_default: true,
+            model: Some("claude-sonnet-4.5".to_owned()),
+            provider: Some("anthropic".to_owned()),
+            description: "Main Hermes assistant".to_owned(),
+            display_name: "Hermes".to_owned(),
+        },
+        ProfileRow {
+            name: "research".to_owned(),
+            path: "/home/agent/.hermes/profiles/research".to_owned(),
+            is_default: false,
+            model: Some("deepseek-v4-flash".to_owned()),
+            provider: Some("opencode-go".to_owned()),
+            description: "Research and summaries".to_owned(),
+            display_name: "Research".to_owned(),
+        },
+        ProfileRow {
+            name: "programmer".to_owned(),
+            path: "/home/agent/.hermes/profiles/programmer".to_owned(),
+            is_default: false,
+            model: Some("claude-opus-4.1".to_owned()),
+            provider: Some("anthropic".to_owned()),
+            description: "Coding and review".to_owned(),
+            display_name: "Programmer".to_owned(),
+        },
+    ]
 }
 
 fn demo_capabilities(entries: &[(&str, bool, bool)]) -> Option<HashMap<String, ModelCapabilities>> {
@@ -3891,6 +4710,7 @@ mod tests {
     fn apply_preferences_restores_model_effort_and_fast_without_credentials() {
         let mut state = State::demo_scene("empty");
         state.apply_preferences(crate::preferences::Preferences {
+            active_profile: None,
             preferred_model: Some(crate::preferences::PreferenceModel {
                 provider: "opencode-go".to_owned(),
                 provider_label: "OpenCode Go".to_owned(),
@@ -3910,6 +4730,88 @@ mod tests {
         assert_eq!(state.reasoning_effort, "high");
         assert!(state.fast_mode);
         assert_eq!(state.service_tier, "priority");
+    }
+
+    #[test]
+    fn profile_switching_resets_chat_and_tracks_the_selected_bot() {
+        let mut state = State::demo_scene("demo");
+        assert_eq!(state.profiles.len(), 3);
+        assert_eq!(state.profile_label(), "Hermes");
+        state.select_profile("research");
+        assert_eq!(state.profile, "research");
+        assert_eq!(state.profile_label(), "Research");
+        assert!(state.selected.is_none());
+        assert!(state.timeline.is_empty());
+        assert!(state.note.as_deref().unwrap_or("").contains("Research"));
+    }
+
+    #[test]
+    fn session_search_rename_archive_delete_and_slash_commands_work_in_demo() {
+        let mut state = State::demo_scene("demo");
+        assert_eq!(state.visible_sessions().len(), 3);
+        state.session_search = TextEdit::new("reconnect");
+        let visible = state.visible_sessions();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, "demo-audit");
+        state.session_search.clear();
+
+        state.selected = Some("demo-rust".to_owned());
+        state.begin_rename_session();
+        assert!(state.rename_open);
+        state.rename_draft = TextEdit::new("Renamed session");
+        state.commit_rename_session();
+        assert!(!state.rename_open);
+        assert_eq!(state.title, "Renamed session");
+        assert_eq!(
+            state
+                .sessions
+                .iter()
+                .find(|row| row.id == "demo-rust")
+                .map(|row| row.title.as_str()),
+            Some("Renamed session")
+        );
+
+        state.draft = TextEdit::new("/help");
+        state.send();
+        assert!(state.note.as_deref().unwrap_or("").contains("/compact"));
+
+        state.draft = TextEdit::new("/rename Slash title");
+        state.send();
+        assert_eq!(state.title, "Slash title");
+
+        state.draft = TextEdit::new("/undo");
+        state.send();
+        assert!(state.note.as_deref().unwrap_or("").contains("undone"));
+
+        state.draft = TextEdit::new("/branch");
+        state.send();
+        assert!(state.note.as_deref().unwrap_or("").contains("branch"));
+
+        state.archive_current();
+        assert!(state.selected.is_none());
+        assert!(state.timeline.is_empty());
+        assert!(!state.sessions.iter().any(|row| row.id == "demo-rust"));
+
+        state.selected = Some("demo-audit".to_owned());
+        state.request_delete_current();
+        assert_eq!(state.confirm_delete.as_deref(), Some("demo-audit"));
+        state.confirm_delete_session();
+        assert!(!state.sessions.iter().any(|row| row.id == "demo-audit"));
+    }
+
+    #[test]
+    fn model_confirmation_can_be_cancelled_without_writing() {
+        let mut state = State::demo_scene("empty");
+        state.pending_model_confirmation = Some(ModelConfirmation {
+            provider: "anthropic".to_owned(),
+            provider_label: "Anthropic".to_owned(),
+            model: "claude-opus-4.1".to_owned(),
+            message: "This model is expensive.".to_owned(),
+            token: "tok".to_owned(),
+        });
+        state.cancel_model_confirmation();
+        assert!(state.pending_model_confirmation.is_none());
+        assert!(state.active_model.is_none());
     }
 
     #[test]

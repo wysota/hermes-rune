@@ -16,6 +16,10 @@ pub enum ProtocolError {
     Auth(String),
     #[error("{0}")]
     Rejected(String),
+    /// Guarded model selection: nothing was written until the client resends with this one-time
+    /// confirmation token.
+    #[error("{message}")]
+    ConfirmationRequired { message: String, token: String },
     #[error("gateway handshake failed: {0}")]
     Handshake(String),
     #[error("gateway handshake timed out")]

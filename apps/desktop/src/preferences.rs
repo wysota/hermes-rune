@@ -21,6 +21,8 @@ pub struct PreferenceModel {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preferences {
     #[serde(default)]
+    pub active_profile: Option<String>,
+    #[serde(default)]
     pub preferred_model: Option<PreferenceModel>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
@@ -29,8 +31,14 @@ pub struct Preferences {
 }
 
 impl Preferences {
-    pub fn from_state(choice: Option<&ModelChoice>, effort: &str, fast: bool) -> Self {
+    pub fn from_state(
+        profile: &str,
+        choice: Option<&ModelChoice>,
+        effort: &str,
+        fast: bool,
+    ) -> Self {
         Self {
+            active_profile: Some(profile.trim().to_owned()).filter(|profile| !profile.is_empty()),
             preferred_model: choice.map(|choice| PreferenceModel {
                 provider: choice.provider.clone(),
                 provider_label: choice.provider_label.clone(),
@@ -115,6 +123,7 @@ mod tests {
         ));
         let path = dir.join("nested").join("preferences.json");
         let prefs = Preferences {
+            active_profile: Some("karolina".to_owned()),
             preferred_model: Some(PreferenceModel {
                 provider: "anthropic".to_owned(),
                 provider_label: "Anthropic".to_owned(),

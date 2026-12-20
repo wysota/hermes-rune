@@ -288,6 +288,20 @@ pub struct ModelMutationReceipt {
     pub new_head_id: Option<i64>,
     #[serde(default)]
     pub replacement_message_id: Option<i64>,
+    /// Guarded model switch confirmation token and target (nothing written until resent with it).
+    #[serde(default)]
+    pub confirm: Option<String>,
+    #[serde(default)]
+    pub target_model: Option<String>,
+    #[serde(default)]
+    pub target_provider: Option<String>,
+    /// Branch mutation receipt fields.
+    #[serde(default)]
+    pub branched_session_id: Option<String>,
+    #[serde(default)]
+    pub copied_messages: Option<i64>,
+    #[serde(default)]
+    pub title: Option<String>,
 }
 
 /// Receipt of `image.attach_bytes` / `image.attach` (an image queued for the next turn).
@@ -342,6 +356,59 @@ pub struct ConfigSetReceipt {
     pub warning: Option<String>,
     #[serde(default)]
     pub deferred: Option<bool>,
+}
+
+/// One gateway profile/bot from `profiles.list`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProfileRow {
+    #[serde(default, deserialize_with = "string_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub path: String,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default, deserialize_with = "string_default")]
+    pub description: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ProfilesListResult {
+    #[serde(default)]
+    pub profiles: Vec<ProfileRow>,
+}
+
+/// WebSocket `session.list` answer used for profile-scoped session listings.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionListResult {
+    #[serde(default)]
+    pub sessions: Vec<SessionRow>,
+}
+
+/// Receipts for session management mutations/results.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionCompressResult {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub removed: Option<i64>,
+    #[serde(default)]
+    pub before_messages: Option<i64>,
+    #[serde(default)]
+    pub after_messages: Option<i64>,
+    #[serde(default)]
+    pub compressed: Option<bool>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub messages: Option<Vec<TranscriptMessage>>,
+    #[serde(default)]
+    pub info: Option<SessionInfoLite>,
 }
 
 /// Response of the REST session list (`GET /api/sessions`), the authoritative paged listing.

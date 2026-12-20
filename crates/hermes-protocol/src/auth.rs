@@ -226,6 +226,7 @@ impl RemoteSession {
         &self,
         path: &str,
         session_id: Option<&str>,
+        profile: Option<&str>,
     ) -> Result<Vec<u8>, ProtocolError> {
         for attempt in 0..2 {
             let client = self.current_client();
@@ -235,6 +236,7 @@ impl RemoteSession {
                 &self.display_host,
                 path,
                 session_id,
+                profile,
                 None,
             ) {
                 Ok(bytes) => return Ok(bytes),
@@ -824,13 +826,23 @@ pub fn read_gateway_media(
     path: &str,
     session_id: Option<&str>,
 ) -> Result<Vec<u8>, ProtocolError> {
+    read_gateway_media_for(endpoint, path, session_id, None)
+}
+
+/// Fetch one media file with an explicit active profile (remote gateways scope FS reads by it).
+pub fn read_gateway_media_for(
+    endpoint: &Endpoint,
+    path: &str,
+    session_id: Option<&str>,
+    profile: Option<&str>,
+) -> Result<Vec<u8>, ProtocolError> {
     let path = path.trim();
     if path.is_empty() {
         return Err(ProtocolError::Config("Media path is empty.".to_owned()));
     }
     match endpoint {
         Endpoint::LocalAttach { .. } => read_local_media_file(path),
-        Endpoint::RemoteSignIn { session } => session.read_media_file(path, session_id),
+        Endpoint::RemoteSignIn { session } => session.read_media_file(path, session_id, profile),
         Endpoint::Remote { url, token } => {
             let (_parsed, base_url, display_host) = http_base(url)?;
             let client = http_client()?;
@@ -840,6 +852,7 @@ pub fn read_gateway_media(
                 &display_host,
                 path,
                 session_id,
+                profile,
                 token.as_deref(),
             )
             .map_err(|failure| match failure {
@@ -893,6 +906,7 @@ fn read_data_url_with(
     display_host: &str,
     path: &str,
     session_id: Option<&str>,
+    profile: Option<&str>,
     token: Option<&str>,
 ) -> Result<Vec<u8>, HttpFailure> {
     let mut url = Url::parse(&format!("{base_url}/api/fs/read-data-url")).map_err(|error| {
@@ -905,6 +919,9 @@ fn read_data_url_with(
         query.append_pair("path", path);
         if let Some(session_id) = session_id.map(str::trim).filter(|id| !id.is_empty()) {
             query.append_pair("session_id", session_id);
+        }
+        if let Some(profile) = profile.map(str::trim).filter(|profile| !profile.is_empty()) {
+            query.append_pair("profile", profile);
         }
     }
     let mut request = client
