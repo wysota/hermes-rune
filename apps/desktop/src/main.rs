@@ -15,6 +15,7 @@ mod session_source;
 mod state;
 mod theme;
 mod tool_content;
+mod tray;
 #[cfg(test)]
 mod ui_tests;
 mod view;
@@ -271,16 +272,21 @@ fn main() {
     };
     spec.min_size = Some((920.0, 600.0));
 
-    let app = App::new(spec);
+    let app = App::new(spec).keep_running();
     let handle = app.handle();
     let init_handle = handle.clone();
     let init_cli = cli.clone();
+    let tray_holder = tray::tray_holder();
+    let ready_tray = tray_holder.clone();
+    let ready_handle = handle.clone();
     app.init(move || init_cli.state(Some(init_handle)))
         .on_ready(move |_| {
+            tray::install_once(&ready_tray, ready_handle.clone());
             handle.update(|state, tx| {
                 state.begin();
                 tx.instant();
             });
         })
         .run();
+    drop(tray_holder);
 }
