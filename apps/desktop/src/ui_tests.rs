@@ -609,6 +609,45 @@ fn media_memos_update_when_async_decode_finishes() {
 }
 
 #[test]
+fn long_unbroken_user_text_wraps_inside_the_bubble() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    let token = format!(
+        "@url:http://localhost:1/?state={}&iss=https://accounts.google.com&scope=email%20https://example.com/{}",
+        "A".repeat(180),
+        "B".repeat(220)
+    );
+    let id = state.timeline.add_user_message(&token, None);
+    let rt = runtime(state, true);
+    let elements = rt.elements();
+    let bubble = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some(&format!("entry-0-{id}-bubble")))
+        .expect("user bubble");
+    let body = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some(&format!("entry-0-{id}-text")))
+        .expect("user text");
+    assert!(
+        bubble.rect[2] <= 640.5,
+        "long user bubble should stay within its max width, got {:?}",
+        bubble.rect
+    );
+    assert!(
+        body.rect[0] >= bubble.rect[0]
+            && body.rect[0] + body.rect[2] <= bubble.rect[0] + bubble.rect[2] + 0.5,
+        "long user text should stay inside the bubble: body={:?} bubble={:?}",
+        body.rect,
+        bubble.rect
+    );
+    assert!(
+        body.rect[3] > 40.0,
+        "unbroken user text should wrap over multiple lines, height={}",
+        body.rect[3]
+    );
+}
+
+#[test]
 fn chat_image_click_opens_full_size_overlay_and_closes() {
     let mut rt = runtime(State::demo_scene("media"), true);
     let entry_id = rt.state.timeline.entries()[1].id.clone();

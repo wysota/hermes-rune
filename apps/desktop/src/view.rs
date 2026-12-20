@@ -2180,7 +2180,8 @@ fn render_entry(
     let key = format!("entry-{index}-{}", entry.id);
     match entry.role {
         EntryRole::User => {
-            let mut content = col().gap(6.0).max_w(640.0);
+            let bubble_key = format!("{key}-bubble");
+            let mut content = col().gap(6.0).max_w(640.0).min_w(0.0);
             if !entry.attachments.is_empty() {
                 let mut chips = row().gap(6.0).flex_wrap().w_full();
                 for name in &entry.attachments {
@@ -2202,7 +2203,9 @@ fn render_entry(
                 }
                 content = content.child(chips);
             }
-            content = content.child(inline_text(parse_inline(&entry.text), BODY, p, p.text));
+            content = content.child(
+                inline_text(parse_inline(&entry.text), BODY, p, p.text).key(format!("{key}-text")),
+            );
             let mut actions = row().items_center().gap(4.0);
             let copy_text = entry.text.clone();
             actions = actions.child(
@@ -2222,7 +2225,9 @@ fn render_entry(
                     .gap(4.0)
                     .child(
                         col()
+                            .key(bubble_key)
                             .max_w(640.0)
+                            .min_w(0.0)
                             .px(14.0)
                             .py(10.0)
                             .radius(15.0)
@@ -3952,7 +3957,7 @@ fn inline_text(inline: Inline, style: TextStyle, p: &Palette, base_color: Color)
     let links = inline.links.clone();
     let mut body = rich(inline.text, spans)
         .w_full()
-        .wrap()
+        .wrap_anywhere()
         .selectable(true)
         .selection_color(p.selection)
         .font(style)
