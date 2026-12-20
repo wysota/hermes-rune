@@ -574,6 +574,92 @@ fn chat_image_download_button_saves_the_original_bytes() {
 }
 
 #[test]
+fn chat_message_bubble_text_is_selectable_across_blocks_and_copyable() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state
+        .timeline
+        .add_user_message("Copy this user sentence", None);
+    state.timeline.apply_event(&GatewayEvent::new(
+        "message.complete",
+        None,
+        json!({"text": "First selectable paragraph.\n\nSecond selectable paragraph."}),
+    ));
+    let mut rt = runtime(state, true);
+    let elements = rt.elements();
+    let text_rect = |needle: &str| {
+        elements
+            .iter()
+            .find(|element| {
+                element
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.contains(needle))
+            })
+            .map(|element| element.rect)
+            .unwrap_or_else(|| panic!("missing text containing {needle:?}"))
+    };
+    let user = text_rect("Copy this user sentence");
+    let ux0 = user[0] + 2.0;
+    let ux1 = user[0] + user[2] - 2.0;
+    let uy = user[1] + user[3] * 0.5;
+    rt.pointer_move(ux0, uy);
+    rt.pointer_down(ux0, uy);
+    rt.pointer_move(ux1, uy);
+    rt.pointer_up(ux1, uy);
+    rt.frame(1.0 / 60.0);
+    let selected_user = rt
+        .selected_text()
+        .expect("dragging a user bubble should select its text");
+    assert!(selected_user.contains("Copy this user sentence"));
+    rt.take_copy_request();
+    rt.key(KeyEvent {
+        key: Key::Command('c'),
+        mods: Mods {
+            cmd: true,
+            ctrl: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.take_copy_request().as_deref(),
+        Some(selected_user.as_str())
+    );
+
+    let first = text_rect("First selectable paragraph.");
+    let second = text_rect("Second selectable paragraph.");
+    let fx0 = first[0] + 2.0;
+    let fy0 = first[1] + first[3] * 0.5;
+    let sx1 = second[0] + second[2] - 2.0;
+    let sy1 = second[1] + second[3] * 0.5;
+    rt.pointer_move(fx0, fy0);
+    rt.pointer_down(fx0, fy0);
+    rt.pointer_move(sx1, sy1);
+    rt.pointer_up(sx1, sy1);
+    rt.frame(1.0 / 60.0);
+    let selected_assistant = rt
+        .selected_text()
+        .expect("dragging across assistant paragraphs should select both");
+    assert!(selected_assistant.contains("First selectable paragraph."));
+    assert!(selected_assistant.contains("Second selectable paragraph."));
+    rt.take_copy_request();
+    rt.key(KeyEvent {
+        key: Key::Command('c'),
+        mods: Mods {
+            cmd: true,
+            ctrl: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.take_copy_request().as_deref(),
+        Some(selected_assistant.as_str())
+    );
+}
+
+#[test]
 fn chat_urls_and_email_addresses_open_through_the_default_handler() {
     let mut state = State::demo_scene("empty");
     state.selected = Some("demo-rust".to_owned());

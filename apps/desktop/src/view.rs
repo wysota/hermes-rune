@@ -2101,7 +2101,12 @@ fn render_entry(
                             .radius(6.0)
                             .fill(p.panel_alt)
                             .border(1.0, p.border_soft)
-                            .child(text(clip(name, 28)).font(SMALL).color(p.text_muted)),
+                            .child(
+                                text(clip(name, 28))
+                                    .font(SMALL)
+                                    .color(p.text_muted)
+                                    .selectable(true),
+                            ),
                     );
                 }
                 content = content.child(chips);
@@ -2132,6 +2137,8 @@ fn render_entry(
                             .radius(15.0)
                             .fill(p.user_bubble)
                             .border(1.0, p.border_soft)
+                            .selection_group(true)
+                            .freeze_while_selected(true)
                             .child(content),
                     )
                     .child(actions),
@@ -2148,6 +2155,8 @@ fn render_entry(
                     .radius(14.0)
                     .fill(p.panel)
                     .border(1.0, p.border_soft)
+                    .selection_group(true)
+                    .freeze_while_selected(true)
                     .child(render_markdown(&key, &entry.text, state, p)),
             );
             if entry.streaming {
@@ -2869,14 +2878,16 @@ fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
                             .w_full()
                             .truncate()
                             .font(SMALL_STRONG)
-                            .color(p.text),
+                            .color(p.text)
+                            .selectable(true),
                     )
                     .child(
                         text(source.clone())
                             .w_full()
                             .truncate()
                             .font(SMALL)
-                            .color(p.text_faint),
+                            .color(p.text_faint)
+                            .selectable(true),
                     ),
             )
             .child(file_download_button(key, &source, &name, p));
@@ -2969,7 +2980,12 @@ fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
                     row()
                         .items_center()
                         .gap(6.0)
-                        .child(text(name).font(SMALL_STRONG).color(p.text_muted))
+                        .child(
+                            text(name)
+                                .font(SMALL_STRONG)
+                                .color(p.text_muted)
+                                .selectable(true),
+                        )
                         .child(
                             text(format!(
                                 "{} × {}",
@@ -2977,7 +2993,8 @@ fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
                                 height.round() as i64
                             ))
                             .font(SMALL)
-                            .color(p.text_faint),
+                            .color(p.text_faint)
+                            .selectable(true),
                         ),
                 )
         }
@@ -3031,14 +3048,16 @@ fn media_placeholder(key: &str, name: &str, message: &str, p: &Palette, failed: 
                         .w_full()
                         .truncate()
                         .font(SMALL_STRONG)
-                        .color(p.text),
+                        .color(p.text)
+                        .selectable(true),
                 )
                 .child(
                     text(message.to_owned())
                         .w_full()
                         .wrap()
                         .font(SMALL)
-                        .color(fg),
+                        .color(fg)
+                        .selectable(true),
                 ),
         )
 }
