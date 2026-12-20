@@ -4,11 +4,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_protocol::{Entry, EntryRole, EntryStatus, ProfileRow, SessionRow, ToolGroup};
 use rune::{
-    Align, Color, Curve, Cx, Easing, El, FileDialogOptions, GridTrack, HasPopup, ScrollSpec, Side,
-    Span, Spring, SurfaceFit, TextEdit, TextStyle, Transition, col, el, icon, memo, rich, row,
-    text, text_input,
+    Align, Color, Curve, Cx, Easing, El, FileDialogOptions, GridTrack, HasPopup, Icon, ScrollSpec,
+    Side, Span, Spring, SurfaceFit, TextEdit, TextStyle, Transition, col, el, icon, memo, rich,
+    row, text, text_input,
 };
-use rune_kit_core::{ScrollBar, ScrollBarStyle, glyphs};
+use rune_kit_core::{Kit, ScrollBar, ScrollBarStyle, Spinner, glyphs};
 
 use crate::agent_avatar::{self, AGENT_MASKS, AVATAR_GRID, AgentMask};
 use crate::agent_config::{self, FieldKind};
@@ -34,6 +34,11 @@ const BRAND: TextStyle = TextStyle::new(15.0, 700.0).lh(20.0);
 const CODE: TextStyle = TextStyle::new(12.5, 400.0).lh(19.0).mono();
 const CODE_LABEL: TextStyle = TextStyle::new(11.0, 600.0).lh(15.0).mono();
 const PAGE_TITLE: TextStyle = TextStyle::new(23.0, 700.0).lh(30.0);
+const DOWNLOAD_ICON: Icon = Icon {
+    name: "hermes-download",
+    view: 16.0,
+    body: r#"<path d="M8 2.5V10.5M8 10.5L4.75 7.25M8 10.5L11.25 7.25M3 13.5H13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
 const H1: TextStyle = TextStyle::new(20.0, 700.0).lh(27.0);
 const H2: TextStyle = TextStyle::new(17.0, 650.0).lh(24.0);
 const H3: TextStyle = TextStyle::new(15.0, 600.0).lh(21.5);
@@ -566,6 +571,107 @@ fn connection_footer(state: &State, p: &Palette) -> El {
     footer
 }
 
+fn connecting_view(state: &State, p: &Palette, dark: bool) -> El {
+    let spinner = Spinner::new()
+        .size(34.0)
+        .color(p.accent)
+        .essential(true)
+        .build(&Kit::neutral(dark))
+        .key("connecting-spinner");
+    let mut status = col()
+        .key("connecting-view")
+        .w_full()
+        .max_w(460.0)
+        .items_center()
+        .gap(10.0)
+        .child(spinner)
+        .child(
+            text("Connecting")
+                .key("connecting-label")
+                .font(H2)
+                .color(p.text),
+        )
+        .child(
+            text("Waiting for the Hermes gateway to accept this client.")
+                .w_full()
+                .wrap()
+                .font(BODY)
+                .color(p.text_muted)
+                .center(),
+        );
+    if let Some(note) = state.note.as_deref()
+        && !note.trim().is_empty()
+    {
+        status = status.child(
+            text(note.to_owned())
+                .key("connecting-note")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_faint)
+                .center(),
+        );
+    }
+    col()
+        .key("main")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .fill(p.bg)
+        .center()
+        .child(status)
+}
+
+fn disconnected_view(state: &State, p: &Palette) -> El {
+    let mut status = col()
+        .key("disconnected-view")
+        .w_full()
+        .max_w(560.0)
+        .items_center()
+        .gap(10.0);
+    if let Some(error) = &state.error {
+        status = status.child(banner(
+            "error-banner",
+            error,
+            p.danger,
+            p.danger_bg,
+            p,
+            state.phase == Phase::Disconnected && !state.demo,
+        ));
+    }
+    status = status
+        .child(
+            text("Disconnected")
+                .key("disconnected-label")
+                .font(H2)
+                .color(p.text),
+        )
+        .child(
+            text("Hermes is not connected to the gateway yet. Retry the connection to open your chats.")
+                .w_full()
+                .wrap()
+                .font(BODY)
+                .color(p.text_muted)
+                .center(),
+        )
+        .child(button(
+            "main-retry-connect",
+            "Retry connection",
+            p,
+            ButtonKind::Primary,
+            true,
+            |s| s.start_connect(),
+        ));
+    col()
+        .key("main")
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .fill(p.bg)
+        .center()
+        .child(status)
+}
+
 fn main(state: &State, p: &Palette, dark: bool) -> El {
     if state.phase == Phase::SignInRequired
         && let Some(sign_in) = &state.sign_in
@@ -577,6 +683,12 @@ fn main(state: &State, p: &Palette, dark: bool) -> El {
             .h_full()
             .fill(p.bg)
             .child(sign_in_view(sign_in, p));
+    }
+    if state.phase == Phase::Connecting {
+        return connecting_view(state, p, dark);
+    }
+    if state.phase == Phase::Disconnected {
+        return disconnected_view(state, p);
     }
     let header = chat_header(state, p);
     // Grow into the height left by the fixed header; `h_full` here would add a second full-window
@@ -2707,22 +2819,15 @@ fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
                 .label(format!("Download {download_name}"))
                 .focusable(true)
                 .press_on_return()
-                .h(30.0)
-                .px(10.0)
-                .items_center()
-                .gap(6.0)
+                .size(32.0, 32.0)
+                .center()
                 .radius(8.0)
                 .fill(p.panel)
                 .border(1.0, p.border)
                 .hover_fill(p.hover)
                 .press_fill(p.selected)
                 .group_opacity(0.0, 1.0)
-                .child(
-                    text("↓")
-                        .font(TextStyle::new(14.0, 700.0).lh(18.0))
-                        .color(p.text),
-                )
-                .child(text("Download").font(SMALL_STRONG).color(p.text))
+                .child(icon(&DOWNLOAD_ICON, 16.0).color(p.text).a11y_hidden())
                 .on_press(move |_: &mut State, tx: &mut rune::Tx| {
                     let options = FileDialogOptions {
                         title: "Download image".into(),

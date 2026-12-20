@@ -164,9 +164,30 @@ fn new_chat_clears_the_transcript_and_shows_the_welcome_state() {
 }
 
 #[test]
+fn connecting_view_shows_a_spinner_instead_of_the_chat() {
+    let mut state = State::demo_scene("empty");
+    state.phase = crate::state::Phase::Connecting;
+    state.host = "Connecting…".to_owned();
+    let rt = runtime(state, true);
+    assert!(rt.find("connecting-view").is_some());
+    assert!(rt.find("connecting-spinner").is_some());
+    let label = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("connecting-label"))
+        .and_then(|element| element.text);
+    assert_eq!(label.as_deref(), Some("Connecting"));
+    assert!(rt.find("chat-header").is_none());
+    assert!(rt.find("composer").is_none());
+    assert!(rt.find("welcome").is_none());
+}
+
+#[test]
 fn disconnected_scene_offers_retry_without_starting_network_from_a_demo_scene() {
     let mut rt = runtime(State::demo_scene("disconnected"), false);
     assert!(rt.find("error-banner").is_some());
+    assert!(rt.find("disconnected-view").is_some());
+    assert!(rt.find("composer").is_none());
     let retry = rt.find("retry-connect");
     assert!(retry.is_some(), "sidebar retry button must be present");
     click(&mut rt, "retry-connect");
