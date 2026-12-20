@@ -1844,13 +1844,51 @@ fn live_reasoning_renders_inside_the_work_group_with_a_quote_line() {
     assert!(rt.find(&group_toggle).is_some());
     assert_eq!(
         button_label(&rt, &active_toggle).as_deref(),
-        Some("Thinking. Hide thought details")
+        Some("Thinking. Show thought details")
     );
     assert!(
         rt.find(&format!("{active}-title-sheen")).is_some(),
         "live thought label should use the shimmer sheen"
     );
-    assert!(rt.find(&format!("{active}-snippet")).is_none());
+    let snippet = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .and_then(|element| element.text)
+    };
+    assert_eq!(
+        snippet(&rt, &format!("{active}-snippet")).as_deref(),
+        Some("Second check the parser.")
+    );
+    let collapsed_body = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(&format!("{active}-body-slot")))
+        .expect("thought body slot");
+    assert!(
+        collapsed_body.rect[3] < 0.5,
+        "live thought should start collapsed, got {}",
+        collapsed_body.rect[3]
+    );
+
+    click(&mut rt, &active_toggle);
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.thought_expanded(&action_key));
+    assert_eq!(
+        button_label(&rt, &active_toggle).as_deref(),
+        Some("Thinking. Hide thought details")
+    );
+    let expanded_body = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(&format!("{active}-body-slot")))
+        .expect("expanded thought body slot");
+    assert!(
+        expanded_body.rect[3] > 10.0,
+        "expanded live thought should show its body, got {}",
+        expanded_body.rect[3]
+    );
     assert!(rt.elements().iter().any(|element| {
         element
             .text
@@ -1861,27 +1899,11 @@ fn live_reasoning_renders_inside_the_work_group_with_a_quote_line() {
     click(&mut rt, &active_toggle);
     rt.settle_all();
     rt.frame(1.0 / 60.0);
-    assert!(!rt.state.thought_expanded(&action_key, true));
+    assert!(!rt.state.thought_expanded(&action_key));
     assert_eq!(
         button_label(&rt, &active_toggle).as_deref(),
         Some("Thinking. Show thought details")
     );
-    let collapsed_body = rt
-        .elements()
-        .into_iter()
-        .find(|element| element.key.as_deref() == Some(&format!("{active}-body-slot")))
-        .expect("thought body slot");
-    assert!(
-        collapsed_body.rect[3] < 0.5,
-        "collapsed thought body should occupy no height, got {}",
-        collapsed_body.rect[3]
-    );
-    let snippet = |rt: &Runtime<State>, key: &str| {
-        rt.elements()
-            .into_iter()
-            .find(|element| element.key.as_deref() == Some(key))
-            .and_then(|element| element.text)
-    };
     assert_eq!(
         snippet(&rt, &format!("{active}-snippet")).as_deref(),
         Some("Second check the parser.")
@@ -1938,7 +1960,7 @@ fn live_reasoning_renders_inside_the_work_group_with_a_quote_line() {
     click(&mut rt, &thought_toggle);
     rt.settle_all();
     rt.frame(1.0 / 60.0);
-    assert!(rt.state.thought_expanded(&action_key, false));
+    assert!(rt.state.thought_expanded(&action_key));
     assert_eq!(
         button_label(&rt, &thought_toggle).as_deref(),
         Some("Thought for 3s. Hide thought details")

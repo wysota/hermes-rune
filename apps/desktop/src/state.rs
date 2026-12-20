@@ -4155,17 +4155,17 @@ impl State {
         }
     }
 
-    /// Thought rows stay open while streaming unless the user toggled them; settled thoughts
-    /// start collapsed and remember an explicit expansion.
-    pub fn thought_expanded(&self, thought_id: &str, default_open: bool) -> bool {
+    /// Thought rows start collapsed by default (including while streaming) and remember an
+    /// explicit expansion by the user.
+    pub fn thought_expanded(&self, thought_id: &str) -> bool {
         self.thought_expansion
             .get(thought_id)
             .copied()
-            .unwrap_or(default_open)
+            .unwrap_or(false)
     }
 
-    pub fn toggle_thought(&mut self, thought_id: &str, default_open: bool) {
-        let next = !self.thought_expanded(thought_id, default_open);
+    pub fn toggle_thought(&mut self, thought_id: &str) {
+        let next = !self.thought_expanded(thought_id);
         self.thought_expansion.insert(thought_id.to_owned(), next);
     }
 

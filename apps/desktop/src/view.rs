@@ -1945,9 +1945,7 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
                         let action_key = format!("{epoch}:{}", entry.id);
                         match entry.role {
                             EntryRole::Tool => state.tool_action_expanded(&action_key),
-                            EntryRole::Reasoning => {
-                                state.thought_expanded(&action_key, entry.streaming)
-                            }
+                            EntryRole::Reasoning => state.thought_expanded(&action_key),
                             _ => false,
                         }
                     })
@@ -2015,10 +2013,7 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
             let show_edit = last_user == Some(index) && !state.busy;
             let show_regenerate = last_user.is_some_and(|user| index > user) && !state.busy;
             let thought_open = entry.role == EntryRole::Reasoning
-                && state.thought_expanded(
-                    &format!("{}:{}", state.transcript_epoch(), entry.id),
-                    entry.streaming,
-                );
+                && state.thought_expanded(&format!("{}:{}", state.transcript_epoch(), entry.id));
             let stream_line = state.stream_reveal_line(entry);
             let viewer_in_entry = state.image_viewer.as_ref().is_some_and(|viewer| {
                 viewer
@@ -2301,18 +2296,8 @@ fn render_entry(
         }
         EntryRole::Reasoning => {
             let action_key = format!("{}:{}", state.transcript_epoch(), entry.id);
-            let default_open = entry.streaming;
-            let expanded = state.thought_expanded(&action_key, default_open);
-            thought_row(
-                key,
-                action_key,
-                expanded,
-                default_open,
-                entry,
-                state,
-                p,
-                reduced_motion,
-            )
+            let expanded = state.thought_expanded(&action_key);
+            thought_row(key, action_key, expanded, entry, state, p, reduced_motion)
         }
         EntryRole::Tool => {
             let action_key = format!("{}:{}", state.transcript_epoch(), entry.id);
@@ -2354,7 +2339,6 @@ fn thought_row(
     key: String,
     action_state_key: String,
     expanded: bool,
-    default_open: bool,
     entry: &Entry,
     state: &State,
     p: &Palette,
@@ -2391,7 +2375,7 @@ fn thought_row(
         .fill(Color::TRANSPARENT)
         .hover_fill(p.hover)
         .press_fill(p.selected)
-        .on_press(move |s: &mut State| s.toggle_thought(&action_state_key, default_open))
+        .on_press(move |s: &mut State| s.toggle_thought(&action_state_key))
         .child(
             icon(&glyphs::CHEVRON_DOWN, 12.0)
                 .key(format!("{key}-caret"))
@@ -3124,13 +3108,11 @@ fn work_entry_row(
 ) -> El {
     match entry.role {
         EntryRole::Reasoning => {
-            let default_open = entry.streaming;
-            let expanded = state.thought_expanded(&action_state_key, default_open);
+            let expanded = state.thought_expanded(&action_state_key);
             thought_row(
                 key,
                 action_state_key,
                 expanded,
-                default_open,
                 entry,
                 state,
                 p,
