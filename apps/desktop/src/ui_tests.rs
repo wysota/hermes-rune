@@ -110,6 +110,53 @@ fn disconnected_scene_offers_retry_without_starting_network_from_a_demo_scene() 
 }
 
 #[test]
+fn model_picker_opens_from_the_pill_and_switches_the_session_model() {
+    let mut rt = runtime(State::demo_scene("demo"), true);
+    assert!(rt.find("model-pill").is_some());
+    assert!(rt.find("model-picker").is_none());
+    click(&mut rt, "model-pill");
+    assert!(rt.find("model-picker").is_some());
+    assert!(rt.find("model-search").is_some());
+    assert!(rt.find("model-option-0-0").is_some());
+    assert!(rt.find("model-option-1-0").is_some());
+
+    click(&mut rt, "model-option-1-0");
+    assert!(!rt.state.model_picker_open);
+    let shown = rt.state.displayed_model().expect("a model is shown");
+    assert_eq!(shown.provider, "opencode-go");
+    assert_eq!(shown.model, "deepseek-v4-flash");
+}
+
+#[test]
+fn model_search_filters_providers_and_models() {
+    let mut state = State::demo_scene("models");
+    state.model_search = rune::TextEdit::new("qwen");
+    let rt = runtime(state, true);
+    assert!(rt.find("model-picker").is_some());
+    assert!(rt.find("model-option-1-1").is_some());
+    assert!(rt.find("model-option-0-0").is_none());
+}
+
+#[test]
+fn choosing_a_model_for_a_new_chat_sets_the_pending_model() {
+    let mut rt = runtime(State::demo_scene("empty"), true);
+    click(&mut rt, "model-pill");
+    click(&mut rt, "model-option-0-1");
+    assert!(!rt.state.model_picker_open);
+    assert_eq!(
+        rt.state
+            .pending_model
+            .as_ref()
+            .map(|choice| choice.model.as_str()),
+        Some("claude-opus-4.1")
+    );
+    assert_eq!(
+        rt.state.displayed_model().map(|choice| choice.model),
+        Some("claude-opus-4.1".to_owned())
+    );
+}
+
+#[test]
 fn signin_scene_renders_the_password_form() {
     let rt = runtime(State::demo_scene("signin"), true);
     for key in [

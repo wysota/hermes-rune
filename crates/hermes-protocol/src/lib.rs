@@ -30,12 +30,14 @@ pub use hermes_config::{
 };
 pub use model::{
     ApprovalRequest, AttachInfo, CapabilitiesResult, ClientIdentity, GatewayEvent,
-    PaginatedSessions, ProjectsTreeResult, PromptSubmitResult, SessionCreateResult,
-    SessionHistoryResult, SessionResumeResult, SessionRow, TranscriptMessage, count_tree_sessions,
+    ModelMutationReceipt, ModelOptionsResult, ModelProvider, PaginatedSessions, ProjectsTreeResult,
+    PromptSubmitResult, SessionCreateResult, SessionHistoryResult, SessionInfoLite,
+    SessionResumeResult, SessionRow, TranscriptMessage, count_tree_sessions,
     flatten_project_sessions,
 };
 pub use requests::{
-    approval_respond_params, clarify_skip_params, create_session_params, fresh_id,
-    interrupt_params, reattach_session_params, resume_session_params, submit_prompt_params,
+    approval_respond_params, clarify_skip_params, create_session_params,
+    create_session_params_with_model, fresh_id, interrupt_params, model_mutate_params,
+    model_options_params, reattach_session_params, resume_session_params, submit_prompt_params,
 };
 pub use timeline::{Entry, EntryRole, EntryStatus, Timeline};

@@ -186,6 +186,7 @@ fn main() {
             ("demo", |s| *s = State::demo_scene("demo")),
             ("light", |s| *s = State::demo_scene("light")),
             ("approval", |s| *s = State::demo_scene("approval")),
+            ("models", |s| *s = State::demo_scene("models")),
             ("streaming", |s| *s = State::demo_scene("streaming")),
             ("empty", |s| *s = State::demo_scene("empty")),
             ("signin", |s| *s = State::demo_scene("signin")),

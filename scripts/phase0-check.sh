@@ -24,6 +24,7 @@ echo "==> deterministic headless renders"
 mkdir -p target/phase0
 "$CARGO" run -q -p hermes-rune -- --scene demo --snap target/phase0/demo.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene approval --snap target/phase0/approval.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene models --snap target/phase0/models.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene streaming --snap target/phase0/streaming.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene empty --snap target/phase0/empty.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene signin --snap target/phase0/signin.png --size 1240x800

@@ -14,6 +14,8 @@ pub enum ProtocolError {
     AttachNotReady { state: String, detail: String },
     #[error("{0}")]
     Auth(String),
+    #[error("{0}")]
+    Rejected(String),
     #[error("gateway handshake failed: {0}")]
     Handshake(String),
     #[error("gateway handshake timed out")]

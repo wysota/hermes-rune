@@ -37,6 +37,48 @@ pub fn create_session_params(request_id: &str) -> Value {
     })
 }
 
+/// `session.create` with a per-chat model selection. Canonical create accepts `model` and
+/// `provider` alongside the usual source/request id.
+pub fn create_session_params_with_model(request_id: &str, provider: &str, model: &str) -> Value {
+    let mut params = create_session_params(request_id);
+    params["provider"] = json!(provider);
+    params["model"] = json!(model);
+    params
+}
+
+/// `model.options` for the picker: only explicitly configured providers. With `session_id` the
+/// result is layered over that session's live model/provider; without it, over the profile default.
+pub fn model_options_params(session_id: Option<&str>) -> Value {
+    let mut params = json!({"explicit_only": true});
+    if let Some(session_id) = session_id.filter(|id| !id.is_empty()) {
+        params["session_id"] = json!(session_id);
+    }
+    params
+}
+
+/// `session.mutate` switching the model of a live session. The canonical owner fences value
+/// mutations on the session's current revision and execution generation.
+pub fn model_mutate_params(
+    runtime_session_id: &str,
+    expected_revision: i64,
+    expected_generation: i64,
+    provider: &str,
+    model: &str,
+    request_id: &str,
+) -> Value {
+    json!({
+        "session_id": runtime_session_id,
+        "request_id": request_id,
+        "expected_revision": expected_revision,
+        "expected_generation": expected_generation,
+        "operation": "model",
+        "payload": {
+            "provider": provider,
+            "model": model,
+        },
+    })
+}
+
 /// `session.resume` on the canonical owner. `lazy`, `eager_build`, `inline_images` and
 /// `close_on_disconnect` are legacy-only keys and must not be sent here.
 pub fn resume_session_params(stored_session_id: &str) -> Value {
@@ -122,6 +164,46 @@ mod tests {
         assert_eq!(object.len(), 2);
         assert_eq!(params["source"], "gui");
         assert_eq!(params["request_id"], "req-1");
+    }
+
+    #[test]
+    fn create_with_model_adds_only_provider_and_model() {
+        let params = create_session_params_with_model("req-1", "anthropic", "claude-sonnet");
+        let object = params.as_object().unwrap();
+        assert_eq!(object.len(), 4);
+        assert_eq!(params["source"], "gui");
+        assert_eq!(params["request_id"], "req-1");
+        assert_eq!(params["provider"], "anthropic");
+        assert_eq!(params["model"], "claude-sonnet");
+    }
+
+    #[test]
+    fn model_options_params_are_explicit_only_and_optional_session_scoped() {
+        assert_eq!(model_options_params(None), json!({"explicit_only": true}));
+        assert_eq!(
+            model_options_params(Some("rt-1")),
+            json!({"explicit_only": true, "session_id": "rt-1"})
+        );
+        assert_eq!(
+            model_options_params(Some("")),
+            json!({"explicit_only": true})
+        );
+    }
+
+    #[test]
+    fn model_mutation_is_revision_and_generation_fenced() {
+        let params = model_mutate_params("rt-1", 7, 3, "anthropic", "claude-sonnet", "req-m");
+        assert_eq!(
+            params,
+            json!({
+                "session_id": "rt-1",
+                "request_id": "req-m",
+                "expected_revision": 7,
+                "expected_generation": 3,
+                "operation": "model",
+                "payload": {"provider": "anthropic", "model": "claude-sonnet"}
+            })
+        );
     }
 
     #[test]

@@ -18,6 +18,7 @@ A native Rust desktop client for **Hermes Agent**, built on [Rune](https://githu
 - Streams an assistant reply from `message.delta` / `message.complete`, renders Markdown natively (headings, paragraphs, emphasis, inline code, lists, quotes, fenced code with syntax highlighting) and shows tool activity as compact `tool.start` / `tool.progress` / `tool.complete` rows.
 - Handles approvals in both gateway dialects: the canonical `approval.request` event is answered with `approval.respond` using its `prompt_id` and `execution_generation`; a legacy `approval` server request is answered on its JSON-RPC id. Unsupported prompts that could otherwise hang the owner are answered safely (canonical clarify questions are skipped with an empty answer; unsupported server requests get `-32601`; stale/duplicate canonical approvals are denied).
 - Stops an admitted turn with generation-fenced `session.interrupt`.
+- Shows the active provider/model in the composer header and opens a searchable native **model picker** (`Esc` or click outside to close). The catalog comes from `model.options {explicit_only:true}` and lists only configured providers plus their warnings (for example an expired key). A pick on a new chat is sent on canonical `session.create`; a pick on an existing idle conversation is applied with revision/generation-fenced `session.mutate {operation:"model"}`, and the session is resumed first if it was only being viewed from history. The picker is disabled during a turn. A guarded model that answers `confirmation_required` is not auto-confirmed; its message is shown in the error banner. The last model picked in a run becomes the starting model for later new chats.
 - Reconnects automatically after an unexpected socket drop: up to ten attempts over roughly a minute with capped backoff (0.5 s, 1 s, 2 s, 3 s, 5 s, 8 s, then 10 s), with a **Retry** button available in the reconnect banner. Transient failures (gateway restarting, connection refused, 429/5xx, invalid ticket response) stay in the retry loop; only an actual credential rejection returns to the sign-in card. On a successful reconnect the selected conversation is reattached with a full canonical `session.resume` snapshot — transcript, running state, execution generation, outstanding approval/clarify prompts — instead of leaving a stale view. If attempts are exhausted, **Retry** reconnects and reattaches the same session.
 - Shows connection errors, session errors up to a 320-character message, and a manual **Retry** that mints a fresh attach/ticket. A dropped socket never leaves a spinner claiming to be connected.
 - Ships deterministic demo scenes and headless tests (PNG snapshots, element tree, scripted clicks, accessibility-key lookups).
@@ -126,7 +127,7 @@ cargo run -q -p hermes-protocol --example probe
 ./scripts/phase0-check.sh
 ```
 
-The scenes are `demo` (dark, rich Markdown + tool rows), `light`, `approval` (open approval card), `streaming` (open delta segment with Stop available), `empty` (new-chat welcome), `signin` (remote username/password card), and `disconnected` (offline state with Retry).
+The scenes are `demo` (dark, rich Markdown + tool rows), `light`, `approval` (open approval card), `models` (open model picker), `streaming` (open delta segment with Stop available), `empty` (new-chat welcome), `signin` (remote username/password card), and `disconnected` (offline state with Retry).
 
 ## Architecture
 
@@ -165,10 +166,10 @@ Hermes host gateway (unchanged)  ──  hermes serve / gateway process
 
 | Check | How | Result |
 |---|---|---|
-| Protocol, canonical param + transcript unit tests | `cargo test -p hermes-protocol` | 30 tests: endpoint resolution/redaction, canonical create/resume/submit/interrupt/reattach params, Hermes Desktop registry selection (`primary`/`last-used`, local/remote/unsupported kinds, plain vs safeStorage token), DTO tolerance, tree flattening, transcript reduction, streaming/tool/approval parsing |
+| Protocol, canonical param + transcript unit tests | `cargo test -p hermes-protocol` | 33 tests: endpoint resolution/redaction, canonical create/resume/submit/interrupt/reattach/model params, Hermes Desktop registry selection (`primary`/`last-used`, local/remote/unsupported kinds, plain vs safeStorage token), DTO tolerance, tree flattening, transcript reduction, streaming/tool/approval parsing |
 | Live-socket mock gateway | `crates/hermes-protocol/tests/gateway_roundtrip.rs` | 3 tests: full handshake → event → RPC while streaming → legacy server `approval` request answered → close; unsupported request auto-refusal; close before ready |
 | Remote sign-in + REST session flow | `crates/hermes-protocol/tests/remote_sign_in.rs` | 9 tests against a local mock Webapp: status/provider probe, password login with proxy prefix, cookie-bound ticket mint, paginated REST session list with cookies, expired-cookie transparent re-login with retained credentials, transient 503 not treated as an auth failure, Hermes Desktop cookie-DB import (only matching host + Hermes session cookies), token-header session list, invalid credentials message, OAuth-only refusal, open-gateway skip |
-| Markdown/highlighter + state + Rune layout tests | `cargo test -p hermes-rune` | 31 tests: 7 Markdown/highlighter, 15 state/reducer (approvals, stale generation, sign-in validation, snapshot reattach, load-more gating, reconnect wait protection, connection-loss resume intent, turn completion), 9 headless Rune interaction tests (including sign-in and Load more) |
+| Markdown/highlighter + state + Rune layout tests | `cargo test -p hermes-rune` | 37 tests: 7 Markdown/highlighter, 18 state/reducer (approvals, stale generation, sign-in validation, snapshot reattach incl. revision/model, load-more gating, reconnect wait protection, model picker/new-chat preference, turn completion), 12 headless Rune interaction tests (including sign-in, Load more and the model picker/search) |
 | Live local attach | `cargo run -p hermes-protocol --example probe` | verified against the running gateway on this machine; 20 server-request capabilities, 5 rows from `projects.tree` |
 | Live canonical turn | `cargo run -p hermes-protocol --example live_smoke -- --confirm` | verified: hidden session created through `session.create`, one prompt admitted (`queued`), 16 events received, `message.complete` arrived, hidden row pruned (`deleted=1`). The configured provider rejected the request with **HTTP 401 (expired API key)**, so the completed message was the provider error, not a model answer. |
 | Live app window | release/debug binary launched under the session's Wayland display, for both demo and live attach | process stayed alive; the live window showed an established TCP connection to the gateway; no error output. Visual states were checked through headless renders, not by GUI automation. |
@@ -176,6 +177,7 @@ Hermes host gateway (unchanged)  ──  hermes serve / gateway process
 | Live remote gate | `cargo run -q -p hermes-protocol --example remote_sign_in` against the configured remote + the app run by the user | probe reached the real remote and reported `auth_required=true`, provider “Username & Password”; an intentionally wrong password produced the remote's `Invalid username or password.` error. The user then signed in through the app and confirmed basic agent communication works. |
 | Live Hermes Desktop cookie import | `cargo run -q -p hermes-protocol --example import_probe -- --url http://192.168.1.146:9119` and the app launched with `--url http://192.168.1.146:9119` | read the 3 readable `hermes_session_*` cookies for that host from Hermes Desktop's cookie DB; minted a ticket at `/api/auth/ws-ticket`; connected over WebSocket and listed sessions; the app opened and established `192.168.1.4 → 192.168.1.146:9119` without showing the sign-in card |
 | Live config-selected launch | `cargo run -p hermes-rune` with no `--url` and no URL environment variable | read `~/.hermes/gateway-connections.json` (`primary` remote `192-168-1-146-9119`), imported Hermes Desktop cookies, and established `192.168.1.4 → 192.168.1.146:9119` without any destination flags or sign-in prompt |
+| Live model catalog + switch | `cargo run -q -p hermes-protocol --example model_probe -- --url http://192.168.1.146:9119` | `model.options` returned 3 providers (Anthropic 17 models, Gemini 21, OpenCode Go 67); an unprompted hidden session switched from the default `opencode-go/deepseek-v4.1-flash` to `anthropic/claude-fable-5-2` via `session.mutate` (receipt revision 0→1, generation 0→1, no confirmation required); a session-scoped `model.options` then reported the new provider/model. No prompt was sent and no model cost was incurred. |
 | Visual states | `--snap` for every scene; see `docs/assets/` | reviewed: dark demo, light, approval card, streaming, empty, sign-in, disconnected, plus an interaction strip |
 | Performance smoke | `docs/phase0-benchmark.md` and `scripts/bench.sh` | measured, small sample; not a controlled benchmark |
 
@@ -209,7 +211,7 @@ apps/desktop/
   Cargo.toml                        binary: hermes-rune
   src/main.rs                       CLI, app wiring, scenes, global shortcuts
   src/state.rs                      UI-thread state, async bridge, event reduction
-  src/view.rs                       sidebar, header, transcript, Markdown, composer, approval card
+  src/view.rs                       sidebar, header, transcript, Markdown, composer, approval card, model picker
   src/markdown.rs                   block/inline parser + rune-highlights spans
   src/theme.rs                      Hermes-flavoured dark/light palette
   src/ui_tests.rs                   headless Runtime interaction tests
@@ -223,6 +225,7 @@ crates/hermes-protocol/
   src/timeline.rs                    pure transcript reducer
   examples/probe.rs                  read-only live connectivity / remote auth check
   examples/import_probe.rs           Hermes Desktop cookie import + ticket + session-list check
+  examples/model_probe.rs            live model.options + fenced model-switch receipt check
   examples/remote_sign_in.rs         headless remote sign-in + session-list check (env credentials)
   examples/live_smoke.rs             opt-in one-prompt canonical live smoke + cleanup
   tests/gateway_roundtrip.rs         mock-gateway integration tests
@@ -237,7 +240,7 @@ docs/assets/                         deterministic snapshots from demo scenes an
 ## Recommended next steps after this spike
 
 1. Run one live fault-injection reconnect check (drop the socket during/after a turn, verify snapshot reattach and open-approval restore), then add `session.events.since` replay for events missed before reconnect.
-2. Give local attach a REST session-list credential (or otherwise move it off the `projects.tree` preview), and finish the REST path against a real signed-in remote.
-3. Exercise a full turn with a working provider: streamed output, a tool call, an interrupt and a real approval card; add the approval fixture to the live-socket tests.
-4. Build the next user-facing Phase 1 surface: settings + provider/model selection + attachments + prompt queue/edit, or terminal/file/preview sidecars. Each is larger than the reliability work above.
+2. Give local attach a REST session-list credential so it stops relying on the `projects.tree` preview.
+3. Exercise a full turn with a working provider: streamed output, a tool call, an interrupt and a real approval card; add a guarded-model confirmation flow for the model picker (`confirmation_required`, currently surfaced as an error and never auto-confirmed).
+4. Build the next user-facing slice: attachments (drag/drop, paste, upload, render in transcript) and message actions (edit/resend, regenerate, queued/steer prompts), plus persistence for settings such as the preferred model. The workspace surfaces (terminal, files, previews, CEF) remain a separate larger branch.
 5. Only after that evaluate packaging (Linux/macOS/Windows), runtime bootstrap/update reuse, and the CEF sidecar boundary.

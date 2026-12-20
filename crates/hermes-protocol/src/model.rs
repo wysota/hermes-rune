@@ -197,6 +197,55 @@ impl SessionRow {
     }
 }
 
+/// One provider row from `model.options`; `models` is the list of selectable model ids.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ModelProvider {
+    #[serde(default, deserialize_with = "string_default")]
+    pub slug: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub name: String,
+    #[serde(default)]
+    pub models: Vec<String>,
+    #[serde(default)]
+    pub is_current: Option<bool>,
+    #[serde(default)]
+    pub authenticated: Option<bool>,
+    #[serde(default)]
+    pub warning: Option<String>,
+}
+
+/// Result of `model.options`: the provider/model catalog plus the model currently selected for
+/// the requested session (or the profile default when no session was named).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ModelOptionsResult {
+    #[serde(default)]
+    pub providers: Vec<ModelProvider>,
+    #[serde(default, deserialize_with = "string_default")]
+    pub model: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub provider: String,
+}
+
+/// Receipt of `session.mutate {operation:"model"}`. Some guarded models answer
+/// `confirmation_required` (with `confirm_message`/`confirm`) and write nothing.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ModelMutationReceipt {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub revision: Option<i64>,
+    #[serde(default)]
+    pub execution_generation: Option<i64>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub confirm_required: bool,
+    #[serde(default)]
+    pub confirm_message: Option<String>,
+}
+
 /// Response of the REST session list (`GET /api/sessions`), the authoritative paged listing.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PaginatedSessions {
@@ -364,6 +413,19 @@ pub struct SessionCreateResult {
     pub execution_generation: Option<i64>,
     #[serde(default)]
     pub running: Option<bool>,
+    #[serde(default)]
+    pub revision: Option<i64>,
+    #[serde(default)]
+    pub info: Option<SessionInfoLite>,
+}
+
+/// The model/provider fields of a session snapshot's `info` block.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionInfoLite {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -389,6 +451,10 @@ pub struct SessionResumeResult {
     pub last_sequence: Option<i64>,
     #[serde(default)]
     pub replay_epoch: Option<String>,
+    #[serde(default)]
+    pub revision: Option<i64>,
+    #[serde(default)]
+    pub info: Option<SessionInfoLite>,
 }
 
 /// Result of `prompt.submit`; only the fields Phase 0 acts on are typed.

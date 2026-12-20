@@ -8,15 +8,16 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hermes_protocol::requests::{
-    approval_respond_params, clarify_skip_params, create_session_params, fresh_id,
-    interrupt_params, reattach_session_params, resume_session_params, submit_prompt_params,
+    approval_respond_params, clarify_skip_params, create_session_params,
+    create_session_params_with_model, fresh_id, interrupt_params, model_mutate_params,
+    model_options_params, reattach_session_params, resume_session_params, submit_prompt_params,
 };
 use hermes_protocol::{
     ApprovalRequest, AuthProvider, ClientIdentity, Connection, Endpoint, GatewayClient,
-    GatewayEvent, Notice, PromptSubmitResult, ProtocolError, SessionCreateResult,
-    SessionHistoryResult, SessionResumeResult, SessionRow, Timeline, flatten_project_sessions,
-    import_hermes_session, list_remote_sessions, probe_remote_auth, resolve_target,
-    sign_in_remote_with_provider,
+    GatewayEvent, ModelMutationReceipt, ModelOptionsResult, ModelProvider, Notice,
+    PromptSubmitResult, ProtocolError, SessionCreateResult, SessionHistoryResult,
+    SessionResumeResult, SessionRow, Timeline, flatten_project_sessions, import_hermes_session,
+    list_remote_sessions, probe_remote_auth, resolve_target, sign_in_remote_with_provider,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -59,6 +60,25 @@ pub enum ApprovalReply {
 pub struct PendingApproval {
     pub reply: ApprovalReply,
     pub request: ApprovalRequest,
+}
+
+/// A provider/model pair selected in the picker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelChoice {
+    pub provider: String,
+    pub provider_label: String,
+    pub model: String,
+}
+
+impl ModelChoice {
+    pub fn label(&self) -> String {
+        let provider = self.provider_label.trim();
+        if provider.is_empty() {
+            self.model.clone()
+        } else {
+            format!("{provider} · {}", self.model)
+        }
+    }
 }
 
 /// UI-only fields for the remote password sign-in card. Password input uses a secure `TextEdit`
@@ -131,6 +151,20 @@ pub struct State {
     pub loading_history: bool,
     pub pending_approval: Option<PendingApproval>,
     pub sign_in: Option<SignInState>,
+    // ── model / provider picker ─────────────────────────────────────────────────────────────
+    pub model_providers: Vec<ModelProvider>,
+    pub model_catalog_loading: bool,
+    /// Profile default from `model.options` with no session context.
+    pub default_model: Option<ModelChoice>,
+    /// Model/provider of the currently selected live session (from snapshots/events/switch).
+    pub active_model: Option<ModelChoice>,
+    /// Last model the user picked in this run; starts new chats with it.
+    pub preferred_model: Option<ModelChoice>,
+    /// Explicit pick for the current unsent new chat.
+    pub pending_model: Option<ModelChoice>,
+    pub model_picker_open: bool,
+    pub model_search: TextEdit,
+    pub session_revision: Option<i64>,
     pub error: Option<String>,
     pub note: Option<String>,
     pub handle: Option<AppHandle<State>>,
@@ -147,6 +181,9 @@ pub struct State {
     reconnect_attempt: u32,
     /// True while start_connect is running an attempt scheduled by the reconnect backoff.
     auto_reconnect: bool,
+    models_seq: u64,
+    active_model_seq: u64,
+    model_switch_seq: u64,
 }
 
 impl State {
@@ -171,6 +208,15 @@ impl State {
             loading_history: false,
             pending_approval: None,
             sign_in: None,
+            model_providers: Vec::new(),
+            model_catalog_loading: false,
+            default_model: None,
+            active_model: None,
+            preferred_model: None,
+            pending_model: None,
+            model_picker_open: false,
+            model_search: TextEdit::new(""),
+            session_revision: None,
             error: None,
             note: None,
             handle,
@@ -184,6 +230,9 @@ impl State {
             pending_resume: false,
             reconnect_attempt: 0,
             auto_reconnect: false,
+            models_seq: 0,
+            active_model_seq: 0,
+            model_switch_seq: 0,
         }
     }
 
@@ -238,6 +287,10 @@ impl State {
         self.pending_approval = None;
         self.runtime_session = None;
         self.execution_generation = None;
+        self.session_revision = None;
+        self.active_model = None;
+        self.model_picker_open = false;
+        self.model_search.clear();
         self.timeline.finalize_streaming();
 
         let endpoint = self.endpoint.clone();
@@ -391,6 +444,10 @@ impl State {
                 s.reconnect_attempt = 0;
                 s.runtime_session = None;
                 s.execution_generation = None;
+                s.session_revision = None;
+                s.active_model = None;
+                s.model_picker_open = false;
+                s.model_search.clear();
                 s.busy = false;
                 s.can_stop = false;
                 s.loading_history = false;
@@ -399,6 +456,7 @@ impl State {
                 s.timeline.finalize_streaming();
                 let should_resume = s.pending_resume && s.selected.is_some();
                 s.pending_resume = false;
+                s.fetch_model_defaults();
                 s.refresh_sessions();
                 if should_resume {
                     s.resume_active_session();
@@ -491,6 +549,260 @@ impl State {
                 message
             });
         }
+    }
+
+    // ── Model / provider picker ─────────────────────────────────────────────────────────────
+
+    /// Provider/model shown on the composer pill for the current context.
+    pub fn displayed_model(&self) -> Option<ModelChoice> {
+        if self.selected.is_none() && self.runtime_session.is_none() {
+            return self
+                .pending_model
+                .clone()
+                .or_else(|| self.preferred_model.clone())
+                .or_else(|| self.default_model.clone());
+        }
+        if let Some(active) = &self.active_model {
+            return Some(active.clone());
+        }
+        if let Some(row) = self
+            .selected
+            .as_deref()
+            .and_then(|id| self.sessions.iter().find(|row| row.id == id))
+            && !row.model.trim().is_empty()
+        {
+            return Some(ModelChoice {
+                provider: String::new(),
+                provider_label: String::new(),
+                model: row.model.trim().to_owned(),
+            });
+        }
+        None
+    }
+
+    pub fn open_model_picker(&mut self) {
+        if self.busy || (self.phase != Phase::Ready && !self.demo) {
+            return;
+        }
+        self.model_picker_open = true;
+        self.model_search.clear();
+        if !self.demo && self.model_providers.is_empty() {
+            self.fetch_model_defaults();
+        }
+        if !self.demo {
+            self.fetch_session_model();
+        }
+    }
+
+    pub fn close_model_picker(&mut self) {
+        self.model_picker_open = false;
+        self.model_search.clear();
+    }
+
+    /// Fetch the provider/model catalog and the profile's default model.
+    pub fn fetch_model_defaults(&mut self) {
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
+        self.models_seq += 1;
+        let seq = self.models_seq;
+        let generation = self.connect_gen;
+        self.model_catalog_loading = true;
+        let _ = rune::task::spawn("hermes model.options", move || {
+            let result = client
+                .request("model.options", model_options_params(None))
+                .and_then(|value| parse_value::<ModelOptionsResult>(value, "model.options"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.models_seq != seq {
+                    return;
+                }
+                s.model_catalog_loading = false;
+                if let Ok(options) = result {
+                    s.model_providers = options.providers;
+                    let provider = options.provider.trim();
+                    let model = options.model.trim();
+                    if !provider.is_empty() && !model.is_empty() {
+                        let provider_label = provider_label_for(&s.model_providers, provider);
+                        s.default_model = Some(ModelChoice {
+                            provider: provider.to_owned(),
+                            provider_label,
+                            model: model.to_owned(),
+                        });
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    /// Refresh the model/provider of the selected conversation from `model.options` with that
+    /// session as context. Falls back to the global catalog lookup when a stored draft id is not a
+    /// live session.
+    pub fn fetch_session_model(&mut self) {
+        if self.demo {
+            return;
+        }
+        let Some(context) = self
+            .runtime_session
+            .clone()
+            .or_else(|| self.selected.clone())
+        else {
+            self.active_model = None;
+            return;
+        };
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
+        self.active_model_seq += 1;
+        let seq = self.active_model_seq;
+        let generation = self.connect_gen;
+        let _ = rune::task::spawn("hermes model.options session", move || {
+            let scoped = client
+                .request("model.options", model_options_params(Some(&context)))
+                .and_then(|value| parse_value::<ModelOptionsResult>(value, "model.options"))
+                .map(|options| (options, true));
+            let result = match scoped {
+                Ok(ok) => Ok(ok),
+                Err(_) => client
+                    .request("model.options", model_options_params(None))
+                    .and_then(|value| parse_value::<ModelOptionsResult>(value, "model.options"))
+                    .map(|options| (options, false)),
+            };
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.active_model_seq != seq {
+                    return;
+                }
+                let still_current = s.runtime_session.as_deref() == Some(context.as_str())
+                    || s.selected.as_deref() == Some(context.as_str());
+                if !still_current {
+                    return;
+                }
+                if let Ok((options, scoped)) = result {
+                    if s.model_providers.is_empty() && !options.providers.is_empty() {
+                        s.model_providers = options.providers;
+                    }
+                    if scoped {
+                        let provider = options.provider.trim();
+                        let model = options.model.trim();
+                        if !provider.is_empty() && !model.is_empty() {
+                            let provider_label = provider_label_for(&s.model_providers, provider);
+                            s.active_model = Some(ModelChoice {
+                                provider: provider.to_owned(),
+                                provider_label,
+                                model: model.to_owned(),
+                            });
+                        }
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    /// Apply the picked provider/model. New chats keep it as a pending creation option; an
+    /// existing conversation is resumed (if it was only being viewed from history) and switched
+    /// through the canonical, revision/generation-fenced `session.mutate{operation:"model"}`.
+    pub fn choose_model(&mut self, provider: String, model: String) {
+        if self.busy || (self.phase != Phase::Ready && !self.demo) {
+            return;
+        }
+        let provider = provider.trim().to_owned();
+        let model = model.trim().to_owned();
+        if provider.is_empty() || model.is_empty() {
+            return;
+        }
+        let provider_label = provider_label_for(&self.model_providers, &provider);
+        let choice = ModelChoice {
+            provider,
+            provider_label,
+            model,
+        };
+        self.model_picker_open = false;
+        self.model_search.clear();
+        self.preferred_model = Some(choice.clone());
+        self.error = None;
+
+        if self.selected.is_none() && self.runtime_session.is_none() {
+            self.pending_model = Some(choice);
+            return;
+        }
+        if self.demo {
+            self.active_model = Some(choice.clone());
+            if let Some(row) = self
+                .selected
+                .as_deref()
+                .and_then(|id| self.sessions.iter_mut().find(|row| row.id == id))
+            {
+                row.model = choice.model;
+            }
+            return;
+        }
+
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
+        self.busy = true;
+        self.can_stop = false;
+        self.note = Some("Switching model…".to_owned());
+        self.model_switch_seq += 1;
+        let seq = self.model_switch_seq;
+        let generation = self.connect_gen;
+        let selected = self.selected.clone();
+        let runtime = self.runtime_session.clone();
+        let revision = self.session_revision;
+        let execution_generation = self.execution_generation;
+        let chosen = choice.clone();
+        let _ = rune::task::spawn("hermes session model switch", move || {
+            let outcome = switch_model_blocking(
+                &client,
+                selected,
+                runtime,
+                revision,
+                execution_generation,
+                &chosen,
+            );
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.model_switch_seq != seq {
+                    return;
+                }
+                s.busy = false;
+                s.note = None;
+                match outcome {
+                    Ok(outcome) => {
+                        s.runtime_session = Some(outcome.runtime_id);
+                        if let Some(stored) = outcome.stored_session_id
+                            && s.selected.is_none()
+                        {
+                            s.selected = Some(stored);
+                        }
+                        s.session_revision = Some(outcome.revision);
+                        s.note_generation(Some(outcome.execution_generation));
+                        s.active_model = Some(choice.clone());
+                        if let Some(row) = s
+                            .selected
+                            .as_deref()
+                            .and_then(|id| s.sessions.iter_mut().find(|row| row.id == id))
+                        {
+                            row.model = choice.model.clone();
+                        }
+                        if outcome.deferred {
+                            s.note = Some(
+                                "Model change recorded; it applies when the current turn ends."
+                                    .to_owned(),
+                            );
+                        }
+                        s.error = None;
+                    }
+                    Err(error) => {
+                        s.error = Some(format!(
+                            "Could not switch model: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
     }
 
     /// Exchange the username/password entered on the sign-in card for a remote gateway session,
@@ -733,6 +1045,8 @@ impl State {
             running,
             execution_generation,
             prompts,
+            revision,
+            info,
             ..
         } = snapshot;
         self.runtime_session = Some(session_id.clone());
@@ -741,7 +1055,21 @@ impl State {
                 .filter(|stored| !stored.is_empty())
                 .unwrap_or_else(|| requested.to_owned()),
         );
+        self.pending_model = None;
+        self.session_revision = revision;
         self.note_generation(execution_generation);
+        if let Some(info) = info {
+            let provider = info.provider.unwrap_or_default();
+            let model = info.model.unwrap_or_default();
+            if !provider.trim().is_empty() && !model.trim().is_empty() {
+                let provider_label = provider_label_for(&self.model_providers, provider.trim());
+                self.active_model = Some(ModelChoice {
+                    provider: provider.trim().to_owned(),
+                    provider_label,
+                    model: model.trim().to_owned(),
+                });
+            }
+        }
         self.timeline.load_history(&messages);
         self.loading_history = false;
         self.error = None;
@@ -781,6 +1109,11 @@ impl State {
         self.reconnect_attempt = 0;
         self.auto_reconnect = false;
         self.loading_more_sessions = false;
+        self.pending_model = None;
+        self.active_model = None;
+        self.session_revision = None;
+        self.model_picker_open = false;
+        self.model_search.clear();
         let row = self.sessions.iter().find(|row| row.id == id).cloned();
         if self.demo {
             self.selected = Some(id.to_owned());
@@ -834,6 +1167,7 @@ impl State {
                 tx.instant();
             });
         });
+        self.fetch_session_model();
     }
 
     pub fn new_chat(&mut self) {
@@ -849,6 +1183,11 @@ impl State {
         self.selected = None;
         self.runtime_session = None;
         self.execution_generation = None;
+        self.session_revision = None;
+        self.active_model = None;
+        self.pending_model = None;
+        self.model_picker_open = false;
+        self.model_search.clear();
         self.title = "New chat".to_owned();
         self.timeline = Timeline::new();
         self.draft.clear();
@@ -893,16 +1232,31 @@ impl State {
         let generation = self.connect_gen;
         let selected = self.selected.clone();
         let runtime = self.runtime_session.clone();
+        // A new chat may carry an explicit pick or the last model used in this run. Existing
+        // conversations are switched through session.mutate instead (choose_model).
+        let new_chat_model = if selected.is_none() && runtime.is_none() {
+            self.pending_model
+                .clone()
+                .or_else(|| self.preferred_model.clone())
+                .filter(|choice| !choice.provider.is_empty() && !choice.model.is_empty())
+        } else {
+            None
+        };
         let user_entry = self.timeline.add_user_message(&prompt, Some(unix_now()));
         self.busy = true;
         self.can_stop = false;
         self.pending_approval = None;
         self.note = Some("Starting Hermes…".to_owned());
 
+        let turn = TurnRequest {
+            generation,
+            seq,
+            selected,
+            runtime,
+            new_chat_model,
+        };
         let _ = rune::task::spawn("hermes prompt.submit", move || {
-            let outcome = submit_turn(
-                &client, &handle, generation, seq, selected, runtime, &prompt,
-            );
+            let outcome = submit_turn(&client, &handle, &turn, &prompt);
             let prompt_for_ui = prompt.clone();
             handle.update(move |s, tx| {
                 if s.connect_gen != generation || s.send_seq != seq {
@@ -1108,6 +1462,8 @@ impl State {
             }
             Notice::Closed { reason } => {
                 // Keep the section visible; reconnecting reattaches it from a fresh snapshot.
+                self.model_picker_open = false;
+                self.model_search.clear();
                 if self.selected.is_some() {
                     self.pending_resume = true;
                 }
@@ -1163,6 +1519,39 @@ impl State {
             }
             "clarify.request" => {
                 self.skip_canonical_clarify(&event, event_generation);
+            }
+            "session.info" | "session.updated" => {
+                if event.session_id.as_deref() == self.runtime_session.as_deref()
+                    && event.session_id.is_some()
+                {
+                    self.note_generation(event_generation);
+                    if let Some(revision) = event.payload.get("revision").and_then(Value::as_i64) {
+                        self.session_revision = Some(revision);
+                    }
+                    if event.kind == "session.info" {
+                        let provider = event
+                            .payload
+                            .get("provider")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty());
+                        let model = event
+                            .payload
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty());
+                        if let (Some(provider), Some(model)) = (provider, model) {
+                            let provider_label =
+                                provider_label_for(&self.model_providers, provider);
+                            self.active_model = Some(ModelChoice {
+                                provider: provider.to_owned(),
+                                provider_label,
+                                model: model.to_owned(),
+                            });
+                        }
+                    }
+                }
             }
             "session.title" => {
                 if let Some(sid) = event.session_id.as_deref()
@@ -1437,6 +1826,19 @@ impl State {
         state.pending_resume = false;
         state.reconnect_attempt = 0;
         state.auto_reconnect = false;
+        state.model_providers = demo_model_providers();
+        let default_model = ModelChoice {
+            provider: "anthropic".to_owned(),
+            provider_label: "Anthropic".to_owned(),
+            model: "claude-sonnet-4.5".to_owned(),
+        };
+        state.default_model = Some(default_model.clone());
+        if state.selected.is_some() {
+            state.active_model = Some(default_model);
+        }
+        if name == "models" {
+            state.model_picker_open = true;
+        }
         state
     }
 
@@ -1458,6 +1860,106 @@ impl State {
     }
 }
 
+fn provider_label_for(providers: &[ModelProvider], slug: &str) -> String {
+    providers
+        .iter()
+        .find(|provider| provider.slug == slug)
+        .map(|provider| {
+            let name = provider.name.trim();
+            if name.is_empty() {
+                slug.to_owned()
+            } else {
+                name.to_owned()
+            }
+        })
+        .unwrap_or_else(|| slug.to_owned())
+}
+
+struct ModelSwitchOutcome {
+    runtime_id: String,
+    stored_session_id: Option<String>,
+    revision: i64,
+    execution_generation: i64,
+    deferred: bool,
+}
+
+fn switch_model_blocking(
+    client: &GatewayClient,
+    selected: Option<String>,
+    runtime: Option<String>,
+    revision: Option<i64>,
+    execution_generation: Option<i64>,
+    choice: &ModelChoice,
+) -> Result<ModelSwitchOutcome, ProtocolError> {
+    let ready_to_mutate = runtime.is_some() && revision.is_some() && execution_generation.is_some();
+    let (runtime_id, stored, mut revision, mut execution_generation) = if ready_to_mutate {
+        (
+            runtime.expect("checked above"),
+            selected,
+            revision.expect("checked above"),
+            execution_generation.expect("checked above"),
+        )
+    } else {
+        let lookup = selected
+            .or(runtime)
+            .ok_or_else(|| ProtocolError::Rejected("No conversation is selected.".to_owned()))?;
+        // A session being viewed from history has no live runtime/revision yet. Resume it
+        // (history omitted) so the canonical mutation has a generation and revision to fence on.
+        let snapshot: SessionResumeResult = parse_value(
+            client.request("session.resume", resume_session_params(&lookup))?,
+            "session.resume",
+        )?;
+        let revision = snapshot.revision.ok_or_else(|| {
+            ProtocolError::Rejected(
+                "The gateway did not report a session revision; reopen the conversation and try again."
+                    .to_owned(),
+            )
+        })?;
+        let generation = snapshot.execution_generation.ok_or_else(|| {
+            ProtocolError::Rejected(
+                "The gateway did not report an execution generation; reopen the conversation and try again."
+                    .to_owned(),
+            )
+        })?;
+        (
+            snapshot.session_id,
+            snapshot.stored_session_id.or(Some(lookup)),
+            revision,
+            generation,
+        )
+    };
+
+    let value = client.request(
+        "session.mutate",
+        model_mutate_params(
+            &runtime_id,
+            revision,
+            execution_generation,
+            &choice.provider,
+            &choice.model,
+            &fresh_id("model"),
+        ),
+    )?;
+    let receipt: ModelMutationReceipt = parse_value(value, "session.mutate")?;
+    if receipt.confirm_required || receipt.status.as_deref() == Some("confirmation_required") {
+        return Err(ProtocolError::Rejected(
+            receipt.confirm_message.unwrap_or_else(|| {
+                "The gateway requires confirmation before switching to this model.".to_owned()
+            }),
+        ));
+    }
+    revision = receipt.revision.unwrap_or(revision);
+    execution_generation = receipt.execution_generation.unwrap_or(execution_generation);
+    let deferred = receipt.status.as_deref() == Some("deferred");
+    Ok(ModelSwitchOutcome {
+        runtime_id,
+        stored_session_id: stored,
+        revision,
+        execution_generation,
+        deferred,
+    })
+}
+
 fn fetch_tree_sessions(client: &GatewayClient) -> Result<Vec<SessionRow>, ProtocolError> {
     let value = client.request("projects.tree", json!({}))?;
     let tree: hermes_protocol::ProjectsTreeResult = parse_value(value, "projects.tree")?;
@@ -1472,39 +1974,73 @@ fn parse_value<T: DeserializeOwned>(value: Value, what: &str) -> Result<T, Proto
         .map_err(|error| ProtocolError::InvalidFrame(format!("{what} result: {error}")))
 }
 
+struct TurnRequest {
+    generation: u64,
+    seq: u64,
+    selected: Option<String>,
+    runtime: Option<String>,
+    new_chat_model: Option<ModelChoice>,
+}
+
 /// Ensure a live runtime session exists and submit the prompt. Publishes the runtime id to state
 /// before submitting so events emitted immediately after admission can be routed.
 fn submit_turn(
     client: &GatewayClient,
     handle: &AppHandle<State>,
-    generation: u64,
-    seq: u64,
-    selected: Option<String>,
-    runtime: Option<String>,
+    turn: &TurnRequest,
     prompt: &str,
 ) -> Result<Option<i64>, ProtocolError> {
-    let (runtime_id, stored_id, session_generation) = if let Some(runtime) = runtime {
-        (runtime, selected, None)
-    } else if let Some(stored) = selected {
-        // Canonical resume contract only: legacy-only keys (`lazy`, `inline_images`, ...) are
-        // refused by the canonical dispatcher with `4001 invalid_params`.
-        let result = client.request("session.resume", resume_session_params(&stored))?;
-        let resumed: SessionResumeResult = parse_value(result, "session.resume")?;
-        (
-            resumed.session_id,
-            resumed.stored_session_id.or(Some(stored)),
-            resumed.execution_generation,
-        )
-    } else {
-        let result =
-            client.request("session.create", create_session_params(&fresh_id("create")))?;
-        let created: SessionCreateResult = parse_value(result, "session.create")?;
-        (
-            created.session_id,
-            Some(created.stored_session_id),
-            created.execution_generation,
-        )
-    };
+    let TurnRequest {
+        generation,
+        seq,
+        selected,
+        runtime,
+        new_chat_model,
+    } = turn;
+    let (generation, seq) = (*generation, *seq);
+    let (selected, runtime, new_chat_model) =
+        (selected.clone(), runtime.clone(), new_chat_model.clone());
+    let mut choice_for_ui: Option<ModelChoice> = None;
+    let (runtime_id, stored_id, session_generation, session_revision, model_info) =
+        if let Some(runtime) = runtime {
+            (runtime, selected, None, None, None)
+        } else if let Some(stored) = selected {
+            // Canonical resume contract only: legacy-only keys (`lazy`, `inline_images`, ...) are
+            // refused by the canonical dispatcher with `4001 invalid_params`.
+            let result = client.request("session.resume", resume_session_params(&stored))?;
+            let resumed: SessionResumeResult = parse_value(result, "session.resume")?;
+            let model_info = resumed.info.and_then(|info| {
+                Some((info.provider?, info.model?)).filter(|(provider, model)| {
+                    !provider.trim().is_empty() && !model.trim().is_empty()
+                })
+            });
+            (
+                resumed.session_id,
+                resumed.stored_session_id.or(Some(stored)),
+                resumed.execution_generation,
+                resumed.revision,
+                model_info,
+            )
+        } else {
+            let create_params = match &new_chat_model {
+                Some(choice) => create_session_params_with_model(
+                    &fresh_id("create"),
+                    &choice.provider,
+                    &choice.model,
+                ),
+                None => create_session_params(&fresh_id("create")),
+            };
+            let result = client.request("session.create", create_params)?;
+            let created: SessionCreateResult = parse_value(result, "session.create")?;
+            choice_for_ui = new_chat_model;
+            (
+                created.session_id,
+                Some(created.stored_session_id),
+                created.execution_generation,
+                created.revision,
+                None,
+            )
+        };
     let runtime_for_ui = runtime_id.clone();
     let stored_for_ui = stored_id.clone();
     let handle_for_publish = handle.clone();
@@ -1515,6 +2051,21 @@ fn submit_turn(
         }
         s.runtime_session = Some(runtime_for_ui);
         s.note_generation(session_generation);
+        if let Some(revision) = session_revision {
+            s.session_revision = Some(revision);
+        }
+        if let Some(choice) = choice_for_ui {
+            s.active_model = Some(choice.clone());
+            s.preferred_model = Some(choice);
+            s.pending_model = None;
+        } else if let Some((provider, model)) = model_info {
+            let provider_label = provider_label_for(&s.model_providers, provider.trim());
+            s.active_model = Some(ModelChoice {
+                provider: provider.trim().to_owned(),
+                provider_label,
+                model: model.trim().to_owned(),
+            });
+        }
         if let Some(stored) = stored_for_ui.filter(|stored| !stored.is_empty())
             && s.selected.is_none()
         {
@@ -1557,6 +2108,31 @@ fn unix_now() -> f64 {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_secs_f64())
         .unwrap_or(0.0)
+}
+
+fn demo_model_providers() -> Vec<ModelProvider> {
+    vec![
+        ModelProvider {
+            slug: "anthropic".to_owned(),
+            name: "Anthropic".to_owned(),
+            models: vec![
+                "claude-sonnet-4.5".to_owned(),
+                "claude-opus-4.1".to_owned(),
+                "claude-haiku-4.5".to_owned(),
+            ],
+            is_current: Some(true),
+            authenticated: Some(true),
+            warning: None,
+        },
+        ModelProvider {
+            slug: "opencode-go".to_owned(),
+            name: "OpenCode Go".to_owned(),
+            models: vec!["deepseek-v4-flash".to_owned(), "qwen3-coder".to_owned()],
+            is_current: Some(false),
+            authenticated: Some(false),
+            warning: Some("API key expired".to_owned()),
+        },
+    ]
 }
 
 pub fn demo_sessions() -> Vec<SessionRow> {
@@ -1674,6 +2250,57 @@ Inline `code`, *emphasis* and [links](https://hermes-agent.nousresearch.com/docs
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn choosing_a_model_for_a_new_chat_remembers_it_for_later_new_chats() {
+        let mut state = State::demo_scene("empty");
+        state.open_model_picker();
+        assert!(state.model_picker_open);
+        state.choose_model("opencode-go".to_owned(), "deepseek-v4-flash".to_owned());
+        assert!(!state.model_picker_open);
+        let pending = state.pending_model.as_ref().expect("pending pick");
+        assert_eq!(pending.provider, "opencode-go");
+        assert_eq!(pending.provider_label, "OpenCode Go");
+        assert_eq!(pending.model, "deepseek-v4-flash");
+        assert_eq!(state.displayed_model().unwrap().model, "deepseek-v4-flash");
+
+        state.new_chat();
+        assert!(state.pending_model.is_none());
+        assert_eq!(
+            state
+                .preferred_model
+                .as_ref()
+                .map(|choice| choice.model.as_str()),
+            Some("deepseek-v4-flash")
+        );
+        assert_eq!(state.displayed_model().unwrap().model, "deepseek-v4-flash");
+    }
+
+    #[test]
+    fn choosing_a_model_on_an_idle_session_updates_the_active_model_in_demo() {
+        let mut state = State::demo_scene("demo");
+        state.choose_model("opencode-go".to_owned(), "qwen3-coder".to_owned());
+        assert_eq!(
+            state
+                .active_model
+                .as_ref()
+                .map(|choice| choice.model.as_str()),
+            Some("qwen3-coder")
+        );
+        let row = state
+            .sessions
+            .iter()
+            .find(|row| row.id == "demo-rust")
+            .unwrap();
+        assert_eq!(row.model, "qwen3-coder");
+    }
+
+    #[test]
+    fn picker_does_not_open_while_a_turn_is_busy() {
+        let mut state = State::demo_scene("streaming");
+        state.open_model_picker();
+        assert!(!state.model_picker_open);
+    }
 
     #[test]
     fn signin_scene_starts_required_and_validates_empty_fields_without_network() {
@@ -1857,6 +2484,8 @@ mod tests {
             "execution_generation": 4,
             "last_sequence": 17,
             "replay_epoch": "epoch-1",
+            "revision": 12,
+            "info": {"provider": "anthropic", "model": "claude-sonnet-4.5"},
             "prompts": [{
                 "kind": "approval",
                 "prompt_id": "prompt-9",
@@ -1875,6 +2504,10 @@ mod tests {
         assert_eq!(state.runtime_session.as_deref(), Some("rt-1"));
         assert_eq!(state.selected.as_deref(), Some("stored-1"));
         assert_eq!(state.execution_generation, Some(4));
+        assert_eq!(state.session_revision, Some(12));
+        let active = state.active_model.as_ref().expect("model restored");
+        assert_eq!(active.provider, "anthropic");
+        assert_eq!(active.model, "claude-sonnet-4.5");
         assert!(
             state.busy,
             "a turn still running at reconnect keeps the composer locked"

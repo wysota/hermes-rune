@@ -31,7 +31,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let dark = state.appearance.unwrap_or_else(|| cx.system_dark());
     let p = palette(dark);
     let [top, right, bottom, left] = cx.safe_area();
-    row()
+    let mut app = row()
         .key("app")
         .w_full()
         .h_full()
@@ -41,7 +41,43 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .pb(bottom)
         .pl(left)
         .child(sidebar(state, &p))
-        .child(main(state, &p))
+        .child(main(state, &p));
+    if state.model_picker_open {
+        let layer = col()
+            .key("model-picker-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .items_center()
+            .justify_center()
+            .fill(Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.55,
+            })
+            .child(model_picker(state, &p));
+        app = col()
+            .key("app-stack")
+            .w_full()
+            .h_full()
+            .fill(p.bg)
+            .child(
+                row()
+                    .key("app")
+                    .w_full()
+                    .h_full()
+                    .fill(p.bg)
+                    .pt(top)
+                    .pr(right)
+                    .pb(bottom)
+                    .pl(left)
+                    .child(sidebar(state, &p))
+                    .child(main(state, &p)),
+            )
+            .child(layer);
+    }
+    app
 }
 
 fn sidebar(state: &State, p: &Palette) -> El {
@@ -361,7 +397,244 @@ fn chat_header(state: &State, p: &Palette) -> El {
                         .color(p.text_faint),
                 ),
         )
+        .child(model_pill(state, p))
         .child(status_pill(state, p))
+}
+
+fn model_pill(state: &State, p: &Palette) -> El {
+    let choice = state.displayed_model();
+    let label = match &choice {
+        Some(choice) => choice.label(),
+        None if state.model_catalog_loading => "Loading models…".to_owned(),
+        None => "Choose model".to_owned(),
+    };
+    let enabled = !state.busy && (state.phase == Phase::Ready || state.demo);
+    let mut pill = row()
+        .key("model-pill")
+        .role("button")
+        .label(format!("Model: {label}. Change model"))
+        .focusable(enabled)
+        .press_on_return()
+        .items_center()
+        .gap(6.0)
+        .h(32.0)
+        .px(10.0)
+        .radius(999.0)
+        .fill(p.panel)
+        .border(1.0, p.border_soft)
+        .child(text(clip(&label, 40)).font(SMALL_STRONG).color(if enabled {
+            p.text
+        } else {
+            p.text_faint
+        }))
+        .child(text("change").font(SMALL).color(p.text_faint));
+    if enabled {
+        pill = pill
+            .hover_fill(p.hover)
+            .press_fill(p.selected)
+            .on_press(|s: &mut State| s.open_model_picker());
+    } else {
+        pill = pill.disabled(true);
+    }
+    pill
+}
+
+fn model_picker(state: &State, p: &Palette) -> El {
+    let query = state.model_search.text.trim().to_lowercase();
+    let current = state.displayed_model();
+    let choosing_for_new_chat = state.selected.is_none() && state.runtime_session.is_none();
+    let mut list = col().key("model-list").w_full().gap(4.0);
+    let mut matched_models = 0usize;
+
+    for (provider_index, provider) in state.model_providers.iter().enumerate() {
+        let provider_label = if provider.name.trim().is_empty() {
+            provider.slug.clone()
+        } else {
+            provider.name.clone()
+        };
+        let provider_matches = query.is_empty()
+            || provider_label.to_lowercase().contains(&query)
+            || provider.slug.to_lowercase().contains(&query);
+        let models: Vec<(usize, &String)> = provider
+            .models
+            .iter()
+            .enumerate()
+            .filter(|(_, model)| provider_matches || model.to_lowercase().contains(&query))
+            .collect();
+        if models.is_empty() {
+            continue;
+        }
+        matched_models += models.len();
+        let mut group = col()
+            .key(format!("model-group-{provider_index}"))
+            .w_full()
+            .gap(2.0)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .px(6.0)
+                    .pt(8.0)
+                    .pb(3.0)
+                    .child(
+                        text(provider_label.clone())
+                            .font(SMALL_STRONG)
+                            .color(p.text_muted),
+                    )
+                    .child(
+                        text(format!("{} models", provider.models.len()))
+                            .font(SMALL)
+                            .color(p.text_faint),
+                    )
+                    .child(el().grow(1.0))
+                    .child(if provider.authenticated == Some(false) {
+                        text(
+                            provider
+                                .warning
+                                .clone()
+                                .unwrap_or_else(|| "not authenticated".to_owned()),
+                        )
+                        .font(SMALL)
+                        .color(p.warning)
+                    } else {
+                        text("").font(SMALL).color(p.text_faint)
+                    }),
+            );
+        for (model_index, model) in models {
+            let selected = current.as_ref().is_some_and(|choice| {
+                choice.model == *model
+                    && (choice.provider == provider.slug || choice.provider.is_empty())
+            });
+            let requested_provider = provider.slug.clone();
+            let requested_model = model.clone();
+            group = group.child(
+                row()
+                    .key(format!("model-option-{provider_index}-{model_index}"))
+                    .role("button")
+                    .label(format!("Use {model} from {provider_label}"))
+                    .focusable(true)
+                    .press_on_return()
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .radius(8.0)
+                    .fill(if selected { p.accent_soft } else { p.panel })
+                    .border(1.0, if selected { p.accent } else { p.panel })
+                    .hover_fill(p.hover)
+                    .press_fill(p.selected)
+                    .on_press(move |s: &mut State| {
+                        s.choose_model(requested_provider.clone(), requested_model.clone());
+                    })
+                    .child(
+                        text(model.clone())
+                            .font(if selected { SMALL_STRONG } else { BODY })
+                            .color(p.text)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(
+                        text(if selected { "Current" } else { "" })
+                            .font(SMALL)
+                            .color(p.accent),
+                    ),
+            );
+        }
+        list = list.child(group);
+    }
+
+    if matched_models == 0 {
+        let message = if state.model_providers.is_empty() && state.model_catalog_loading {
+            "Loading models…"
+        } else if state.model_providers.is_empty() {
+            "No models are available for this profile. Configure a provider in Hermes first."
+        } else {
+            "No models match your search."
+        };
+        list = list.child(
+            text(message)
+                .w_full()
+                .wrap()
+                .font(BODY)
+                .color(p.text_muted)
+                .padding(12.0),
+        );
+    }
+
+    let search = text_input(&state.model_search, TextStyle::new(14.0, 400.0).lh(20.0))
+        .key("model-search")
+        .label("Search models")
+        .placeholder("Search providers or models", p.text_faint)
+        .single_line()
+        .autofocus()
+        .color(p.text)
+        .w_full()
+        .h(42.0)
+        .px(12.0)
+        .radius(10.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border)
+        .on_edit(|s: &mut State| &mut s.model_search);
+
+    let footer = if choosing_for_new_chat {
+        "Applies to this new chat and becomes the model for later new chats during this run."
+    } else {
+        "Switches the model for this conversation. A running turn picks it up when it ends."
+    };
+
+    col()
+        .key("model-picker")
+        .role("dialog")
+        .labelled_by("model-picker-title")
+        .w(540.0)
+        .padding(18.0)
+        .gap(12.0)
+        .radius(14.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .shadow(
+            16.0,
+            32.0,
+            Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.45,
+            },
+        )
+        .modal(true, State::close_model_picker)
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_model_picker())
+        .focus_return("model-pill")
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text("Choose a model")
+                        .key("model-picker-title")
+                        .font(H2)
+                        .color(p.text),
+                )
+                .child(el().grow(1.0))
+                .child(text("Esc").font(SMALL).color(p.text_faint)),
+        )
+        .child(search)
+        .child(
+            col()
+                .key("model-list-scroll")
+                .w_full()
+                .h(350.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(14.0)
+                .child(list),
+        )
+        .child(text(footer).w_full().wrap().font(SMALL).color(p.text_faint))
 }
 
 fn status_pill(state: &State, p: &Palette) -> El {
