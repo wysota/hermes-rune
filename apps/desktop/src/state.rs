@@ -331,6 +331,9 @@ pub struct State {
     /// The prompt has been admitted and `session.interrupt` can stop it.
     pub can_stop: bool,
     pub loading_history: bool,
+    /// True after the gateway connects while the first session list is fetched and auto-selected,
+    /// so the main pane keeps the Connecting view instead of flashing the empty-chat welcome.
+    pub loading_initial_chat: bool,
     pub pending_approval: Option<PendingApproval>,
     pub sign_in: Option<SignInState>,
     // ── multi-profile / bots ────────────────────────────────────────────────────────────────
@@ -505,6 +508,7 @@ impl State {
             busy: false,
             can_stop: false,
             loading_history: false,
+            loading_initial_chat: false,
             pending_approval: None,
             sign_in: None,
             profile: "default".to_owned(),
@@ -777,6 +781,7 @@ impl State {
         self.sessions.clear();
         self.sessions_total = 0;
         self.auto_selected = false;
+        self.loading_initial_chat = !self.demo;
         self.error = None;
         self.note = Some(format!("Switched to {}", self.profile_label()));
     }
@@ -3825,11 +3830,34 @@ impl State {
         self.reset_event_replay();
     }
 
-    /// Start connecting once the first frame exists. No-op in demo/scene states.
+    /// Start connecting once the first frame exists. No-op in demo/scene states. The first
+    /// dial waits briefly so the Connecting placeholder and spinner are actually visible on
+    /// startup even when the gateway answers in a few hundred milliseconds.
     pub fn begin(&mut self) {
-        if !self.demo && self.phase != Phase::Ready {
-            self.start_connect();
+        if self.demo || self.phase == Phase::Ready {
+            return;
         }
+        let Some(handle) = self.handle.clone() else {
+            self.start_connect();
+            return;
+        };
+        let generation = self.connect_gen;
+        let _ = rune::task::spawn_after(
+            "hermes connecting splash",
+            Duration::from_millis(700),
+            move || {
+                handle.update(move |s, tx| {
+                    if s.connect_gen == generation
+                        && !s.demo
+                        && s.phase == Phase::Connecting
+                        && s.client.is_none()
+                    {
+                        s.start_connect();
+                        tx.instant();
+                    }
+                });
+            },
+        );
     }
 
     /// Monotonic epoch for the displayed transcript. It changes when the user switches session or
@@ -3988,6 +4016,7 @@ impl State {
         self.busy = false;
         self.can_stop = false;
         self.loading_history = false;
+        self.loading_initial_chat = false;
         self.loading_more_sessions = false;
         self.pending_approval = None;
         self.runtime_session = None;
@@ -4168,6 +4197,7 @@ impl State {
                 s.busy = false;
                 s.can_stop = false;
                 s.loading_history = false;
+                s.loading_initial_chat = s.selected.is_none() && !s.auto_selected;
                 s.loading_more_sessions = false;
                 s.pending_approval = None;
                 s.timeline.finalize_streaming();
@@ -4233,6 +4263,7 @@ impl State {
         self.busy = false;
         self.can_stop = false;
         self.loading_history = false;
+        self.loading_initial_chat = false;
         self.loading_more_sessions = false;
         self.pending_approval = None;
         self.buffering_events = false;
@@ -5073,6 +5104,9 @@ impl State {
                         ));
                     }
                 }
+                if !append {
+                    s.loading_initial_chat = false;
+                }
                 tx.instant();
             });
         });
@@ -5432,6 +5466,7 @@ impl State {
         self.error = None;
         self.note = None;
         self.loading_history = false;
+        self.loading_initial_chat = false;
         self.can_stop = false;
         self.history_seq += 1;
         if self.demo {
@@ -6831,6 +6866,11 @@ impl State {
             "empty" => {
                 state.title = "New chat".to_owned();
             }
+            "connecting" => {
+                state.phase = Phase::Connecting;
+                state.host = "192.168.1.146:9119".to_owned();
+                state.title = "Connecting".to_owned();
+            }
             "approval" => {
                 state.selected = Some("demo-rust".to_owned());
                 state.title = "Porting the Hermes UI to Rune".to_owned();
@@ -8141,7 +8181,7 @@ pub fn demo_sessions() -> Vec<SessionRow> {
             id: "demo-audit".to_owned(),
             title: "Audit the gateway reconnect path".to_owned(),
             preview: "What happens when the socket drops mid-turn?".to_owned(),
-            source: "desktop".to_owned(),
+            source: "discord".to_owned(),
             model: "demo-model".to_owned(),
             message_count: 8,
             last_active: Some(unix_now() - 7_200.0),

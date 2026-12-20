@@ -154,6 +154,75 @@ fn approving_from_the_card_removes_it() {
 }
 
 #[test]
+fn active_session_row_shows_an_animated_working_spinner() {
+    let mut rt = runtime(State::demo_scene("streaming"), true);
+    assert!(
+        rt.find("session-spinner-0").is_some(),
+        "selected working session should show its spinner"
+    );
+    assert!(rt.find("session-spinner-1").is_none());
+
+    rt.update(|state, tx| {
+        state.busy = false;
+        state.can_stop = false;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("session-spinner-0").is_none());
+
+    let idle = runtime(State::demo_scene("demo"), true);
+    assert!(idle.find("session-spinner-0").is_none());
+
+    // A background session reported as active by the gateway shows a spinner too.
+    let mut state = State::demo_scene("empty");
+    state.sessions[1].is_active = true;
+    let rt = runtime(state, true);
+    assert!(rt.find("session-spinner-0").is_none());
+    assert!(rt.find("session-spinner-1").is_some());
+}
+
+#[test]
+fn messaging_sessions_show_their_origin_platform_icon_beside_metadata() {
+    let mut state = State::demo_scene("demo");
+    state.sessions[0].source = "desktop".to_owned();
+    state.sessions[1].source = "discord".to_owned();
+    state.sessions[2].source = "cron".to_owned();
+    let rt = runtime(state, true);
+    assert!(
+        rt.find("session-source-badge-1").is_some(),
+        "Discord sessions should show the Discord brand badge"
+    );
+    assert!(
+        rt.find("session-source-badge-0").is_none(),
+        "desktop sessions stay unbadged"
+    );
+    assert!(
+        rt.find("session-source-badge-2").is_none(),
+        "cron sessions stay unbadged"
+    );
+    assert!(
+        rt.find_by_role("img", "Discord").is_ok(),
+        "the origin badge should carry an accessible platform label"
+    );
+    let card = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("session-card-1"))
+        .expect("session card")
+        .rect;
+    let badge = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("session-source-badge-1"))
+        .expect("source badge")
+        .rect;
+    assert!(
+        badge[0] >= card[0] && badge[1] >= card[1] && badge[0] + badge[2] <= card[0] + card[2],
+        "source badge should sit inside its session row: badge={badge:?} card={card:?}"
+    );
+}
+
+#[test]
 fn new_chat_clears_the_transcript_and_shows_the_welcome_state() {
     let mut rt = runtime(State::demo_scene("demo"), true);
     assert!(rt.find("welcome").is_none());
@@ -180,6 +249,17 @@ fn connecting_view_shows_a_spinner_instead_of_the_chat() {
     assert!(rt.find("chat-header").is_none());
     assert!(rt.find("composer").is_none());
     assert!(rt.find("welcome").is_none());
+
+    // Once the socket is Ready, keep the Connecting view while the first session list is
+    // fetched and auto-selected, rather than flashing the empty-chat welcome screen.
+    let mut state = State::demo_scene("empty");
+    state.phase = crate::state::Phase::Ready;
+    state.loading_initial_chat = true;
+    let rt = runtime(state, true);
+    assert!(rt.find("connecting-view").is_some());
+    assert!(rt.find("welcome").is_none());
+    assert!(rt.find("composer").is_none());
+    assert!(rt.find("chat-header").is_none());
 }
 
 #[test]

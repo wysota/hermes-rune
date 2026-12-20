@@ -11,6 +11,7 @@ mod agent_config;
 mod markdown;
 mod media;
 mod preferences;
+mod session_source;
 mod state;
 mod theme;
 mod tool_content;
@@ -256,6 +257,7 @@ fn main() {
             ("media", |s| *s = State::demo_scene("media")),
             ("streaming", |s| *s = State::demo_scene("streaming")),
             ("empty", |s| *s = State::demo_scene("empty")),
+            ("connecting", |s| *s = State::demo_scene("connecting")),
             ("signin", |s| *s = State::demo_scene("signin")),
             ("disconnected", |s| *s = State::demo_scene("disconnected")),
         ],

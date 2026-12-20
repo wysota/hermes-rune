@@ -18,6 +18,7 @@ use crate::markdown::{
 };
 use crate::media::{self, MediaStatus};
 use crate::preferences::ToolActionPreview;
+use crate::session_source::{SourceBadge, SourceGlyph};
 use crate::state::{AttachmentKind, ComposerAttachment};
 use crate::state::{
     Phase, REASONING_EFFORTS, SignInState, State, clip, effort_label, effort_short_label,
@@ -86,7 +87,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             s.add_attachment_paths(files);
             tx.instant();
         })
-        .child(sidebar(state, &p))
+        .child(sidebar(state, &p, dark))
         .child(main(state, &p, dark));
     if state.model_picker_open
         || state.model_options_open
@@ -117,7 +118,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
 }
 
-fn sidebar(state: &State, p: &Palette) -> El {
+fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
     let header = row()
         .key("sidebar-header")
         .w_full()
@@ -181,7 +182,7 @@ fn sidebar(state: &State, p: &Palette) -> El {
     } else {
         let mut delete_rendered = false;
         for (index, session) in visible.iter().enumerate() {
-            list = list.child(session_row(index, session, state, p));
+            list = list.child(session_row(index, session, state, p, dark));
             if state.confirm_delete.as_deref() == Some(session.id.as_str()) {
                 list = list.child(session_delete_panel(p));
                 delete_rendered = true;
@@ -269,15 +270,17 @@ fn sidebar(state: &State, p: &Palette) -> El {
         .child(footer)
 }
 
-fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette) -> El {
+fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, dark: bool) -> El {
     let selected = state.selected.as_deref() == Some(session.id.as_str());
+    let working = session.running || session.is_active || (state.busy && selected);
     let enabled = !state.busy && (state.demo || state.phase == Phase::Ready);
     let renaming = selected && state.rename_open;
     let title = session.display_title().to_owned();
     let id = session.id.clone();
+    let source_badge = crate::session_source::messaging_badge(&session.source);
     let mut meta = format!("{} messages", session.message_count);
-    if !session.source.is_empty() {
-        meta = format!("{} · {}", session.source, meta);
+    if let Some(label) = crate::session_source::source_label(&session.source) {
+        meta = format!("{} · {}", label, meta);
     }
     let stamp = relative_time(session.recency());
     if !stamp.is_empty() {
@@ -293,7 +296,11 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette) -
     if !renaming {
         main = main
             .role("button")
-            .label(format!("Open session {title}"))
+            .label(if working {
+                format!("Open session {title} (working)")
+            } else {
+                format!("Open session {title}")
+            })
             .focusable(true)
             .press_on_return();
     }
@@ -318,13 +325,7 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette) -
                     .on_edit(|s: &mut State| &mut s.rename_draft)
                     .on_submit(|s: &mut State, _| s.commit_rename_session()),
             )
-            .child(
-                text(meta)
-                    .w_full()
-                    .truncate()
-                    .font(SMALL)
-                    .color(p.text_faint),
-            )
+            .child(session_meta_row(index, source_badge, &meta, p))
             .child(
                 row()
                     .w_full()
@@ -340,21 +341,29 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette) -
                     ),
             );
     } else {
-        main = main
-            .child(
-                text(title.clone())
-                    .w_full()
-                    .truncate()
-                    .font(if selected { BODY_STRONG } else { BODY })
-                    .color(if selected { p.text } else { p.text_muted }),
-            )
-            .child(
-                text(meta)
-                    .w_full()
-                    .truncate()
-                    .font(SMALL)
-                    .color(p.text_faint),
+        let mut title_row = row().w_full().items_center().gap(6.0).min_w(0.0);
+        if working {
+            title_row = title_row.child(
+                Spinner::new()
+                    .size(14.0)
+                    .color(p.accent)
+                    .essential(true)
+                    .build(&Kit::neutral(dark))
+                    .key(format!("session-spinner-{index}"))
+                    .label(format!("{title} is working")),
             );
+        }
+        title_row = title_row.child(
+            text(title.clone())
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .font(if selected { BODY_STRONG } else { BODY })
+                .color(if selected { p.text } else { p.text_muted }),
+        );
+        main = main
+            .child(title_row)
+            .child(session_meta_row(index, source_badge, &meta, p));
     }
     if enabled && !renaming {
         main = main.on_press(move |s: &mut State| s.select_session(&id));
@@ -403,6 +412,47 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette) -
         card = card.on_escape(|s: &mut State, _tx: &mut rune::Tx| s.cancel_rename_session());
     }
     card
+}
+
+fn session_meta_row(index: usize, badge: Option<SourceBadge>, meta: &str, p: &Palette) -> El {
+    let mut line = row()
+        .key(format!("session-meta-{index}"))
+        .w_full()
+        .min_w(0.0)
+        .items_center()
+        .gap(5.0);
+    if let Some(badge) = badge {
+        let glyph = match badge.glyph {
+            SourceGlyph::Icon(glyph) => icon(glyph, 12.0).color(p.text_faint).a11y_hidden(),
+            SourceGlyph::Monogram(letter) => el()
+                .size(13.0, 13.0)
+                .center()
+                .radius(3.0)
+                .fill(p.text_faint)
+                .child(
+                    text(letter)
+                        .font(TextStyle::new(9.0, 700.0).lh(11.0))
+                        .color(p.sidebar),
+                ),
+        };
+        line = line.child(
+            row()
+                .key(format!("session-source-badge-{index}"))
+                .role("img")
+                .label(badge.label)
+                .size(14.0, 14.0)
+                .center()
+                .child(glyph),
+        );
+    }
+    line.child(
+        text(meta.to_owned())
+            .grow(1.0)
+            .min_w(0.0)
+            .truncate()
+            .font(SMALL)
+            .color(p.text_faint),
+    )
 }
 
 fn session_menu(state: &State, p: &Palette) -> El {
@@ -684,7 +734,7 @@ fn main(state: &State, p: &Palette, dark: bool) -> El {
             .fill(p.bg)
             .child(sign_in_view(sign_in, p));
     }
-    if state.phase == Phase::Connecting {
+    if state.phase == Phase::Connecting || state.loading_initial_chat {
         return connecting_view(state, p, dark);
     }
     if state.phase == Phase::Disconnected {
