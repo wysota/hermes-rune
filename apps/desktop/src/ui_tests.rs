@@ -1249,7 +1249,7 @@ fn profile_picker_opens_the_agent_appearance_editor_in_demo() {
 }
 
 #[test]
-fn transcript_scroll_bar_reveals_only_on_hover_with_no_track_background() {
+fn transcript_scroll_bar_fades_on_hover_without_track_background() {
     let mut rt = runtime(State::demo_scene("demo"), true);
     let bar = |rt: &Runtime<State>| {
         rt.elements()
@@ -1269,10 +1269,20 @@ fn transcript_scroll_bar_reveals_only_on_hover_with_no_track_background() {
 
     rt.pointer_move(700.0, 300.0);
     rt.frame(1.0 / 60.0);
+    let fading_in = bar(&rt).expect("fading-in scroll bar");
+    assert!(
+        fading_in.opacity > 0.0 && fading_in.opacity < 0.99,
+        "hovering should fade the scroll bar in, opacity={}",
+        fading_in.opacity
+    );
+    assert!(rt.animating, "scroll bar fade-in should animate");
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
     let hovered = bar(&rt).expect("hovered scroll bar");
     assert!(
         hovered.opacity > 0.99,
-        "hovering the chat panel should reveal the scroll bar, opacity={}",
+        "fade-in should settle visible, opacity={}",
         hovered.opacity
     );
     assert!(
@@ -1288,10 +1298,20 @@ fn transcript_scroll_bar_reveals_only_on_hover_with_no_track_background() {
 
     rt.pointer_leave();
     rt.frame(1.0 / 60.0);
+    let fading_out = bar(&rt).expect("fading-out scroll bar");
+    assert!(
+        fading_out.opacity > 0.0 && fading_out.opacity < 0.99,
+        "leaving should fade the scroll bar out, opacity={}",
+        fading_out.opacity
+    );
+    assert!(rt.animating, "scroll bar fade-out should animate");
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
     let hidden = bar(&rt).expect("hidden scroll bar");
     assert!(
         hidden.opacity < 0.01,
-        "leaving the chat panel should hide the scroll bar, opacity={}",
+        "fade-out should settle hidden, opacity={}",
         hidden.opacity
     );
 }

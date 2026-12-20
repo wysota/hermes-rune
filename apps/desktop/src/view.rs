@@ -2063,14 +2063,18 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
         .py(22.0)
         .fill(p.bg)
         .child(column);
-    // Native overlay scroll bar: hidden at rest, revealed while the pointer is over the
-    // transcript, with no background trough.
+    // Native overlay scroll bar: hidden at rest, fading in over the transcript on hover,
+    // fading out after the pointer leaves, with no background trough.
     let bar = ScrollBarStyle::native(p.text_faint, p.text_muted)
         .inside()
         .width(6.0)
         .hover_width(8.0)
         .track_inset(6.0)
-        .min_thumb(36.0);
+        .min_thumb(36.0)
+        .fade(
+            Curve::tween(0.16, Easing::EASE),
+            Curve::tween(0.24, Easing::EASE),
+        );
     viewport.scroll_bar_styled(bar)
 }
 
