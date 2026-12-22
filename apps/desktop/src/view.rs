@@ -224,7 +224,7 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
             "+  New chat",
             p,
             ButtonKind::Secondary,
-            !state.busy && !matches!(state.phase, Phase::SignInRequired | Phase::Connecting),
+            !matches!(state.phase, Phase::SignInRequired | Phase::Connecting),
             |s| s.new_chat(),
         )
         .w_full(),
@@ -277,7 +277,7 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
                 "Load more sessions",
                 p,
                 ButtonKind::Secondary,
-                !state.busy,
+                true,
                 |s| s.load_more_sessions(),
             )
             .w_full(),
@@ -347,7 +347,7 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, d
     // is not a live turn. Only the selected session's in-flight local turn drives the spinner,
     // so it clears as soon as the turn completes.
     let working = state.busy && selected;
-    let enabled = !state.busy && (state.demo || state.phase == Phase::Ready);
+    let enabled = state.demo || state.phase == Phase::Ready;
     let renaming = selected && state.rename_open;
     let title = session.display_title().to_owned();
     let id = session.id.clone();
@@ -456,7 +456,7 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, d
         .fill(fill)
         .border(1.0, if selected { p.border } else { p.sidebar })
         .child(main);
-    if selected && enabled && !renaming {
+    if selected && enabled && !renaming && !state.busy {
         let open = state.session_menu_open;
         card = card.child(
             row()
@@ -648,7 +648,7 @@ fn connection_footer(state: &State, p: &Palette) -> El {
                 "Settings",
                 p,
                 ButtonKind::Secondary,
-                !state.busy,
+                true,
                 |s| s.toggle_settings(),
             )
             .w_full(),
@@ -4546,7 +4546,7 @@ fn session_delete_panel(p: &Palette) -> El {
 
 fn profile_pill(state: &State, p: &Palette) -> El {
     let label = state.profile_label();
-    let enabled = !state.busy && (state.phase == Phase::Ready || state.demo);
+    let enabled = state.phase == Phase::Ready || state.demo;
     let open = state.profile_picker_open;
     let mut pill = row()
         .key("profile-pill")
@@ -4740,7 +4740,7 @@ fn profile_picker(state: &State, p: &Palette) -> El {
                 "Manage agents…",
                 p,
                 ButtonKind::Secondary,
-                !state.busy && !state.agent_busy && (state.phase == Phase::Ready || state.demo),
+                !state.agent_busy && (state.phase == Phase::Ready || state.demo),
                 |s| s.open_agents_panel(),
             )
             .w_full(),

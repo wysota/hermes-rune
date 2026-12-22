@@ -750,7 +750,7 @@ impl State {
     }
 
     pub fn toggle_profile_picker(&mut self) {
-        if self.busy || (self.phase != Phase::Ready && !self.demo) {
+        if self.phase != Phase::Ready && !self.demo {
             return;
         }
         self.profile_picker_open = !self.profile_picker_open;
@@ -769,6 +769,7 @@ impl State {
         if name.is_empty() {
             return;
         }
+        self.history_seq = self.history_seq.wrapping_add(1);
         self.profile = name.to_owned();
         self.profile_picker_open = false;
         self.selected = None;
@@ -850,7 +851,7 @@ impl State {
 
     pub fn select_profile(&mut self, name: &str) {
         let name = name.trim();
-        if name.is_empty() || name == self.profile || self.busy {
+        if name.is_empty() || name == self.profile {
             self.profile_picker_open = false;
             return;
         }
@@ -964,9 +965,6 @@ impl State {
     }
 
     pub fn toggle_settings(&mut self) {
-        if self.busy && !self.settings_open {
-            return;
-        }
         self.settings_open = !self.settings_open;
         if self.settings_open {
             self.profile_picker_open = false;
@@ -1175,11 +1173,7 @@ impl State {
     }
 
     pub fn open_agents_panel(&mut self) {
-        if self.busy
-            || self.agent_busy
-            || self.agent_manage_busy
-            || (self.phase != Phase::Ready && !self.demo)
-        {
+        if self.agent_busy || self.agent_manage_busy || (self.phase != Phase::Ready && !self.demo) {
             return;
         }
         self.profile_picker_open = false;
@@ -2713,11 +2707,7 @@ impl State {
     }
 
     pub fn open_create_agent_dialog(&mut self, duplicate_from: Option<&str>) {
-        if self.busy
-            || self.agent_manage_busy
-            || self.agent_busy
-            || (self.phase != Phase::Ready && !self.demo)
-        {
+        if self.agent_manage_busy || self.agent_busy || (self.phase != Phase::Ready && !self.demo) {
             return;
         }
         let source = duplicate_from.map(str::to_owned);
@@ -4988,6 +4978,7 @@ impl State {
         self.model_option_seq += 1;
         let seq = self.model_option_seq;
         let generation = self.connect_gen;
+        let view_seq = self.history_seq;
         let selected = self.selected.clone();
         let runtime = self.runtime_session.clone();
         let revision = self.session_revision;
@@ -5014,7 +5005,10 @@ impl State {
                 Ok(ModelOptionOutcome { fence, applied })
             })();
             handle.update(move |s, tx| {
-                if s.connect_gen != generation || s.model_option_seq != seq {
+                if s.connect_gen != generation
+                    || s.model_option_seq != seq
+                    || s.history_seq != view_seq
+                {
                     return;
                 }
                 s.model_option_busy = false;
@@ -5291,6 +5285,7 @@ impl State {
         self.model_switch_seq += 1;
         let seq = self.model_switch_seq;
         let generation = self.connect_gen;
+        let view_seq = self.history_seq;
         let selected = self.selected.clone();
         let runtime = self.runtime_session.clone();
         let revision = self.session_revision;
@@ -5307,7 +5302,10 @@ impl State {
                 confirm.as_deref(),
             );
             handle.update(move |s, tx| {
-                if s.connect_gen != generation || s.model_switch_seq != seq {
+                if s.connect_gen != generation
+                    || s.model_switch_seq != seq
+                    || s.history_seq != view_seq
+                {
                     return;
                 }
                 s.busy = false;
@@ -5863,9 +5861,12 @@ impl State {
     /// rows and completion into the transcript immediately instead of needing a session switch
     /// to reload history; the agent itself still does no model work until a prompt is sent.
     pub fn select_session(&mut self, id: &str) {
-        if self.busy || matches!(self.phase, Phase::SignInRequired | Phase::Connecting) {
+        if matches!(self.phase, Phase::SignInRequired | Phase::Connecting) {
             return;
         }
+        self.busy = false;
+        self.can_stop = false;
+        self.pending_approval = None;
         self.pending_resume = false;
         self.reconnect_attempt = 0;
         self.auto_reconnect = false;
@@ -5954,9 +5955,11 @@ impl State {
     pub fn new_chat(&mut self) {
         // Not while an automatic reconnect timer owns the attempt counter: starting a fresh draft
         // can wait until the connection is back (or explicitly fail/retry).
-        if self.busy || matches!(self.phase, Phase::SignInRequired | Phase::Connecting) {
+        if matches!(self.phase, Phase::SignInRequired | Phase::Connecting) {
             return;
         }
+        self.busy = false;
+        self.can_stop = false;
         self.pending_resume = false;
         self.reconnect_attempt = 0;
         self.auto_reconnect = false;
@@ -6153,6 +6156,9 @@ impl State {
     }
 
     fn clear_active_after_removal(&mut self) {
+        self.history_seq = self.history_seq.wrapping_add(1);
+        self.busy = false;
+        self.can_stop = false;
         self.selected = None;
         self.runtime_session = None;
         self.execution_generation = None;
@@ -6195,6 +6201,7 @@ impl State {
         self.session_action_seq += 1;
         let seq = self.session_action_seq;
         let connect_gen = self.connect_gen;
+        let view_seq = self.history_seq;
         let action_for_blocking = action.clone();
         let action_for_ui = action;
         let _ = rune::task::spawn("hermes session action", move || {
@@ -6207,7 +6214,10 @@ impl State {
                 action_for_blocking,
             );
             handle.update(move |s, tx| {
-                if s.connect_gen != connect_gen || s.session_action_seq != seq {
+                if s.connect_gen != connect_gen
+                    || s.session_action_seq != seq
+                    || s.history_seq != view_seq
+                {
                     return;
                 }
                 s.busy = false;
@@ -6348,6 +6358,7 @@ impl State {
         self.session_action_seq += 1;
         let seq = self.session_action_seq;
         let connect_gen = self.connect_gen;
+        let view_seq = self.history_seq;
         let _ = rune::task::spawn("hermes session undo", move || {
             let outcome = (|| -> Result<SessionActionResult, ProtocolError> {
                 let fence = ensure_live_session_blocking(
@@ -6379,7 +6390,10 @@ impl State {
                 })
             })();
             handle.update(move |s, tx| {
-                if s.connect_gen != connect_gen || s.session_action_seq != seq {
+                if s.connect_gen != connect_gen
+                    || s.session_action_seq != seq
+                    || s.history_seq != view_seq
+                {
                     return;
                 }
                 s.busy = false;
@@ -6504,6 +6518,7 @@ impl State {
         };
         self.send_seq += 1;
         let seq = self.send_seq;
+        let view_seq = self.history_seq;
         let generation = self.connect_gen;
         let selected = self.selected.clone();
         let runtime = self.runtime_session.clone();
@@ -6541,6 +6556,7 @@ impl State {
         let turn = TurnRequest {
             generation,
             seq,
+            view_seq,
             selected,
             runtime,
             new_chat_model,
@@ -6553,7 +6569,7 @@ impl State {
             let outcome = submit_turn(&client, &handle, &turn, &prompt);
             let prompt_for_ui = prompt.clone();
             handle.update(move |s, tx| {
-                if s.connect_gen != generation || s.send_seq != seq {
+                if s.connect_gen != generation || s.send_seq != seq || s.history_seq != view_seq {
                     return;
                 }
                 match outcome {
@@ -6613,6 +6629,7 @@ impl State {
             return;
         };
         let generation = self.connect_gen;
+        let view_seq = self.history_seq;
         self.note = Some("Queueing message…".to_owned());
         let params = submit_prompt_params(&runtime, &text, &fresh_id("sub"));
         let _ = rune::task::spawn("hermes queue prompt", move || {
@@ -6620,7 +6637,7 @@ impl State {
                 .request("prompt.submit", params)
                 .and_then(|value| parse_value::<PromptSubmitResult>(value, "prompt.submit"));
             handle.update(move |s, tx| {
-                if s.connect_gen != generation {
+                if s.connect_gen != generation || s.history_seq != view_seq {
                     return;
                 }
                 match result {
@@ -6668,6 +6685,7 @@ impl State {
             return;
         };
         let generation = self.connect_gen;
+        let view_seq = self.history_seq;
         self.note = Some("Steering the running turn…".to_owned());
         let _ = rune::task::spawn("hermes steer turn", move || {
             let outcome = (|| -> Result<(bool, Option<i64>), ProtocolError> {
@@ -6686,7 +6704,7 @@ impl State {
                 Ok((false, receipt.execution_generation))
             })();
             handle.update(move |s, tx| {
-                if s.connect_gen != generation {
+                if s.connect_gen != generation || s.history_seq != view_seq {
                     return;
                 }
                 match outcome {
@@ -6825,6 +6843,7 @@ impl State {
         };
         self.send_seq += 1;
         let seq = self.send_seq;
+        let view_seq = self.history_seq;
         let connect_gen = self.connect_gen;
         let selected = self.selected.clone();
         let runtime = self.runtime_session.clone();
@@ -6843,6 +6862,7 @@ impl State {
         let request = RewriteRequest {
             connect_gen,
             seq,
+            view_seq,
             selected,
             runtime,
             revision,
@@ -6855,7 +6875,7 @@ impl State {
             let outcome = rewrite_turn_blocking(&client, &handle, &request);
             let final_text = request.text.clone();
             handle.update(move |s, tx| {
-                if s.connect_gen != connect_gen || s.send_seq != seq {
+                if s.connect_gen != connect_gen || s.send_seq != seq || s.history_seq != view_seq {
                     return;
                 }
                 match outcome {
@@ -6921,11 +6941,12 @@ impl State {
         self.can_stop = false;
         self.note = Some("Stopping…".to_owned());
         let generation = self.connect_gen;
+        let view_seq = self.history_seq;
         let params = interrupt_params(&runtime, self.execution_generation);
         let _ = rune::task::spawn("hermes session.interrupt", move || {
             let result = client.request("session.interrupt", params);
             handle.update(move |s, tx| {
-                if s.connect_gen != generation {
+                if s.connect_gen != generation || s.history_seq != view_seq {
                     return;
                 }
                 match result {
@@ -7988,6 +8009,7 @@ fn request_live_reasoning(client: &GatewayClient, runtime_session_id: &str) {
 struct TurnRequest {
     generation: u64,
     seq: u64,
+    view_seq: u64,
     selected: Option<String>,
     runtime: Option<String>,
     new_chat_model: Option<ModelChoice>,
@@ -8012,6 +8034,7 @@ fn submit_turn(
     let TurnRequest {
         generation,
         seq,
+        view_seq,
         selected,
         runtime,
         new_chat_model,
@@ -8019,7 +8042,7 @@ fn submit_turn(
         new_chat_service_tier,
         attachments,
     } = turn;
-    let (generation, seq) = (*generation, *seq);
+    let (generation, seq, view_seq) = (*generation, *seq, *view_seq);
     let (selected, runtime, new_chat_model) =
         (selected.clone(), runtime.clone(), new_chat_model.clone());
     let mut choice_for_ui: Option<ModelChoice> = None;
@@ -8111,7 +8134,7 @@ fn submit_turn(
     let handle_for_publish = handle.clone();
     let prompt_for_ui = prompt.to_owned();
     handle_for_publish.update(move |s, tx| {
-        if s.connect_gen != generation || s.send_seq != seq {
+        if s.connect_gen != generation || s.send_seq != seq || s.history_seq != view_seq {
             return;
         }
         s.runtime_session = Some(runtime_for_ui);
@@ -8162,6 +8185,7 @@ struct RewriteOutcome {
 struct RewriteRequest {
     connect_gen: u64,
     seq: u64,
+    view_seq: u64,
     selected: Option<String>,
     runtime: Option<String>,
     revision: Option<i64>,
@@ -8179,6 +8203,7 @@ fn rewrite_turn_blocking(
     let RewriteRequest {
         connect_gen,
         seq,
+        view_seq,
         selected,
         runtime,
         revision,
@@ -8187,7 +8212,7 @@ fn rewrite_turn_blocking(
         target_index,
         text,
     } = request;
-    let (connect_gen, seq) = (*connect_gen, *seq);
+    let (connect_gen, seq, view_seq) = (*connect_gen, *seq, *view_seq);
     let (row_id, target_index) = (*row_id, *target_index);
     let text = text.as_str();
     let fence = ensure_live_session_blocking(
@@ -8225,7 +8250,7 @@ fn rewrite_turn_blocking(
         let info = fence.info.clone();
         let text_for_ui = text.to_owned();
         handle.update(move |s, tx| {
-            if s.connect_gen != connect_gen || s.send_seq != seq {
+            if s.connect_gen != connect_gen || s.send_seq != seq || s.history_seq != view_seq {
                 return;
             }
             s.runtime_session = Some(runtime_for_ui);
@@ -9181,6 +9206,29 @@ mod tests {
             state.tool_action_preview_mode,
             crate::preferences::ToolActionPreview::Inline
         );
+    }
+
+    #[test]
+    fn navigating_while_busy_resets_the_active_turn_view() {
+        let mut state = State::demo_scene("streaming");
+        assert!(state.busy && state.can_stop);
+        state.select_session("demo-audit");
+        assert_eq!(state.selected.as_deref(), Some("demo-audit"));
+        assert!(!state.busy);
+        assert!(!state.can_stop);
+
+        let mut state = State::demo_scene("approval");
+        assert!(state.busy && state.pending_approval.is_some());
+        state.new_chat();
+        assert!(state.selected.is_none());
+        assert!(!state.busy);
+        assert!(state.pending_approval.is_none());
+
+        let mut state = State::demo_scene("streaming");
+        state.select_profile("research");
+        assert_eq!(state.profile, "research");
+        assert!(!state.busy);
+        assert!(!state.can_stop);
     }
 
     #[test]

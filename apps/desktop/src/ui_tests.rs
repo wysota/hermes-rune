@@ -1262,6 +1262,38 @@ fn busy_composer_offers_queue_steer_and_stop() {
 }
 
 #[test]
+fn sidebar_navigation_stays_active_while_a_turn_is_busy() {
+    let mut rt = runtime(State::demo_scene("streaming"), true);
+    assert!(rt.state.busy);
+    click(&mut rt, "profile-pill");
+    assert!(
+        rt.find("profile-picker").is_some(),
+        "profile picker should open while a turn is active"
+    );
+    click(&mut rt, "profile-option-1");
+    assert_eq!(rt.state.profile, "research");
+    assert!(!rt.state.busy);
+
+    let mut rt = runtime(State::demo_scene("streaming"), true);
+    assert!(rt.state.busy);
+    click(&mut rt, "session-row-1");
+    assert_eq!(rt.state.selected.as_deref(), Some("demo-audit"));
+    assert!(!rt.state.busy);
+
+    let mut rt = runtime(State::demo_scene("streaming"), true);
+    assert!(rt.state.busy);
+    click(&mut rt, "new-chat");
+    assert!(rt.state.selected.is_none());
+    assert!(!rt.state.busy);
+
+    let mut rt = runtime(State::demo_scene("streaming"), true);
+    assert!(rt.state.busy);
+    click(&mut rt, "settings-button");
+    assert!(rt.state.settings_open);
+    assert!(rt.find("settings-panel").is_some());
+}
+
+#[test]
 fn profile_picker_switches_the_active_profile() {
     let mut rt = runtime(State::demo_scene("demo"), true);
     assert!(rt.find("profile-pill").is_some());
