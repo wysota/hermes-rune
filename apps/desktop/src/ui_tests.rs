@@ -3849,3 +3849,17 @@ fn embedded_images_in_messages_and_markdown_previews_render() {
     let rendered = rt.elements();
     assert!(!rendered.is_empty());
 }
+
+#[test]
+fn streaming_unmatched_backtick_does_not_freeze_session_switch() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.timeline.apply_event(&GatewayEvent::new(
+        "message.complete",
+        None,
+        json!({"text": "Working on `unfinished code and [1] citation"}),
+    ));
+    let mut rt = runtime(state, true);
+    click(&mut rt, "session-row-1");
+    assert_eq!(rt.state.selected.as_deref(), Some("demo-audit"));
+}

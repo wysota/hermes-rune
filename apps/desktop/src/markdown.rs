@@ -622,6 +622,10 @@ fn strip_citations_in_line(line: &str, source_ids: &std::collections::HashSet<St
                 rest = &after[end + 1..];
                 continue;
             }
+            // An unmatched backtick (for example mid-stream) is prose, not an infinite loop.
+            out.push('`');
+            rest = after;
+            continue;
         }
         let next_code = rest.find('`').unwrap_or(rest.len());
         let segment = &rest[..next_code];
@@ -2477,6 +2481,16 @@ mod tests {
             .map(|link| link.target.as_str())
             .collect();
         assert_eq!(targets, ["~/My Notes/todo.md", "/tmp/My Report.pdf"]);
+    }
+
+    #[test]
+    fn unmatched_backtick_text_is_kept_without_hanging() {
+        let blocks = parse_blocks("Streaming `code and [1] citation");
+        let text = format!("{blocks:?}");
+        assert!(text.contains("Streaming"));
+        assert!(text.contains("`code and"));
+        let streaming = parse_blocks_streaming("here is `unfinished");
+        assert!(!streaming.is_empty());
     }
 
     #[test]
