@@ -333,6 +333,74 @@ impl Timeline {
         }
     }
 
+    /// Merge visible user prompts from a durable transcript snapshot into the live timeline without
+    /// disturbing streaming assistant/tool entries. Used when another client submits a prompt into
+    /// the selected session: the gateway streams the reply but never sends the user's own row as an
+    /// event, so the prompt has to be picked up from stored history. Returns true when entries were
+    /// inserted.
+    pub fn merge_user_messages(
+        &mut self,
+        messages: &[TranscriptMessage],
+        insert_at: Option<usize>,
+    ) -> bool {
+        let mut missing: Vec<(String, Option<i64>, Option<f64>)> = Vec::new();
+        for message in messages {
+            if message.role != "user" || message.display_kind.as_deref() == Some("hidden") {
+                continue;
+            }
+            let visible = transcript_display_text(message);
+            if crate::notice::process_notice(
+                message.display_kind.as_deref(),
+                message.display_metadata.as_ref(),
+                &visible,
+            )
+            .is_some()
+            {
+                continue;
+            }
+            if visible.trim().is_empty() {
+                continue;
+            }
+            let row_id = message.row_id;
+            let exists = if row_id.is_some() {
+                self.entries
+                    .iter()
+                    .any(|entry| entry.role == EntryRole::User && entry.row_id == row_id)
+            } else {
+                self.entries.iter().any(|entry| {
+                    entry.role == EntryRole::User && entry.row_id.is_none() && entry.text == visible
+                })
+            };
+            if !exists {
+                missing.push((visible, row_id, message.timestamp));
+            }
+        }
+        if missing.is_empty() {
+            return false;
+        }
+        let mut index = insert_at
+            .unwrap_or(self.entries.len())
+            .min(self.entries.len());
+        for (text, row_id, timestamp) in missing {
+            let id = self.next_id("user");
+            let mut entry = Entry::chat(id, EntryRole::User, text, timestamp);
+            entry.row_id = row_id;
+            self.entries.insert(index, entry);
+            if let Some(streaming) = self.streaming_index.as_mut()
+                && index <= *streaming
+            {
+                *streaming += 1;
+            }
+            if let Some(reasoning) = self.reasoning_index.as_mut()
+                && index <= *reasoning
+            {
+                *reasoning += 1;
+            }
+            index += 1;
+        }
+        true
+    }
+
     /// Attach tool results from raw REST transcript rows to tool entries whose compact history
     /// projection omitted their content. Live results already present are never overwritten.
     pub fn apply_tool_results(&mut self, messages: &[TranscriptMessage]) -> bool {
@@ -1515,6 +1583,36 @@ mod tests {
             .unwrap(),
         ]);
         assert_eq!(single.tool_groups()[0].duration_seconds, Some(4.0));
+    }
+
+    #[test]
+    fn merging_peer_prompts_inserts_before_the_live_reply_without_duplicates() {
+        let mut timeline = Timeline::new();
+        timeline.load_history(&[
+            serde_json::from_value(json!({"role":"user","text":"Earlier","row_id":1})).unwrap(),
+            serde_json::from_value(json!({"role":"assistant","text":"Reply","row_id":2})).unwrap(),
+        ]);
+        timeline.apply_event(&event("message.start", json!({})));
+        timeline.apply_event(&event("message.delta", json!({"text": "Partial reply"})));
+        let snapshot: Vec<TranscriptMessage> = vec![
+            serde_json::from_value(json!({"role":"user","text":"Earlier","row_id":1})).unwrap(),
+            serde_json::from_value(
+                json!({"role":"user","text":"Sent from another client","row_id":3}),
+            )
+            .unwrap(),
+        ];
+        assert!(timeline.merge_user_messages(&snapshot, Some(2)));
+        let entries = timeline.entries();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].text, "Earlier");
+        assert_eq!(entries[1].text, "Reply");
+        assert_eq!(entries[2].text, "Sent from another client");
+        assert_eq!(entries[2].row_id, Some(3));
+        assert_eq!(entries[3].text, "Partial reply");
+        assert!(entries[3].streaming);
+        assert!(!timeline.merge_user_messages(&snapshot, Some(2)));
+        timeline.apply_event(&event("message.delta", json!({"text": " continues"})));
+        assert_eq!(timeline.entries()[3].text, "Partial reply continues");
     }
 
     #[test]

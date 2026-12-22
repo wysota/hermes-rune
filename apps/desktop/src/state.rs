@@ -500,6 +500,14 @@ pub struct State {
     /// monotonic seq watermark deduplicates the overlap without skipping a gap.
     buffering_events: bool,
     buffered_events: VecDeque<GatewayEvent>,
+    /// A prompt we rendered optimistically is waiting for its own `message.start`. Any other
+    /// `message.start` on the selected session belongs to another client and has no local user row.
+    own_prompt_pending: bool,
+    /// The current live turn was started by another client; completion re-reads the durable
+    /// user rows so a prompt persisted after `message.start` still appears.
+    external_turn: bool,
+    external_turn_insert_at: Option<usize>,
+    transcript_refresh_seq: u64,
     tool_action_preview_seq: u64,
     pub session_revision: Option<i64>,
     pub error: Option<String>,
@@ -663,6 +671,10 @@ impl State {
             replay_seq: 0,
             buffering_events: false,
             buffered_events: VecDeque::new(),
+            own_prompt_pending: false,
+            external_turn: false,
+            external_turn_insert_at: None,
+            transcript_refresh_seq: 0,
             tool_action_preview_seq: 0,
             session_revision: None,
             error: None,
@@ -4006,12 +4018,72 @@ impl State {
         });
     }
 
+    /// Best-effort read of the selected session's stored transcript rows for reconciling prompts
+    /// submitted by another client. Runs off the UI thread; failures leave the live timeline alone.
+    fn refresh_external_transcript(&mut self, insert_at: Option<usize>) {
+        if self.demo || self.phase != Phase::Ready {
+            return;
+        }
+        let Some(requested) = self.selected.clone() else {
+            return;
+        };
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
+        let endpoint = self.endpoint.clone();
+        let local_http = self.local_http.clone();
+        let profile = self.profile.clone();
+        let profile_home = self
+            .profiles
+            .iter()
+            .find(|row| row.name == profile)
+            .map(|row| row.path.trim().to_owned())
+            .filter(|path| !path.is_empty());
+        let generation = self.connect_gen;
+        let history_seq = self.history_seq;
+        self.transcript_refresh_seq = self.transcript_refresh_seq.wrapping_add(1);
+        let refresh_seq = self.transcript_refresh_seq;
+        let _ = rune::task::spawn("hermes external transcript refresh", move || {
+            let messages = match fetch_session_messages(
+                &endpoint,
+                local_http.as_ref(),
+                &profile,
+                profile_home.as_deref(),
+                &requested,
+            ) {
+                Ok(page) => page.messages,
+                Err(_) => client
+                    .request("session.resume", reattach_session_params(&requested))
+                    .and_then(|value| parse_value::<SessionResumeResult>(value, "session.resume"))
+                    .map(|snapshot| snapshot.messages)
+                    .unwrap_or_default(),
+            };
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.history_seq != history_seq
+                    || s.transcript_refresh_seq != refresh_seq
+                    || s.selected.as_deref() != Some(requested.as_str())
+                {
+                    return;
+                }
+                if s.timeline.merge_user_messages(&messages, insert_at) {
+                    s.sync_media();
+                    tx.instant();
+                }
+            });
+        });
+    }
+
     fn reset_event_replay(&mut self) {
         self.last_event_seq = None;
         self.replay_epoch = None;
         self.replay_seq = self.replay_seq.wrapping_add(1);
+        self.transcript_refresh_seq = self.transcript_refresh_seq.wrapping_add(1);
         self.buffering_events = false;
         self.buffered_events.clear();
+        self.own_prompt_pending = false;
+        self.external_turn = false;
+        self.external_turn_insert_at = None;
     }
 
     fn reset_session_policy_state(&mut self) {
@@ -4738,6 +4810,10 @@ impl State {
         self.pending_approval = None;
         self.buffering_events = false;
         self.buffered_events.clear();
+        self.transcript_refresh_seq = self.transcript_refresh_seq.wrapping_add(1);
+        self.own_prompt_pending = false;
+        self.external_turn = false;
+        self.external_turn_insert_at = None;
         self.timeline.finalize_streaming();
         if is_auto
             && self.reconnect_attempt < MAX_RECONNECT_ATTEMPTS
@@ -5644,6 +5720,10 @@ impl State {
         self.error = None;
         self.note = Some("Reattaching session…".to_owned());
         self.history_seq += 1;
+        self.transcript_refresh_seq = self.transcript_refresh_seq.wrapping_add(1);
+        self.own_prompt_pending = false;
+        self.external_turn = false;
+        self.external_turn_insert_at = None;
         let seq = self.history_seq;
         let generation = self.connect_gen;
         let requested = stored.clone();
@@ -6549,6 +6629,9 @@ impl State {
             attachment_names,
             Some(unix_now()),
         );
+        self.own_prompt_pending = true;
+        self.external_turn = false;
+        self.external_turn_insert_at = None;
         self.busy = true;
         self.can_stop = false;
         self.pending_approval = None;
@@ -6590,6 +6673,7 @@ impl State {
                     Err(error) => {
                         s.busy = false;
                         s.can_stop = false;
+                        s.own_prompt_pending = false;
                         s.note = None;
                         s.timeline.finalize_streaming();
                         s.timeline.mark_entry_failed(&user_entry_for_ui);
@@ -6905,6 +6989,7 @@ impl State {
                     Err(error) => {
                         s.busy = false;
                         s.can_stop = false;
+                        s.own_prompt_pending = false;
                         s.note = None;
                         s.timeline.finalize_streaming();
                         if from_edit && s.draft.text.is_empty() {
@@ -6924,6 +7009,7 @@ impl State {
             if self.busy {
                 self.busy = false;
                 self.can_stop = false;
+                self.own_prompt_pending = false;
                 self.timeline.finalize_streaming();
                 self.note = Some("Stopped.".to_owned());
             }
@@ -6940,6 +7026,7 @@ impl State {
             return;
         };
         self.can_stop = false;
+        self.own_prompt_pending = false;
         self.note = Some("Stopping…".to_owned());
         let generation = self.connect_gen;
         let view_seq = self.history_seq;
@@ -7279,16 +7366,44 @@ impl State {
                     return;
                 }
                 self.note_generation(event_generation);
+                let starts = event.kind == "message.start";
                 let completes = event.kind == "message.complete";
+                let own_start = starts && self.own_prompt_pending;
+                if starts {
+                    self.own_prompt_pending = false;
+                    self.external_turn = !own_start;
+                }
                 let now = unix_now();
                 self.timeline.apply_event_at(&event, Some(now));
                 self.sync_stream_reveal();
                 self.note_live_tool_preview(&event, now);
+                if starts {
+                    if !own_start {
+                        self.busy = true;
+                        self.can_stop = event_generation.is_some();
+                        let insert_at = self.timeline.entries().len();
+                        self.external_turn_insert_at = Some(insert_at);
+                        self.refresh_external_transcript(Some(insert_at));
+                    } else {
+                        self.external_turn_insert_at = None;
+                    }
+                }
                 if completes {
                     self.busy = false;
                     self.can_stop = false;
+                    self.own_prompt_pending = false;
                     self.note = None;
                     self.pending_approval = None;
+                    let external = self.external_turn;
+                    let insert_at = self.external_turn_insert_at.take();
+                    self.external_turn = false;
+                    if external {
+                        self.refresh_external_transcript(insert_at);
+                    }
+                } else if event.kind == "error" && self.external_turn {
+                    let insert_at = self.external_turn_insert_at.take();
+                    self.external_turn = false;
+                    self.refresh_external_transcript(insert_at);
                 }
             }
             _ => {
@@ -7672,6 +7787,33 @@ impl State {
         self.note =
             Some("Demo mode: the reply was generated locally and nothing was sent.".to_owned());
     }
+}
+
+/// Fetch raw REST transcript rows (including user prompts and tool result bodies) for one session.
+fn fetch_session_messages(
+    endpoint: &Endpoint,
+    local_http: Option<&LocalGatewayAccess>,
+    profile: &str,
+    profile_home: Option<&str>,
+    session_id: &str,
+) -> Result<SessionMessagesResult, ProtocolError> {
+    let mut path = format!(
+        "/api/sessions/{}/messages?limit=500&order=latest&include_compacted=true&tool_preview_chars=65536",
+        encode_path_segment(session_id)
+    );
+    if profile != "default" {
+        path.push_str("&profile=");
+        path.push_str(&encode_path_segment(profile));
+    }
+    let value = if matches!(endpoint, Endpoint::LocalAttach { .. }) {
+        let access = local_http.ok_or_else(|| {
+            ProtocolError::Config("local gateway REST access is unavailable".to_owned())
+        })?;
+        profile_rest_request(endpoint, Some(access), profile_home, "GET", &path, None)?
+    } else {
+        profile_rest_request(endpoint, local_http, profile_home, "GET", &path, None)?
+    };
+    parse_value(value, "session.messages")
 }
 
 fn provider_label_for(providers: &[ModelProvider], slug: &str) -> String {
@@ -8310,6 +8452,9 @@ fn rewrite_turn_blocking(
             s.stream_reveal.clear();
             s.image_viewer = None;
             s.timeline.add_user_message(&text_for_ui, Some(unix_now()));
+            s.own_prompt_pending = true;
+            s.external_turn = false;
+            s.external_turn_insert_at = None;
             s.busy = true;
             s.can_stop = false;
             s.pending_approval = None;
@@ -9445,6 +9590,57 @@ mod tests {
         state.execution_generation = Some(generation);
         state.busy = true;
         state
+    }
+
+    #[test]
+    fn external_message_start_marks_the_turn_for_prompt_reconciliation() {
+        let mut state = live_state("rt-1", 2);
+        state.selected = Some("stored-1".to_owned());
+        state.busy = false;
+        state.can_stop = false;
+        state.handle_event(GatewayEvent {
+            kind: "message.start".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(3),
+            payload: json!({}),
+            ..GatewayEvent::default()
+        });
+        assert!(state.external_turn);
+        assert_eq!(state.external_turn_insert_at, Some(0));
+        assert!(state.busy);
+        assert!(state.can_stop);
+
+        state.handle_event(GatewayEvent {
+            kind: "message.delta".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(3),
+            payload: json!({"text": "Answer"}),
+            ..GatewayEvent::default()
+        });
+        state.handle_event(GatewayEvent {
+            kind: "message.complete".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(3),
+            payload: json!({"text": "Answer"}),
+            ..GatewayEvent::default()
+        });
+        assert!(!state.external_turn);
+        assert!(state.external_turn_insert_at.is_none());
+        assert!(!state.busy);
+
+        // Our own optimistic send is not an external turn and does not trigger reconciliation.
+        let mut state = live_state("rt-1", 2);
+        state.own_prompt_pending = true;
+        state.handle_event(GatewayEvent {
+            kind: "message.start".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(3),
+            payload: json!({}),
+            ..GatewayEvent::default()
+        });
+        assert!(!state.own_prompt_pending);
+        assert!(!state.external_turn);
+        assert!(state.external_turn_insert_at.is_none());
     }
 
     #[test]
