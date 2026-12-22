@@ -1197,6 +1197,43 @@ fn embedded_file_card_has_a_download_button() {
 }
 
 #[test]
+fn sent_image_attachment_renders_a_decoded_preview_in_the_user_bubble() {
+    let mut state = State::demo_scene("empty");
+    state.add_attachment_bytes(
+        "cat.png".to_owned(),
+        include_bytes!("../../../fixtures/demo-cat.png").to_vec(),
+    );
+    let mut rt = runtime(state, true);
+    click(&mut rt, "send");
+    let entry = rt.state.timeline.entries()[0].clone();
+    let preview_key = entry.attachment_previews[0].clone();
+    rt.update(|state, tx| {
+        if let Some(crate::media::MediaEntry {
+            status: crate::media::MediaStatus::Ready(image),
+        }) = state.media.get(&preview_key)
+        {
+            let _ = image.wait();
+        }
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    let image_key = format!("entry-0-{}-attachment-0-img", entry.id);
+    assert!(
+        rt.find(&image_key).is_some(),
+        "decoded image preview should replace the filename-only chip"
+    );
+    let image = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(image_key.as_str()))
+        .expect("image preview element");
+    assert_eq!(
+        image.label.as_deref(),
+        Some("Open attached image cat.png full size")
+    );
+}
+
+#[test]
 fn composer_renders_attachment_chips_and_removes_them() {
     let mut state = State::demo_scene("empty");
     state.add_attachment_bytes("notes.txt".to_owned(), b"hello world".to_vec());

@@ -2007,6 +2007,7 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
                                     entry.result.as_ref(),
                                     entry.error.as_deref(),
                                     entry.attachments.as_slice(),
+                                    entry.attachment_previews.as_slice(),
                                 ),
                                 entry.timestamp.map(f64::to_bits),
                                 entry.finished_at.map(f64::to_bits),
@@ -2057,9 +2058,11 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
                 entry.status as u8,
                 entry.streaming,
                 entry.text.as_str(),
-                entry.title.as_deref(),
-                entry.detail.as_deref(),
-                entry.attachments.as_slice(),
+                (entry.title.as_deref(), entry.detail.as_deref()),
+                (
+                    entry.attachments.as_slice(),
+                    entry.attachment_previews.as_slice(),
+                ),
                 (
                     show_edit,
                     show_regenerate,
@@ -2311,8 +2314,91 @@ fn render_entry(
             let bubble_key = format!("{key}-bubble");
             let mut content = col().gap(6.0).max_w(640.0).min_w(0.0);
             if !entry.attachments.is_empty() {
+                let mut attachment_col = col().gap(6.0).w_full();
                 let mut chips = row().gap(6.0).flex_wrap().w_full();
-                for name in &entry.attachments {
+                let mut has_chips = false;
+                for (attachment_index, name) in entry.attachments.iter().enumerate() {
+                    let preview_key = entry
+                        .attachment_previews
+                        .get(attachment_index)
+                        .map(String::as_str)
+                        .filter(|key| !key.is_empty());
+                    if let Some(preview_key) = preview_key {
+                        match state.media.get(preview_key).map(|entry| &entry.status) {
+                            Some(MediaStatus::Ready(image)) => {
+                                let dims = image
+                                    .intrinsic_size()
+                                    .or_else(|| image.size().map(|[w, h]| [w as f32, h as f32]));
+                                if let Some([width, height]) =
+                                    dims.filter(|[w, h]| *w > 0.0 && *h > 0.0)
+                                {
+                                    let max_w = 240.0;
+                                    let max_h = 180.0;
+                                    let scale = (max_w / width).min(max_h / height).min(1.0);
+                                    let display_w = (width * scale).max(1.0);
+                                    let display_h = (height * scale).max(1.0);
+                                    let matched_id =
+                                        format!("{key}-attachment-{attachment_index}-img");
+                                    let open_source = preview_key.to_owned();
+                                    let open_name = name.clone();
+                                    let open_matched = matched_id.clone();
+                                    attachment_col = attachment_col.child(
+                                        col()
+                                            .key(format!(
+                                                "{key}-attachment-{attachment_index}-frame"
+                                            ))
+                                            .padding(3.0)
+                                            .radius(12.0)
+                                            .fill(p.panel_alt)
+                                            .border(1.0, p.border_soft)
+                                            .child(
+                                                el().key(matched_id.clone())
+                                                    .w(display_w)
+                                                    .h(display_h)
+                                                    .radius(9.0)
+                                                    .clip_rounded(9.0)
+                                                    .pixels_fit(image.pixels(), SurfaceFit::Fit)
+                                                    .role("button")
+                                                    .label(format!(
+                                                        "Open attached image {open_name} full size"
+                                                    ))
+                                                    .focusable(true)
+                                                    .press_on_return()
+                                                    .cursor(Cursor::Pointer)
+                                                    .matched(matched_id)
+                                                    .on_press(
+                                                        move |s: &mut State, _tx: &mut rune::Tx| {
+                                                            s.open_image_viewer(
+                                                                open_source.clone(),
+                                                                open_matched.clone(),
+                                                            );
+                                                        },
+                                                    ),
+                                            ),
+                                    );
+                                    continue;
+                                }
+                            }
+                            Some(MediaStatus::Loading) | None => {
+                                attachment_col = attachment_col.child(
+                                    row()
+                                        .px(8.0)
+                                        .py(5.0)
+                                        .radius(8.0)
+                                        .fill(p.panel_alt)
+                                        .border(1.0, p.border_soft)
+                                        .child(
+                                            text(format!("Decoding {}…", clip(name, 24)))
+                                                .font(SMALL)
+                                                .color(p.text_muted),
+                                        ),
+                                );
+                                continue;
+                            }
+                            Some(MediaStatus::Failed(_)) => {}
+                        }
+                    }
+                    has_chips = true;
                     chips = chips.child(
                         row()
                             .px(7.0)
@@ -2329,7 +2415,10 @@ fn render_entry(
                             ),
                     );
                 }
-                content = content.child(chips);
+                if has_chips {
+                    attachment_col = attachment_col.child(chips);
+                }
+                content = content.child(attachment_col);
             }
             content = content.child(
                 inline_text(parse_inline(&entry.text), BODY, p, p.text).key(format!("{key}-text")),

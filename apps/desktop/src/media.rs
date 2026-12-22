@@ -56,6 +56,25 @@ pub fn is_image_path(path: &str) -> bool {
     media_kind(path) == MediaKind::Image
 }
 
+/// MIME type of image bytes the gateway's attachment admission accepts, sniffed from magic bytes.
+pub fn image_mime_for_bytes(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+pub fn is_supported_image_bytes(bytes: &[u8]) -> bool {
+    image_mime_for_bytes(bytes).is_some()
+}
+
 pub fn is_external_url(source: &str) -> bool {
     let lower = source.trim().to_ascii_lowercase();
     lower.starts_with("http://") || lower.starts_with("https://")
@@ -381,6 +400,24 @@ impl MediaStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sniffs_supported_image_bytes_by_magic() {
+        assert_eq!(
+            image_mime_for_bytes(include_bytes!("../../../fixtures/demo-cat.png")),
+            Some("image/png")
+        );
+        assert_eq!(
+            image_mime_for_bytes(&[0xff, 0xd8, 0xff, 0xe0]),
+            Some("image/jpeg")
+        );
+        assert_eq!(image_mime_for_bytes(b"GIF89a..."), Some("image/gif"));
+        assert_eq!(image_mime_for_bytes(b"RIFF1234WEBP"), Some("image/webp"));
+        assert_eq!(image_mime_for_bytes(b"not an image"), None);
+        assert!(is_supported_image_bytes(include_bytes!(
+            "../../../fixtures/demo-cat.png"
+        )));
+    }
 
     #[test]
     fn render_generation_tracks_async_decode_completion() {

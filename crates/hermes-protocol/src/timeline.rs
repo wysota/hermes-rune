@@ -52,6 +52,10 @@ pub struct Entry {
     pub row_id: Option<i64>,
     /// Attachment labels shown with a user turn.
     pub attachments: Vec<String>,
+    /// Media-store preview keys parallel to `attachments` (empty string for non-image files).
+    /// Local image attachments keep their decoded preview here so the sent user bubble can
+    /// render the image instead of only a filename chip.
+    pub attachment_previews: Vec<String>,
 }
 
 impl Entry {
@@ -73,6 +77,7 @@ impl Entry {
             finished_at: None,
             row_id: None,
             attachments: Vec::new(),
+            attachment_previews: Vec::new(),
         }
     }
 }
@@ -251,6 +256,7 @@ impl Timeline {
                             finished_at: None,
                             row_id: None,
                             attachments: Vec::new(),
+                            attachment_previews: Vec::new(),
                         });
                     }
                     if !text.trim().is_empty() {
@@ -290,6 +296,7 @@ impl Timeline {
                         finished_at: None,
                         row_id: message.row_id,
                         attachments: Vec::new(),
+                        attachment_previews: Vec::new(),
                     };
                     // Some backends put a short preview in the row text itself.
                     if !text.trim().is_empty()
@@ -318,11 +325,13 @@ impl Timeline {
         &mut self,
         text: &str,
         attachments: Vec<String>,
+        attachment_previews: Vec<String>,
         timestamp: Option<f64>,
     ) -> String {
         let id = self.push_message(EntryRole::User, text.to_owned(), timestamp);
         if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
             entry.attachments = attachments;
+            entry.attachment_previews = attachment_previews;
         }
         id
     }
@@ -481,6 +490,7 @@ impl Timeline {
             finished_at: None,
             row_id: None,
             attachments: Vec::new(),
+            attachment_previews: Vec::new(),
         });
     }
 
@@ -657,6 +667,7 @@ impl Timeline {
                         finished_at: None,
                         row_id: None,
                         attachments: Vec::new(),
+                        attachment_previews: Vec::new(),
                     });
                 }
             }
@@ -750,6 +761,7 @@ impl Timeline {
                         finished_at: now,
                         row_id: None,
                         attachments: Vec::new(),
+                        attachment_previews: Vec::new(),
                     });
                 }
             }
@@ -791,6 +803,7 @@ impl Timeline {
             finished_at: None,
             row_id: None,
             attachments: Vec::new(),
+            attachment_previews: Vec::new(),
         });
         self.streaming_index = Some(self.entries.len() - 1);
     }
@@ -824,6 +837,7 @@ impl Timeline {
             finished_at: None,
             row_id: None,
             attachments: Vec::new(),
+            attachment_previews: Vec::new(),
         });
         self.reasoning_index = Some(self.entries.len() - 1);
     }
@@ -863,6 +877,7 @@ impl Timeline {
             finished_at: None,
             row_id: None,
             attachments: Vec::new(),
+            attachment_previews: Vec::new(),
         });
         self.reasoning_index = Some(self.entries.len() - 1);
     }

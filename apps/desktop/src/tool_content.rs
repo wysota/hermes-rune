@@ -315,6 +315,7 @@ mod tests {
             finished_at: None,
             row_id: None,
             attachments: Vec::new(),
+            attachment_previews: Vec::new(),
         }
     }
 

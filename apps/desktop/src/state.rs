@@ -3621,6 +3621,9 @@ impl State {
                     match result {
                         Ok(bytes) if bytes.len() <= MAX_ATTACHMENT_BYTES => {
                             let bytes: Arc<[u8]> = bytes.into();
+                            if crate::media::is_supported_image_bytes(&bytes) {
+                                attachment.kind = AttachmentKind::Image;
+                            }
                             if attachment.kind == AttachmentKind::Image {
                                 s.media.insert_ready(&preview_key, bytes.clone());
                             }
@@ -3644,7 +3647,9 @@ impl State {
             match std::fs::read(&path) {
                 Ok(bytes) if bytes.len() <= MAX_ATTACHMENT_BYTES => {
                     let bytes: Arc<[u8]> = bytes.into();
-                    if kind == AttachmentKind::Image {
+                    let image = kind == AttachmentKind::Image
+                        || crate::media::is_supported_image_bytes(&bytes);
+                    if image {
                         self.media.insert_ready(&preview_key, bytes.clone());
                     }
                     if let Some(attachment) = self
@@ -3652,6 +3657,9 @@ impl State {
                         .iter_mut()
                         .find(|attachment| attachment.id == id)
                     {
+                        if image {
+                            attachment.kind = AttachmentKind::Image;
+                        }
                         attachment.bytes = Some(bytes);
                         attachment.loading = false;
                     }
@@ -3698,7 +3706,9 @@ impl State {
             ));
             return;
         }
-        let kind = if crate::media::is_image_path(&name) {
+        let kind = if crate::media::is_image_path(&name)
+            || crate::media::is_supported_image_bytes(&bytes)
+        {
             AttachmentKind::Image
         } else {
             AttachmentKind::File
@@ -6584,6 +6594,17 @@ impl State {
             .iter()
             .map(|attachment| attachment.name.clone())
             .collect();
+        let attachment_previews: Vec<String> = self
+            .attachments
+            .iter()
+            .map(|attachment| {
+                if attachment.kind == AttachmentKind::Image {
+                    attachment.preview_key()
+                } else {
+                    String::new()
+                }
+            })
+            .collect();
         let uploads = self.upload_attachments();
         let restored_attachments = self.attachments.clone();
         self.draft.clear();
@@ -6591,7 +6612,7 @@ impl State {
         self.error = None;
 
         if self.demo {
-            self.demo_send(&prompt, &attachment_names);
+            self.demo_send(&prompt, &attachment_names, &attachment_previews);
             return;
         }
         let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
@@ -6627,6 +6648,7 @@ impl State {
         let user_entry = self.timeline.add_user_message_with_attachments(
             &prompt,
             attachment_names,
+            attachment_previews,
             Some(unix_now()),
         );
         self.own_prompt_pending = true;
@@ -7763,10 +7785,11 @@ impl State {
         state
     }
 
-    fn demo_send(&mut self, prompt: &str, attachments: &[String]) {
+    fn demo_send(&mut self, prompt: &str, attachments: &[String], previews: &[String]) {
         self.timeline.add_user_message_with_attachments(
             prompt,
             attachments.to_vec(),
+            previews.to_vec(),
             Some(unix_now()),
         );
         self.demo_reply(prompt);
@@ -8236,9 +8259,10 @@ fn submit_turn(
         match upload.kind {
             AttachmentKind::Image => {
                 let encoded = encode_base64(&upload.bytes);
+                let upload_name = image_upload_name(&upload.name, &upload.bytes);
                 let value = client.request(
                     "image.attach_bytes",
-                    image_attach_bytes_params(&runtime_id, &encoded, &upload.name),
+                    image_attach_bytes_params(&runtime_id, &encoded, &upload_name),
                 )?;
                 let attached: AttachedImageResult = parse_value(value, "image.attach_bytes")?;
                 if !attached.attached {
@@ -8258,7 +8282,11 @@ fn submit_turn(
                 let mime = attached
                     .mime
                     .filter(|mime| !mime.trim().is_empty())
-                    .unwrap_or_else(|| image_mime_for_bytes(&upload.bytes).to_owned());
+                    .unwrap_or_else(|| {
+                        crate::media::image_mime_for_bytes(&upload.bytes)
+                            .unwrap_or("image/png")
+                            .to_owned()
+                    });
                 image_attachments.push((path, mime));
             }
             AttachmentKind::File => {
@@ -8342,19 +8370,36 @@ fn submit_turn(
     })
 }
 
-/// MIME type the gateway's attachment admission accepts, sniffed from the image magic bytes.
-fn image_mime_for_bytes(bytes: &[u8]) -> &'static str {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        "image/png"
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        "image/jpeg"
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        "image/gif"
-    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        "image/webp"
-    } else {
-        "image/png"
+/// Give an image attachment a filename extension matching its bytes. The gateway's
+/// `image.attach_bytes` trusts a filename suffix over magic bytes, so a dropped image with no
+/// extension (or a mismatched one) would otherwise stage under the wrong type or be refused.
+fn image_upload_name(name: &str, bytes: &[u8]) -> String {
+    let Some(mime) = crate::media::image_mime_for_bytes(bytes) else {
+        return name.to_owned();
+    };
+    let expected = match mime {
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        _ => "png",
+    };
+    let matches = crate::media::extension(name).is_some_and(|ext| match mime {
+        "image/png" => ext == "png",
+        "image/jpeg" => ext == "jpg" || ext == "jpeg",
+        "image/gif" => ext == "gif",
+        "image/webp" => ext == "webp",
+        _ => false,
+    });
+    if matches {
+        return name.to_owned();
     }
+    let stem = name
+        .rsplit_once('.')
+        .map(|(stem, _)| stem)
+        .filter(|stem| !stem.trim().is_empty())
+        .unwrap_or(name);
+    format!("{stem}.{expected}")
 }
 
 struct RewriteOutcome {
@@ -9265,6 +9310,47 @@ mod tests {
         state.add_pasted_image(vec![1, 2, 3]);
         assert_eq!(state.attachments.len(), 2);
         assert_eq!(state.attachments[1].kind, AttachmentKind::Image);
+    }
+
+    #[test]
+    fn dropped_image_without_extension_is_sniffed_and_decoded() {
+        let mut state = State::demo_scene("empty");
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+            "../../target/drop-image-no-ext-{}",
+            std::process::id()
+        ));
+        std::fs::write(&path, include_bytes!("../../../fixtures/demo-cat.png")).unwrap();
+        state.add_attachment_paths(&[path.clone()]);
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(state.attachments.len(), 1);
+        assert_eq!(state.attachments[0].kind, AttachmentKind::Image);
+        let preview_key = state.attachments[0].preview_key();
+        match state.media.get(&preview_key) {
+            Some(crate::media::MediaEntry {
+                status: crate::media::MediaStatus::Ready(image),
+            }) => {
+                let _ = image.wait();
+            }
+            _ => panic!("dropped image should register a decoded media preview"),
+        }
+        assert_eq!(
+            image_upload_name(
+                "Screenshot",
+                include_bytes!("../../../fixtures/demo-cat.png")
+            ),
+            "Screenshot.png"
+        );
+        assert_eq!(
+            image_upload_name(
+                "photo.jpg",
+                include_bytes!("../../../fixtures/demo-cat.png")
+            ),
+            "photo.png"
+        );
+        assert_eq!(
+            image_upload_name("cat.png", include_bytes!("../../../fixtures/demo-cat.png")),
+            "cat.png"
+        );
     }
 
     #[test]
