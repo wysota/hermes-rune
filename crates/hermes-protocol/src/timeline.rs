@@ -219,6 +219,7 @@ impl Timeline {
                         continue;
                     }
                     let visible = transcript_display_text(message);
+                    let (cleaned, image_refs) = extract_user_image_refs(&visible);
                     if let Some(notice) = crate::notice::process_notice(
                         message.display_kind.as_deref(),
                         message.display_metadata.as_ref(),
@@ -230,8 +231,17 @@ impl Timeline {
                             message.timestamp,
                         );
                         self.set_entry_row_id(&id, message.row_id);
-                    } else if !visible.trim().is_empty() {
-                        let id = self.push_message(EntryRole::User, visible, message.timestamp);
+                    } else if !cleaned.trim().is_empty() || !image_refs.is_empty() {
+                        let attachments = image_refs
+                            .iter()
+                            .map(|path| image_ref_label(path))
+                            .collect();
+                        let previews = image_refs.clone();
+                        let id = self.push_message(EntryRole::User, cleaned, message.timestamp);
+                        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+                            entry.attachments = attachments;
+                            entry.attachment_previews = previews;
+                        }
                         self.set_entry_row_id(&id, message.row_id);
                     }
                 }
@@ -352,12 +362,13 @@ impl Timeline {
         messages: &[TranscriptMessage],
         insert_at: Option<usize>,
     ) -> bool {
-        let mut missing: Vec<(String, Option<i64>, Option<f64>)> = Vec::new();
+        let mut missing: Vec<(String, Vec<String>, Option<i64>, Option<f64>)> = Vec::new();
         for message in messages {
             if message.role != "user" || message.display_kind.as_deref() == Some("hidden") {
                 continue;
             }
             let visible = transcript_display_text(message);
+            let (cleaned, image_refs) = extract_user_image_refs(&visible);
             if crate::notice::process_notice(
                 message.display_kind.as_deref(),
                 message.display_metadata.as_ref(),
@@ -367,7 +378,7 @@ impl Timeline {
             {
                 continue;
             }
-            if visible.trim().is_empty() {
+            if cleaned.trim().is_empty() && image_refs.is_empty() {
                 continue;
             }
             let row_id = message.row_id;
@@ -377,11 +388,11 @@ impl Timeline {
                     .any(|entry| entry.role == EntryRole::User && entry.row_id == row_id)
             } else {
                 self.entries.iter().any(|entry| {
-                    entry.role == EntryRole::User && entry.row_id.is_none() && entry.text == visible
+                    entry.role == EntryRole::User && entry.row_id.is_none() && entry.text == cleaned
                 })
             };
             if !exists {
-                missing.push((visible, row_id, message.timestamp));
+                missing.push((cleaned, image_refs, row_id, message.timestamp));
             }
         }
         if missing.is_empty() {
@@ -390,10 +401,15 @@ impl Timeline {
         let mut index = insert_at
             .unwrap_or(self.entries.len())
             .min(self.entries.len());
-        for (text, row_id, timestamp) in missing {
+        for (text, image_refs, row_id, timestamp) in missing {
             let id = self.next_id("user");
             let mut entry = Entry::chat(id, EntryRole::User, text, timestamp);
             entry.row_id = row_id;
+            entry.attachments = image_refs
+                .iter()
+                .map(|path| image_ref_label(path))
+                .collect();
+            entry.attachment_previews = image_refs;
             self.entries.insert(index, entry);
             if let Some(streaming) = self.streaming_index.as_mut()
                 && index <= *streaming
@@ -971,6 +987,110 @@ fn transcript_display_text(message: &TranscriptMessage) -> String {
         Some(value) if !value.is_null() => transcript_value_text(value),
         _ => transcript_text(message),
     }
+}
+
+/// Extract persisted user image references so reloaded transcripts render attached images instead
+/// of their model-facing `@image:` lines, `[Image attached at: <path>]` hints and `[screenshot]`
+/// placeholders. Mirrors the gateway/Desktop history projection for native-vision turns.
+fn extract_user_image_refs(text: &str) -> (String, Vec<String>) {
+    let mut refs = Vec::new();
+    let mut rest = Vec::new();
+    for raw_line in text.split('\n') {
+        let line = raw_line.trim_end_matches('\r');
+        if let Some(value) = line.trim_start().strip_prefix("@image:") {
+            let value = normalize_image_ref(value);
+            if !value.is_empty() {
+                refs.push(value);
+                continue;
+            }
+        }
+        rest.push(line);
+    }
+    if !refs.is_empty() {
+        let cleaned = rest
+            .into_iter()
+            .filter(|line| line.trim() != "[screenshot]")
+            .collect::<Vec<_>>()
+            .join("\n");
+        return (cleaned.trim_end_matches('\n').to_owned(), refs);
+    }
+
+    let mut lines: Vec<&str> = text
+        .split('\n')
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+    let mut screenshots = 0usize;
+    while lines
+        .last()
+        .is_some_and(|line| line.trim() == "[screenshot]")
+    {
+        lines.pop();
+        screenshots += 1;
+    }
+    let mut hints = Vec::new();
+    while let Some(last) = lines.last() {
+        let trimmed = last.trim();
+        let Some(inner) = trimmed
+            .strip_prefix("[Image attached at: ")
+            .or_else(|| trimmed.strip_prefix("[Image attached: "))
+        else {
+            break;
+        };
+        let Some(path) = inner.strip_suffix(']') else {
+            break;
+        };
+        let value = normalize_image_ref(path);
+        if value.is_empty() {
+            break;
+        }
+        hints.push(value);
+        lines.pop();
+    }
+    if !hints.is_empty() && (screenshots == 0 || screenshots == hints.len()) {
+        hints.reverse();
+        let mut cleaned = lines.join("\n");
+        while cleaned.ends_with('\n') {
+            cleaned.pop();
+        }
+        return (cleaned, hints);
+    }
+    (text.to_owned(), Vec::new())
+}
+
+fn normalize_image_ref(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let unquoted = if trimmed.len() >= 2 {
+        let bytes = trimmed.as_bytes();
+        let first = bytes[0];
+        let last = bytes[trimmed.len() - 1];
+        if (first == b'"' && last == b'"')
+            || (first == b'\'' && last == b'\'')
+            || (first == b'`' && last == b'`')
+        {
+            trimmed[1..trimmed.len() - 1].trim()
+        } else {
+            trimmed
+        }
+    } else {
+        trimmed
+    };
+    unquoted
+        .strip_prefix("file://")
+        .unwrap_or(unquoted)
+        .trim()
+        .to_owned()
+}
+
+fn image_ref_label(reference: &str) -> String {
+    if reference.starts_with("data:") {
+        return "attached image".to_owned();
+    }
+    let without_query = reference.split(['?', '#']).next().unwrap_or(reference);
+    without_query
+        .rsplit(['/', '\\'])
+        .find(|part| !part.is_empty())
+        .unwrap_or("image")
+        .to_owned()
 }
 
 fn transcript_value_text(content: &Value) -> String {
@@ -1598,6 +1718,62 @@ mod tests {
             .unwrap(),
         ]);
         assert_eq!(single.tool_groups()[0].duration_seconds, Some(4.0));
+    }
+
+    #[test]
+    fn history_rehydrates_persisted_user_image_hints_and_screenshot_markers() {
+        let mut timeline = Timeline::new();
+        timeline.load_history(&[
+            serde_json::from_value(json!({
+                "role": "user",
+                "text": "What is on screen?\n\n[Image attached at: /tmp/shot.png]\n[screenshot]",
+                "row_id": 1
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "role": "user",
+                "text": "[Image attached at: /tmp/only.png]\n[screenshot]",
+                "row_id": 2
+            }))
+            .unwrap(),
+        ]);
+        let entries = timeline.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].text, "What is on screen?");
+        assert_eq!(entries[0].attachments, ["shot.png"]);
+        assert_eq!(entries[0].attachment_previews, ["/tmp/shot.png"]);
+        assert_eq!(entries[1].text, "");
+        assert_eq!(entries[1].attachments, ["only.png"]);
+        assert_eq!(entries[1].attachment_previews, ["/tmp/only.png"]);
+    }
+
+    #[test]
+    fn history_rehydrates_projected_image_refs_and_drops_screenshot_placeholders() {
+        let mut timeline = Timeline::new();
+        timeline.load_history(&[
+            serde_json::from_value(json!({
+                "role": "user",
+                "text": "@image:`/tmp/my shot.png`\nlook at this\n[screenshot]",
+                "row_id": 3
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "role": "user",
+                "text": "Explain [Image attached at: /not/an/attachment.png] in this sentence.",
+                "row_id": 4
+            }))
+            .unwrap(),
+        ]);
+        let entries = timeline.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].text, "look at this");
+        assert_eq!(entries[0].attachments, ["my shot.png"]);
+        assert_eq!(entries[0].attachment_previews, ["/tmp/my shot.png"]);
+        assert_eq!(
+            entries[1].text,
+            "Explain [Image attached at: /not/an/attachment.png] in this sentence."
+        );
+        assert!(entries[1].attachments.is_empty());
     }
 
     #[test]

@@ -3896,12 +3896,22 @@ impl State {
                         _ => {}
                     }
                 }
-            } else if entry.role == hermes_protocol::EntryRole::Tool
-                && let Some(source) = crate::tool_content::image_source(entry)
-                && (crate::media::is_image_path(&source) || source.starts_with("data:image/"))
-                && !paths.contains(&source)
-            {
-                paths.push(source);
+            } else if entry.role == hermes_protocol::EntryRole::Tool {
+                if let Some(source) = crate::tool_content::image_source(entry)
+                    && (crate::media::is_image_path(&source) || source.starts_with("data:image/"))
+                    && !paths.contains(&source)
+                {
+                    paths.push(source);
+                }
+            } else if entry.role == hermes_protocol::EntryRole::User {
+                for source in &entry.attachment_previews {
+                    if !source.is_empty()
+                        && !source.starts_with("attachment:")
+                        && !paths.contains(source)
+                    {
+                        paths.push(source.clone());
+                    }
+                }
             }
         }
         for path in paths {
@@ -9676,6 +9686,31 @@ mod tests {
         state.execution_generation = Some(generation);
         state.busy = true;
         state
+    }
+
+    #[test]
+    fn history_user_image_refs_load_into_the_media_store() {
+        let png = include_bytes!("../../../fixtures/demo-cat.png");
+        let data = format!("data:image/png;base64,{}", encode_base64(png));
+        let mut state = State::demo_scene("empty");
+        state.timeline.load_history(&[serde_json::from_value(json!({
+            "role": "user",
+            "text": format!("@image:{data}\nrestored image"),
+            "row_id": 7
+        }))
+        .unwrap()]);
+        let entry = &state.timeline.entries()[0];
+        assert_eq!(entry.text, "restored image");
+        assert_eq!(entry.attachment_previews, [data.clone()]);
+        state.sync_media();
+        match state.media.get(&data) {
+            Some(crate::media::MediaEntry {
+                status: crate::media::MediaStatus::Ready(image),
+            }) => {
+                let _ = image.wait();
+            }
+            _ => panic!("restored user attachment should decode into the media store"),
+        }
     }
 
     #[test]
