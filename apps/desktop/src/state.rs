@@ -3869,11 +3869,18 @@ impl State {
         for entry in self.timeline.entries() {
             if entry.role == hermes_protocol::EntryRole::Assistant {
                 for block in crate::markdown::parse_blocks(&entry.text) {
-                    if let crate::markdown::Block::Media { path } = block
-                        && crate::media::is_image_path(&path)
-                        && !paths.contains(&path)
-                    {
-                        paths.push(path);
+                    match block {
+                        crate::markdown::Block::Media { path }
+                            if crate::media::is_image_path(&path) && !paths.contains(&path) =>
+                        {
+                            paths.push(path);
+                        }
+                        crate::markdown::Block::Image { url, .. }
+                            if crate::media::is_external_url(&url) && !paths.contains(&url) =>
+                        {
+                            paths.push(url);
+                        }
+                        _ => {}
                     }
                 }
             } else if entry.role == hermes_protocol::EntryRole::Tool

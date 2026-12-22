@@ -22,6 +22,10 @@ pub enum Block {
     Media {
         path: String,
     },
+    Image {
+        alt: String,
+        url: String,
+    },
     Heading {
         level: u8,
         text: String,
@@ -144,6 +148,13 @@ fn parse_blocks_with(source: &str, preserve_lines: bool) -> Vec<Block> {
             continue;
         }
 
+        // Standalone Markdown image line: `![alt](https://host/image.png)`.
+        if let Some((alt, url)) = parse_image_line(trimmed) {
+            blocks.push(Block::Image { alt, url });
+            index += 1;
+            continue;
+        }
+
         // `MEDIA:<path>` directives (whole-line or inline in prose) become media blocks so the
         // chat view can render the referenced image/file instead of showing the raw path.
         if let Some(parts) = split_media_line(line) {
@@ -238,6 +249,7 @@ fn parse_blocks_with(source: &str, preserve_lines: bool) -> Vec<Block> {
             let next_trimmed = next.trim_start();
             if next_trimmed.is_empty()
                 || fence_marker(next_trimmed).is_some()
+                || parse_image_line(next_trimmed).is_some()
                 || next_trimmed.contains("MEDIA:")
                 || heading(next_trimmed).is_some()
                 || is_rule(next_trimmed)
@@ -254,6 +266,31 @@ fn parse_blocks_with(source: &str, preserve_lines: bool) -> Vec<Block> {
         blocks.push(Block::Paragraph(paragraph));
     }
     blocks
+}
+
+fn parse_image_line(line: &str) -> Option<(String, String)> {
+    let body = line.trim().strip_prefix("![")?;
+    let alt_end = body.find("](")?;
+    let alt = body[..alt_end].trim().to_owned();
+    let rest = &body[alt_end + 2..];
+    let close = rest.rfind(')')?;
+    if !rest[close + 1..].trim().is_empty() {
+        return None;
+    }
+    let target = rest[..close].trim();
+    let url = if let Some(after) = target.strip_prefix('<') {
+        after.split_once('>')?.0.trim()
+    } else {
+        target.split_whitespace().next()?
+    };
+    if url.is_empty() || url.contains(['\n', '\r']) {
+        return None;
+    }
+    let lower = url.to_ascii_lowercase();
+    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        return None;
+    }
+    Some((alt, url.to_owned()))
 }
 
 fn table_start(lines: &[&str], index: usize) -> Option<(Vec<String>, Vec<TableAlign>)> {
@@ -933,6 +970,34 @@ mod tests {
             .map(|link| link.target.as_str())
             .collect();
         assert_eq!(targets, ["https://a.test/x", "https://b.test/y?z=1"]);
+    }
+
+    #[test]
+    fn markdown_image_lines_become_image_blocks_but_fenced_examples_stay_code() {
+        let url = "https://inv.lab.dom.wysota.org/uploads/assets/Asset-image28-FMfFPzCCVW.png";
+        let blocks = parse_blocks(&format!(
+            "![GL.iNet Slate 7 (GL-BE3600)]({url})\n\nText before\n![Alt text]({url} \"Title\")\n\n```md\n![not an image]({url})\n```"
+        ));
+        assert_eq!(
+            blocks[0],
+            Block::Image {
+                alt: "GL.iNet Slate 7 (GL-BE3600)".to_owned(),
+                url: url.to_owned(),
+            }
+        );
+        assert_eq!(blocks[1], Block::Paragraph("Text before".to_owned()));
+        assert_eq!(
+            blocks[2],
+            Block::Image {
+                alt: "Alt text".to_owned(),
+                url: url.to_owned(),
+            }
+        );
+        assert!(matches!(&blocks[3], Block::Code { code, .. } if code.contains("![not an image]")));
+        assert_eq!(
+            parse_blocks("![local](/tmp/a.png)"),
+            vec![Block::Paragraph("![local](/tmp/a.png)".to_owned())]
+        );
     }
 
     #[test]

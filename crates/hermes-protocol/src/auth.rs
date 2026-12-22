@@ -1395,6 +1395,10 @@ pub fn read_gateway_media_for(
     if path.is_empty() {
         return Err(ProtocolError::Config("Media path is empty.".to_owned()));
     }
+    let lower = path.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return fetch_external_media(path);
+    }
     match endpoint {
         Endpoint::LocalAttach { .. } => read_local_media_file(path),
         Endpoint::RemoteSignIn { session } => session.read_media_file(path, session_id, profile),
@@ -1419,6 +1423,77 @@ pub fn read_gateway_media_for(
             })
         }
     }
+}
+
+/// Fetch an external HTTP(S) image referenced by Markdown `![alt](url)` syntax.
+/// Public URLs only; response size is capped at [`MAX_MEDIA_BYTES`].
+pub fn fetch_external_media(raw_url: &str) -> Result<Vec<u8>, ProtocolError> {
+    let raw_url = raw_url.trim();
+    let url = Url::parse(raw_url)
+        .map_err(|error| ProtocolError::Config(format!("Invalid image URL: {error}")))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ProtocolError::Config(
+            "Only http and https image URLs are supported.".to_owned(),
+        ));
+    }
+    let host = url.host_str().unwrap_or("remote host").to_owned();
+    let client = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .user_agent(format!("hermes-rune/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|error| {
+            ProtocolError::Transport(format!("Could not initialize the image client: {error}"))
+        })?;
+    let response = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "image/*,*/*;q=0.8")
+        .send()
+        .map_err(|error| {
+            ProtocolError::Transport(format!(
+                "Could not reach {host} to load image: {}",
+                transport_reason(&error)
+            ))
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let reason = status.canonical_reason().unwrap_or("request failed");
+        return Err(ProtocolError::Rejected(format!(
+            "Could not load image from {host} (HTTP {code}): {reason}"
+        )));
+    }
+    if let Some(length) = response.content_length()
+        && length > MAX_MEDIA_BYTES as u64
+    {
+        return Err(ProtocolError::Config(format!(
+            "Image is too large (limit {} MB).",
+            MAX_MEDIA_BYTES / (1024 * 1024)
+        )));
+    }
+    let mut body = Vec::new();
+    response
+        .take(MAX_MEDIA_BYTES as u64 + 1)
+        .read_to_end(&mut body)
+        .map_err(|error| {
+            ProtocolError::Transport(format!(
+                "Could not read image response from {host}: {}",
+                truncate(&error.to_string(), 200)
+            ))
+        })?;
+    if body.len() > MAX_MEDIA_BYTES {
+        return Err(ProtocolError::Config(format!(
+            "Image is too large (limit {} MB).",
+            MAX_MEDIA_BYTES / (1024 * 1024)
+        )));
+    }
+    if body.is_empty() {
+        return Err(ProtocolError::Config(format!(
+            "Image response from {host} was empty."
+        )));
+    }
+    Ok(body)
 }
 
 fn read_local_media_file(path: &str) -> Result<Vec<u8>, ProtocolError> {
@@ -1799,5 +1874,13 @@ mod tests {
             .expect_err("oversized file refused");
         assert!(error.to_string().contains("too large"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn external_media_fetch_rejects_other_schemes() {
+        let error = fetch_external_media("file:///etc/passwd").expect_err("file scheme refused");
+        assert!(error.to_string().contains("http"));
+        let error = fetch_external_media("not a url").expect_err("invalid URL refused");
+        assert!(error.to_string().contains("Invalid image URL"));
     }
 }

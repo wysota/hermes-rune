@@ -2704,6 +2704,7 @@ fn thought_markdown(prefix: &str, source: &str, state: &State, p: &Palette) -> E
                     .key(format!("{key}-text"))
             }
             Block::Media { path } => media_card(&key, path, state, p),
+            Block::Image { alt, url } => markdown_image_card(&key, url, alt, state, p),
             Block::Heading { text, .. } => {
                 inline_text(parse_inline(text), THOUGHT_STRONG, p, p.text_muted)
                     .key(format!("{key}-text"))
@@ -2833,6 +2834,7 @@ fn render_markdown_view(
                 maybe_reveal(inline_text(parse_inline(markdown), BODY, p, p.text), fade)
             }
             Block::Media { path } => media_card(&key, path, state, p),
+            Block::Image { alt, url } => markdown_image_card(&key, url, alt, state, p),
             Block::Heading { level, text } => {
                 let style = match level {
                     1 => H1,
@@ -3805,9 +3807,29 @@ fn image_viewer_overlay(
 }
 
 fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
+    media_card_inner(key, raw_path, None, false, state, p)
+}
+
+fn markdown_image_card(key: &str, url: &str, alt: &str, state: &State, p: &Palette) -> El {
+    media_card_inner(key, url, Some(alt), true, state, p)
+}
+
+fn media_card_inner(
+    key: &str,
+    raw_path: &str,
+    caption: Option<&str>,
+    force_image: bool,
+    state: &State,
+    p: &Palette,
+) -> El {
     let source = media::normalize_source(raw_path);
-    let name = media::display_name(&source);
-    if !media::is_image_path(&source) {
+    let file_name = media::display_name(&source);
+    let caption = caption
+        .map(|text| crate::markdown::parse_inline(text).text)
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty());
+    let name = caption.clone().unwrap_or_else(|| file_name.clone());
+    if !force_image && !media::is_image_path(&source) {
         return row()
             .key(format!("{key}-media-file"))
             .role("group")
@@ -3875,7 +3897,7 @@ fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
             let scale = (max_w / width).min(max_h / height).min(1.0);
             let display_w = (width * scale).max(1.0);
             let display_h = (height * scale).max(1.0);
-            let download_name = name.clone();
+            let download_name = file_name.clone();
             let download_source = source.clone();
             let open_source = source.clone();
             let open_name = name.clone();

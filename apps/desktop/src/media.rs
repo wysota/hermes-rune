@@ -56,6 +56,11 @@ pub fn is_image_path(path: &str) -> bool {
     media_kind(path) == MediaKind::Image
 }
 
+pub fn is_external_url(source: &str) -> bool {
+    let lower = source.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://")
+}
+
 pub fn display_name(path: &str) -> String {
     let trimmed = path.trim().trim_matches(['"', '\'', '`']);
     let without_query = trimmed.split(['?', '#']).next().unwrap_or(trimmed);

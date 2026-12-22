@@ -612,6 +612,37 @@ fn choosing_a_model_for_a_new_chat_sets_the_pending_model() {
 }
 
 #[test]
+fn markdown_image_syntax_renders_inline_image_from_url() {
+    let url = "https://inv.lab.dom.wysota.org/uploads/assets/Asset-image28-FMfFPzCCVW.png";
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.timeline.apply_event(&GatewayEvent::new(
+        "message.complete",
+        None,
+        json!({"text": format!("![GL.iNet Slate 7 (GL-BE3600)]({url})")}),
+    ));
+    state
+        .media
+        .preload_fixture(url, include_bytes!("../../../fixtures/demo-cat.png"));
+    let entry_id = state.timeline.entries()[0].id.clone();
+    let rt = runtime(state, true);
+    assert!(
+        rt.find(&format!("entry-0-{entry_id}-b0-media-image"))
+            .is_some(),
+        "markdown image block should render an image card"
+    );
+    assert!(
+        rt.find(&format!("entry-0-{entry_id}-b0-img")).is_some(),
+        "decoded image element missing"
+    );
+    assert!(
+        rt.find(&format!("entry-0-{entry_id}-b0-download"))
+            .is_some(),
+        "image download button missing"
+    );
+}
+
+#[test]
 fn media_scene_preloads_the_image_and_sync_marks_unknown_images_loading() {
     let state = State::demo_scene("media");
     let image_key = format!("entry-1-{}-b0-media-image", state.timeline.entries()[1].id);
