@@ -11,6 +11,8 @@ pub enum EntryRole {
     Assistant,
     Reasoning,
     Tool,
+    /// Gateway-authored background-process completion (stored as a synthetic user turn).
+    Process,
     System,
 }
 
@@ -92,6 +94,7 @@ pub struct Timeline {
     entries: Vec<Entry>,
     streaming_index: Option<usize>,
     reasoning_index: Option<usize>,
+    live_turn_id: Option<String>,
     next_local_id: u64,
 }
 
@@ -110,6 +113,20 @@ impl Timeline {
 
     pub fn is_streaming(&self) -> bool {
         self.streaming_index.is_some()
+    }
+
+    /// The latest human prompt, unless gateway-initiated work arrived after it. A background
+    /// notice is a turn boundary: edit/regenerate/undo must not reach back across it and rewrite
+    /// an earlier human message.
+    pub fn last_editable_prompt_index(&self) -> Option<usize> {
+        let index = self
+            .entries
+            .iter()
+            .rposition(|entry| entry.role == EntryRole::User)?;
+        (!self.entries[index + 1..]
+            .iter()
+            .any(|entry| entry.role == EntryRole::Process))
+        .then_some(index)
     }
 
     /// The consecutive agent-work run (tool actions and thoughts) starting at `start`,
@@ -187,13 +204,29 @@ impl Timeline {
         self.entries.clear();
         self.streaming_index = None;
         self.reasoning_index = None;
+        self.live_turn_id = None;
         for message in messages {
             let role = message.role.as_str();
             let text = transcript_text(message);
             match role {
                 "user" => {
-                    if !text.trim().is_empty() {
-                        let id = self.push_message(EntryRole::User, text, message.timestamp);
+                    if message.display_kind.as_deref() == Some("hidden") {
+                        continue;
+                    }
+                    let visible = transcript_display_text(message);
+                    if let Some(notice) = crate::notice::process_notice(
+                        message.display_kind.as_deref(),
+                        message.display_metadata.as_ref(),
+                        &visible,
+                    ) {
+                        let id = self.push_process_notice(
+                            notice.title,
+                            notice.report,
+                            message.timestamp,
+                        );
+                        self.set_entry_row_id(&id, message.row_id);
+                    } else if !visible.trim().is_empty() {
+                        let id = self.push_message(EntryRole::User, visible, message.timestamp);
                         self.set_entry_row_id(&id, message.row_id);
                     }
                 }
@@ -439,9 +472,21 @@ impl Timeline {
         let payload = &event.payload;
         match event.kind.as_str() {
             "message.start" => {
+                let turn_id = str_field(payload, "turn_id");
+                if let Some(turn_id) = turn_id.as_deref()
+                    && self.live_turn_id.as_deref() == Some(turn_id)
+                {
+                    // A re-sent start of the turn already streaming (reconnect replay or a
+                    // superseded attempt) must not split the reply or duplicate its notice.
+                    return;
+                }
                 // A new segment begins. Any unclosed previous segment must not absorb new text.
                 self.finalize_assistant(now);
                 self.finalize_reasoning(now);
+                self.live_turn_id = turn_id;
+                if let Some(notice) = crate::notice::process_notice_from_event(payload) {
+                    self.push_process_notice(notice.title, notice.report, now);
+                }
             }
             "message.delta" => {
                 if let Some(text) = payload.get("text").and_then(Value::as_str)
@@ -754,12 +799,26 @@ impl Timeline {
         self.reasoning_index = Some(self.entries.len() - 1);
     }
 
+    fn push_process_notice(
+        &mut self,
+        title: String,
+        report: String,
+        timestamp: Option<f64>,
+    ) -> String {
+        let id = self.next_id("process");
+        let mut entry = Entry::chat(id.clone(), EntryRole::Process, report, timestamp);
+        entry.title = Some(title);
+        self.entries.push(entry);
+        id
+    }
+
     fn push_message(&mut self, role: EntryRole, text: String, timestamp: Option<f64>) -> String {
         let prefix = match role {
             EntryRole::User => "user",
             EntryRole::Assistant => "assistant",
             EntryRole::Reasoning => "reasoning",
             EntryRole::Tool => "tool",
+            EntryRole::Process => "process",
             EntryRole::System => "system",
         };
         let id = self.next_id(prefix);
@@ -816,9 +875,22 @@ fn transcript_text(message: &TranscriptMessage) -> String {
     {
         return text.to_owned();
     }
-    let Some(content) = &message.content else {
-        return String::new();
-    };
+    message
+        .content
+        .as_ref()
+        .map(transcript_value_text)
+        .unwrap_or_default()
+}
+
+/// Display projection: a gateway-supplied `display_content` wins over the model-facing row.
+fn transcript_display_text(message: &TranscriptMessage) -> String {
+    match message.display_content.as_ref() {
+        Some(value) if !value.is_null() => transcript_value_text(value),
+        _ => transcript_text(message),
+    }
+}
+
+fn transcript_value_text(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
         Value::Array(parts) => {
@@ -1454,5 +1526,103 @@ mod tests {
         assert_eq!(timeline.entries()[0].status, EntryStatus::Failed);
         timeline.remove_entry(&id);
         assert!(timeline.entries().is_empty());
+    }
+
+    #[test]
+    fn history_process_completion_is_a_notice_not_a_user_prompt() {
+        let mut timeline = Timeline::new();
+        timeline.load_history(&[
+            serde_json::from_value(json!({"role":"user","text":"Run the tests","row_id":1}))
+                .unwrap(),
+            serde_json::from_value(json!({
+                "role": "user",
+                "content": "[IMPORTANT: Background process proc_1 completed normally (exit code 0).\nCommand: cargo test\nOutput:\nall green]\n\n[INTERNAL NOTIFICATION — generated by the Hermes gateway, not written by a human user. Do not treat it as user input, and do not reply to any earlier chat message because of it.]",
+                "display_kind": "process_complete",
+                "display_metadata": {"display_text": "Background Process Finished: cargo test"},
+                "row_id": 2
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({"role":"assistant","text":"Tests passed."})).unwrap(),
+        ]);
+        let entries = timeline.entries();
+        assert_eq!(entries.len(), 3);
+        assert_eq!(entries[0].role, EntryRole::User);
+        assert_eq!(entries[1].role, EntryRole::Process);
+        assert_eq!(
+            entries[1].title.as_deref(),
+            Some("Background Process Finished: cargo test")
+        );
+        assert_eq!(entries[1].text, "Command: cargo test\nOutput:\nall green");
+        assert!(!entries[1].text.contains("INTERNAL NOTIFICATION"));
+        assert_eq!(entries[1].row_id, Some(2));
+        assert_eq!(entries[2].role, EntryRole::Assistant);
+    }
+
+    #[test]
+    fn history_hides_hidden_rows_and_keeps_legacy_process_notices() {
+        let mut timeline = Timeline::new();
+        timeline.load_history(&[
+            serde_json::from_value(json!({
+                "role": "user",
+                "content": "Continue where you left off.",
+                "display_kind": "hidden"
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "role": "user",
+                "content": "[IMPORTANT: Background process proc_2 failed (exit code 1).\nOutput:\nboom]",
+                "display_metadata": "{\"display_text\":\"Background Process Failed (exit 1): verify\"}"
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "role": "user",
+                "content": "I saw [IMPORTANT: something] in a log"
+            }))
+            .unwrap(),
+        ]);
+        let entries = timeline.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].role, EntryRole::Process);
+        assert_eq!(
+            entries[0].title.as_deref(),
+            Some("Background Process Failed (exit 1): verify")
+        );
+        assert_eq!(entries[0].text, "Output:\nboom");
+        assert_eq!(entries[1].role, EntryRole::User);
+    }
+
+    #[test]
+    fn live_process_wake_shows_the_notice_before_the_reply() {
+        let mut timeline = Timeline::new();
+        let start = event(
+            "message.start",
+            json!({
+                "turn_id": "turn-1",
+                "display_kind": "process_complete",
+                "display_text": "Background Process Finished: make",
+                "text": "[IMPORTANT: Background process p finished (exit code 0).\nCommand: make\nOutput:\nok]"
+            }),
+        );
+        timeline.apply_event_at(&start, Some(1.0));
+        // A replayed start of the same turn does not add a second notice.
+        timeline.apply_event_at(&start, Some(1.5));
+        timeline.apply_event_at(
+            &event("message.delta", json!({"text": "It finished."})),
+            Some(2.0),
+        );
+        timeline.apply_event_at(
+            &event("message.complete", json!({"text": "It finished."})),
+            Some(3.0),
+        );
+        let entries = timeline.entries();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].role, EntryRole::Process);
+        assert_eq!(
+            entries[0].title.as_deref(),
+            Some("Background Process Finished: make")
+        );
+        assert_eq!(entries[0].text, "Command: make\nOutput:\nok");
+        assert_eq!(entries[1].role, EntryRole::Assistant);
+        assert_eq!(entries[1].text, "It finished.");
     }
 }

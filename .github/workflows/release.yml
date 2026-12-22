@@ -1,0 +1,128 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag (for example v0.1.0)"
+        required: true
+      notes:
+        description: "Release notes"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  linux:
+    name: Build and publish Linux release
+    runs-on: ubuntu-24.04
+    env:
+      HERMES_RUNE_CHANNEL: stable
+      HERMES_RUNE_UPDATE_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag || github.ref_name }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake pkg-config binutils zstd jq curl openssl \
+            libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev \
+            libxcb1-dev libdbus-1-dev libudev-dev
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - name: Verify tag matches crate version
+        run: |
+          version="${TAG#v}"
+          manifest_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [[ "$version" != "$manifest_version" ]]; then
+            echo "::error::Tag $TAG does not match workspace version $manifest_version (expected v$manifest_version)"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Run tests and formatting check
+        run: |
+          cargo fmt --all -- --check
+          cargo test -p hermes-protocol
+          cargo test -p hermes-rune
+
+      - name: Build release binary
+        run: |
+          cargo build --locked --release -p hermes-rune
+          banner=$(./target/release/hermes-rune --version)
+          echo "Binary banner: $banner"
+          [[ "$banner" == "hermes-rune $VERSION (stable)" ]]
+
+      - name: Package Linux payload
+        run: |
+          bash scripts/package-linux.sh target/release/hermes-rune dist
+
+      - name: Build signed update manifest
+        env:
+          HERMES_RUNE_UPDATE_SIGNING_KEY: ${{ secrets.HERMES_RUNE_UPDATE_SIGNING_KEY }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          if [[ -z "$HERMES_RUNE_UPDATE_SIGNING_KEY" ]]; then
+            echo "::error::Missing repository secret HERMES_RUNE_UPDATE_SIGNING_KEY (base64 of the Ed25519 private key PEM)"
+            exit 1
+          fi
+          asset="hermes-rune-linux-x64.tar.zst"
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${asset}"
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          if [[ -n "${NOTES:-}" ]]; then
+            printf '%s\n' "$NOTES" > "$notes_file"
+          else
+            printf 'Hermes Rune %s\n' "$VERSION" > "$notes_file"
+          fi
+          cp "$notes_file" dist/RELEASE_NOTES.md
+          python3 scripts/make-manifest.py \
+            --app hermes-rune \
+            --artifact desktop \
+            --channel stable \
+            --version "$VERSION" \
+            --sequence "${{ github.run_number }}" \
+            --notes-file "$notes_file" \
+            --target "linux-x64-zst=dist/${asset}@${url}" \
+            --key-env HERMES_RUNE_UPDATE_SIGNING_KEY \
+            --out dist/latest.json
+          cp scripts/install-linux.sh dist/install-linux.sh
+          (cd dist && sha256sum hermes-rune-linux-x64.tar.zst latest.json install-linux.sh > SHA256SUMS)
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          if [[ -n "${NOTES:-}" ]]; then
+            printf '%s\n' "$NOTES" > "$notes_file"
+          else
+            printf 'Hermes Rune %s\n' "$VERSION" > "$notes_file"
+          fi
+          assets=(dist/hermes-rune-linux-x64.tar.zst dist/hermes-rune-linux-x64.tar.zst.sha256 dist/latest.json dist/install-linux.sh dist/SHA256SUMS)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber
+          else
+            gh release create "$TAG" "${assets[@]}" --title "Hermes Rune $VERSION" --notes-file "$notes_file"
+          fi

@@ -28,7 +28,7 @@ pub enum ToolActionPreview {
     Inline,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preferences {
     #[serde(default)]
     pub active_profile: Option<String>,
@@ -47,9 +47,32 @@ pub struct Preferences {
     /// How new live tool actions are previewed while their group is collapsed.
     #[serde(default)]
     pub tool_action_preview: ToolActionPreview,
+    /// Whether the app periodically checks GitHub Releases for updates.
+    #[serde(default = "default_auto_check")]
+    pub auto_check: bool,
+}
+
+pub fn default_auto_check() -> bool {
+    true
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            active_profile: None,
+            default_profile: None,
+            appearance: None,
+            preferred_model: None,
+            reasoning_effort: None,
+            fast_mode: None,
+            tool_action_preview: ToolActionPreview::default(),
+            auto_check: default_auto_check(),
+        }
+    }
 }
 
 impl Preferences {
+    #[allow(clippy::too_many_arguments)]
     pub fn from_state(
         profile: &str,
         default_profile: Option<&str>,
@@ -58,6 +81,7 @@ impl Preferences {
         effort: &str,
         fast: bool,
         tool_action_preview: ToolActionPreview,
+        auto_check: bool,
     ) -> Self {
         Self {
             active_profile: Some(profile.trim().to_owned()).filter(|profile| !profile.is_empty()),
@@ -74,6 +98,7 @@ impl Preferences {
             reasoning_effort: Some(effort.trim().to_ascii_lowercase()),
             fast_mode: Some(fast),
             tool_action_preview,
+            auto_check,
         }
     }
 }
@@ -174,6 +199,7 @@ mod tests {
             reasoning_effort: Some("high".to_owned()),
             fast_mode: Some(true),
             tool_action_preview: ToolActionPreview::Inline,
+            auto_check: false,
         };
         save_to(&path, &prefs).expect("save");
         assert_eq!(load_from(&path), prefs);
@@ -183,6 +209,10 @@ mod tests {
         assert!(!raw.contains("ticket"));
         assert!(raw.contains("appearance"));
         assert!(raw.contains("tool_action_preview"));
+        assert!(raw.contains("auto_check"));
+        // Older preferences without auto_check keep updates enabled.
+        fs::write(&path, r#"{"fast_mode":false}"#).expect("legacy prefs");
+        assert!(load_from(&path).auto_check);
         // Corrupt files fall back to defaults rather than blocking startup.
         fs::write(&path, "{not json").expect("corrupt");
         assert_eq!(load_from(&path), Preferences::default());

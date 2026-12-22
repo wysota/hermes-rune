@@ -12,6 +12,7 @@ pub mod client;
 pub mod error;
 pub mod hermes_config;
 pub mod model;
+mod notice;
 pub mod requests;
 pub mod timeline;
 

@@ -790,6 +790,10 @@ pub struct TranscriptMessage {
     pub text: Option<String>,
     #[serde(default)]
     pub content: Option<Value>,
+    /// Display-only projection of `content` supplied by newer gateways (for example a system
+    /// notice whose model-facing text is not what the user should see). Falls back to `content`.
+    #[serde(default)]
+    pub display_content: Option<Value>,
     /// Model reasoning persisted on an assistant row (`reasoning`, `reasoning_content` or
     /// structured `reasoning_details`); `display_reasoning` wins when the gateway projects it.
     #[serde(default)]

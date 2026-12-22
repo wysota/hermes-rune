@@ -44,6 +44,11 @@ const DOWNLOAD_ICON: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M8 2.5V10.5M8 10.5L4.75 7.25M8 10.5L11.25 7.25M3 13.5H13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+const TERMINAL_ICON: Icon = Icon {
+    name: "hermes-terminal",
+    view: 16.0,
+    body: r#"<path d="M3 4.5L7 8L3 11.5M8 11.5H13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
 const H1: TextStyle = TextStyle::new(20.0, 700.0).lh(27.0);
 const H2: TextStyle = TextStyle::new(17.0, 650.0).lh(24.0);
 const H3: TextStyle = TextStyle::new(15.0, 600.0).lh(21.5);
@@ -1925,9 +1930,7 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
         column = column.child(welcome(state, p));
     } else {
         let entries = state.timeline.entries();
-        let last_user = entries
-            .iter()
-            .rposition(|entry| entry.role == EntryRole::User);
+        let last_user = state.timeline.last_editable_prompt_index();
         let media_generation = state.media.render_generation();
         let active_profile = state.profiles.iter().find(|row| row.name == state.profile);
         let avatar_version = agent_avatar::avatar_visual_version(
@@ -2034,6 +2037,12 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
             let show_regenerate = last_user.is_some_and(|user| index > user) && !state.busy;
             let thought_open = entry.role == EntryRole::Reasoning
                 && state.thought_expanded(&format!("{}:{}", state.transcript_epoch(), entry.id));
+            let process_open = entry.role == EntryRole::Process
+                && state.process_notice_expanded(&format!(
+                    "{}:{}",
+                    state.transcript_epoch(),
+                    entry.id
+                ));
             let stream_line = state.stream_reveal_line(entry);
             let viewer_in_entry = state.image_viewer.as_ref().is_some_and(|viewer| {
                 viewer
@@ -2051,7 +2060,13 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
                 entry.title.as_deref(),
                 entry.detail.as_deref(),
                 entry.attachments.as_slice(),
-                (show_edit, show_regenerate, thought_open, stream_line),
+                (
+                    show_edit,
+                    show_regenerate,
+                    thought_open,
+                    process_open,
+                    stream_line,
+                ),
                 media_generation,
                 avatar_version,
                 viewer_in_entry,
@@ -2184,6 +2199,99 @@ fn welcome(state: &State, p: &Palette) -> El {
             .align(Align::Center),
         )
         .child(suggestions)
+}
+
+fn process_row(
+    key: String,
+    action_state_key: String,
+    expanded: bool,
+    entry: &Entry,
+    p: &Palette,
+) -> El {
+    let title = entry
+        .title
+        .clone()
+        .filter(|title| !title.trim().is_empty())
+        .unwrap_or_else(|| "Background process finished".to_owned());
+    let report = entry.text.trim();
+    let expandable = !report.is_empty();
+    let mut header = row()
+        .w_full()
+        .h(28.0)
+        .items_center()
+        .gap(7.0)
+        .px(4.0)
+        .radius(6.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(p.hover)
+        .press_fill(p.selected)
+        .child(if expandable {
+            icon(&glyphs::CHEVRON_DOWN, 12.0)
+                .key(format!("{key}-caret"))
+                .color(p.text_faint)
+                .icon_rotation(if expanded {
+                    0.0
+                } else {
+                    -std::f32::consts::FRAC_PI_2
+                })
+                .motion(Spring::new(0.18, 0.0))
+                .a11y_hidden()
+        } else {
+            el().size(12.0, 12.0)
+        })
+        .child(icon(&TERMINAL_ICON, 14.0).color(p.text_faint).a11y_hidden())
+        .child(
+            text(title.clone())
+                .key(format!("{key}-title"))
+                .font(SMALL_STRONG)
+                .color(p.text)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate(),
+        );
+    if expandable {
+        header = header
+            .key(format!("process-toggle-{}", entry.id))
+            .role("button")
+            .label(format!(
+                "{title}. {} output",
+                if expanded { "Hide" } else { "Show" }
+            ))
+            .expanded(expanded)
+            .focusable(true)
+            .press_on_return()
+            .on_press(move |s: &mut State| s.toggle_process_notice(&action_state_key));
+    }
+    let mut card = col()
+        .key(key.clone())
+        .w_full()
+        .gap(if expandable && expanded { 6.0 } else { 0.0 })
+        .child(header);
+    if expandable && expanded {
+        card = card.child(
+            col()
+                .key(format!("{key}-console"))
+                .w_full()
+                .min_w(0.0)
+                .radius(8.0)
+                .clip_rounded(8.0)
+                .fill(p.code_bg)
+                .border(1.0, p.border_soft)
+                .px(12.0)
+                .py(10.0)
+                .child(
+                    text(report.to_owned())
+                        .key(format!("process-output-{}", entry.id))
+                        .w_full()
+                        .wrap()
+                        .font(CODE)
+                        .color(p.text_muted)
+                        .selectable(true)
+                        .selection_color(p.selection),
+                ),
+        );
+    }
+    card
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2332,6 +2440,11 @@ fn render_entry(
                 dark,
                 reduced_motion,
             )
+        }
+        EntryRole::Process => {
+            let action_key = format!("{}:{}", state.transcript_epoch(), entry.id);
+            let expanded = state.process_notice_expanded(&action_key);
+            process_row(key, action_key, expanded, entry, p)
         }
         EntryRole::System => row().key(key).w_full().justify_center().child(
             col()
@@ -7394,6 +7507,12 @@ fn settings_nav_meta(
             "models model preference reasoning effort fast reset clear",
             &glyphs::SPARKLE,
         ),
+        SettingsSection::Updates => (
+            "settings-nav-updates",
+            "Updates",
+            "updates update version check automatic restart release github",
+            &glyphs::INFO,
+        ),
         SettingsSection::Privacy => (
             "settings-nav-privacy",
             "Privacy & data",
@@ -7750,6 +7869,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
         SettingsSection::Preferences,
         SettingsSection::Connection,
         SettingsSection::Models,
+        SettingsSection::Updates,
         SettingsSection::Privacy,
     ] {
         let (key, label, keywords, glyph) = settings_nav_meta(section);
@@ -8021,6 +8141,93 @@ fn settings_popup(state: &State, p: &Palette) -> El {
             ));
             settings_card("settings-card-models", "Models", rows, p)
         }
+        SettingsSection::Updates => {
+            let status = state.updater.status.clone();
+            let auto = row()
+                .items_center()
+                .gap(6.0)
+                .child(settings_choice_button(
+                    "settings-update-auto-on",
+                    "On",
+                    state.updater.auto_check,
+                    p,
+                    |s: &mut State| s.set_auto_check_updates(true),
+                ))
+                .child(settings_choice_button(
+                    "settings-update-auto-off",
+                    "Off",
+                    !state.updater.auto_check,
+                    p,
+                    |s: &mut State| s.set_auto_check_updates(false),
+                ));
+            let check_control = row()
+                .items_center()
+                .gap(8.0)
+                .child(agent_action_button(
+                    "settings-check-updates",
+                    "Check now",
+                    status.can_check(),
+                    p,
+                    |s| s.check_for_updates(),
+                ))
+                .child(
+                    text(if status.is_busy() {
+                        status.phase.label()
+                    } else {
+                        ""
+                    })
+                    .font(SMALL)
+                    .color(p.text_faint),
+                );
+            let mut rows = vec![
+                settings_row(
+                    "Current version",
+                    "Version and release channel of this Hermes Rune build.",
+                    settings_value(
+                        format!(
+                            "{} ({})",
+                            crate::updater::VERSION,
+                            crate::updater::build_channel()
+                        ),
+                        p,
+                    ),
+                    p,
+                ),
+                settings_row(
+                    "Automatic updates",
+                    "Checks GitHub Releases shortly after launch and every six hours, downloads and verifies updates in the background, then asks before restarting.",
+                    auto,
+                    p,
+                ),
+                settings_row(
+                    "Status",
+                    "Current update check, download and install state.",
+                    settings_value(crate::updater::status_line(&status), p),
+                    p,
+                ),
+                settings_row(
+                    "Check now",
+                    "Ask GitHub Releases for the latest signed release manifest.",
+                    check_control,
+                    p,
+                ),
+            ];
+            if status.can_install() {
+                rows.push(settings_row(
+                    "Install update",
+                    "Restart into the downloaded and verified version. Your chats and preferences stay untouched.",
+                    agent_action_button(
+                        "settings-install-update",
+                        "Restart to update",
+                        true,
+                        p,
+                        |s| s.install_update(),
+                    ),
+                    p,
+                ));
+            }
+            settings_card("settings-card-updates", "Updates", rows, p)
+        }
         SettingsSection::Privacy => {
             let prefs_path = crate::preferences::default_path()
                 .map(|path| clip(&path.display().to_string(), 72))
@@ -8099,7 +8306,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                         .color(p.text),
                 )
                 .child(
-                    text("Customize appearance, agent action previews, connection and local data.")
+                    text("Customize appearance, agent action previews, connection, updates and local data.")
                         .w_full()
                         .wrap()
                         .font(BODY)
@@ -8171,7 +8378,15 @@ fn composer(state: &State, p: &Palette) -> El {
         .py(7.0)
         .disabled(!input_enabled)
         .autofocus()
-        .return_inserts_newline(true)
+        .on_input_key(|s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+            if is_ctrl_j(event) {
+                s.draft.insert("\n");
+                tx.instant();
+                true
+            } else {
+                false
+            }
+        })
         .on_edit(|s: &mut State| &mut s.draft)
         .on_submit(|s: &mut State, _| {
             if s.busy {
@@ -8308,7 +8523,7 @@ fn composer(state: &State, p: &Palette) -> El {
                 .child(options_pill(state, p))
                 .child(el().grow(1.0))
                 .child(
-                    text("Enter = newline  ·  Cmd/Ctrl + Enter = send")
+                    text("Enter = send  ·  Shift + Enter / Ctrl + J = newline")
                         .font(SMALL)
                         .color(p.text_faint),
                 )
@@ -8331,6 +8546,10 @@ fn composer(state: &State, p: &Palette) -> El {
                 ),
         );
 
+    let mut column = col().w_full().max_w(880.0).gap(6.0);
+    if let Some(banner) = update_banner(state, p) {
+        column = column.child(banner);
+    }
     col()
         .key("composer-area")
         .w_full()
@@ -8340,7 +8559,69 @@ fn composer(state: &State, p: &Palette) -> El {
         .pb(12.0)
         .fill(p.bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
-        .child(col().w_full().max_w(880.0).child(shell))
+        .child(column.child(shell))
+}
+
+fn update_banner(state: &State, p: &Palette) -> Option<El> {
+    let version = state.updater.prompt_version()?;
+    Some(
+        row()
+            .key("update-banner")
+            .role("status")
+            .label(format!("Update {version} is ready to install"))
+            .w_full()
+            .items_center()
+            .gap(10.0)
+            .px(12.0)
+            .py(8.0)
+            .radius(10.0)
+            .fill(p.accent_soft)
+            .border(1.0, p.accent)
+            .child(el().size(8.0, 8.0).radius(4.0).fill(p.accent))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(1.0)
+                    .child(
+                        text(format!("Update {version} is ready"))
+                            .font(SMALL_STRONG)
+                            .color(p.text),
+                    )
+                    .child(
+                        text("Downloaded and verified. Restart to apply it.")
+                            .font(SMALL)
+                            .color(p.text_muted),
+                    ),
+            )
+            .child(button(
+                "update-later",
+                "Later",
+                p,
+                ButtonKind::Secondary,
+                true,
+                |s| s.dismiss_update_prompt(),
+            ))
+            .child(button(
+                "update-restart",
+                "Restart to update",
+                p,
+                ButtonKind::Primary,
+                true,
+                |s| s.install_update(),
+            )),
+    )
+}
+
+fn is_ctrl_j(event: &rune::KeyEvent) -> bool {
+    if !event.mods.ctrl || event.mods.shift || event.mods.alt || event.mods.logo {
+        return false;
+    }
+    match &event.key {
+        rune::Key::Command('j' | 'J') => true,
+        rune::Key::Text(text) => text.eq_ignore_ascii_case("j"),
+        _ => false,
+    }
 }
 
 #[derive(Clone, Copy)]

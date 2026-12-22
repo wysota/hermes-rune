@@ -7,11 +7,13 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.99"
+repository = "https://github.com/wysota/hermes-rune"
 
 [workspace.dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "0e61c4de061e8d85c019e6d0dadb157b7c6bf359", features = ["tooling", "native-file-dialog"] }
 rune-highlights = { git = "https://github.com/anomalyco/rune", rev = "0e61c4de061e8d85c019e6d0dadb157b7c6bf359" }
 rune-kit-core = { git = "https://github.com/anomalyco/rune", rev = "0e61c4de061e8d85c019e6d0dadb157b7c6bf359", default-features = false }
+rune-update = { git = "https://github.com/anomalyco/rune", rev = "0e61c4de061e8d85c019e6d0dadb157b7c6bf359", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"

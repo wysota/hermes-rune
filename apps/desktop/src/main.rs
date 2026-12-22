@@ -18,6 +18,7 @@ mod tool_content;
 mod tray;
 #[cfg(test)]
 mod ui_tests;
+mod updater;
 mod view;
 
 use std::path::PathBuf;
@@ -161,6 +162,7 @@ fn print_help() {
          CONNECTION:\n  With no destination flag, the client follows Hermes Desktop's saved selection in\n  $HERMES_HOME/gateway-connections.json (normally ~/.hermes): the remote gateway named by\n  that registry is used directly, and a local selection falls back to running\n  `hermes gateway attach --json` against the local gateway. --url overrides the registry;\n  --local forces the local attach path. It never installs or starts the Hermes runtime.\n\n\
          REMOTE:\n  --url URL alone probes the gateway first: open gateways connect directly, a readable\n  Hermes Desktop cookie session is reused when present, and otherwise a username/password\n  gateway shows a sign-in card. Pass --token / --token-env only for a remote configured\n  with a deployment session token.\n\n\
          ENVIRONMENT:\n  HERMES_RUNE_URL, HERMES_RUNE_TOKEN, HERMES_BIN, HERMES_HOME\n\n\
+         UPDATES:\n  --version                Print version and release channel\n  --install-linux          Install this binary into the user prefix\n  --uninstall-linux        Remove the user install (keeps preferences and data)\n\n\
          RUNE HEADLESS FLAGS:\n  --scene demo|light|approval|streaming|empty|signin|disconnected|settings\n  --snap out.png --size 1240x800 --tree out.json --script events.json\n\n\
          Remote tokens passed on the command line are visible in the process list; prefer\n\
          --token-env or HERMES_RUNE_TOKEN.",
@@ -220,6 +222,8 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn main() {
+    updater::run_cli_if_asked();
+
     let cli = parse_cli().unwrap_or_else(|error| {
         eprintln!("hermes-rune: {error}\nTry --help.");
         std::process::exit(2);
@@ -283,6 +287,7 @@ fn main() {
         .on_ready(move |_| {
             tray::install_once(&ready_tray, ready_handle.clone());
             handle.update(|state, tx| {
+                state.start_updater();
                 state.begin();
                 tx.instant();
             });

@@ -185,6 +185,7 @@ pub enum SettingsSection {
     Preferences,
     Connection,
     Models,
+    Updates,
     Privacy,
 }
 
@@ -354,6 +355,8 @@ pub struct State {
     pub expanded_tool_groups: HashSet<String>,
     /// Individual tool actions the user expanded to show their content (epoch + entry id).
     pub expanded_tool_actions: HashSet<String>,
+    /// Background-process notices the user expanded to show their raw output (epoch + entry id).
+    expanded_process_notices: HashSet<String>,
     /// Explicit thought disclosure overrides (epoch + entry id) -> open; unset follows live state.
     thought_expansion: HashMap<String, bool>,
     /// How new live tool actions are previewed while their group is collapsed.
@@ -501,6 +504,10 @@ pub struct State {
     pub error: Option<String>,
     pub note: Option<String>,
     pub handle: Option<AppHandle<State>>,
+    /// In-app updater state (checks GitHub Releases, stages verified updates).
+    pub updater: crate::updater::Updater,
+    /// Rune's repaint waker captured at setup; used to start the updater after preferences load.
+    app_waker: Option<rune::Waker>,
     pub client: Option<GatewayClient>,
     pub connection: Option<Connection>,
     connect_gen: u64,
@@ -545,6 +552,7 @@ impl State {
             transcript_render_seq: 0,
             expanded_tool_groups: HashSet::new(),
             expanded_tool_actions: HashSet::new(),
+            expanded_process_notices: HashSet::new(),
             thought_expansion: HashMap::new(),
             tool_action_preview_mode: ToolActionPreview::default(),
             tool_action_preview: None,
@@ -659,6 +667,8 @@ impl State {
             error: None,
             note: None,
             handle,
+            updater: crate::updater::Updater::default(),
+            app_waker: None,
             client: None,
             connection: None,
             connect_gen: 0,
@@ -899,6 +909,7 @@ impl State {
             self.service_tier = if fast { "priority" } else { "normal" }.to_owned();
         }
         self.tool_action_preview_mode = prefs.tool_action_preview;
+        self.updater.set_auto_check_pref(prefs.auto_check);
     }
 
     fn persist_preferences(&self) {
@@ -914,8 +925,42 @@ impl State {
             &self.reasoning_effort,
             self.fast_mode,
             self.tool_action_preview_mode,
+            self.updater.auto_check,
         );
         let _ = crate::preferences::save(&prefs);
+    }
+
+    /// Start the background updater once the window, preferences and handle are ready.
+    pub fn start_updater(&mut self) {
+        if self.updater.started() {
+            return;
+        }
+        let Some(waker) = self.app_waker.clone() else {
+            return;
+        };
+        self.updater.start(self.handle.clone(), waker, self.demo);
+    }
+
+    /// Poll the updater from the UI thread; returns `(ui_changed, quit_for_update)`.
+    pub fn poll_updater(&mut self) -> (bool, bool) {
+        self.updater.poll()
+    }
+
+    pub fn check_for_updates(&mut self) {
+        self.updater.check_now();
+    }
+
+    pub fn install_update(&mut self) {
+        self.updater.install_now();
+    }
+
+    pub fn dismiss_update_prompt(&mut self) {
+        self.updater.dismiss_prompt();
+    }
+
+    pub fn set_auto_check_updates(&mut self, enabled: bool) {
+        self.updater.set_auto_check_pref(enabled);
+        self.persist_preferences();
     }
 
     pub fn toggle_settings(&mut self) {
@@ -1112,6 +1157,8 @@ impl State {
         self.service_tier.clear();
         self.appearance = None;
         self.tool_action_preview_mode = ToolActionPreview::default();
+        self.updater
+            .set_auto_check_pref(crate::preferences::default_auto_check());
         self.note = Some("Saved preferences cleared.".to_owned());
     }
 
@@ -3787,6 +3834,7 @@ impl State {
     /// The cache decodes asynchronously, so also wake the UI state to invalidate memoized
     /// placeholders once decoding finishes.
     pub fn attach_media_waker(&mut self, waker: rune::Waker) {
+        self.app_waker = Some(waker.clone());
         let media_handle = self.handle.clone();
         let media_base = waker.clone();
         let media_waker: rune::Waker = Arc::new(move || {
@@ -3811,6 +3859,7 @@ impl State {
             }
         });
         self.avatar_photos.attach_waker(avatar_waker);
+        self.start_updater();
     }
 
     /// Start background fetches for image `MEDIA:` directives and tool-action images in the
@@ -4151,6 +4200,16 @@ impl State {
     pub fn toggle_tool_action(&mut self, action_id: &str) {
         if !self.expanded_tool_actions.remove(action_id) {
             self.expanded_tool_actions.insert(action_id.to_owned());
+        }
+    }
+
+    pub fn process_notice_expanded(&self, notice_id: &str) -> bool {
+        self.expanded_process_notices.contains(notice_id)
+    }
+
+    pub fn toggle_process_notice(&mut self, notice_id: &str) {
+        if !self.expanded_process_notices.remove(notice_id) {
+            self.expanded_process_notices.insert(notice_id.to_owned());
         }
     }
 
@@ -6235,16 +6294,23 @@ impl State {
         if self.busy {
             return;
         }
-        let Some((index, entry)) = self
-            .timeline
-            .entries()
-            .iter()
-            .enumerate()
-            .rev()
-            .find(|(_, entry)| entry.role == hermes_protocol::EntryRole::User)
-            .map(|(index, entry)| (index, entry.clone()))
-        else {
-            self.note = Some("Nothing to undo.".to_owned());
+        let Some(index) = self.timeline.last_editable_prompt_index() else {
+            let has_prompt = self
+                .timeline
+                .entries()
+                .iter()
+                .any(|entry| entry.role == hermes_protocol::EntryRole::User);
+            self.note = Some(
+                if has_prompt {
+                    "Nothing to undo: the latest turn came from a background process."
+                } else {
+                    "Nothing to undo."
+                }
+                .to_owned(),
+            );
+            return;
+        };
+        let Some(entry) = self.timeline.entries().get(index).cloned() else {
             return;
         };
         if self.demo {
@@ -6650,9 +6716,7 @@ impl State {
             return;
         }
         let entries = self.timeline.entries();
-        let last_user = entries
-            .iter()
-            .rposition(|entry| entry.role == hermes_protocol::EntryRole::User);
+        let last_user = self.timeline.last_editable_prompt_index();
         if last_user != Some(index) {
             return;
         }
@@ -6689,10 +6753,7 @@ impl State {
         if entry.role != hermes_protocol::EntryRole::Assistant {
             return;
         }
-        let Some(last_user) = entries
-            .iter()
-            .rposition(|entry| entry.role == hermes_protocol::EntryRole::User)
-        else {
+        let Some(last_user) = self.timeline.last_editable_prompt_index() else {
             return;
         };
         if index < last_user {
@@ -9036,6 +9097,51 @@ mod tests {
     }
 
     #[test]
+    fn background_process_notice_blocks_rewriting_an_earlier_human_prompt() {
+        let mut state = State::demo_scene("empty");
+        state.timeline.load_history(&[
+            serde_json::from_value(json!({
+                "role": "user", "text": "Run the check", "row_id": 1
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "role": "user",
+                "content": "[IMPORTANT: Background process p finished (exit code 0).\nOutput:\nok]",
+                "display_kind": "process_complete",
+                "display_metadata": {"display_text": "Background Process Finished: check"},
+                "row_id": 2
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({"role": "assistant", "text": "Done."})).unwrap(),
+        ]);
+        assert_eq!(state.timeline.last_editable_prompt_index(), None);
+
+        state.begin_edit(0);
+        assert!(state.editing.is_none(), "the older prompt is not editable");
+        let before = state.timeline.entries().len();
+        state.regenerate_at(2);
+        assert_eq!(
+            state.timeline.entries().len(),
+            before,
+            "regenerate must not rewrite the prompt before the notice"
+        );
+        state.undo_last_turn();
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or_default()
+                .contains("background process")
+        );
+        assert_eq!(state.timeline.entries().len(), before);
+
+        // A new human prompt after the notice starts a fresh editable turn.
+        let mut timeline = state.timeline.clone();
+        timeline.add_user_message("Next question", Some(5.0));
+        assert_eq!(timeline.last_editable_prompt_index(), Some(3));
+    }
+
+    #[test]
     fn apply_preferences_restores_model_effort_and_fast_without_credentials() {
         let mut state = State::demo_scene("empty");
         state.apply_preferences(crate::preferences::Preferences {
@@ -9050,6 +9156,7 @@ mod tests {
             reasoning_effort: Some("high".to_owned()),
             fast_mode: Some(true),
             tool_action_preview: crate::preferences::ToolActionPreview::Inline,
+            auto_check: true,
         });
         assert_eq!(
             state
@@ -10050,6 +10157,7 @@ mod tests {
             "high",
             false,
             ToolActionPreview::Separate,
+            true,
         );
         assert_eq!(prefs.active_profile.as_deref(), Some("karolina"));
         assert_eq!(prefs.default_profile.as_deref(), Some("research"));

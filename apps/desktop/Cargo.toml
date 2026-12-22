@@ -14,6 +14,7 @@ path = "src/main.rs"
 rune.workspace = true
 rune-highlights.workspace = true
 rune-kit-core.workspace = true
+rune-update = { workspace = true, features = ["runtime", "in-app", "net", "tar-zst", "local-tx", "ed25519"] }
 serde.workspace = true
 serde_json.workspace = true
 hermes-protocol = { path = "../../crates/hermes-protocol" }
