@@ -3779,3 +3779,73 @@ fn full_page_panels_keep_long_chat_mounted_without_fade_or_relayout() {
         "chat scroll should survive settings too: before={before} after={after_settings}"
     );
 }
+
+#[test]
+fn reference_chips_open_local_files_and_feature_notices_render() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.timeline.load_history(&[
+        hermes_protocol::TranscriptMessage {
+            role: "system".to_owned(),
+            content: Some(json!("slash:/usage\nTokens\n[||||      ]")),
+            ..Default::default()
+        },
+        hermes_protocol::TranscriptMessage {
+            role: "user".to_owned(),
+            content: Some(json!("Message from 🤖 researcher (@res): please verify")),
+            ..Default::default()
+        },
+        hermes_protocol::TranscriptMessage {
+            role: "user".to_owned(),
+            content: Some(json!("retry me")),
+            ..Default::default()
+        },
+        hermes_protocol::TranscriptMessage {
+            role: "assistant".to_owned(),
+            display_kind: Some("failed_turn".to_owned()),
+            content: Some(json!(
+                "Your request was not processed. Send it again if you still want me to carry it out."
+            )),
+            display_metadata: Some(json!({"error": "upstream timeout", "error_surface": {"code": "timeout", "message": "Timed out"}})),
+            ..Default::default()
+        },
+    ]);
+    state
+        .timeline
+        .add_user_message("Open @file:/tmp/notes.txt and @session:demo-rust", None);
+    let mut rt = runtime(state, true);
+    // The local file reference is a link that opens through the default handler.
+    rt.click_by_role("link", "/tmp/notes.txt");
+    rt.frame(1.0 / 60.0);
+    let requests = rt.take_path_requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].path, std::path::PathBuf::from("/tmp/notes.txt"));
+    // Machine rows and the failed-turn retry action are present.
+    assert!(rt.find_by_role("button", "Send it again").is_ok());
+}
+
+#[test]
+fn embedded_images_in_messages_and_markdown_previews_render() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.timeline.load_history(&[
+        hermes_protocol::TranscriptMessage {
+            role: "user".to_owned(),
+            content: Some(json!(
+                "hello @file:/tmp/a.txt\n--- Attached Context ---\n@file:/tmp/b.txt"
+            )),
+            ..Default::default()
+        },
+        hermes_protocol::TranscriptMessage {
+            role: "assistant".to_owned(),
+            content: Some(json!(
+                "<think>hidden chain</think>Answer $x^2$ [1]\n\n::preview{file=\"/tmp/notes.md\"}\n\n## Sources\n\n[1] https://example.test/a"
+            )),
+            ..Default::default()
+        },
+    ]);
+    let rt = runtime(state, true);
+    assert!(rt.find("transcript-column").is_some());
+    let rendered = rt.elements();
+    assert!(!rendered.is_empty());
+}

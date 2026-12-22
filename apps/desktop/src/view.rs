@@ -2,7 +2,9 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use hermes_protocol::{Entry, EntryRole, EntryStatus, ProfileRow, SessionRow, ToolGroup};
+use hermes_protocol::{
+    Entry, EntryNotice, EntryRole, EntryStatus, ProfileRow, SessionRow, ToolGroup,
+};
 use rune::{
     Align, Color, Cursor, Curve, Cx, Drag, Easing, El, FileDialogOptions, GridTrack, HasPopup,
     Icon, Link, LoopSpec, Phase as DragPhase, ScrollSpec, Side, Span, Spring, SurfaceFit, TextEdit,
@@ -14,7 +16,7 @@ use crate::agent_avatar::{self, AGENT_MASKS, AVATAR_GRID, AgentMask};
 use crate::agent_config::{self, FieldKind};
 
 use crate::markdown::{
-    Block, Inline, SyntaxClass, SyntaxSpan, TableAlign, highlight_code, parse_blocks,
+    Block, Inline, InlineLink, SyntaxClass, SyntaxSpan, TableAlign, highlight_code, parse_blocks,
     parse_blocks_streaming, parse_inline,
 };
 use crate::media::{self, MediaStatus};
@@ -1932,6 +1934,7 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
         let entries = state.timeline.entries();
         let last_user = state.timeline.last_editable_prompt_index();
         let media_generation = state.media.render_generation();
+        let media_players_signature = state.media_players_signature();
         let active_profile = state.profiles.iter().find(|row| row.name == state.profile);
         let avatar_version = agent_avatar::avatar_visual_version(
             active_profile,
@@ -1978,15 +1981,13 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
                     .as_ref()
                     .map(|viewer| viewer.matched.as_str());
                 let version = (
-                    dark,
-                    reduced_motion,
-                    open,
-                    group.running,
-                    group.started_at.map(f64::to_bits),
-                    group.duration_seconds.map(f64::to_bits),
-                    preview_mode,
-                    preview_id,
-                    media_generation,
+                    (dark, reduced_motion, open, group.running),
+                    (
+                        group.started_at.map(f64::to_bits),
+                        group.duration_seconds.map(f64::to_bits),
+                    ),
+                    (preview_mode, preview_id),
+                    (media_generation, &media_players_signature),
                     viewer_matched,
                     expanded_actions,
                     slots
@@ -2053,15 +2054,23 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
             // Unchanged entries reuse their built Rune subtree instead of re-parsing Markdown,
             // re-highlighting code and recreating widgets on every keystroke or token delta.
             let version = (
-                (dark, reduced_motion),
+                (dark, reduced_motion, avatar_version, viewer_in_entry),
                 entry.role as u8,
                 entry.status as u8,
                 entry.streaming,
                 entry.text.as_str(),
-                (entry.title.as_deref(), entry.detail.as_deref()),
+                (
+                    entry.title.as_deref(),
+                    entry.detail.as_deref(),
+                    entry.notice.map(|notice| notice as u8),
+                    entry.error.as_deref(),
+                    entry.retry_prompt.as_deref(),
+                ),
                 (
                     entry.attachments.as_slice(),
                     entry.attachment_previews.as_slice(),
+                    entry.reactions.as_slice(),
+                    entry.interrupted,
                 ),
                 (
                     show_edit,
@@ -2070,9 +2079,8 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
                     process_open,
                     stream_line,
                 ),
-                media_generation,
-                avatar_version,
-                viewer_in_entry,
+                (media_generation, &media_players_signature),
+                entry.result.as_ref(),
             );
             let memo_id = format!("{transcript_key}-entry-{index}-{}", entry.id);
             column = column.child(memo(memo_id, version, || {
@@ -2204,11 +2212,13 @@ fn welcome(state: &State, p: &Palette) -> El {
         .child(suggestions)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_row(
     key: String,
     action_state_key: String,
     expanded: bool,
     entry: &Entry,
+    state: &State,
     p: &Palette,
 ) -> El {
     let title = entry
@@ -2271,28 +2281,48 @@ fn process_row(
         .gap(if expandable && expanded { 6.0 } else { 0.0 })
         .child(header);
     if expandable && expanded {
-        card = card.child(
-            col()
-                .key(format!("{key}-console"))
-                .w_full()
-                .min_w(0.0)
-                .radius(8.0)
-                .clip_rounded(8.0)
-                .fill(p.code_bg)
-                .border(1.0, p.border_soft)
-                .px(12.0)
-                .py(10.0)
-                .child(
-                    text(report.to_owned())
-                        .key(format!("process-output-{}", entry.id))
-                        .w_full()
-                        .wrap()
-                        .font(CODE)
-                        .color(p.text_muted)
-                        .selectable(true)
-                        .selection_color(p.selection),
-                ),
-        );
+        if entry.notice == Some(EntryNotice::AsyncDelegation) {
+            card = card.child(
+                col()
+                    .key(format!("{key}-report"))
+                    .w_full()
+                    .min_w(0.0)
+                    .px(12.0)
+                    .py(10.0)
+                    .radius(8.0)
+                    .fill(p.panel_alt)
+                    .border(1.0, p.border_soft)
+                    .child(render_markdown(
+                        &format!("{key}-report-md"),
+                        report,
+                        state,
+                        p,
+                    )),
+            );
+        } else {
+            card = card.child(
+                col()
+                    .key(format!("{key}-console"))
+                    .w_full()
+                    .min_w(0.0)
+                    .radius(8.0)
+                    .clip_rounded(8.0)
+                    .fill(p.code_bg)
+                    .border(1.0, p.border_soft)
+                    .px(12.0)
+                    .py(10.0)
+                    .child(
+                        text(report.to_owned())
+                            .key(format!("process-output-{}", entry.id))
+                            .w_full()
+                            .wrap()
+                            .font(CODE)
+                            .color(p.text_muted)
+                            .selectable(true)
+                            .selection_color(p.selection),
+                    ),
+            );
+        }
     }
     card
 }
@@ -2435,27 +2465,31 @@ fn render_entry(
                         .on_press(move |s: &mut State| s.begin_edit(index)),
                 );
             }
-            row().key(key).w_full().justify_end().child(
-                col()
-                    .items_end()
-                    .max_w(660.0)
-                    .gap(4.0)
-                    .child(
-                        col()
-                            .key(bubble_key)
-                            .max_w(640.0)
-                            .min_w(0.0)
-                            .px(14.0)
-                            .py(10.0)
-                            .radius(15.0)
-                            .fill(p.user_bubble)
-                            .border(1.0, p.border_soft)
-                            .selection_group(true)
-                            .freeze_while_selected(true)
-                            .child(content),
-                    )
-                    .child(actions),
-            )
+            let mut end_col = col()
+                .items_end()
+                .max_w(660.0)
+                .gap(4.0)
+                .child(
+                    col()
+                        .key(bubble_key)
+                        .max_w(640.0)
+                        .min_w(0.0)
+                        .px(14.0)
+                        .py(10.0)
+                        .radius(15.0)
+                        .fill(p.user_bubble)
+                        .border(1.0, p.border_soft)
+                        .selection_group(true)
+                        .freeze_while_selected(true)
+                        .child(content),
+                )
+                .child(actions);
+            if let Some(reactions) =
+                reaction_badge_row(&format!("{key}-user-reactions"), &entry.reactions, p)
+            {
+                end_col = end_col.child(reactions);
+            }
+            row().key(key).w_full().justify_end().child(end_col)
         }
         EntryRole::Assistant => {
             let avatar = agent_avatar_for_name(state, &state.profile, 28.0, p);
@@ -2502,6 +2536,20 @@ fn render_entry(
                     );
                 }
                 bubbles = bubbles.child(actions);
+                if entry.interrupted {
+                    bubbles = bubbles.child(
+                        row()
+                            .items_center()
+                            .gap(6.0)
+                            .pl(4.0)
+                            .child(text("Response stopped").font(SMALL).color(p.text_faint)),
+                    );
+                }
+                if let Some(reactions) =
+                    reaction_badge_row(&format!("{key}-assistant-reactions"), &entry.reactions, p)
+                {
+                    bubbles = bubbles.child(reactions);
+                }
             }
             row()
                 .key(key)
@@ -2533,9 +2581,339 @@ fn render_entry(
         EntryRole::Process => {
             let action_key = format!("{}:{}", state.transcript_epoch(), entry.id);
             let expanded = state.process_notice_expanded(&action_key);
-            process_row(key, action_key, expanded, entry, p)
+            process_row(key, action_key, expanded, entry, state, p)
         }
-        EntryRole::System => row().key(key).w_full().justify_center().child(
+        EntryRole::System => system_entry(key, entry, p),
+    }
+}
+
+fn reaction_badge_row(key: &str, reactions: &[String], p: &Palette) -> Option<El> {
+    if reactions.is_empty() {
+        return None;
+    }
+    let mut row_el = row()
+        .key(format!("{key}-reactions"))
+        .items_center()
+        .gap(4.0)
+        .flex_wrap();
+    for (index, emoji) in reactions.iter().enumerate() {
+        row_el = row_el.child(
+            text(emoji.clone())
+                .key(format!("{key}-reaction-{index}"))
+                .font(SMALL)
+                .color(p.text)
+                .px(6.0)
+                .py(2.0)
+                .radius(6.0)
+                .fill(p.panel_alt),
+        );
+    }
+    Some(row_el)
+}
+
+fn system_entry(key: String, entry: &Entry, p: &Palette) -> El {
+    match entry.notice {
+        Some(EntryNotice::FailedTurn) => {
+            let mut card = col()
+                .key(key.clone())
+                .w_full()
+                .max_w(700.0)
+                .self_center()
+                .gap(5.0)
+                .px(14.0)
+                .py(11.0)
+                .radius(11.0)
+                .fill(p.danger_bg)
+                .border(1.0, p.danger)
+                .child(
+                    row()
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            text(
+                                entry
+                                    .title
+                                    .clone()
+                                    .unwrap_or_else(|| "Turn failed".to_owned()),
+                            )
+                            .font(SMALL_STRONG)
+                            .color(p.danger),
+                        )
+                        .child(
+                            el().grow(1.0)
+                                .min_w(0.0)
+                                .h(1.0)
+                                .fill(p.danger)
+                                .opacity(0.35),
+                        ),
+                );
+            if let Some(error) = entry
+                .error
+                .as_deref()
+                .map(str::trim)
+                .filter(|error| !error.is_empty())
+            {
+                card = card.child(
+                    text(error.to_owned())
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text)
+                        .selectable(true)
+                        .selection_color(p.selection),
+                );
+            }
+            if let Some(detail) = entry
+                .detail
+                .as_deref()
+                .map(str::trim)
+                .filter(|detail| !detail.is_empty() && Some(*detail) != entry.error.as_deref())
+            {
+                card = card.child(
+                    text(detail.to_owned())
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text_muted)
+                        .selectable(true)
+                        .selection_color(p.selection),
+                );
+            }
+            let notice_text = entry.text.trim();
+            if !notice_text.is_empty() && entry.error.as_deref().map(str::trim) != Some(notice_text)
+            {
+                card = card.child(
+                    text(notice_text.to_owned())
+                        .w_full()
+                        .wrap()
+                        .font(SMALL_REGULAR)
+                        .color(p.text_muted)
+                        .selectable(true)
+                        .selection_color(p.selection),
+                );
+            }
+            if let Some(prompt) = entry.retry_prompt.clone() {
+                let retry = entry_action_button(format!("{key}-retry"), "Send it again", p)
+                    .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                        s.retry_failed_turn(prompt.clone());
+                        tx.instant();
+                    });
+                card = card.child(row().w_full().items_center().gap(8.0).child(retry));
+            }
+            row().w_full().justify_center().child(card)
+        }
+        Some(EntryNotice::ContentRefused) => row().key(key.clone()).w_full().justify_end().child(
+            col()
+                .max_w(640.0)
+                .min_w(0.0)
+                .gap(5.0)
+                .px(14.0)
+                .py(10.0)
+                .radius(14.0)
+                .fill(p.panel_alt)
+                .border(1.0, p.border)
+                .child(
+                    text(entry.text.clone())
+                        .w_full()
+                        .wrap()
+                        .font(BODY)
+                        .color(p.text_muted)
+                        .selectable(true)
+                        .selection_color(p.selection),
+                )
+                .child(
+                    text(entry.detail.clone().unwrap_or_else(|| {
+                        "This reply was refused by a safety filter.".to_owned()
+                    }))
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.danger),
+                ),
+        ),
+        Some(EntryNotice::PluginCard) => {
+            let directive = entry
+                .result
+                .as_ref()
+                .and_then(|value| value.pointer("/directive"));
+            let name = directive
+                .and_then(|value| value.get("name"))
+                .and_then(serde_json::Value::as_str)
+                .or(entry.title.as_deref())
+                .unwrap_or("Plugin card");
+            let mut card = col()
+                .key(key.clone())
+                .w_full()
+                .max_w(700.0)
+                .self_center()
+                .gap(5.0)
+                .px(14.0)
+                .py(11.0)
+                .radius(11.0)
+                .fill(p.panel)
+                .border(1.0, p.border_soft)
+                .child(
+                    text(name.to_owned())
+                        .font(TextStyle::new(11.0, 700.0).lh(15.0))
+                        .color(p.accent),
+                )
+                .child(
+                    inline_text(parse_inline(&entry.text), BODY, p, p.text)
+                        .key(format!("{key}-text")),
+                );
+            if let Some(attrs) = directive
+                .and_then(|value| value.get("attrs"))
+                .and_then(serde_json::Value::as_object)
+                .filter(|attrs| !attrs.is_empty())
+            {
+                let summary = attrs
+                    .iter()
+                    .filter_map(|(key, value)| value.as_str().map(|value| format!("{key}={value}")))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                if !summary.is_empty() {
+                    card = card.child(
+                        text(summary)
+                            .w_full()
+                            .wrap()
+                            .font(SMALL)
+                            .color(p.text_muted)
+                            .selectable(true)
+                            .selection_color(p.selection),
+                    );
+                }
+            }
+            row().w_full().child(card)
+        }
+        Some(EntryNotice::AgentMessage) => {
+            let sender = entry.title.clone().unwrap_or_else(|| "agent".to_owned());
+            let mut card = col()
+                .key(key.clone())
+                .w_full()
+                .max_w(700.0)
+                .self_center()
+                .items_center()
+                .gap(5.0)
+                .child(
+                    text(format!("Message from {sender}"))
+                        .font(SMALL)
+                        .color(p.text_muted),
+                );
+            if !entry.text.trim().is_empty() {
+                card = card.child(
+                    col()
+                        .w_full()
+                        .max_w(560.0)
+                        .px(12.0)
+                        .py(8.0)
+                        .radius(9.0)
+                        .fill(p.panel)
+                        .border(1.0, p.border_soft)
+                        .child(
+                            inline_text(parse_inline(&entry.text), SMALL_REGULAR, p, p.text)
+                                .key(format!("{key}-text")),
+                        ),
+                );
+            }
+            row().w_full().justify_center().child(card)
+        }
+        Some(EntryNotice::SlashStatus) => {
+            let command = entry.title.clone().unwrap_or_default();
+            let output = entry.text.trim().to_owned();
+            let multiline = output.contains('\n');
+            let tabular = multiline && usage_gauge(&output);
+            let body = if multiline {
+                text(output.clone())
+                    .w_full()
+                    .wrap()
+                    .font(if tabular { CODE } else { SMALL_REGULAR })
+                    .color(p.text_muted)
+                    .selectable(true)
+                    .selection_color(p.selection)
+            } else {
+                text(output.clone())
+                    .font(SMALL)
+                    .color(p.text_muted)
+                    .selectable(true)
+                    .selection_color(p.selection)
+            };
+            let mut line = row()
+                .key(key.clone())
+                .w_full()
+                .max_w(700.0)
+                .self_center()
+                .gap(6.0)
+                .child(
+                    text(command)
+                        .font(CODE_LABEL)
+                        .color(p.text_faint)
+                        .selectable(true)
+                        .selection_color(p.selection),
+                );
+            if multiline {
+                row()
+                    .w_full()
+                    .justify_center()
+                    .child(col().w_full().max_w(680.0).gap(3.0).child(line).child(body))
+            } else {
+                if !output.is_empty() {
+                    line = line
+                        .child(text("·").font(SMALL).color(p.text_faint))
+                        .child(body);
+                }
+                row().w_full().justify_center().child(line)
+            }
+        }
+        Some(EntryNotice::Steer) => row().key(key.clone()).w_full().justify_center().child(
+            row()
+                .max_w(700.0)
+                .items_center()
+                .gap(6.0)
+                .px(4.0)
+                .child(text("steered").font(SMALL).color(p.text_faint))
+                .child(text("·").font(SMALL).color(p.text_faint))
+                .child(inline_text(
+                    parse_inline(&entry.text),
+                    SMALL_REGULAR,
+                    p,
+                    p.text_muted,
+                )),
+        ),
+        Some(EntryNotice::ReviewNote) => row().key(key.clone()).w_full().justify_center().child(
+            row()
+                .max_w(700.0)
+                .items_start()
+                .gap(7.0)
+                .child(
+                    text(entry.title.clone().unwrap_or_else(|| "review".to_owned()))
+                        .font(SMALL_STRONG)
+                        .color(p.accent),
+                )
+                .child(
+                    text(entry.text.clone())
+                        .font(SMALL_REGULAR)
+                        .color(p.text_muted)
+                        .wrap()
+                        .grow(1.0)
+                        .min_w(0.0),
+                ),
+        ),
+        Some(EntryNotice::ModelSwitch)
+        | Some(EntryNotice::AutoContinue)
+        | Some(EntryNotice::PersonalitySwitch)
+        | Some(EntryNotice::AsyncDelegation) => {
+            row().key(key.clone()).w_full().justify_center().child(
+                text(entry.text.clone())
+                    .font(SMALL)
+                    .color(p.text_muted)
+                    .px(8.0)
+                    .py(3.0)
+                    .radius(700.0)
+                    .fill(p.panel_alt)
+                    .wrap(),
+            )
+        }
+        None => row().key(key.clone()).w_full().justify_center().child(
             col()
                 .max_w(680.0)
                 .px(12.0)
@@ -2554,6 +2932,25 @@ fn render_entry(
                 ),
         ),
     }
+}
+
+fn usage_gauge(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for index in 0..bytes.len() {
+        if bytes[index] != b'[' {
+            continue;
+        }
+        let mut cursor = index + 1;
+        let mut cells = 0usize;
+        while cursor < bytes.len() && matches!(bytes[cursor], b'|' | b' ') {
+            cells += 1;
+            cursor += 1;
+        }
+        if cells == 10 && bytes.get(cursor) == Some(&b']') {
+            return true;
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2850,6 +3247,13 @@ fn thought_markdown(prefix: &str, source: &str, state: &State, p: &Palette) -> E
                 .fill(p.border_soft)
                 .mt(2.0)
                 .mb(2.0),
+            Block::Preview {
+                target,
+                label,
+                height,
+            } => preview_card(&key, target, label, *height, state, p),
+            Block::Directive { name, attrs, .. } => directive_card(&key, name, attrs, p),
+            Block::Math { expression } => math_block(&key, expression, p),
         };
         column = column.child(element);
     }
@@ -2995,6 +3399,13 @@ fn render_markdown_view(
                 .fill(p.border_soft)
                 .mt(3.0)
                 .mb(3.0),
+            Block::Preview {
+                target,
+                label,
+                height,
+            } => preview_card(&key, target, label, *height, state, p),
+            Block::Directive { name, attrs, .. } => directive_card(&key, name, attrs, p),
+            Block::Math { expression } => math_block(&key, expression, p),
         };
         column = column.child(element);
     }
@@ -3002,6 +3413,116 @@ fn render_markdown_view(
         column = column.child(text("").font(BODY).color(p.text));
     }
     column
+}
+
+fn preview_card(
+    key: &str,
+    target: &str,
+    label: &str,
+    _height: Option<u32>,
+    state: &State,
+    p: &Palette,
+) -> El {
+    let decoded = crate::media::normalize_source(target);
+    if crate::media::is_image_path(&decoded) {
+        return media_card_inner(key, &decoded, Some(label), true, state, p);
+    }
+    col()
+        .key(format!("{key}-preview"))
+        .role("group")
+        .label(format!("Preview {label}"))
+        .w_full()
+        .max_w(640.0)
+        .gap(6.0)
+        .px(12.0)
+        .py(10.0)
+        .radius(10.0)
+        .fill(p.tool_bg)
+        .border(1.0, p.border_soft)
+        .child(
+            row()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text("VIEW")
+                        .font(TextStyle::new(9.0, 700.0).lh(12.0))
+                        .color(p.text_muted),
+                )
+                .child(
+                    text(label.to_owned())
+                        .font(SMALL_STRONG)
+                        .color(p.text)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate(),
+                ),
+        )
+        .child(
+            text(decoded)
+                .w_full()
+                .truncate()
+                .font(SMALL)
+                .color(p.text_faint)
+                .selectable(true)
+                .selection_color(p.selection),
+        )
+}
+
+fn directive_card(key: &str, name: &str, attrs: &[(String, String)], p: &Palette) -> El {
+    let mut body = col()
+        .key(format!("{key}-directive"))
+        .role("group")
+        .label(format!("Plugin directive {name}"))
+        .w_full()
+        .max_w(640.0)
+        .gap(4.0)
+        .px(12.0)
+        .py(9.0)
+        .radius(10.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .child(
+            text(name.to_owned())
+                .font(TextStyle::new(11.0, 700.0).lh(15.0))
+                .color(p.accent),
+        );
+    if !attrs.is_empty() {
+        let summary = attrs
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join(" · ");
+        body = body.child(
+            text(summary)
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted)
+                .selectable(true)
+                .selection_color(p.selection),
+        );
+    }
+    body
+}
+
+fn math_block(key: &str, expression: &str, p: &Palette) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .items_center()
+        .px(12.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(p.code_bg)
+        .child(
+            text(expression.trim().to_owned())
+                .w_full()
+                .wrap()
+                .font(CODE)
+                .color(p.text)
+                .selectable(true)
+                .selection_color(p.selection),
+        )
 }
 
 fn maybe_reveal(element: El, fade: Option<f32>) -> El {
@@ -3919,10 +4440,20 @@ fn media_card_inner(
         .filter(|text| !text.is_empty());
     let name = caption.clone().unwrap_or_else(|| file_name.clone());
     if !force_image && !media::is_image_path(&source) {
+        if let Some(player) = state.media_players.get(&source) {
+            return media_player_card(key, &source, &name, player, p);
+        }
+        let kind_label = if media::is_audio_path(&source) {
+            "AUDIO"
+        } else if media::is_video_path(&source) {
+            "VIDEO"
+        } else {
+            "FILE"
+        };
         return row()
             .key(format!("{key}-media-file"))
             .role("group")
-            .label(format!("File {name}"))
+            .label(format!("{kind_label} {name}"))
             .w_full()
             .max_w(520.0)
             .items_center()
@@ -3940,7 +4471,7 @@ fn media_card_inner(
                     .fill(p.panel_alt)
                     .border(1.0, p.border)
                     .child(
-                        text("FILE")
+                        text(kind_label)
                             .font(TextStyle::new(9.0, 700.0).lh(12.0))
                             .color(p.text_muted),
                     ),
@@ -4117,6 +4648,155 @@ fn media_card_inner(
     }
 }
 
+fn media_player_card(
+    key: &str,
+    source: &str,
+    name: &str,
+    player: &rune::Player,
+    p: &Palette,
+) -> El {
+    let is_audio = media::is_audio_path(source);
+    let playing = player.is_playing();
+    let state = player.state();
+    let status = match &state {
+        rune::PlayerState::Loading => "Loading media…".to_owned(),
+        rune::PlayerState::Ready => "Paused".to_owned(),
+        rune::PlayerState::Playing => "Playing".to_owned(),
+        rune::PlayerState::Ended => "Ended".to_owned(),
+        rune::PlayerState::Failed(error) => format!("Playback failed: {error}"),
+        _ => String::new(),
+    };
+    let failed = matches!(state, rune::PlayerState::Failed(_));
+    let time_label = match (player.time(), player.duration()) {
+        (time, Some(duration)) if duration > 0.0 => {
+            format!("{:.1} / {:.1} s", time.max(0.0), duration)
+        }
+        _ => String::new(),
+    };
+    let source_for_toggle = source.to_owned();
+    let toggle_label = if playing { "Pause" } else { "Play" };
+    let mut controls = row()
+        .items_center()
+        .gap(8.0)
+        .px(12.0)
+        .py(9.0)
+        .child(
+            entry_action_button(format!("{key}-play"), toggle_label, p)
+                .focusable(true)
+                .role("button")
+                .label(format!("{toggle_label} {name}"))
+                .on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                    s.toggle_media_player(&source_for_toggle);
+                    tx.instant();
+                }),
+        )
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(1.0)
+                .child(
+                    text(name.to_owned())
+                        .w_full()
+                        .truncate()
+                        .font(SMALL_STRONG)
+                        .color(p.text)
+                        .selectable(true)
+                        .selection_color(p.selection),
+                )
+                .child(
+                    text(if time_label.is_empty() {
+                        status.clone()
+                    } else {
+                        format!("{status} · {time_label}")
+                    })
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(if failed { p.danger } else { p.text_muted }),
+                ),
+        );
+    let source_for_restart = source.to_owned();
+    if matches!(state, rune::PlayerState::Ended) {
+        controls = controls.child(
+            entry_action_button(format!("{key}-replay"), "Replay", p).on_press(
+                move |s: &mut State, tx: &mut rune::Tx| {
+                    s.restart_media_player(&source_for_restart);
+                    tx.instant();
+                },
+            ),
+        );
+    }
+    if is_audio {
+        return col()
+            .key(format!("{key}-audio-player"))
+            .role("group")
+            .label(format!("Audio {name}"))
+            .w_full()
+            .max_w(520.0)
+            .radius(11.0)
+            .fill(p.tool_bg)
+            .border(1.0, p.border_soft)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(10.0)
+                    .px(10.0)
+                    .pt(10.0)
+                    .child(
+                        row()
+                            .size(34.0, 34.0)
+                            .center()
+                            .radius(8.0)
+                            .fill(p.panel_alt)
+                            .border(1.0, p.border)
+                            .child(
+                                text("AUDIO")
+                                    .font(TextStyle::new(9.0, 700.0).lh(12.0))
+                                    .color(p.text_muted),
+                            ),
+                    )
+                    .child(
+                        text(source.to_owned())
+                            .w_full()
+                            .truncate()
+                            .font(SMALL)
+                            .color(p.text_faint)
+                            .selectable(true)
+                            .selection_color(p.selection),
+                    ),
+            )
+            .child(controls);
+    } else {
+        let (natural_w, natural_h) = player.natural_size().unwrap_or((16, 9));
+        let display_w = 420.0_f32;
+        let display_h = if natural_w > 0 && natural_h > 0 {
+            (display_w * natural_h as f32 / natural_w as f32).clamp(120.0, 340.0)
+        } else {
+            236.0
+        };
+        col()
+            .key(format!("{key}-video-player"))
+            .role("group")
+            .label(format!("Video {name}"))
+            .w_full()
+            .max_w(520.0)
+            .radius(11.0)
+            .fill(p.tool_bg)
+            .border(1.0, p.border_soft)
+            .child(
+                el().key(format!("{key}-video-surface"))
+                    .w(display_w)
+                    .h(display_h)
+                    .radius(10.0)
+                    .clip_rounded(10.0)
+                    .video(player, SurfaceFit::Fit),
+            )
+            .child(controls)
+    }
+}
+
 fn media_placeholder(key: &str, name: &str, message: &str, p: &Palette, failed: bool) -> El {
     let fg = if failed { p.danger } else { p.text_muted };
     let bg = if failed { p.danger_bg } else { p.tool_bg };
@@ -4171,7 +4851,7 @@ fn media_placeholder(key: &str, name: &str, message: &str, p: &Palette, failed: 
 }
 
 fn inline_text(inline: Inline, style: TextStyle, p: &Palette, base_color: Color) -> El {
-    let spans: Vec<Span> = inline
+    let mut spans: Vec<Span> = inline
         .spans
         .iter()
         .map(|span| {
@@ -4192,8 +4872,33 @@ fn inline_text(inline: Inline, style: TextStyle, p: &Palette, base_color: Color)
             run
         })
         .collect();
-    let mut spans = spans;
-    for link in &inline.links {
+    let mut links: Vec<InlineLink> = inline.links.clone();
+    for mention in &inline.mentions {
+        spans.push(
+            Span::new(mention.start, mention.end)
+                .color(p.text)
+                .weight((style.weight + 100.0).min(700.0))
+                .bg(p.accent_soft, 4.0),
+        );
+        let target = match mention.kind.as_str() {
+            "url" => Some(mention.id.clone()),
+            "session" => Some(format!("#session/{}", mention.id)),
+            "file" | "folder" | "image" => Some(mention.id.clone()),
+            _ => None,
+        };
+        if let Some(target) = target
+            && !links
+                .iter()
+                .any(|link| link.start <= mention.start && link.end >= mention.end)
+        {
+            links.push(InlineLink {
+                start: mention.start,
+                end: mention.end,
+                target,
+            });
+        }
+    }
+    for link in &links {
         spans.push(
             Span::new(link.start, link.end)
                 .color(p.syn_function)
@@ -4201,7 +4906,6 @@ fn inline_text(inline: Inline, style: TextStyle, p: &Palette, base_color: Color)
         );
     }
     spans.sort_by_key(|span| span.start);
-    let links = inline.links.clone();
     let mut body = rich(inline.text, spans)
         .w_full()
         .wrap_anywhere()
@@ -4217,6 +4921,26 @@ fn inline_text(inline: Inline, style: TextStyle, p: &Palette, base_color: Color)
         );
     }
     body.on_link(|state: &mut State, url: &str, tx: &mut rune::Tx| {
+        if let Some(reference) = url.strip_prefix("#session/") {
+            open_session_link(state, tx, &crate::markdown::percent_decode(reference));
+            return;
+        }
+        if let Some(target) = url
+            .strip_prefix("#media:")
+            .map(crate::markdown::percent_decode)
+            .or_else(|| {
+                url.strip_prefix("#preview/")
+                    .or_else(|| url.strip_prefix("#preview:"))
+                    .map(crate::markdown::percent_decode)
+            })
+        {
+            open_local_link(state, tx, &target);
+            return;
+        }
+        if is_local_link_target(url) {
+            open_local_link(state, tx, url);
+            return;
+        }
         let reopened = tx.open_url_then(url, |state: &mut State, result, tx| {
             if let Err(error) = result {
                 state.error = Some(format!("Could not open link: {error}"));
@@ -4228,6 +4952,63 @@ fn inline_text(inline: Inline, style: TextStyle, p: &Palette, base_color: Color)
         }
         tx.instant();
     })
+}
+
+fn is_local_link_target(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    if lower.starts_with("file:///")
+        || lower.starts_with("~/")
+        || (lower.starts_with('/') && !lower.starts_with("//"))
+    {
+        return true;
+    }
+    let bytes = url.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+fn expand_local_path(raw: &str) -> String {
+    let raw = raw.trim();
+    let decoded = if raw.contains('%') {
+        crate::markdown::percent_decode(raw)
+    } else {
+        raw.to_owned()
+    };
+    let decoded = decoded.strip_prefix("file://").unwrap_or(&decoded);
+    if let Some(rest) = decoded.strip_prefix("~/")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        return std::path::PathBuf::from(home)
+            .join(rest)
+            .to_string_lossy()
+            .into_owned();
+    }
+    decoded.to_owned()
+}
+
+fn open_local_link(state: &mut State, tx: &mut rune::Tx, raw: &str) {
+    let path = expand_local_path(raw);
+    if let Err(error) = tx.open_path(&path) {
+        state.error = Some(format!("Could not open {path}: {error}"));
+    }
+    tx.instant();
+}
+
+fn open_session_link(state: &mut State, tx: &mut rune::Tx, reference: &str) {
+    let session_id = reference.rsplit('/').next().unwrap_or(reference).trim();
+    if session_id.is_empty() {
+        return;
+    }
+    let exists = state.sessions.iter().any(|row| row.id == session_id)
+        || state.selected.as_deref() == Some(session_id);
+    if exists {
+        state.select_session(session_id);
+    } else {
+        state.note = Some(format!("Session {reference} is not in this session list."));
+    }
+    tx.instant();
 }
 
 fn code_block(key: &str, lang: &str, code: &str, p: &Palette) -> El {

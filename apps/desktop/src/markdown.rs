@@ -46,6 +46,22 @@ pub enum Block {
         rows: Vec<Vec<String>>,
     },
     Rule,
+    /// `::preview{file="…"}` / `[Preview: …](#preview/…)` — an inline preview card.
+    Preview {
+        target: String,
+        label: String,
+        height: Option<u32>,
+    },
+    /// A plugin/transcript directive `::name{key="value"}`.
+    Directive {
+        name: String,
+        attrs: Vec<(String, String)>,
+        source: String,
+    },
+    /// Display math (`$$…$$`, `\[…\]`).
+    Math {
+        expression: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -69,11 +85,21 @@ pub struct InlineLink {
     pub target: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineMention {
+    pub start: usize,
+    pub end: usize,
+    pub kind: String,
+    pub id: String,
+    pub label: String,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct Inline {
     pub text: String,
     pub spans: Vec<InlineSpan>,
     pub links: Vec<InlineLink>,
+    pub mentions: Vec<InlineMention>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,7 +134,7 @@ pub fn parse_blocks_streaming(source: &str) -> Vec<Block> {
 }
 
 fn parse_blocks_with(source: &str, preserve_lines: bool) -> Vec<Block> {
-    let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = preprocess_markdown(source);
     let lines: Vec<&str> = normalized.lines().collect();
     let mut blocks = Vec::new();
     let mut index = 0;
@@ -148,7 +174,33 @@ fn parse_blocks_with(source: &str, preserve_lines: bool) -> Vec<Block> {
             continue;
         }
 
-        // Standalone Markdown image line: `![alt](https://host/image.png)`.
+        // Inline preview directives and preview links.
+        if let Some(block) = parse_preview_line(trimmed) {
+            blocks.push(block);
+            index += 1;
+            continue;
+        }
+        if let Some(block) = parse_directive_line(trimmed) {
+            blocks.push(block);
+            index += 1;
+            continue;
+        }
+
+        // Display math: $$ … $$, \[ … \].
+        if let Some((block, consumed)) = parse_math_block(&lines, index) {
+            blocks.push(block);
+            index += consumed;
+            continue;
+        }
+
+        // Standalone `@image:` / media-bearing `@file:` reference lines render as media.
+        if let Some(block) = parse_media_reference_line(trimmed) {
+            blocks.push(block);
+            index += 1;
+            continue;
+        }
+
+        // Standalone Markdown image line: `![alt](https://host/image.png)` or a local path.
         if let Some((alt, url)) = parse_image_line(trimmed) {
             blocks.push(Block::Image { alt, url });
             index += 1;
@@ -249,6 +301,10 @@ fn parse_blocks_with(source: &str, preserve_lines: bool) -> Vec<Block> {
             let next_trimmed = next.trim_start();
             if next_trimmed.is_empty()
                 || fence_marker(next_trimmed).is_some()
+                || parse_preview_line(next_trimmed).is_some()
+                || parse_directive_line(next_trimmed).is_some()
+                || parse_math_block(&lines, index).is_some()
+                || parse_media_reference_line(next_trimmed).is_some()
                 || parse_image_line(next_trimmed).is_some()
                 || next_trimmed.contains("MEDIA:")
                 || heading(next_trimmed).is_some()
@@ -278,19 +334,704 @@ fn parse_image_line(line: &str) -> Option<(String, String)> {
         return None;
     }
     let target = rest[..close].trim();
-    let url = if let Some(after) = target.strip_prefix('<') {
+    let raw_url = if let Some(after) = target.strip_prefix('<') {
         after.split_once('>')?.0.trim()
     } else {
         target.split_whitespace().next()?
     };
-    if url.is_empty() || url.contains(['\n', '\r']) {
+    if raw_url.is_empty() || raw_url.contains(['\n', '\r']) {
         return None;
     }
-    let lower = url.to_ascii_lowercase();
-    if !lower.starts_with("http://") && !lower.starts_with("https://") {
+    let lower = raw_url.to_ascii_lowercase();
+    let allowed = lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("data:image/")
+        || lower.starts_with("file:///")
+        || lower.starts_with("~/")
+        || (lower.starts_with('/') && !lower.starts_with("//"))
+        || is_windows_absolute_path(raw_url);
+    if !allowed {
         return None;
     }
+    let url = raw_url.strip_prefix("file://").unwrap_or(raw_url);
     Some((alt, url.to_owned()))
+}
+
+fn is_windows_absolute_path(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'/' | b'\\')
+}
+
+/// Normalise prose-level citation transport markers and orphan `[n]` markers into a string the
+/// Markdown reader can parse without leaking protocol glyphs.
+fn preprocess_markdown(source: &str) -> String {
+    let normalized = source.replace("\r\n", "\n").replace('\r', "\n");
+    let (text, embedded_images) =
+        hermes_protocol::markers::extract_embedded_data_images(&normalized);
+    let without_reasoning = strip_reasoning_blocks(&text);
+    let mut out = strip_citations(&without_reasoning);
+    for image in embedded_images {
+        out.push_str("\n\n![attached image](");
+        out.push_str(&image);
+        out.push_str(")\n\n");
+    }
+    out
+}
+
+const REASONING_TAGS: &[&str] = &[
+    "think",
+    "thinking",
+    "reasoning",
+    "thought",
+    "reasoning_scratchpad",
+    "scratchpad",
+    "analysis",
+];
+
+fn strip_reasoning_blocks(text: &str) -> String {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out = String::new();
+    let mut prose = String::new();
+    let mut fixture: Option<(char, usize)> = None;
+    let flush_prose = |prose: &mut String, out: &mut String| {
+        if !prose.is_empty() {
+            out.push_str(&remove_reasoning_in_prose(prose));
+            prose.clear();
+        }
+    };
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if let Some((fence_char, fence_len)) = fixture {
+            out.push_str(line);
+            if index + 1 < lines.len() {
+                out.push('\n');
+            }
+            let run = trimmed.chars().take_while(|c| *c == fence_char).count();
+            if run >= fence_len && trimmed[run..].trim().is_empty() {
+                fixture = None;
+            }
+            continue;
+        }
+        if let Some(fence) = fence_marker(trimmed) {
+            let fence_char = trimmed.chars().next().unwrap_or('`');
+            flush_prose(&mut prose, &mut out);
+            out.push_str(line);
+            if index + 1 < lines.len() {
+                out.push('\n');
+            }
+            fixture = Some((fence_char, fence));
+            continue;
+        }
+        prose.push_str(line);
+        prose.push('\n');
+    }
+    flush_prose(&mut prose, &mut out);
+    out.trim_end_matches('\n').to_owned()
+}
+
+fn remove_reasoning_in_prose(text: &str) -> String {
+    let mut current = text.to_owned();
+    loop {
+        let lower = current.to_ascii_lowercase();
+        let Some((start, tag, open_end)) = find_reasoning_open(&lower) else {
+            break;
+        };
+        let close = format!("</{tag}>");
+        if let Some(relative) = lower[open_end..].find(&close) {
+            let end = open_end + relative + close.len();
+            let before = current[..start].chars().next_back();
+            let after = current[end..].chars().next();
+            let replacement = if before
+                .zip(after)
+                .is_some_and(|(a, b)| !a.is_whitespace() && !b.is_whitespace())
+            {
+                " "
+            } else {
+                ""
+            };
+            current.replace_range(start..end, replacement);
+            continue;
+        }
+        // An open tag at the start of a line is a streaming/unclosed reasoning block: hide the
+        // remainder of the prose segment. A tag named mid-sentence stays literal.
+        let line_start = current[..start]
+            .rfind('\n')
+            .map(|index| index + 1)
+            .unwrap_or(0);
+        if current[line_start..start].trim().is_empty() {
+            current.truncate(line_start);
+            break;
+        }
+        break;
+    }
+    // Remove stray closing tags at line ends/starts.
+    for tag in REASONING_TAGS {
+        let close = format!("</{tag}>");
+        let lower = current.to_ascii_lowercase();
+        let mut search = 0;
+        while let Some(relative) = lower[search..].find(&close) {
+            let start = search + relative;
+            let end = start + close.len();
+            let line_start = current[..start]
+                .rfind('\n')
+                .map(|index| index + 1)
+                .unwrap_or(0);
+            let line_end = current[end..]
+                .find('\n')
+                .map(|index| end + index)
+                .unwrap_or(current.len());
+            if current[line_start..start].trim().is_empty()
+                || current[end..line_end].trim().is_empty()
+            {
+                current.replace_range(start..end, "");
+                break;
+            }
+            search = end;
+        }
+    }
+    current
+}
+
+fn find_reasoning_open(lower: &str) -> Option<(usize, &'static str, usize)> {
+    let mut search = 0usize;
+    while let Some(relative) = lower[search..].find('<') {
+        let start = search + relative;
+        let rest = &lower[start + 1..];
+        for tag in REASONING_TAGS {
+            if rest.starts_with(tag) {
+                let after = start + 1 + tag.len();
+                if lower[after..].starts_with('>') {
+                    return Some((start, tag, after + 1));
+                }
+            }
+        }
+        search = start + 1;
+    }
+    None
+}
+
+fn strip_citations(text: &str) -> String {
+    let source_ids = collect_source_list_ids(text);
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut out = String::new();
+    let mut fixture: Option<(char, usize)> = None;
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if let Some((fence_char, fence_len)) = fixture {
+            out.push_str(line);
+            if index + 1 < lines.len() {
+                out.push('\n');
+            }
+            let run = trimmed.chars().take_while(|c| *c == fence_char).count();
+            if run >= fence_len && trimmed[run..].trim().is_empty() {
+                fixture = None;
+            }
+            continue;
+        }
+        if let Some(fence) = fence_marker(trimmed) {
+            let fence_char = trimmed.chars().next().unwrap_or('`');
+            out.push_str(line);
+            if index + 1 < lines.len() {
+                out.push('\n');
+            }
+            fixture = Some((fence_char, fence));
+            continue;
+        }
+        out.push_str(&strip_citations_in_line(line, &source_ids));
+        if index + 1 < lines.len() {
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn collect_source_list_ids(text: &str) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    let lines: Vec<&str> = text.split('\n').collect();
+    let mut header_index = None;
+    let mut in_fence = false;
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let heading = trimmed
+            .trim_start_matches('#')
+            .trim()
+            .trim_matches('*')
+            .trim()
+            .trim_end_matches(':')
+            .trim();
+        if heading.eq_ignore_ascii_case("sources") {
+            header_index = Some(index);
+        }
+    }
+    let Some(header_index) = header_index else {
+        return ids;
+    };
+    let mut in_fence = false;
+    for line in lines.iter().skip(header_index + 1) {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let line = trimmed.trim_start_matches(['-', '*', '+']).trim();
+        let Some(rest) = line.strip_prefix('[') else {
+            continue;
+        };
+        let Some((id_part, after)) = rest.split_once(']') else {
+            continue;
+        };
+        if !after.trim_start().starts_with("http://") && !after.trim_start().starts_with("https://")
+        {
+            continue;
+        }
+        if id_part
+            .split(',')
+            .all(|id| !id.trim().is_empty() && id.trim().chars().all(|c| c.is_ascii_digit()))
+        {
+            for id in id_part.split(',') {
+                ids.insert(id.trim().to_owned());
+            }
+        }
+    }
+    ids
+}
+
+fn strip_citations_in_line(line: &str, source_ids: &std::collections::HashSet<String>) -> String {
+    // Preserve inline code spans verbatim.
+    let mut out = String::new();
+    let mut rest = line;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('`') {
+            if let Some(end) = after.find('`') {
+                out.push('`');
+                out.push_str(&after[..end]);
+                out.push('`');
+                rest = &after[end + 1..];
+                continue;
+            }
+        }
+        let next_code = rest.find('`').unwrap_or(rest.len());
+        let segment = &rest[..next_code];
+        out.push_str(&strip_citations_in_prose(segment, source_ids));
+        rest = &rest[next_code..];
+    }
+    out
+}
+
+fn strip_citations_in_prose(
+    segment: &str,
+    source_ids: &std::collections::HashSet<String>,
+) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = segment.chars().collect();
+    let mut index = 0usize;
+    while index < chars.len() {
+        let ch = chars[index];
+        // Gemini grounding transport markers: U+E200 ... U+E201, optional `cite` after E200.
+        if ch == '\u{E200}' {
+            index += 1;
+            if chars
+                .get(index..index + 4)
+                .is_some_and(|slice| slice == ['c', 'i', 't', 'e'])
+            {
+                index += 4;
+            }
+            while index < chars.len() && chars[index] != '\u{E201}' {
+                index += 1;
+            }
+            if index < chars.len() {
+                index += 1;
+            }
+            continue;
+        }
+        if chars[index..].starts_with(&['c', 'i', 't', 'e', 't', 'u', 'r', 'n']) {
+            let start = index;
+            let mut cursor = index + 8;
+            let mut matched = false;
+            loop {
+                let digit_start = cursor;
+                while cursor < chars.len() && chars[cursor].is_ascii_digit() {
+                    cursor += 1;
+                }
+                if cursor == digit_start
+                    || !chars[cursor..].starts_with(&['s', 'e', 'a', 'r', 'c', 'h'])
+                {
+                    break;
+                }
+                cursor += 6;
+                let digit_start = cursor;
+                while cursor < chars.len() && chars[cursor].is_ascii_digit() {
+                    cursor += 1;
+                }
+                if cursor == digit_start {
+                    break;
+                }
+                matched = true;
+                if chars[cursor..].starts_with(&['t', 'u', 'r', 'n']) {
+                    continue;
+                }
+                break;
+            }
+            if matched {
+                index = cursor;
+                continue;
+            }
+            if index > start {
+                out.push(ch);
+                index += 1;
+                continue;
+            }
+        }
+        if ch == '[' {
+            if let Some((id_part, end)) = numeric_citation_at(&chars, index) {
+                let keep = id_part.split(',').all(|id| source_ids.contains(id.trim()));
+                if keep {
+                    out.extend(&chars[index..end]);
+                }
+                index = end;
+                continue;
+            }
+        }
+        out.push(ch);
+        index += 1;
+    }
+    out
+}
+
+fn numeric_citation_at(chars: &[char], start: usize) -> Option<(String, usize)> {
+    if start > 0 {
+        let previous = chars[start - 1];
+        if !(previous.is_alphanumeric()
+            || matches!(
+                previous,
+                ')' | ']' | '.' | ',' | '!' | '?' | ':' | ';' | '"' | '\'' | '”' | '’'
+            ))
+        {
+            return None;
+        }
+    }
+    let mut cursor = start + 1;
+    let mut body = String::new();
+    while cursor < chars.len() && chars[cursor] != ']' {
+        let c = chars[cursor];
+        if !(c.is_ascii_digit() || c == ',' || c.is_whitespace()) {
+            return None;
+        }
+        body.push(c);
+        cursor += 1;
+    }
+    if cursor >= chars.len() || body.trim().is_empty() {
+        return None;
+    }
+    if chars.get(cursor + 1) == Some(&'(') {
+        return None;
+    }
+    if !body
+        .split(',')
+        .all(|id| !id.trim().is_empty() && id.trim().chars().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some((body, cursor + 1))
+}
+
+fn parse_preview_line(trimmed: &str) -> Option<Block> {
+    let trimmed = trimmed.trim();
+    // `[Preview: label](#preview/...)` as a whole line.
+    if let Some(rest) = trimmed.strip_prefix("[Preview:") {
+        if let Some((label, target)) = rest.split_once("](#preview") {
+            let target = target.trim_end_matches(')').trim();
+            let target = target
+                .strip_prefix(':')
+                .or_else(|| target.strip_prefix('/'))
+                .unwrap_or(target);
+            let decoded = percent_decode(target);
+            let label = label.trim().to_owned();
+            return Some(Block::Preview {
+                label: if label.is_empty() {
+                    crate::media::display_name(&decoded)
+                } else {
+                    label
+                },
+                target: decoded,
+                height: None,
+            });
+        }
+    }
+    if let Some(attrs) = trimmed.strip_prefix("::preview") {
+        let attrs_text = attrs.trim();
+        if let Some(inner) = attrs_text
+            .strip_prefix('{')
+            .and_then(|rest| rest.strip_suffix('}'))
+        {
+            let attrs = parse_directive_attrs(inner);
+            let target = attrs
+                .iter()
+                .find(|(key, _)| key == "file" || key == "target")
+                .map(|(_, value)| percent_decode(value))
+                .unwrap_or_default();
+            if !target.is_empty() {
+                let height = attrs
+                    .iter()
+                    .find(|(key, _)| key == "height")
+                    .and_then(|(_, value)| value.trim().parse::<u32>().ok())
+                    .map(|height| height.clamp(120, 1200));
+                return Some(Block::Preview {
+                    label: crate::media::display_name(&target),
+                    target,
+                    height,
+                });
+            }
+        }
+    }
+    None
+}
+
+fn parse_directive_line(trimmed: &str) -> Option<Block> {
+    let trimmed = trimmed.trim();
+    let rest = trimmed.strip_prefix("::")?;
+    let name_len = rest
+        .chars()
+        .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-')
+        .count();
+    if name_len == 0 {
+        return None;
+    }
+    let name = &rest[..name_len];
+    let after = &rest[name_len..];
+    if name == "preview" {
+        return None;
+    }
+    let attrs_text = after
+        .strip_prefix('{')
+        .and_then(|rest| rest.strip_suffix('}'))?;
+    if rest[..name_len].is_empty() {
+        return None;
+    }
+    Some(Block::Directive {
+        name: name.to_owned(),
+        attrs: parse_directive_attrs(attrs_text),
+        source: trimmed.to_owned(),
+    })
+}
+
+fn parse_directive_attrs(input: &str) -> Vec<(String, String)> {
+    let mut attrs = Vec::new();
+    let mut rest = input.trim();
+    while !rest.is_empty() {
+        let key_len = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .count();
+        if key_len == 0 {
+            break;
+        }
+        let key = rest[..key_len].to_owned();
+        rest = rest[key_len..].trim_start();
+        let Some(after_eq) = rest.strip_prefix('=') else {
+            break;
+        };
+        rest = after_eq.trim_start();
+        let value = if let Some(after_quote) = rest.strip_prefix('"') {
+            if let Some(end) = after_quote.find('"') {
+                let value = after_quote[..end].to_owned();
+                rest = after_quote[end + 1..].trim_start();
+                value
+            } else {
+                break;
+            }
+        } else if let Some(after_quote) = rest.strip_prefix('\'') {
+            if let Some(end) = after_quote.find('\'') {
+                let value = after_quote[..end].to_owned();
+                rest = after_quote[end + 1..].trim_start();
+                value
+            } else {
+                break;
+            }
+        } else {
+            let end = rest.find(|c: char| c.is_whitespace()).unwrap_or(rest.len());
+            let value = rest[..end].to_owned();
+            rest = rest[end..].trim_start();
+            value
+        };
+        attrs.push((key, value));
+    }
+    attrs
+}
+
+fn parse_math_block(lines: &[&str], index: usize) -> Option<(Block, usize)> {
+    let line = lines.get(index)?;
+    let trimmed = line.trim();
+    if let Some(inner) = trimmed
+        .strip_prefix("$$")
+        .and_then(|rest| rest.strip_suffix("$$"))
+        .filter(|inner| !inner.contains("$$"))
+        .filter(|inner| !inner.trim().is_empty() && trimmed.len() > 4)
+    {
+        return Some((
+            Block::Math {
+                expression: inner.trim().to_owned(),
+            },
+            1,
+        ));
+    }
+    if trimmed == "$$" || trimmed == "\\[" {
+        let close = if trimmed == "$$" { "$$" } else { "\\]" };
+        let mut expression = Vec::new();
+        let mut cursor = index + 1;
+        while cursor < lines.len() {
+            if lines[cursor].trim() == close {
+                return Some((
+                    Block::Math {
+                        expression: expression.join("\n").trim().to_owned(),
+                    },
+                    cursor - index + 1,
+                ));
+            }
+            expression.push(lines[cursor]);
+            cursor += 1;
+        }
+        return None;
+    }
+    // Hugging display math: `$$\begin{aligned}` … `\end{aligned}$$` (and `\[ … \]`).
+    for (open, close) in [("$$", "$$"), ("\\[", "\\]")] {
+        if let Some(first) = trimmed.strip_prefix(open)
+            && !first.is_empty()
+            && !first.ends_with(close)
+        {
+            let mut pieces = vec![first.trim_end().to_owned()];
+            let mut cursor = index + 1;
+            while cursor < lines.len() {
+                let current = lines[cursor].trim();
+                if let Some(last) = current.strip_suffix(close) {
+                    if !last.trim().is_empty() {
+                        pieces.push(last.trim_end().to_owned());
+                    }
+                    return Some((
+                        Block::Math {
+                            expression: pieces.join("\n").trim().to_owned(),
+                        },
+                        cursor - index + 1,
+                    ));
+                }
+                pieces.push(lines[cursor].to_owned());
+                cursor += 1;
+            }
+            return None;
+        }
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("\\[")
+        .and_then(|rest| rest.strip_suffix("\\]"))
+    {
+        return Some((
+            Block::Math {
+                expression: inner.trim().to_owned(),
+            },
+            1,
+        ));
+    }
+    None
+}
+
+fn parse_media_reference_line(trimmed: &str) -> Option<Block> {
+    if let Some((kind, value)) = parse_reference_token(trimmed) {
+        let normalized = crate::media::normalize_source(&value);
+        if kind == "image" && !value.is_empty() && value.chars().all(|c| !c.is_whitespace()) {
+            return Some(Block::Image {
+                alt: image_label(&normalized),
+                url: normalized,
+            });
+        }
+        if kind == "file" {
+            if crate::media::is_image_path(&normalized) {
+                return Some(Block::Image {
+                    alt: image_label(&normalized),
+                    url: normalized,
+                });
+            }
+            if crate::media::is_audio_path(&normalized) || crate::media::is_video_path(&normalized)
+            {
+                return Some(Block::Media { path: normalized });
+            }
+        }
+    }
+    None
+}
+
+fn parse_reference_token(trimmed: &str) -> Option<(String, String)> {
+    let rest = trimmed.strip_prefix('@')?;
+    let (kind, after) = rest.split_once(':')?;
+    if !matches!(
+        kind,
+        "file" | "folder" | "url" | "image" | "tool" | "line" | "terminal" | "session"
+    ) {
+        return None;
+    }
+    let (value, consumed) = parse_reference_value(after)?;
+    if consumed != after.len() {
+        return None;
+    }
+    Some((kind.to_owned(), value))
+}
+
+fn parse_reference_value(rest: &str) -> Option<(String, usize)> {
+    let rest = rest.trim_end();
+    if rest.is_empty() {
+        return None;
+    }
+    if let Some(quote) = rest
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '`' | '"' | '\''))
+    {
+        let after = &rest[quote.len_utf8()..];
+        let end = after.find(quote)?;
+        return Some((
+            after[..end].trim().to_owned(),
+            quote.len_utf8() + end + quote.len_utf8(),
+        ));
+    }
+    let value = rest.trim_end_matches([',', '.', ';', '!', '?']).trim();
+    if value.is_empty() {
+        return None;
+    }
+    Some((value.to_owned(), value.len()))
+}
+
+fn image_label(path: &str) -> String {
+    crate::media::display_name(path)
+}
+
+pub(crate) fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn table_start(lines: &[&str], index: usize) -> Option<(Vec<String>, Vec<TableAlign>)> {
@@ -427,8 +1168,80 @@ fn list_item(trimmed: &str) -> Option<(&str, &str)> {
 /// ranges are UTF-8 byte offsets into `Inline::text` (what Rune's `rich` takes). Explicit
 /// Markdown links and bare http(s)/email addresses become clickable link ranges.
 pub fn parse_inline(source: &str) -> Inline {
+    let cleaned = strip_transport_markers(source);
     let mut out = Inline::default();
-    parse_inline_segment(source, InlineStyle::default(), &mut out, true);
+    parse_inline_segment(&cleaned, InlineStyle::default(), &mut out, true);
+    out
+}
+
+/// Remove Gemini grounding transport markers (`\u{E200}…\u{E201}` and bare
+/// `citeturn<n>search<m>` runs) even when the text bypassed block preprocessing.
+fn strip_transport_markers(source: &str) -> String {
+    if !source.contains('\u{E200}') && !source.contains("citeturn") {
+        return source.to_owned();
+    }
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix('`')
+            && let Some(end) = after.find('`')
+        {
+            out.push('`');
+            out.push_str(&after[..end]);
+            out.push('`');
+            rest = &after[end + 1..];
+            continue;
+        }
+        if let Some(after) = rest.strip_prefix('\u{E200}') {
+            let skip = after
+                .find('\u{E201}')
+                .map(|end| end + '\u{E201}'.len_utf8());
+            rest = skip.map(|consumed| &after[consumed..]).unwrap_or(after);
+            continue;
+        }
+        if rest.starts_with("citeturn") {
+            let mut cursor = "citeturn".len();
+            let mut valid = false;
+            loop {
+                let digits_start = cursor;
+                while rest[cursor..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+                {
+                    cursor += rest[cursor..].chars().next().unwrap().len_utf8();
+                }
+                if cursor == digits_start || !rest[cursor..].starts_with("search") {
+                    break;
+                }
+                cursor += "search".len();
+                let search_start = cursor;
+                while rest[cursor..]
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_digit())
+                {
+                    cursor += rest[cursor..].chars().next().unwrap().len_utf8();
+                }
+                if cursor == search_start {
+                    break;
+                }
+                valid = true;
+                if rest[cursor..].starts_with("turn") {
+                    cursor += "turn".len();
+                    continue;
+                }
+                break;
+            }
+            if valid {
+                rest = &rest[cursor..];
+                continue;
+            }
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        rest = &rest[ch.len_utf8()..];
+    }
     out
 }
 
@@ -445,6 +1258,85 @@ fn parse_inline_segment(source: &str, style: InlineStyle, out: &mut Inline, auto
                 start,
                 end,
                 target: url,
+            });
+            rest = &rest[consumed..];
+            continue;
+        }
+        // Preview-pane markdown links are internal UI targets, never visible prose.
+        if let Some(consumed) = parse_preview_markdown_consumed(rest) {
+            rest = &rest[consumed..];
+            continue;
+        }
+        if let Some((value, consumed)) = parse_inline_math(rest) {
+            let mut math_style = style;
+            math_style.code = true;
+            push_styled(out, &value, math_style, false);
+            rest = &rest[consumed..];
+            continue;
+        }
+        if let Some((kind, id, label, consumed)) = parse_hermes_reference(rest) {
+            let start = out.text.len();
+            push_styled(out, &label, style, false);
+            let end = out.text.len();
+            out.mentions.push(InlineMention {
+                start,
+                end,
+                kind: kind.clone(),
+                id: id.clone(),
+                label: label.clone(),
+            });
+            if kind == "url" {
+                if let Some(target) = link_target(&id) {
+                    out.links.push(InlineLink { start, end, target });
+                }
+            } else if kind == "session" {
+                out.links.push(InlineLink {
+                    start,
+                    end,
+                    target: format!("#session/{}", id),
+                });
+            }
+            rest = &rest[consumed..];
+            continue;
+        }
+        if let Some((kind, id, label, consumed)) = parse_canonical_directive(rest) {
+            let start = out.text.len();
+            push_styled(out, &label, style, false);
+            let end = out.text.len();
+            out.mentions.push(InlineMention {
+                start,
+                end,
+                kind,
+                id,
+                label,
+            });
+            rest = &rest[consumed..];
+            continue;
+        }
+        if let Some((label, consumed)) = parse_slash_skill(rest, &out.text) {
+            let start = out.text.len();
+            push_styled(out, &label, style, false);
+            let end = out.text.len();
+            out.mentions.push(InlineMention {
+                start,
+                end,
+                kind: "skill".to_owned(),
+                id: format!("/{label}"),
+                label,
+            });
+            rest = &rest[consumed..];
+            continue;
+        }
+        if let Some((label, id, consumed)) = parse_blob_image(rest) {
+            let start = out.text.len();
+            push_styled(out, &label, style, false);
+            let end = out.text.len();
+            out.mentions.push(InlineMention {
+                start,
+                end,
+                kind: "image".to_owned(),
+                id,
+                label,
             });
             rest = &rest[consumed..];
             continue;
@@ -515,19 +1407,246 @@ fn parse_inline_segment(source: &str, style: InlineStyle, out: &mut Inline, auto
             }
         }
         // Plain text up to the next Markdown punctuation, so the common path is one push.
-        let mut next = rest
-            .char_indices()
-            .skip(1)
-            .find(|(_, c)| matches!(c, '`' | '*' | '~' | '['))
-            .map(|(offset, _)| offset)
-            .unwrap_or(rest.len());
-        let first_len = rest.chars().next().map(char::len_utf8).unwrap_or(0);
-        if let Some(offset) = rest[first_len..].find("@url:") {
-            next = next.min(first_len + offset);
-        }
+        let next = next_inline_special(rest, &out.text).unwrap_or(rest.len());
         push_styled(out, &rest[..next], style, autolink);
         rest = &rest[next..];
     }
+}
+
+fn next_inline_special(rest: &str, before: &str) -> Option<usize> {
+    let first_len = rest.chars().next().map(char::len_utf8).unwrap_or(0);
+    for (offset, ch) in rest.char_indices().skip(1) {
+        let candidate = &rest[offset..];
+        let hit = match ch {
+            '`' | '*' | '~' | '[' => true,
+            '$' | '\\' => parse_inline_math(candidate).is_some(),
+            '@' => parse_hermes_reference(candidate).is_some(),
+            ':' => parse_canonical_directive(candidate).is_some(),
+            '/' => {
+                let previous = rest[..offset]
+                    .chars()
+                    .next_back()
+                    .or_else(|| before.chars().next_back());
+                previous.is_none_or(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{'))
+                    && candidate[1..]
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_alphabetic())
+            }
+            _ => false,
+        };
+        if hit {
+            return Some(offset);
+        }
+        if offset >= first_len && ch.is_whitespace() {
+            // Nothing to do; keeps the scanner linear without special cases.
+        }
+    }
+    None
+}
+
+fn parse_preview_markdown_consumed(rest: &str) -> Option<usize> {
+    if !rest.starts_with("[Preview:") {
+        return None;
+    }
+    let close = rest.find("](#preview")?;
+    let tail = &rest[close + 2..];
+    let end = tail.find(')')?;
+    Some(close + 2 + end + 1)
+}
+
+fn parse_inline_math(rest: &str) -> Option<(String, usize)> {
+    if let Some(after) = rest.strip_prefix("\\(") {
+        let end = after.find("\\)")?;
+        let body = after[..end].trim();
+        if !body.is_empty() {
+            return Some((body.to_owned(), 2 + end + 2));
+        }
+    }
+    if let Some(after) = rest.strip_prefix('$') {
+        if after.starts_with('$') || after.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let mut end = None;
+        let mut escaped = false;
+        for (offset, ch) in after.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == '$' {
+                end = Some(offset);
+                break;
+            }
+            if ch == '\n' {
+                return None;
+            }
+        }
+        let end = end?;
+        let body = &after[..end];
+        if body.is_empty()
+            || body.ends_with(char::is_whitespace)
+            || (body.chars().next().is_some_and(|c| c.is_ascii_digit())
+                && !body.contains(['^', '_', '\\', '=', '+', '/', '*', '{', '}']))
+        {
+            return None;
+        }
+        return Some((body.to_owned(), 1 + end + 1));
+    }
+    None
+}
+
+fn parse_hermes_reference(rest: &str) -> Option<(String, String, String, usize)> {
+    let after_at = rest.strip_prefix('@')?;
+    let colon = after_at.find(':')?;
+    let kind = &after_at[..colon];
+    if !matches!(
+        kind,
+        "file" | "folder" | "url" | "image" | "tool" | "line" | "terminal" | "session"
+    ) {
+        return None;
+    }
+    let after_colon = &after_at[colon + 1..];
+    let (value, value_consumed) = if let Some(quote) = after_colon
+        .chars()
+        .next()
+        .filter(|c| matches!(c, '`' | '"' | '\''))
+    {
+        let quoted = &after_colon[quote.len_utf8()..];
+        let end = quoted.find(quote)?;
+        (
+            quoted[..end].trim().to_owned(),
+            quote.len_utf8() + end + quote.len_utf8(),
+        )
+    } else {
+        let end = after_colon
+            .find(char::is_whitespace)
+            .unwrap_or(after_colon.len());
+        let raw = &after_colon[..end];
+        let trimmed = raw.trim_end_matches([',', '.', ';', '!', '?']);
+        if trimmed.is_empty() {
+            return None;
+        }
+        (trimmed.to_owned(), trimmed.len())
+    };
+    let consumed = 1 + colon + 1 + value_consumed;
+    let label = reference_label(kind, &value);
+    Some((kind.to_owned(), value, label, consumed))
+}
+
+fn reference_label(kind: &str, value: &str) -> String {
+    match kind {
+        "terminal" => value.to_owned(),
+        "session" => {
+            let session = value.rsplit('/').next().unwrap_or(value);
+            if session.chars().count() > 10 {
+                format!("{}…", session.chars().take(8).collect::<String>())
+            } else {
+                session.to_owned()
+            }
+        }
+        "url" => value
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .trim_start_matches("www.")
+            .to_owned(),
+        _ => value.trim_start_matches("./").to_owned(),
+    }
+}
+
+fn parse_canonical_directive(rest: &str) -> Option<(String, String, String, usize)> {
+    let after_colon = rest.strip_prefix(':')?;
+    if after_colon.starts_with(':') {
+        return None;
+    }
+    let type_len = after_colon
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .count();
+    if type_len == 0 {
+        return None;
+    }
+    let kind = &after_colon[..type_len];
+    let after_kind = &after_colon[type_len..];
+    let after_open = after_kind.strip_prefix('[')?;
+    let close = after_open.find(']')?;
+    let value = after_open[..close].trim().to_owned();
+    if value.is_empty() {
+        return None;
+    }
+    let mut consumed = 1 + type_len + 1 + close + 1;
+    let mut label = value.clone();
+    if let Some(attr_rest) = after_open[close + 1..].strip_prefix('{') {
+        if let Some(end) = attr_rest.find('}') {
+            let attrs = &attr_rest[..end];
+            for pair in attrs.split_whitespace() {
+                if let Some(name) = pair.strip_prefix("name=") {
+                    let name = name.trim_matches(['"', '\'']);
+                    if !name.is_empty() {
+                        label = name.to_owned();
+                    }
+                }
+            }
+            consumed += 1 + end + 1;
+        }
+    }
+    Some((kind.to_owned(), value, label, consumed))
+}
+
+fn parse_slash_skill(rest: &str, before: &str) -> Option<(String, usize)> {
+    if !rest.starts_with('/') {
+        return None;
+    }
+    if before
+        .chars()
+        .next_back()
+        .is_some_and(|c| !c.is_whitespace() && !matches!(c, '(' | '[' | '{'))
+    {
+        return None;
+    }
+    let after = &rest[1..];
+    let name_len = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+        .count();
+    if name_len == 0
+        || !after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic())
+    {
+        return None;
+    }
+    if after[name_len..].starts_with('/') {
+        return None;
+    }
+    let label = after[..name_len].to_owned();
+    Some((label, 1 + name_len))
+}
+
+fn parse_blob_image(rest: &str) -> Option<(String, String, usize)> {
+    let body = rest.strip_prefix("![")?;
+    let label_end = body.find("](")?;
+    let label = body[..label_end].trim().to_owned();
+    let after = &body[label_end + 2..];
+    let close = after.find(')')?;
+    let target = after[..close].trim();
+    if !target.starts_with("blob:") {
+        return None;
+    }
+    Some((
+        if label.is_empty() {
+            "image".to_owned()
+        } else {
+            label
+        },
+        target.to_owned(),
+        2 + label_end + 2 + close + 1,
+    ))
 }
 
 /// Hermes `@url:` references (`@url:` followed by a backtick/single/double quoted or bare
@@ -585,8 +1704,16 @@ fn push_styled(out: &mut Inline, text: &str, style: InlineStyle, autolink: bool)
 }
 
 fn link_target(raw: &str) -> Option<String> {
-    let raw = raw.trim().trim_matches(['<', '>']);
-    if raw.is_empty() || raw.chars().any(char::is_whitespace) {
+    let trimmed = raw.trim();
+    let (raw, spaced) = if let Some(inner) = trimmed
+        .strip_prefix('<')
+        .and_then(|rest| rest.strip_suffix('>'))
+    {
+        (inner.trim(), true)
+    } else {
+        (trimmed, false)
+    };
+    if raw.is_empty() || (!spaced && raw.chars().any(char::is_whitespace)) {
         return None;
     }
     let lower = raw.to_ascii_lowercase();
@@ -598,6 +1725,20 @@ fn link_target(raw: &str) -> Option<String> {
     }
     if is_email_address(raw) {
         return Some(format!("mailto:{raw}"));
+    }
+    if lower.starts_with("#session/")
+        || lower.starts_with("#preview/")
+        || lower.starts_with("#preview:")
+        || lower.starts_with("#media:")
+    {
+        return Some(raw.to_owned());
+    }
+    if lower.starts_with("file:///")
+        || lower.starts_with("~/")
+        || (lower.starts_with('/') && !lower.starts_with("//"))
+        || is_windows_absolute_path(raw)
+    {
+        return Some(raw.to_owned());
     }
     None
 }
@@ -996,7 +2137,10 @@ mod tests {
         assert!(matches!(&blocks[3], Block::Code { code, .. } if code.contains("![not an image]")));
         assert_eq!(
             parse_blocks("![local](/tmp/a.png)"),
-            vec![Block::Paragraph("![local](/tmp/a.png)".to_owned())]
+            vec![Block::Image {
+                alt: "local".to_owned(),
+                url: "/tmp/a.png".to_owned(),
+            }]
         );
     }
 
@@ -1101,5 +2245,243 @@ mod tests {
             assert!(code.is_char_boundary(span.start) && code.is_char_boundary(span.end));
             offset = span.end;
         }
+    }
+    #[test]
+    fn references_canonical_directives_and_skills_become_mentions() {
+        let inline = parse_inline(
+            "See @file:src/main.rs and @folder:\"My Docs\" plus @tool:read @line:src/main.rs:12 @terminal:bash and @session:work/abc123456789 and :skill[release]{name=Release} and /work then /usr/local/bin",
+        );
+        let kinds: Vec<&str> = inline
+            .mentions
+            .iter()
+            .map(|mention| mention.kind.as_str())
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                "file", "folder", "tool", "line", "terminal", "session", "skill", "skill"
+            ]
+        );
+        let canonical = &inline.mentions[6];
+        assert_eq!(
+            (
+                canonical.kind.as_str(),
+                canonical.id.as_str(),
+                canonical.label.as_str()
+            ),
+            ("skill", "release", "Release")
+        );
+        let skill = &inline.mentions[7];
+        assert_eq!((skill.id.as_str(), skill.label.as_str()), ("/work", "work"));
+        assert!(inline.text.contains("/usr/local/bin"));
+        // Mid-sentence slash paths stay plain text.
+        assert_eq!(inline.mentions.len(), 8);
+        assert!(
+            inline
+                .mentions
+                .iter()
+                .any(|mention| mention.kind == "folder" && mention.id == "My Docs")
+        );
+        // Session refs carry an internal link target.
+        assert!(
+            inline
+                .links
+                .iter()
+                .any(|link| link.target == "#session/work/abc123456789")
+        );
+        // A URL reference is still a clickable URL.
+        let url = parse_inline("open @url:`https://example.test/ab`");
+        assert_eq!(url.text, "open https://example.test/ab");
+        // Canonical directive supports a name label.
+        let canonical = parse_inline("see :file[src/lib.rs]{name=Lib}");
+        assert_eq!(canonical.text, "see Lib");
+        assert_eq!(canonical.mentions[0].kind, "file");
+        assert_eq!(canonical.mentions[0].id, "src/lib.rs");
+    }
+
+    #[test]
+    fn embedded_data_images_become_image_blocks() {
+        let data = format!("data:image/png;base64,{}", "A".repeat(120));
+        let blocks = parse_blocks(&format!(
+            "describe this{{\"type\":\"image_url\",\"image_url\":{{\"url\":\"{data}\"}}}} thanks"
+        ));
+        assert!(
+            blocks
+                .iter()
+                .any(|block| matches!(block, Block::Image { url, .. } if url == &data))
+        );
+        let paragraph = blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Paragraph(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            paragraph.contains("describe thisthanks") || paragraph.contains("describe this thanks")
+        );
+        assert!(!paragraph.contains("image_url"));
+    }
+
+    #[test]
+    fn local_images_audio_and_preview_directives_parse_as_media() {
+        assert_eq!(
+            parse_blocks("![cat](~/pics/cat.png)"),
+            vec![Block::Image {
+                alt: "cat".to_owned(),
+                url: "~/pics/cat.png".to_owned(),
+            }]
+        );
+        assert_eq!(
+            parse_blocks("![cat](<~/pics/cat one.png>)"),
+            vec![Block::Image {
+                alt: "cat".to_owned(),
+                url: "~/pics/cat one.png".to_owned(),
+            }]
+        );
+        assert_eq!(
+            parse_blocks("@file:/tmp/clip.mp4"),
+            vec![Block::Media {
+                path: "/tmp/clip.mp4".to_owned()
+            }]
+        );
+        assert_eq!(
+            parse_blocks("MEDIA:/tmp/audio.flac"),
+            vec![Block::Media {
+                path: "/tmp/audio.flac".to_owned()
+            }]
+        );
+        assert_eq!(
+            parse_blocks("@file:file:///tmp/photo.png"),
+            vec![Block::Image {
+                alt: "photo.png".to_owned(),
+                url: "/tmp/photo.png".to_owned(),
+            }]
+        );
+        assert_eq!(
+            parse_blocks("@image:/tmp/shot.png"),
+            vec![Block::Image {
+                alt: "shot.png".to_owned(),
+                url: "/tmp/shot.png".to_owned(),
+            }]
+        );
+        assert_eq!(
+            parse_blocks("::preview{file=\"notes.md\" height=\"300\"}"),
+            vec![Block::Preview {
+                target: "notes.md".to_owned(),
+                label: "notes.md".to_owned(),
+                height: Some(300),
+            }]
+        );
+        assert_eq!(
+            parse_blocks("[Preview: report](#preview/%2Ftmp%2Freport.pdf)"),
+            vec![Block::Preview {
+                target: "/tmp/report.pdf".to_owned(),
+                label: "report".to_owned(),
+                height: None,
+            }]
+        );
+        assert_eq!(
+            parse_blocks("::weather{city=\"Paris\" unit=\"c\"}"),
+            vec![Block::Directive {
+                name: "weather".to_owned(),
+                attrs: vec![
+                    ("city".to_owned(), "Paris".to_owned()),
+                    ("unit".to_owned(), "c".to_owned()),
+                ],
+                source: "::weather{city=\"Paris\" unit=\"c\"}".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn math_reasoning_citations_and_file_links_are_normalised() {
+        let inline = parse_inline("Energy $E = mc^2$ and \\(x^2\\), price $5 and $10 stays prose.");
+        assert!(inline.text.contains("E = mc^2"));
+        assert!(inline.text.contains("x^2"));
+        assert!(inline.text.contains("$5 and $10"));
+        assert!(inline.spans.iter().any(|span| span.style.code));
+
+        let blocks = parse_blocks("$$\n\\frac{a}{b}\n$$\n\n\\[x+y\\]\n\n$$z = 1$$\n");
+        let expressions: Vec<&str> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Math { expression } => Some(expression.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(expressions, ["\\frac{a}{b}", "x+y", "z = 1"]);
+
+        let reasoning = parse_blocks(
+            "<think>secret chain of thought</think>Visible answer.\n\n```\n<think>code stays</think>\n```",
+        );
+        assert!(
+            reasoning
+                .iter()
+                .all(|block| !format!("{block:?}").contains("secret chain"))
+        );
+        assert!(
+            reasoning
+                .iter()
+                .any(|block| matches!(block, Block::Code { code, .. } if code.contains("<think>code stays</think>")))
+        );
+
+        let cited =
+            parse_blocks("Fact [1] and orphan[9].\n\n## Sources\n\n[1] https://example.test/a\n");
+        let paragraph = cited
+            .iter()
+            .find_map(|block| match block {
+                Block::Paragraph(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .unwrap_or("");
+        assert!(paragraph.contains("Fact [1]"));
+        assert!(!paragraph.contains("[9]"));
+        assert!(!paragraph.contains('\u{E200}'));
+
+        let gemini = parse_inline("Answer\u{E200}citeturn0search01\u{E201}.");
+        assert_eq!(gemini.text, "Answer.");
+
+        let link =
+            parse_inline("See [report](/tmp/report.pdf) and [notes](file:///home/u/notes.md).");
+        let targets: Vec<&str> = link.links.iter().map(|link| link.target.as_str()).collect();
+        assert_eq!(targets, ["/tmp/report.pdf", "file:///home/u/notes.md"]);
+    }
+
+    #[test]
+    fn hugging_display_math_and_escaped_inline_dollars_parse() {
+        let blocks = parse_blocks("$$\\begin{aligned}\nx &= 1\n\\end{aligned}$$\n\n$$\na+b\n$$");
+        let expressions: Vec<&str> = blocks
+            .iter()
+            .filter_map(|block| match block {
+                Block::Math { expression } => Some(expression.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(expressions.len(), 2);
+        assert!(expressions[0].contains("\\begin{aligned}"));
+        assert!(expressions[0].ends_with("\\end{aligned}"));
+        assert_eq!(expressions[1], "a+b");
+        let inline = parse_inline("cost $x + \\$5$ end");
+        assert!(inline.text.contains("x + \\$5"));
+    }
+
+    #[test]
+    fn angle_bracket_file_links_keep_spaces() {
+        let inline =
+            parse_inline("See [notes](<~/My Notes/todo.md>) and [report](</tmp/My Report.pdf>).");
+        let targets: Vec<&str> = inline
+            .links
+            .iter()
+            .map(|link| link.target.as_str())
+            .collect();
+        assert_eq!(targets, ["~/My Notes/todo.md", "/tmp/My Report.pdf"]);
+    }
+
+    #[test]
+    fn preview_markers_in_prose_are_removed_from_visible_text() {
+        let inline = parse_inline("Look [Preview: report](#preview/%2Ftmp%2Freport.pdf) now");
+        assert_eq!(inline.text, "Look  now");
     }
 }

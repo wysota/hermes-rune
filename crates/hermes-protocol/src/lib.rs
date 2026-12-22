@@ -11,6 +11,7 @@ pub mod auth;
 pub mod client;
 pub mod error;
 pub mod hermes_config;
+pub mod markers;
 pub mod model;
 mod notice;
 pub mod requests;
@@ -57,4 +58,4 @@ pub use requests::{
     scoped_params, session_delete_params, session_list_params, show_reasoning_config_set_params,
     steer_params, submit_prompt_params, submit_prompt_params_with_attachments,
 };
-pub use timeline::{Entry, EntryRole, EntryStatus, Timeline, ToolGroup};
+pub use timeline::{Entry, EntryNotice, EntryRole, EntryStatus, Timeline, ToolGroup};

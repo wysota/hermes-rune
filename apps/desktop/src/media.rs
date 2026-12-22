@@ -14,10 +14,12 @@ pub const IMAGE_EXTENSIONS: &[&str] = &[
 /// Extensions the Hermes `MEDIA:` convention recognises as deliverable files (used to find the
 /// end of an unquoted path that contains spaces).
 const DELIVERABLE_EXTENSIONS: &[&str] = &[
-    "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "svgz", "avif", "ico", "pdf", "md",
-    "markdown", "txt", "csv", "tsv", "json", "yaml", "yml", "xml", "html", "docx", "xlsx", "pptx",
-    "zip", "tar", "gz", "mp3", "wav", "ogg", "opus", "flac", "m4a", "mp4", "webm", "mov", "mkv",
-    "avi",
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "tiff", "svg", "svgz", "avif", "ico", "mp4", "mov",
+    "avi", "mkv", "webm", "3gp", "mp3", "m2a", "wav", "ogg", "opus", "flac", "m4a", "aac", "aiff",
+    "aif", "wma", "pdf", "docx", "doc", "odt", "rtf", "txt", "md", "markdown", "epub", "xlsx",
+    "xls", "ods", "csv", "tsv", "json", "xml", "yaml", "yml", "kmz", "kml", "geojson", "gpx",
+    "pptx", "ppt", "odp", "key", "zip", "tar", "gz", "tgz", "bz2", "xz", "7z", "rar", "apk", "ipa",
+    "html", "htm",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,6 +56,20 @@ pub fn media_kind(path: &str) -> MediaKind {
 
 pub fn is_image_path(path: &str) -> bool {
     media_kind(path) == MediaKind::Image
+}
+
+pub fn is_audio_path(path: &str) -> bool {
+    matches!(
+        extension(path).as_deref(),
+        Some("mp3" | "wav" | "ogg" | "opus" | "flac" | "m4a" | "aac" | "aiff" | "wma")
+    )
+}
+
+pub fn is_video_path(path: &str) -> bool {
+    matches!(
+        extension(path).as_deref(),
+        Some("mp4" | "webm" | "mov" | "mkv" | "avi" | "m4v")
+    )
 }
 
 /// MIME type of image bytes the gateway's attachment admission accepts, sniffed from magic bytes.
@@ -510,6 +526,9 @@ mod tests {
         );
         assert!(!is_image_path("/tmp/report.pdf"));
         assert!(is_image_path("/tmp/photo.JPG"));
+        assert!(is_audio_path("/tmp/track.MP3"));
+        assert!(is_video_path("/tmp/clip.mov"));
+        assert!(!is_audio_path("/tmp/notes.txt"));
         assert_eq!(display_name("/tmp/demo clip.png"), "demo clip.png");
         assert_eq!(normalize_source("file:///tmp/a.png"), "/tmp/a.png");
     }

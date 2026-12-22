@@ -484,6 +484,8 @@ pub struct State {
     pub model_option_busy: bool,
     /// Inline media decoded from `MEDIA:` directives in assistant replies.
     pub media: crate::media::MediaStore,
+    /// Local audio/video players for `MEDIA:` / `@file:` media shown in the transcript.
+    pub media_players: HashMap<String, rune::Player>,
     /// Files/images staged in the composer for the next turn.
     pub attachments: Vec<ComposerAttachment>,
     /// Active edit-and-resend target for the latest user turn.
@@ -662,6 +664,7 @@ impl State {
             service_tier: String::new(),
             model_option_busy: false,
             media: crate::media::MediaStore::default(),
+            media_players: HashMap::new(),
             attachments: Vec::new(),
             editing: None,
             drop_hover: false,
@@ -1154,6 +1157,7 @@ impl State {
     pub fn clear_media_cache(&mut self) {
         let items = self.media.len();
         self.media = crate::media::MediaStore::default();
+        self.media_players.clear();
         self.note = Some(format!("Cleared {items} cached media item(s)."));
     }
 
@@ -3879,6 +3883,7 @@ impl State {
     /// current transcript.
     pub fn sync_media(&mut self) {
         let mut paths = Vec::new();
+        let mut playable = Vec::new();
         for entry in self.timeline.entries() {
             if entry.role == hermes_protocol::EntryRole::Assistant {
                 for block in crate::markdown::parse_blocks(&entry.text) {
@@ -3888,10 +3893,25 @@ impl State {
                         {
                             paths.push(path);
                         }
+                        crate::markdown::Block::Media { path }
+                            if (crate::media::is_audio_path(&path)
+                                || crate::media::is_video_path(&path))
+                                && !playable.contains(&path) =>
+                        {
+                            playable.push(path);
+                        }
                         crate::markdown::Block::Image { url, .. }
-                            if crate::media::is_external_url(&url) && !paths.contains(&url) =>
+                            if (crate::media::is_external_url(&url)
+                                || crate::media::is_image_path(&url)
+                                || url.starts_with("data:image/"))
+                                && !paths.contains(&url) =>
                         {
                             paths.push(url);
+                        }
+                        crate::markdown::Block::Preview { target, .. }
+                            if crate::media::is_image_path(&target) && !paths.contains(&target) =>
+                        {
+                            paths.push(target);
                         }
                         _ => {}
                     }
@@ -3956,6 +3976,70 @@ impl State {
                 });
             });
         }
+        for path in playable {
+            if self.media_players.contains_key(&path) {
+                continue;
+            }
+            let Some(local) = local_media_path(&path) else {
+                continue;
+            };
+            if !std::path::Path::new(&local).is_file() {
+                continue;
+            }
+            let source: rune::MediaSource = local.into();
+            let clip = if crate::media::is_audio_path(&path) {
+                rune::Player::audio(source)
+            } else {
+                rune::Player::new(source)
+            };
+            if let Some(base) = &self.app_waker {
+                let handle = self.handle.clone();
+                let base = base.clone();
+                let waker: rune::Waker = Arc::new(move || {
+                    base();
+                    if let Some(handle) = handle.clone() {
+                        handle.update(|s, tx| {
+                            s.media.note_decode();
+                            tx.instant();
+                        });
+                    }
+                });
+                clip.set_waker(waker);
+            }
+            self.media_players.insert(path, clip);
+        }
+    }
+
+    /// Stable fingerprint of the inline audio/video players for view memo invalidation.
+    pub fn media_players_signature(&self) -> Vec<(String, bool)> {
+        let mut rows: Vec<(String, bool)> = self
+            .media_players
+            .iter()
+            .map(|(source, player)| (source.clone(), player.is_playing()))
+            .collect();
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+        rows
+    }
+
+    /// Toggle inline audio/video playback for a media path.
+    pub fn toggle_media_player(&mut self, source: &str) {
+        let Some(player) = self.media_players.get(source) else {
+            return;
+        };
+        if player.is_playing() {
+            player.pause();
+        } else {
+            player.play();
+        }
+    }
+
+    /// Restart an inline audio/video player from the beginning.
+    pub fn restart_media_player(&mut self, source: &str) {
+        let Some(player) = self.media_players.get(source) else {
+            return;
+        };
+        player.seek(0.0);
+        player.play();
     }
 
     /// The gateway's compact `session.history` projection omits most tool result bodies. Fetch
@@ -6277,6 +6361,7 @@ impl State {
         self.session_menu_open = false;
         self.reset_event_replay();
         self.media = crate::media::MediaStore::default();
+        self.media_players.clear();
     }
 
     fn start_session_action(&mut self, action: SessionAction) {
@@ -6581,6 +6666,12 @@ impl State {
 
     pub fn can_steer(&self) -> bool {
         self.can_queue() && (self.demo || self.can_stop)
+    }
+
+    /// Resubmit the prompt a failed-turn notice closed (its inline resend action).
+    pub fn retry_failed_turn(&mut self, prompt: String) {
+        self.draft = TextEdit::new(prompt);
+        self.send();
     }
 
     pub fn send(&mut self) {
@@ -8530,7 +8621,26 @@ fn rewrite_turn_blocking(
     })
 }
 
-pub fn friendly_error(error: &ProtocolError) -> String {
+/// Expand a transcript media path to a local filesystem path. Remote gateway paths return None.
+fn local_media_path(raw: &str) -> Option<String> {
+    let path = raw.trim();
+    if path.starts_with("http://") || path.starts_with("https://") || path.starts_with("data:") {
+        return None;
+    }
+    let path = path.strip_prefix("file://").unwrap_or(path);
+    if let Some(rest) = path.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")?;
+        return Some(
+            std::path::PathBuf::from(home)
+                .join(rest)
+                .to_string_lossy()
+                .into_owned(),
+        );
+    }
+    Some(path.to_owned())
+}
+
+pub(crate) fn friendly_error(error: &ProtocolError) -> String {
     if let ProtocolError::Rpc { message, data, .. } = error {
         let reason = data
             .as_ref()

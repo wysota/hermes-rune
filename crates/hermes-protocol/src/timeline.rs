@@ -23,6 +23,21 @@ pub enum EntryStatus {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryNotice {
+    AsyncDelegation,
+    ModelSwitch,
+    AutoContinue,
+    PersonalitySwitch,
+    FailedTurn,
+    ContentRefused,
+    PluginCard,
+    Steer,
+    SlashStatus,
+    ReviewNote,
+    AgentMessage,
+}
+
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub id: String,
@@ -56,6 +71,14 @@ pub struct Entry {
     /// Local image attachments keep their decoded preview here so the sent user bubble can
     /// render the image instead of only a filename chip.
     pub attachment_previews: Vec<String>,
+    /// Special rendering for machine-authored transcript notices.
+    pub notice: Option<EntryNotice>,
+    /// Reaction emoji stored on the durable row.
+    pub reactions: Vec<String>,
+    /// The durable row says the reply was interrupted.
+    pub interrupted: bool,
+    /// Prompt resubmitted by a failed-turn card's inline retry action.
+    pub retry_prompt: Option<String>,
 }
 
 impl Entry {
@@ -78,6 +101,10 @@ impl Entry {
             row_id: None,
             attachments: Vec::new(),
             attachment_previews: Vec::new(),
+            notice: None,
+            reactions: Vec::new(),
+            interrupted: false,
+            retry_prompt: None,
         }
     }
 }
@@ -204,48 +231,303 @@ impl Timeline {
 
     /// Replace the timeline with a durable transcript. Assistant rows keep their reasoning as
     /// separate thought entries and empty assistant rows are skipped; tool rows become compact
-    /// tool entries.
+    /// tool entries. Machine notices, async results and marker-laden prompts are normalised to the
+    /// same presentation the live client would have shown.
     pub fn load_history(&mut self, messages: &[TranscriptMessage]) {
         self.entries.clear();
         self.streaming_index = None;
         self.reasoning_index = None;
         self.live_turn_id = None;
+        let mut last_user_prompt: Option<String> = None;
+        // Index of the assistant bubble that most recently ended with an interrupted mark. A
+        // continuing assistant bubble clears it; a visible user/system/tool row keeps it.
+        let mut stopped_bubble: Option<usize> = None;
+        let mut generated_images: Vec<String> = Vec::new();
         for message in messages {
+            let display_kind = message.display_kind.as_deref();
+            if display_kind == Some("hidden")
+                || crate::markers::metadata_bool(message.display_metadata.as_ref(), "model_only")
+            {
+                continue;
+            }
             let role = message.role.as_str();
             let text = transcript_text(message);
-            match role {
-                "user" => {
-                    if message.display_kind.as_deref() == Some("hidden") {
+            let visible = transcript_display_text(message);
+            let meta = message.display_metadata.as_ref();
+            let display_kind = display_kind.or_else(|| {
+                if role == "user"
+                    && text
+                        .trim_start()
+                        .starts_with("[System note: Your previous turn was interrupted mid-run")
+                {
+                    Some("auto_continue")
+                } else if role == "assistant"
+                    && matches!(
+                        text.trim(),
+                        "Your request was not processed. Send it again if you still want me to carry it out."
+                            | "This turn did not complete. Some actions may already have run; verify their effects before resending."
+                            | "An automated delivery was interrupted and was not run again. Some actions may already have run; verify their effects."
+                    )
+                {
+                    Some("failed_turn")
+                } else {
+                    None
+                }
+            });
+            if role != "assistant" {
+                stopped_bubble = None;
+            }
+
+            if let Some(kind) = display_kind {
+                match kind {
+                    "process_complete" => {
+                        if let Some(notice) =
+                            crate::notice::process_notice(display_kind, meta, &visible)
+                        {
+                            let id = self.push_process_notice(
+                                notice.title,
+                                notice.report,
+                                message.timestamp,
+                            );
+                            self.set_entry_row_id(&id, message.row_id);
+                            self.apply_message_metadata(&id, message);
+                            continue;
+                        }
+                    }
+                    "async_delegation_complete" => {
+                        let title = crate::markers::metadata_str(meta, "display_text")
+                            .or_else(|| {
+                                let count = crate::markers::metadata_value(meta, "task_count")
+                                    .and_then(|value| value.as_i64())
+                                    .or_else(|| {
+                                        crate::markers::metadata_value(meta, "count")
+                                            .and_then(|value| value.as_i64())
+                                    })
+                                    .map(|count| count.max(0) as usize)
+                                    .or_else(|| {
+                                        crate::markers::metadata_value(meta, "tasks")
+                                            .and_then(|value| value.as_array().map(Vec::len))
+                                    });
+                                count.map(|count| {
+                                    if count == 1 {
+                                        "1 background agent finished".to_owned()
+                                    } else {
+                                        format!("{count} background agents finished")
+                                    }
+                                })
+                            })
+                            .unwrap_or_else(|| "background agent work finished".to_owned());
+                        let report = crate::markers::async_result_body(&text)
+                            .or_else(|| crate::markers::async_result_body(&visible))
+                            .unwrap_or_else(|| visible.clone());
+                        let id = self.push_process_notice(title, report, message.timestamp);
+                        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+                            entry.notice = Some(EntryNotice::AsyncDelegation);
+                        }
+                        self.set_entry_row_id(&id, message.row_id);
+                        self.apply_message_metadata(&id, message);
                         continue;
                     }
-                    let visible = transcript_display_text(message);
-                    let (cleaned, image_refs) = extract_user_image_refs(&visible);
-                    if let Some(notice) = crate::notice::process_notice(
-                        message.display_kind.as_deref(),
-                        message.display_metadata.as_ref(),
-                        &visible,
-                    ) {
+                    "model_switch" => {
+                        let id = self.push_message(
+                            EntryRole::System,
+                            "model changed".to_owned(),
+                            message.timestamp,
+                        );
+                        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+                            entry.notice = Some(EntryNotice::ModelSwitch);
+                        }
+                        self.set_entry_row_id(&id, message.row_id);
+                        self.apply_message_metadata(&id, message);
+                        continue;
+                    }
+                    "auto_continue" => {
+                        let id = self.push_message(
+                            EntryRole::System,
+                            "resumed interrupted turn".to_owned(),
+                            message.timestamp,
+                        );
+                        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+                            entry.notice = Some(EntryNotice::AutoContinue);
+                        }
+                        self.set_entry_row_id(&id, message.row_id);
+                        self.apply_message_metadata(&id, message);
+                        continue;
+                    }
+                    "personality_switch" => {
+                        let id = self.push_message(
+                            EntryRole::System,
+                            "personality changed".to_owned(),
+                            message.timestamp,
+                        );
+                        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+                            entry.notice = Some(EntryNotice::PersonalitySwitch);
+                        }
+                        self.set_entry_row_id(&id, message.row_id);
+                        self.apply_message_metadata(&id, message);
+                        continue;
+                    }
+                    "failed_turn" => {
+                        let error = crate::markers::metadata_str(meta, "error")
+                            .or_else(|| crate::markers::metadata_str(meta, "error_surface"))
+                            .unwrap_or_else(|| {
+                                if visible.trim().is_empty() {
+                                    "Hermes reported an error.".to_owned()
+                                } else {
+                                    visible.trim().to_owned()
+                                }
+                            });
+                        let surface = crate::markers::metadata_value(meta, "error_surface")
+                            .and_then(|value| {
+                                let code =
+                                    value.get("code").and_then(Value::as_str).map(str::to_owned);
+                                let detail = value
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned);
+                                match (code, detail) {
+                                    (Some(code), Some(detail)) => Some(format!("{code}: {detail}")),
+                                    (Some(code), None) => Some(code),
+                                    (None, Some(detail)) => Some(detail),
+                                    _ => None,
+                                }
+                            });
+                        let retry_prompt = if visible.contains("Send it again") {
+                            last_user_prompt.clone()
+                        } else {
+                            None
+                        };
+                        let id = self.push_message(
+                            EntryRole::System,
+                            visible.trim().to_owned(),
+                            message.timestamp,
+                        );
+                        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+                            entry.notice = Some(EntryNotice::FailedTurn);
+                            entry.title = Some("Turn failed".to_owned());
+                            entry.error = Some(error);
+                            entry.detail = surface;
+                            entry.status = EntryStatus::Failed;
+                            entry.retry_prompt = retry_prompt;
+                        }
+                        self.set_entry_row_id(&id, message.row_id);
+                        self.apply_message_metadata(&id, message);
+                        continue;
+                    }
+                    "content_refused" => {
+                        let notice = crate::markers::metadata_value(meta, "content_refused")
+                            .and_then(|value| {
+                                value
+                                    .get("notice")
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            })
+                            .unwrap_or_else(|| {
+                                "This message was refused by the model's safety filter.".to_owned()
+                            });
+                        let id = self.push_message(
+                            EntryRole::System,
+                            visible.trim().to_owned(),
+                            message.timestamp,
+                        );
+                        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+                            entry.notice = Some(EntryNotice::ContentRefused);
+                            entry.detail = Some(notice);
+                        }
+                        self.set_entry_row_id(&id, message.row_id);
+                        self.apply_message_metadata(&id, message);
+                        continue;
+                    }
+                    "plugin_card" => {
+                        let card = crate::markers::metadata_value(meta, "plugin_card");
+                        let card_text =
+                            crate::markers::metadata_str(meta, "display_text").or_else(|| {
+                                card.as_ref()
+                                    .and_then(|value| value.get("text"))
+                                    .and_then(Value::as_str)
+                                    .map(str::to_owned)
+                            });
+                        let directive_name = card
+                            .as_ref()
+                            .and_then(|value| value.pointer("/directive/name"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let title = directive_name.or_else(|| {
+                            card.as_ref()
+                                .and_then(|value| value.get("plugin_id"))
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        });
+                        let body = card_text.unwrap_or_else(|| visible.clone());
+                        let id = self.push_message(EntryRole::System, body, message.timestamp);
+                        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+                            entry.notice = Some(EntryNotice::PluginCard);
+                            entry.title = title;
+                            entry.result = card;
+                        }
+                        self.set_entry_row_id(&id, message.row_id);
+                        self.apply_message_metadata(&id, message);
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            match role {
+                "user" => {
+                    if crate::markers::hidden_user_text(&visible) {
+                        continue;
+                    }
+                    if let Some((sender, body)) = crate::markers::parse_agent_message(&visible) {
+                        let id = self.push_message(EntryRole::System, body, message.timestamp);
+                        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+                            entry.notice = Some(EntryNotice::AgentMessage);
+                            entry.title = Some(sender);
+                        }
+                        self.set_entry_row_id(&id, message.row_id);
+                        self.apply_message_metadata(&id, message);
+                        continue;
+                    }
+                    if visible.trim_start().starts_with("[ASYNC DELEGATION") {
+                        let title = crate::markers::metadata_str(meta, "display_text")
+                            .unwrap_or_else(|| "background agent work finished".to_owned());
+                        let report = crate::markers::async_result_body(&visible)
+                            .unwrap_or_else(|| visible.clone());
+                        let id = self.push_process_notice(title, report, message.timestamp);
+                        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+                            entry.notice = Some(EntryNotice::AsyncDelegation);
+                        }
+                        self.set_entry_row_id(&id, message.row_id);
+                        self.apply_message_metadata(&id, message);
+                        continue;
+                    }
+                    if let Some(notice) =
+                        crate::notice::process_notice(display_kind, meta, &visible)
+                    {
                         let id = self.push_process_notice(
                             notice.title,
                             notice.report,
                             message.timestamp,
                         );
                         self.set_entry_row_id(&id, message.row_id);
-                    } else if !cleaned.trim().is_empty() || !image_refs.is_empty() {
-                        let attachments = image_refs
-                            .iter()
-                            .map(|path| image_ref_label(path))
-                            .collect();
-                        let previews = image_refs.clone();
-                        let id = self.push_message(EntryRole::User, cleaned, message.timestamp);
-                        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
-                            entry.attachments = attachments;
-                            entry.attachment_previews = previews;
-                        }
-                        self.set_entry_row_id(&id, message.row_id);
+                        self.apply_message_metadata(&id, message);
+                        continue;
                     }
+                    let parsed = crate::markers::parse_user_prompt(&visible);
+                    if parsed.text.is_empty() && parsed.attachments.is_empty() {
+                        continue;
+                    }
+                    last_user_prompt = (!parsed.text.is_empty()).then(|| parsed.text.clone());
+                    let id = self.push_message(EntryRole::User, parsed.text, message.timestamp);
+                    if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+                        entry.attachments = parsed.attachments;
+                        entry.attachment_previews = parsed.previews;
+                    }
+                    self.set_entry_row_id(&id, message.row_id);
+                    self.apply_message_metadata(&id, message);
                 }
                 "assistant" => {
+                    let interrupted = crate::markers::metadata_bool(meta, "interrupted");
                     let reasoning = transcript_reasoning_text(message);
                     if !reasoning.trim().is_empty() {
                         let id = format!("history-{:03}", self.entries.len());
@@ -267,11 +549,47 @@ impl Timeline {
                             row_id: None,
                             attachments: Vec::new(),
                             attachment_previews: Vec::new(),
+                            notice: None,
+                            reactions: Vec::new(),
+                            interrupted: false,
+                            retry_prompt: None,
                         });
                     }
+                    let text = if generated_images.is_empty() {
+                        text
+                    } else {
+                        crate::markers::strip_generated_image_echoes(&text, &generated_images)
+                    };
                     if !text.trim().is_empty() {
+                        // A new reply bubble continues the reply: a stopped mark on the older
+                        // bubble no longer ended the message.
+                        if let Some(previous) = stopped_bubble.take()
+                            && let Some(entry) = self.entries.get_mut(previous)
+                        {
+                            entry.interrupted = false;
+                        }
                         let id = self.push_message(EntryRole::Assistant, text, message.timestamp);
                         self.set_entry_row_id(&id, message.row_id);
+                        self.apply_message_metadata(&id, message);
+                        if interrupted {
+                            stopped_bubble = self
+                                .entries
+                                .iter()
+                                .rposition(|entry| entry.role == EntryRole::Assistant);
+                        }
+                    } else if interrupted {
+                        // An empty assistant row closing a stopped turn lends its mark to the
+                        // reply bubble it closes.
+                        if let Some(index) = self
+                            .entries
+                            .iter()
+                            .rposition(|entry| entry.role == EntryRole::Assistant)
+                        {
+                            self.entries[index].interrupted = true;
+                            stopped_bubble = Some(index);
+                        }
+                    } else {
+                        stopped_bubble = None;
                     }
                 }
                 "tool" => {
@@ -307,6 +625,10 @@ impl Timeline {
                         row_id: message.row_id,
                         attachments: Vec::new(),
                         attachment_previews: Vec::new(),
+                        notice: None,
+                        reactions: Vec::new(),
+                        interrupted: false,
+                        retry_prompt: None,
                     };
                     // Some backends put a short preview in the row text itself.
                     if !text.trim().is_empty()
@@ -315,12 +637,71 @@ impl Timeline {
                     {
                         entry.text = text;
                     }
+                    let id = entry.id.clone();
+                    if message.name.as_deref() == Some("image_generate") {
+                        for source in crate::markers::generated_image_sources(entry.result.as_ref())
+                        {
+                            if !generated_images.contains(&source) {
+                                generated_images.push(source);
+                            }
+                        }
+                    }
                     self.entries.push(entry);
+                    self.apply_message_metadata(&id, message);
                 }
                 "system" if !text.trim().is_empty() => {
-                    self.push_message(EntryRole::System, text, message.timestamp);
+                    let marker = crate::markers::parse_system_marker(&visible);
+                    let (body, title, detail, notice) = match marker {
+                        Some(crate::markers::SystemMarker::Slash { command, output }) => {
+                            (output, Some(command), None, Some(EntryNotice::SlashStatus))
+                        }
+                        Some(crate::markers::SystemMarker::Steer { text }) => {
+                            (text, None, None, Some(EntryNotice::Steer))
+                        }
+                        Some(crate::markers::SystemMarker::Review { label, detail }) => {
+                            (detail, Some(label), None, Some(EntryNotice::ReviewNote))
+                        }
+                        None => (text.clone(), None, None, None),
+                    };
+                    let id = self.push_message(EntryRole::System, body, message.timestamp);
+                    if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+                        entry.title = title;
+                        entry.detail = detail;
+                        entry.notice = notice;
+                    }
+                    self.set_entry_row_id(&id, message.row_id);
+                    self.apply_message_metadata(&id, message);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    fn apply_message_metadata(&mut self, id: &str, message: &TranscriptMessage) {
+        let meta = message.display_metadata.as_ref();
+        let reactions = crate::markers::metadata_value(meta, "reactions")
+            .and_then(|value| {
+                value.as_array().map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| {
+                            item.get("emoji")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|emoji| !emoji.is_empty())
+                                .map(str::to_owned)
+                        })
+                        .collect::<Vec<_>>()
+                })
+            })
+            .unwrap_or_default();
+        let interrupted = crate::markers::metadata_bool(meta, "interrupted");
+        if let Some(entry) = self.entries.iter_mut().find(|entry| entry.id == id) {
+            if !reactions.is_empty() {
+                entry.reactions = reactions;
+            }
+            if interrupted {
+                entry.interrupted = true;
             }
         }
     }
@@ -362,23 +743,45 @@ impl Timeline {
         messages: &[TranscriptMessage],
         insert_at: Option<usize>,
     ) -> bool {
-        let mut missing: Vec<(String, Vec<String>, Option<i64>, Option<f64>)> = Vec::new();
+        let mut missing: Vec<(String, Vec<String>, Vec<String>, Option<i64>, Option<f64>)> =
+            Vec::new();
         for message in messages {
-            if message.role != "user" || message.display_kind.as_deref() == Some("hidden") {
+            if message.role != "user"
+                || matches!(
+                    message.display_kind.as_deref(),
+                    Some(
+                        "hidden"
+                            | "model_switch"
+                            | "auto_continue"
+                            | "personality_switch"
+                            | "failed_turn"
+                            | "content_refused"
+                            | "plugin_card"
+                            | "process_complete"
+                            | "async_delegation_complete"
+                    )
+                )
+                || crate::markers::metadata_bool(message.display_metadata.as_ref(), "model_only")
+            {
                 continue;
             }
             let visible = transcript_display_text(message);
-            let (cleaned, image_refs) = extract_user_image_refs(&visible);
+            if crate::markers::hidden_user_text(&visible) {
+                continue;
+            }
+            let parsed = crate::markers::parse_user_prompt(&visible);
             if crate::notice::process_notice(
                 message.display_kind.as_deref(),
                 message.display_metadata.as_ref(),
                 &visible,
             )
             .is_some()
+                || crate::markers::parse_agent_message(&visible).is_some()
+                || visible.trim_start().starts_with("[ASYNC DELEGATION")
             {
                 continue;
             }
-            if cleaned.trim().is_empty() && image_refs.is_empty() {
+            if parsed.text.trim().is_empty() && parsed.attachments.is_empty() {
                 continue;
             }
             let row_id = message.row_id;
@@ -388,11 +791,19 @@ impl Timeline {
                     .any(|entry| entry.role == EntryRole::User && entry.row_id == row_id)
             } else {
                 self.entries.iter().any(|entry| {
-                    entry.role == EntryRole::User && entry.row_id.is_none() && entry.text == cleaned
+                    entry.role == EntryRole::User
+                        && entry.row_id.is_none()
+                        && entry.text == parsed.text
                 })
             };
             if !exists {
-                missing.push((cleaned, image_refs, row_id, message.timestamp));
+                missing.push((
+                    parsed.text,
+                    parsed.attachments,
+                    parsed.previews,
+                    row_id,
+                    message.timestamp,
+                ));
             }
         }
         if missing.is_empty() {
@@ -401,15 +812,12 @@ impl Timeline {
         let mut index = insert_at
             .unwrap_or(self.entries.len())
             .min(self.entries.len());
-        for (text, image_refs, row_id, timestamp) in missing {
+        for (text, attachments, previews, row_id, timestamp) in missing {
             let id = self.next_id("user");
             let mut entry = Entry::chat(id, EntryRole::User, text, timestamp);
             entry.row_id = row_id;
-            entry.attachments = image_refs
-                .iter()
-                .map(|path| image_ref_label(path))
-                .collect();
-            entry.attachment_previews = image_refs;
+            entry.attachments = attachments;
+            entry.attachment_previews = previews;
             self.entries.insert(index, entry);
             if let Some(streaming) = self.streaming_index.as_mut()
                 && index <= *streaming
@@ -507,6 +915,10 @@ impl Timeline {
             row_id: None,
             attachments: Vec::new(),
             attachment_previews: Vec::new(),
+            notice: None,
+            reactions: Vec::new(),
+            interrupted: false,
+            retry_prompt: None,
         });
     }
 
@@ -684,6 +1096,10 @@ impl Timeline {
                         row_id: None,
                         attachments: Vec::new(),
                         attachment_previews: Vec::new(),
+                        notice: None,
+                        reactions: Vec::new(),
+                        interrupted: false,
+                        retry_prompt: None,
                     });
                 }
             }
@@ -778,6 +1194,10 @@ impl Timeline {
                         row_id: None,
                         attachments: Vec::new(),
                         attachment_previews: Vec::new(),
+                        notice: None,
+                        reactions: Vec::new(),
+                        interrupted: false,
+                        retry_prompt: None,
                     });
                 }
             }
@@ -820,6 +1240,10 @@ impl Timeline {
             row_id: None,
             attachments: Vec::new(),
             attachment_previews: Vec::new(),
+            notice: None,
+            reactions: Vec::new(),
+            interrupted: false,
+            retry_prompt: None,
         });
         self.streaming_index = Some(self.entries.len() - 1);
     }
@@ -854,6 +1278,10 @@ impl Timeline {
             row_id: None,
             attachments: Vec::new(),
             attachment_previews: Vec::new(),
+            notice: None,
+            reactions: Vec::new(),
+            interrupted: false,
+            retry_prompt: None,
         });
         self.reasoning_index = Some(self.entries.len() - 1);
     }
@@ -894,6 +1322,10 @@ impl Timeline {
             row_id: None,
             attachments: Vec::new(),
             attachment_previews: Vec::new(),
+            notice: None,
+            reactions: Vec::new(),
+            interrupted: false,
+            retry_prompt: None,
         });
         self.reasoning_index = Some(self.entries.len() - 1);
     }
@@ -987,110 +1419,6 @@ fn transcript_display_text(message: &TranscriptMessage) -> String {
         Some(value) if !value.is_null() => transcript_value_text(value),
         _ => transcript_text(message),
     }
-}
-
-/// Extract persisted user image references so reloaded transcripts render attached images instead
-/// of their model-facing `@image:` lines, `[Image attached at: <path>]` hints and `[screenshot]`
-/// placeholders. Mirrors the gateway/Desktop history projection for native-vision turns.
-fn extract_user_image_refs(text: &str) -> (String, Vec<String>) {
-    let mut refs = Vec::new();
-    let mut rest = Vec::new();
-    for raw_line in text.split('\n') {
-        let line = raw_line.trim_end_matches('\r');
-        if let Some(value) = line.trim_start().strip_prefix("@image:") {
-            let value = normalize_image_ref(value);
-            if !value.is_empty() {
-                refs.push(value);
-                continue;
-            }
-        }
-        rest.push(line);
-    }
-    if !refs.is_empty() {
-        let cleaned = rest
-            .into_iter()
-            .filter(|line| line.trim() != "[screenshot]")
-            .collect::<Vec<_>>()
-            .join("\n");
-        return (cleaned.trim_end_matches('\n').to_owned(), refs);
-    }
-
-    let mut lines: Vec<&str> = text
-        .split('\n')
-        .map(|line| line.trim_end_matches('\r'))
-        .collect();
-    let mut screenshots = 0usize;
-    while lines
-        .last()
-        .is_some_and(|line| line.trim() == "[screenshot]")
-    {
-        lines.pop();
-        screenshots += 1;
-    }
-    let mut hints = Vec::new();
-    while let Some(last) = lines.last() {
-        let trimmed = last.trim();
-        let Some(inner) = trimmed
-            .strip_prefix("[Image attached at: ")
-            .or_else(|| trimmed.strip_prefix("[Image attached: "))
-        else {
-            break;
-        };
-        let Some(path) = inner.strip_suffix(']') else {
-            break;
-        };
-        let value = normalize_image_ref(path);
-        if value.is_empty() {
-            break;
-        }
-        hints.push(value);
-        lines.pop();
-    }
-    if !hints.is_empty() && (screenshots == 0 || screenshots == hints.len()) {
-        hints.reverse();
-        let mut cleaned = lines.join("\n");
-        while cleaned.ends_with('\n') {
-            cleaned.pop();
-        }
-        return (cleaned, hints);
-    }
-    (text.to_owned(), Vec::new())
-}
-
-fn normalize_image_ref(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let unquoted = if trimmed.len() >= 2 {
-        let bytes = trimmed.as_bytes();
-        let first = bytes[0];
-        let last = bytes[trimmed.len() - 1];
-        if (first == b'"' && last == b'"')
-            || (first == b'\'' && last == b'\'')
-            || (first == b'`' && last == b'`')
-        {
-            trimmed[1..trimmed.len() - 1].trim()
-        } else {
-            trimmed
-        }
-    } else {
-        trimmed
-    };
-    unquoted
-        .strip_prefix("file://")
-        .unwrap_or(unquoted)
-        .trim()
-        .to_owned()
-}
-
-fn image_ref_label(reference: &str) -> String {
-    if reference.starts_with("data:") {
-        return "attached image".to_owned();
-    }
-    let without_query = reference.split(['?', '#']).next().unwrap_or(reference);
-    without_query
-        .rsplit(['/', '\\'])
-        .find(|part| !part.is_empty())
-        .unwrap_or("image")
-        .to_owned()
 }
 
 fn transcript_value_text(content: &Value) -> String {
@@ -1845,6 +2173,167 @@ mod tests {
         assert!(!entries[1].text.contains("INTERNAL NOTIFICATION"));
         assert_eq!(entries[1].row_id, Some(2));
         assert_eq!(entries[2].role, EntryRole::Assistant);
+    }
+
+    #[test]
+    fn history_normalises_machine_notices_and_metadata() {
+        use crate::model::TranscriptMessage;
+        let mut timeline = Timeline::new();
+        let messages = vec![
+            TranscriptMessage {
+                role: "user".to_owned(),
+                content: Some(Value::String("clean my prompt".to_owned())),
+                ..Default::default()
+            },
+            TranscriptMessage {
+                role: "user".to_owned(),
+                content: Some(Value::String("[System: model switch]".to_owned())),
+                ..Default::default()
+            },
+            TranscriptMessage {
+                role: "user".to_owned(),
+                content: Some(Value::String("model-only copy".to_owned())),
+                display_metadata: Some(serde_json::json!({"model_only": true})),
+                ..Default::default()
+            },
+            TranscriptMessage {
+                role: "user".to_owned(),
+                display_kind: Some("model_switch".to_owned()),
+                content: Some(Value::String("model changed".to_owned())),
+                ..Default::default()
+            },
+            TranscriptMessage {
+                role: "user".to_owned(),
+                display_kind: Some("auto_continue".to_owned()),
+                content: Some(Value::String("[System note: Your previous turn was interrupted mid-run...]".to_owned())),
+                ..Default::default()
+            },
+            TranscriptMessage {
+                role: "user".to_owned(),
+                display_kind: Some("personality_switch".to_owned()),
+                content: Some(Value::String("personality changed".to_owned())),
+                ..Default::default()
+            },
+            TranscriptMessage {
+                role: "user".to_owned(),
+                display_kind: Some("content_refused".to_owned()),
+                content: Some(Value::String("refused prompt".to_owned())),
+                display_metadata: Some(serde_json::json!({"content_refused": {"notice": "Refused by safety filter."}})),
+                ..Default::default()
+            },
+            TranscriptMessage {
+                role: "system".to_owned(),
+                display_kind: Some("plugin_card".to_owned()),
+                content: Some(Value::String("[plugin posted a card abc]".to_owned())),
+                display_metadata: Some(serde_json::json!({
+                    "display_text": "Plugin card body",
+                    "plugin_card": {
+                        "plugin_id": "demo/plugin",
+                        "card_id": "abc",
+                        "directive": {"name": "demo-card", "attrs": {"title": "Hi"}}
+                    }
+                })),
+                ..Default::default()
+            },
+            TranscriptMessage {
+                role: "user".to_owned(),
+                content: Some(Value::String("Message from 🤖 researcher (@res): please check".to_owned())),
+                ..Default::default()
+            },
+            TranscriptMessage {
+                role: "system".to_owned(),
+                content: Some(Value::String("slash:/usage\nTokens\n[||||      ]".to_owned())),
+                ..Default::default()
+            },
+            TranscriptMessage {
+                role: "system".to_owned(),
+                content: Some(Value::String("steer:use tests".to_owned())),
+                ..Default::default()
+            },
+            TranscriptMessage {
+                role: "system".to_owned(),
+                content: Some(Value::String("review:memory: saved preference".to_owned())),
+                ..Default::default()
+            },
+            TranscriptMessage {
+                role: "assistant".to_owned(),
+                content: Some(Value::String("partial answer".to_owned())),
+                display_metadata: Some(serde_json::json!({"interrupted": true, "reactions": [{"emoji": "👍"}]})),
+                ..Default::default()
+            },
+            TranscriptMessage {
+                role: "assistant".to_owned(),
+                display_kind: Some("failed_turn".to_owned()),
+                content: Some(Value::String("Your request was not processed. Send it again if you still want me to carry it out.".to_owned())),
+                display_metadata: Some(serde_json::json!({"error": "upstream timeout", "error_surface": {"code": "timeout", "message": "Timed out"}})),
+                ..Default::default()
+            },
+        ];
+        timeline.load_history(&messages);
+        let entries = timeline.entries();
+        assert_eq!(entries[0].role, EntryRole::User);
+        assert_eq!(entries[0].text, "clean my prompt");
+        assert_eq!(entries[1].notice, Some(EntryNotice::ModelSwitch));
+        assert_eq!(entries[2].notice, Some(EntryNotice::AutoContinue));
+        assert_eq!(entries[3].notice, Some(EntryNotice::PersonalitySwitch));
+        assert_eq!(entries[4].notice, Some(EntryNotice::ContentRefused));
+        assert_eq!(entries[4].text, "refused prompt");
+        assert_eq!(
+            entries[4].detail.as_deref(),
+            Some("Refused by safety filter.")
+        );
+        assert_eq!(entries[5].notice, Some(EntryNotice::PluginCard));
+        assert_eq!(entries[5].text, "Plugin card body");
+        assert_eq!(entries[5].title.as_deref(), Some("demo-card"));
+        assert_eq!(entries[6].notice, Some(EntryNotice::AgentMessage));
+        assert_eq!(entries[6].title.as_deref(), Some("researcher"));
+        assert_eq!(entries[6].text, "please check");
+        assert_eq!(entries[7].notice, Some(EntryNotice::SlashStatus));
+        assert_eq!(entries[7].title.as_deref(), Some("/usage"));
+        assert_eq!(entries[8].notice, Some(EntryNotice::Steer));
+        assert_eq!(entries[9].notice, Some(EntryNotice::ReviewNote));
+        assert_eq!(entries[9].title.as_deref(), Some("memory"));
+        let partial = entries
+            .iter()
+            .find(|entry| entry.text == "partial answer")
+            .unwrap();
+        assert!(partial.interrupted);
+        assert_eq!(partial.reactions, ["👍"]);
+        let failed = entries.last().unwrap();
+        assert_eq!(failed.notice, Some(EntryNotice::FailedTurn));
+        assert_eq!(failed.error.as_deref(), Some("upstream timeout"));
+        assert_eq!(failed.retry_prompt.as_deref(), Some("clean my prompt"));
+    }
+
+    #[test]
+    fn history_strips_generated_image_echoes() {
+        use crate::model::TranscriptMessage;
+        let mut timeline = Timeline::new();
+        let messages = vec![
+            TranscriptMessage {
+                role: "tool".to_owned(),
+                name: Some("image_generate".to_owned()),
+                content: Some(
+                    serde_json::json!({"success": true, "host_image": "/tmp/gen/cat.png"}),
+                ),
+                ..Default::default()
+            },
+            TranscriptMessage {
+                role: "assistant".to_owned(),
+                content: Some(Value::String(
+                    "Done!\n\n![cat](/tmp/gen/cat.png)\n\nMEDIA:/tmp/gen/cat.png".to_owned(),
+                )),
+                ..Default::default()
+            },
+        ];
+        timeline.load_history(&messages);
+        let assistant = timeline
+            .entries()
+            .iter()
+            .find(|entry| entry.role == EntryRole::Assistant)
+            .unwrap();
+        assert!(!assistant.text.contains("cat.png"), "{}", assistant.text);
+        assert!(assistant.text.contains("Done!"));
     }
 
     #[test]

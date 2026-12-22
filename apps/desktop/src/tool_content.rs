@@ -226,8 +226,10 @@ fn image_candidate(args: Option<&Value>, result: Option<&Value>) -> Option<Strin
         result,
         &[
             "image_url",
+            "host_image",
             "image_path",
             "screenshot_path",
+            "agent_visible_image",
             "path",
             "url",
             "file",
@@ -239,7 +241,9 @@ fn image_candidate(args: Option<&Value>, result: Option<&Value>) -> Option<Strin
             args,
             &[
                 "image_url",
+                "host_image",
                 "image_path",
+                "agent_visible_image",
                 "path",
                 "url",
                 "image",
@@ -316,6 +320,10 @@ mod tests {
             row_id: None,
             attachments: Vec::new(),
             attachment_previews: Vec::new(),
+            notice: None,
+            reactions: Vec::new(),
+            interrupted: false,
+            retry_prompt: None,
         }
     }
 
