@@ -485,6 +485,26 @@ pub fn submit_prompt_params(runtime_session_id: &str, text: &str, submission_id:
     })
 }
 
+/// `prompt.submit` with canonical explicit image attachments (`[{path, mime}]`). The desktop
+/// identity opts into explicit attachments, so images staged with `image.attach_bytes` are not
+/// auto-attached to a text-only submit: each one must be named here.
+pub fn submit_prompt_params_with_attachments(
+    runtime_session_id: &str,
+    text: &str,
+    submission_id: &str,
+    attachments: &[(String, String)],
+) -> Value {
+    let mut params = submit_prompt_params(runtime_session_id, text, submission_id);
+    if !attachments.is_empty() {
+        let items: Vec<Value> = attachments
+            .iter()
+            .map(|(path, mime)| json!({"path": path, "mime": mime}))
+            .collect();
+        params["attachments"] = Value::Array(items);
+    }
+    params
+}
+
 /// `session.interrupt` on the canonical owner is generation-fenced: `execution_generation` is
 /// required. It is omitted only for legacy gateways that do not advertise the field.
 pub fn interrupt_params(runtime_session_id: &str, execution_generation: Option<i64>) -> Value {
@@ -685,6 +705,32 @@ mod tests {
         assert_eq!(params["text"], "hello");
         assert_eq!(params["submission_id"], "sub-1");
         assert!(!object.contains_key("source"));
+    }
+
+    #[test]
+    fn submit_with_image_attachments_uses_the_canonical_path_and_mime_batch() {
+        let attachments = vec![(
+            "/home/.hermes/cache/images/upload-1.png".to_owned(),
+            "image/png".to_owned(),
+        )];
+        let params = submit_prompt_params_with_attachments("rt-1", "look", "sub-1", &attachments);
+        assert_eq!(
+            params,
+            json!({
+                "session_id": "rt-1",
+                "text": "look",
+                "submission_id": "sub-1",
+                "attachments": [
+                    {"path": "/home/.hermes/cache/images/upload-1.png", "mime": "image/png"}
+                ],
+            })
+        );
+        assert!(
+            !submit_prompt_params_with_attachments("rt-1", "look", "sub-1", &[])
+                .as_object()
+                .unwrap()
+                .contains_key("attachments")
+        );
     }
 
     #[test]

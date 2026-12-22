@@ -55,6 +55,6 @@ pub use requests::{
     profile_toolsets_params, profiles_list_params, reasoning_mutate_params,
     reattach_session_params, rename_mutate_params, resume_session_params, rewind_mutate_params,
     scoped_params, session_delete_params, session_list_params, show_reasoning_config_set_params,
-    steer_params, submit_prompt_params,
+    steer_params, submit_prompt_params, submit_prompt_params_with_attachments,
 };
 pub use timeline::{Entry, EntryRole, EntryStatus, Timeline, ToolGroup};

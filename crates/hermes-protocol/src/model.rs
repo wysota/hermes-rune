@@ -349,6 +349,8 @@ pub struct AttachedImageResult {
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
+    pub mime: Option<String>,
+    #[serde(default)]
     pub message: Option<String>,
     #[serde(default)]
     pub count: Option<i64>,
@@ -1164,6 +1166,17 @@ mod tests {
         );
         assert_eq!(fields["timezone"].kind, None);
         assert_eq!(schema.category_order, ["general", "display"]);
+    }
+
+    #[test]
+    fn attached_image_result_keeps_the_staged_path_and_mime() {
+        let attached: AttachedImageResult = serde_json::from_str(
+            r#"{"attached":true,"name":"upload-1.png","path":"/cache/images/upload-1.png","mime":"image/png","count":1}"#,
+        )
+        .expect("attached image parses");
+        assert!(attached.attached);
+        assert_eq!(attached.path.as_deref(), Some("/cache/images/upload-1.png"));
+        assert_eq!(attached.mime.as_deref(), Some("image/png"));
     }
 
     #[test]

@@ -21,6 +21,7 @@ use hermes_protocol::requests::{
     profiles_list_params, reasoning_mutate_params, reattach_session_params, rename_mutate_params,
     resume_session_params, rewind_mutate_params, session_delete_params, session_list_params,
     show_reasoning_config_set_params, steer_params, submit_prompt_params,
+    submit_prompt_params_with_attachments,
 };
 use hermes_protocol::{
     ApprovalRequest, AttachedImageResult, AuthProvider, ClientIdentity, ConfigFieldSchema,
@@ -8088,6 +8089,7 @@ fn submit_turn(
 
     // Stage attachments on the live runtime before submitting the text that references them.
     let mut attachment_refs = Vec::new();
+    let mut image_attachments: Vec<(String, String)> = Vec::new();
     for upload in attachments {
         match upload.kind {
             AttachmentKind::Image => {
@@ -8102,6 +8104,20 @@ fn submit_turn(
                         || format!("Could not attach image {}.", upload.name),
                     )));
                 }
+                let path = attached
+                    .path
+                    .filter(|path| !path.trim().is_empty())
+                    .ok_or_else(|| {
+                        ProtocolError::Rejected(format!(
+                            "Gateway did not report a path for {}.",
+                            upload.name
+                        ))
+                    })?;
+                let mime = attached
+                    .mime
+                    .filter(|mime| !mime.trim().is_empty())
+                    .unwrap_or_else(|| image_mime_for_bytes(&upload.bytes).to_owned());
+                image_attachments.push((path, mime));
             }
             AttachmentKind::File => {
                 let data_url = base64_data_url("application/octet-stream", &upload.bytes);
@@ -8127,6 +8143,11 @@ fn submit_turn(
         attachment_refs.join("\n")
     } else {
         format!("{}\n{}", attachment_refs.join("\n"), prompt)
+    };
+    let final_prompt = if final_prompt.trim().is_empty() && !image_attachments.is_empty() {
+        "What do you see in this image?".to_owned()
+    } else {
+        final_prompt
     };
 
     let runtime_for_ui = runtime_id.clone();
@@ -8164,7 +8185,12 @@ fn submit_turn(
 
     let result = client.request(
         "prompt.submit",
-        submit_prompt_params(&runtime_id, &final_prompt, &fresh_id("sub")),
+        submit_prompt_params_with_attachments(
+            &runtime_id,
+            &final_prompt,
+            &fresh_id("sub"),
+            &image_attachments,
+        ),
     )?;
     // The canonical receipt carries the admission's execution generation; older gateways omit it.
     let receipt: PromptSubmitResult = parse_value(result, "prompt.submit")?;
@@ -8172,6 +8198,21 @@ fn submit_turn(
         generation: receipt.execution_generation.or(session_generation),
         user_row_id: receipt.user_row_id,
     })
+}
+
+/// MIME type the gateway's attachment admission accepts, sniffed from the image magic bytes.
+fn image_mime_for_bytes(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else {
+        "image/png"
+    }
 }
 
 struct RewriteOutcome {
