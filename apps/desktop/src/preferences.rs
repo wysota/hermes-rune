@@ -50,6 +50,9 @@ pub struct Preferences {
     /// Whether the app periodically checks GitHub Releases for updates.
     #[serde(default = "default_auto_check")]
     pub auto_check: bool,
+    /// Last Hermes Rune version the user has seen, used to announce changes after an update.
+    #[serde(default)]
+    pub last_seen_version: Option<String>,
 }
 
 pub fn default_auto_check() -> bool {
@@ -67,6 +70,7 @@ impl Default for Preferences {
             fast_mode: None,
             tool_action_preview: ToolActionPreview::default(),
             auto_check: default_auto_check(),
+            last_seen_version: None,
         }
     }
 }
@@ -99,6 +103,7 @@ impl Preferences {
             fast_mode: Some(fast),
             tool_action_preview,
             auto_check,
+            last_seen_version: None,
         }
     }
 }
@@ -200,6 +205,7 @@ mod tests {
             fast_mode: Some(true),
             tool_action_preview: ToolActionPreview::Inline,
             auto_check: false,
+            last_seen_version: Some("0.1.0".to_owned()),
         };
         save_to(&path, &prefs).expect("save");
         assert_eq!(load_from(&path), prefs);
@@ -210,9 +216,12 @@ mod tests {
         assert!(raw.contains("appearance"));
         assert!(raw.contains("tool_action_preview"));
         assert!(raw.contains("auto_check"));
+        assert!(raw.contains("last_seen_version"));
         // Older preferences without auto_check keep updates enabled.
         fs::write(&path, r#"{"fast_mode":false}"#).expect("legacy prefs");
-        assert!(load_from(&path).auto_check);
+        let legacy = load_from(&path);
+        assert!(legacy.auto_check);
+        assert_eq!(legacy.last_seen_version, None);
         // Corrupt files fall back to defaults rather than blocking startup.
         fs::write(&path, "{not json").expect("corrupt");
         assert_eq!(load_from(&path), Preferences::default());

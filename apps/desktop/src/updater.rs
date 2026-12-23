@@ -21,6 +21,7 @@ use rune_update::service::{
 use rune_update::store::FileUpdateStore;
 use rune_update::transport::UreqTransport;
 use rune_update::trust::{SignatureMode, TrustPolicy};
+use serde_json::Value;
 
 use crate::state::State;
 
@@ -382,6 +383,12 @@ pub struct Updater {
     pub dismissed_ready: Option<String>,
     check_ticket: Option<Ticket>,
     install_ticket: Option<Ticket>,
+    handle: Option<rune::AppHandle<State>>,
+    /// Version whose release notes were requested, and the fetched notes (if any).
+    notes_version: Option<String>,
+    notes: Option<String>,
+    notes_loading: bool,
+    notes_failed: bool,
 }
 
 impl Default for Updater {
@@ -393,6 +400,11 @@ impl Default for Updater {
             dismissed_ready: None,
             check_ticket: None,
             install_ticket: None,
+            handle: None,
+            notes_version: None,
+            notes: None,
+            notes_loading: false,
+            notes_failed: false,
         }
     }
 }
@@ -421,6 +433,7 @@ impl Updater {
         if self.running.is_some() {
             return;
         }
+        self.handle = handle.clone();
         if demo {
             self.status = UpdateStatus::disabled("Unavailable in demo mode");
             return;
@@ -526,10 +539,89 @@ impl Updater {
         let apply_error = service.take_apply_error();
         let quit = service.take_handoff_quit();
         let snapshot = service.snapshot().clone();
+        drop(service);
         let next = UpdateStatus::from_snapshot(&snapshot, apply_error);
         let status_changed = next != self.status;
         self.status = next;
+        self.ensure_release_notes();
         (service_changed || status_changed || quit, quit)
+    }
+
+    /// Fetch release notes for the version the updater is offering, unless the embedded changelog
+    /// already carries that section.
+    fn ensure_release_notes(&mut self) {
+        let Some(version) = self
+            .status
+            .version
+            .clone()
+            .or_else(|| self.status.staging_version.clone())
+            .filter(|version| !version.trim().is_empty())
+        else {
+            return;
+        };
+        if self.notes_version.as_deref() == Some(version.as_str()) {
+            return;
+        }
+        self.notes_version = Some(version.clone());
+        self.notes = None;
+        self.notes_loading = false;
+        self.notes_failed = false;
+        if crate::changelog::release_notes(&version).is_some() {
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        self.notes_loading = true;
+        let requested = version.clone();
+        let spawned = rune::task::spawn("hermes release notes", move || {
+            let notes = fetch_release_notes(&requested);
+            handle.update(move |state, tx| {
+                state.updater.receive_release_notes(&requested, notes);
+                tx.instant();
+            });
+        });
+        if spawned.is_err() {
+            self.notes_loading = false;
+            self.notes_failed = true;
+        }
+    }
+
+    pub(crate) fn receive_release_notes(&mut self, version: &str, notes: Option<String>) {
+        if self.notes_version.as_deref() != Some(version) {
+            return;
+        }
+        self.notes_loading = false;
+        self.notes = notes
+            .map(|text| text.trim().to_owned())
+            .filter(|text| !text.is_empty());
+        self.notes_failed = self.notes.is_none();
+    }
+
+    /// A newer version currently offered by the updater, if it differs from the running build.
+    pub fn update_version(&self) -> Option<&str> {
+        self.status
+            .version
+            .as_deref()
+            .filter(|version| !version.trim().is_empty() && *version != VERSION)
+    }
+
+    /// Release notes Markdown for a version: fetched notes win, then the embedded changelog.
+    pub fn release_notes_text(&self, version: &str) -> Option<String> {
+        if self.notes_version.as_deref() == Some(version)
+            && let Some(notes) = self.notes.as_deref().filter(|text| !text.trim().is_empty())
+        {
+            return Some(notes.to_owned());
+        }
+        crate::changelog::release_notes(version).map(|release| release.body)
+    }
+
+    pub fn release_notes_loading(&self, version: &str) -> bool {
+        self.notes_loading && self.notes_version.as_deref() == Some(version)
+    }
+
+    pub fn release_notes_failed(&self, version: &str) -> bool {
+        self.notes_failed && self.notes_version.as_deref() == Some(version)
     }
 
     pub fn check_now(&mut self) {
@@ -573,6 +665,63 @@ impl Updater {
             _ => None,
         }
     }
+}
+
+fn fetch_release_notes(version: &str) -> Option<String> {
+    if let Some(url) = debug_feed_url()
+        && let Some(body) = http_get_text(&url)
+        && let Some(notes) = parse_manifest_notes(&body)
+    {
+        return Some(notes);
+    }
+    let (owner, repo) = repository();
+    let tag = format!("v{}", version.trim().trim_start_matches(['v', 'V']));
+    let url = format!("https://api.github.com/repos/{owner}/{repo}/releases/tags/{tag}");
+    let body = http_get_text(&url)?;
+    parse_github_release_body(&body)
+}
+
+fn http_get_text(url: &str) -> Option<String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(5))
+        .user_agent(format!("{APP_SLUG}/{VERSION}"))
+        .build()
+        .ok()?;
+    let response = client
+        .get(url)
+        .header(reqwest::header::ACCEPT, "application/vnd.github+json")
+        .send()
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let bytes = response.bytes().ok()?;
+    if bytes.len() > 128 * 1024 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn parse_manifest_notes(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    value
+        .get("release")?
+        .get("notes")?
+        .as_str()
+        .map(str::trim)
+        .filter(|notes| !notes.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_github_release_body(body: &str) -> Option<String> {
+    let value: Value = serde_json::from_str(body).ok()?;
+    value
+        .get("body")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|notes| !notes.is_empty())
+        .map(str::to_owned)
 }
 
 /// Human-readable updater status line for Settings › Updates.
@@ -670,6 +819,39 @@ mod tests {
         assert_eq!(updater.prompt_version(), Some("0.3.0"));
         updater.status.phase = UpdatePhase::Downloading;
         assert_eq!(updater.prompt_version(), None);
+    }
+
+    #[test]
+    fn release_notes_payloads_are_parsed() {
+        let manifest = serde_json::json!({
+            "release": {"version": "0.2.0", "notes": "### Added\n- Changelog"}
+        });
+        assert_eq!(
+            parse_manifest_notes(&manifest.to_string()).as_deref(),
+            Some("### Added\n- Changelog")
+        );
+        let release = serde_json::json!({"tag_name": "v0.2.0", "body": "## What's new\n- Fixed"});
+        assert_eq!(
+            parse_github_release_body(&release.to_string()).as_deref(),
+            Some("## What's new\n- Fixed")
+        );
+        assert!(parse_github_release_body("{}").is_none());
+    }
+
+    #[test]
+    fn fetched_release_notes_override_fallbacks_only_for_the_requested_version() {
+        let mut updater = Updater::default();
+        updater.notes_version = Some("0.2.0".to_owned());
+        updater.notes_loading = true;
+        assert!(updater.release_notes_loading("0.2.0"));
+        updater.receive_release_notes("0.2.0", Some("### Added\n- Notes".to_owned()));
+        assert_eq!(
+            updater.release_notes_text("0.2.0").as_deref(),
+            Some("### Added\n- Notes")
+        );
+        assert!(!updater.release_notes_loading("0.2.0"));
+        // Embedded changelog remains available without network.
+        assert!(updater.release_notes_text(VERSION).is_some());
     }
 
     #[test]

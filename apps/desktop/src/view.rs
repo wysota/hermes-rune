@@ -8402,7 +8402,7 @@ fn settings_nav_meta(
         SettingsSection::Updates => (
             "settings-nav-updates",
             "Updates",
-            "updates update version check automatic restart release github",
+            "updates update version check automatic restart release github changelog what's new release notes changes",
             &glyphs::INFO,
         ),
         SettingsSection::Privacy => (
@@ -8479,6 +8479,112 @@ fn settings_card(key: &str, heading: &str, rows: Vec<El>, p: &Palette) -> El {
                 .color(p.text_muted),
         )
         .child(list)
+}
+
+fn settings_changelog_card(state: &State, p: &Palette) -> El {
+    let current = crate::updater::VERSION;
+    let mut versions: Vec<String> = Vec::new();
+    if let Some(update) = state.updater.update_version() {
+        versions.push(update.to_owned());
+    }
+    if !versions.iter().any(|version| version == current) {
+        versions.push(current.to_owned());
+    }
+    let mut blocks = col().key("settings-changelog").w_full().gap(16.0);
+    for version in versions {
+        let is_update = version != current;
+        let mut heading_row = row().w_full().items_center().gap(8.0).child(
+            text(if is_update {
+                format!("What's new in {version}")
+            } else {
+                format!("{version} — What's new")
+            })
+            .font(TextStyle::new(13.0, 600.0).lh(18.0))
+            .color(p.text_muted),
+        );
+        if is_update {
+            heading_row = heading_row.child(
+                text("Update available")
+                    .font(TextStyle::new(10.0, 700.0).lh(14.0))
+                    .color(p.accent)
+                    .px(7.0)
+                    .py(2.0)
+                    .radius(600.0)
+                    .fill(p.accent_soft),
+            );
+        }
+        if let Some(date) =
+            crate::changelog::release_notes(&version).and_then(|release| release.date)
+        {
+            heading_row = heading_row.child(text(date).font(SMALL).color(p.text_faint));
+        }
+        let mut block = col()
+            .key(format!("settings-changelog-{version}"))
+            .w_full()
+            .gap(8.0)
+            .child(heading_row);
+        if let Some(notes) = state.updater.release_notes_text(&version) {
+            block = block.child(
+                col()
+                    .key(format!("settings-changelog-body-{version}"))
+                    .w_full()
+                    .px(18.0)
+                    .py(14.0)
+                    .radius(13.0)
+                    .fill(p.panel)
+                    .border(1.0, p.border)
+                    .child(render_markdown(
+                        &format!("settings-changelog-md-{version}"),
+                        &notes,
+                        state,
+                        p,
+                    )),
+            );
+        } else if state.updater.release_notes_loading(&version) {
+            block = block.child(
+                text(format!("Loading release notes for {version}…"))
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.text_muted)
+                    .px(18.0)
+                    .py(12.0)
+                    .radius(13.0)
+                    .fill(p.panel)
+                    .border(1.0, p.border),
+            );
+        } else {
+            let message = if state.updater.release_notes_failed(&version) {
+                format!(
+                    "Release notes for {version} could not be loaded. They are also published on the GitHub release page."
+                )
+            } else {
+                format!("No release notes are available for {version} in this build.")
+            };
+            block = block.child(
+                text(message)
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.text_muted)
+                    .px(18.0)
+                    .py(12.0)
+                    .radius(13.0)
+                    .fill(p.panel)
+                    .border(1.0, p.border),
+            );
+        }
+        blocks = blocks.child(block);
+    }
+    col()
+        .w_full()
+        .gap(10.0)
+        .child(
+            text("Changelog")
+                .font(TextStyle::new(13.0, 600.0).lh(18.0))
+                .color(p.text_muted),
+        )
+        .child(blocks)
 }
 
 fn settings_model_control(state: &State, p: &Palette) -> El {
@@ -9118,7 +9224,11 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                     p,
                 ));
             }
-            settings_card("settings-card-updates", "Updates", rows, p)
+            col()
+                .w_full()
+                .gap(18.0)
+                .child(settings_card("settings-card-updates", "Updates", rows, p))
+                .child(settings_changelog_card(state, p))
         }
         SettingsSection::Privacy => {
             let prefs_path = crate::preferences::default_path()
@@ -9442,6 +9552,9 @@ fn composer(state: &State, p: &Palette) -> El {
     if let Some(banner) = update_banner(state, p) {
         column = column.child(banner);
     }
+    if let Some(banner) = whats_new_banner(state, p) {
+        column = column.child(banner);
+    }
     col()
         .key("composer-area")
         .w_full()
@@ -9487,6 +9600,14 @@ fn update_banner(state: &State, p: &Palette) -> Option<El> {
                     ),
             )
             .child(button(
+                "update-whats-new",
+                "What's new",
+                p,
+                ButtonKind::Secondary,
+                true,
+                |s| s.open_changelog(),
+            ))
+            .child(button(
                 "update-later",
                 "Later",
                 p,
@@ -9501,6 +9622,58 @@ fn update_banner(state: &State, p: &Palette) -> Option<El> {
                 ButtonKind::Primary,
                 true,
                 |s| s.install_update(),
+            )),
+    )
+}
+
+fn whats_new_banner(state: &State, p: &Palette) -> Option<El> {
+    if !state.show_whats_new_banner {
+        return None;
+    }
+    Some(
+        row()
+            .key("whats-new-banner")
+            .role("status")
+            .label(format!(
+                "Updated to Hermes Rune {}",
+                crate::updater::VERSION
+            ))
+            .w_full()
+            .items_center()
+            .gap(10.0)
+            .px(12.0)
+            .py(8.0)
+            .radius(10.0)
+            .fill(p.panel)
+            .border(1.0, p.border)
+            .child(
+                text(format!("Hermes Rune {}", crate::updater::VERSION))
+                    .font(SMALL_STRONG)
+                    .color(p.text),
+            )
+            .child(
+                text("See what changed in this release.")
+                    .font(SMALL)
+                    .color(p.text_muted)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap(),
+            )
+            .child(button(
+                "whats-new-open",
+                "What's new",
+                p,
+                ButtonKind::Primary,
+                true,
+                |s| s.open_changelog(),
+            ))
+            .child(button(
+                "whats-new-dismiss",
+                "Dismiss",
+                p,
+                ButtonKind::Secondary,
+                true,
+                |s| s.dismiss_whats_new(),
             )),
     )
 }

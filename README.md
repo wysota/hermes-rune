@@ -14,7 +14,7 @@ A native Linux desktop client for [Hermes Agent](https://github.com/NousResearch
 - Session search, rename, branch, compact, archive, delete and slash commands.
 - Inline images and file downloads from agent replies.
 - Light/Dark/System appearance, system tray and resizable sidebar.
-- Linux user install with signed automatic updates.
+- Linux user install with signed automatic updates and an in-app changelog telling you what changed in each release.
 
 ## Install on Linux
 
@@ -117,7 +117,7 @@ hermes-rune --demo
 - **Message actions:** copy replies; edit the latest user message or regenerate the latest assistant reply.
 - **Approvals:** approval cards offer explicit actions before the agent continues.
 - **Profiles and agents:** use the profile switcher to change bots or open **Manage agents…** for avatars, names, colors, `SOUL.md`, model defaults, Chat/Memory/Workspace/Limits/Safety settings, Skills, Toolsets and MCP servers.
-- **Settings:** **Appearance**, **Connection**, **Models**, **Updates** and **Privacy & data**. Preferences save automatically to `~/.config/hermes-rune/preferences.json` (or `$XDG_CONFIG_HOME/hermes-rune/preferences.json`).
+- **Settings:** **Appearance**, **Connection**, **Models**, **Updates** and **Privacy & data**. **Settings → Updates** also shows the changelog for the running version and any offered update. After an update, a one-time **What's new** banner links straight to the changes. Preferences save automatically to `~/.config/hermes-rune/preferences.json` (or `$XDG_CONFIG_HOME/hermes-rune/preferences.json`).
 - **Window:** the window closes to the system tray and keeps the connection alive; use the tray menu or **Quit Hermes Rune** to exit. Drag the sidebar divider to resize it. `Ctrl+=`/`Ctrl+-`/`Ctrl+0` zoom the interface.
 
 ## Automatic updates
@@ -175,11 +175,31 @@ cargo run -q -p hermes-rune -- --scene demo --snap target/demo.png --size 1240x8
 cargo run -q -p hermes-rune -- --scene demo --tree target/tree.json --size 1240x800
 ```
 
+## Changelog
+
+Release notes live in [`CHANGELOG.md`](CHANGELOG.md), in Keep a Changelog format. Each release has a dated section:
+
+```markdown
+## [0.2.0] - 2026-12-24
+
+### Added
+- What is new in this release.
+```
+
+The changelog is embedded in the app, shown in **Settings → Updates**, and linked from the
+one-time **What's new** banner shown after an update. When an update is ready, the app also loads
+the notes for the offered version from the release feed. You can inspect a section locally with:
+
+```sh
+python3 scripts/changelog.py --version 0.1.0
+```
+
 ## Releasing
 
-1. Update `workspace.package.version` in `Cargo.toml` and commit it.
-2. Tag the commit with a matching `vX.Y.Z` tag and push the tag; GitHub Actions runs the release workflow.
-3. The workflow runs the tests, builds the stable Linux release, packages `hermes-rune-linux-x64.tar.zst`, signs `latest.json`, and publishes the archive, manifest, checksum file and `install-linux.sh` to GitHub Releases.
+1. Move the changes under `## [Unreleased]` in `CHANGELOG.md` into a dated `## [X.Y.Z] - YYYY-MM-DD` section.
+2. Update `workspace.package.version` in `Cargo.toml` to the same `X.Y.Z` and commit both files.
+3. Tag the commit with a matching `vX.Y.Z` tag and push the tag; GitHub Actions runs the release workflow.
+4. The workflow extracts the matching `CHANGELOG.md` section for the GitHub release notes and the signed update manifest, runs the tests, builds the stable Linux release, packages `hermes-rune-linux-x64.tar.zst`, signs `latest.json`, and publishes the archive, manifest, checksum file and `install-linux.sh` to GitHub Releases.
 
 The update manifest is signed with Ed25519. The matching public key is embedded in `apps/desktop/src/updater.rs`; the private key must never be committed. Generate a new pair with:
 

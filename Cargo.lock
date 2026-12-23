@@ -348,6 +348,7 @@ name = "hermes-rune"
 version = "0.1.0"
 dependencies = [
  "hermes-protocol",
+ "reqwest",
  "rune",
  "rune-highlights",
  "rune-kit-core",

@@ -517,6 +517,10 @@ pub struct State {
     pub handle: Option<AppHandle<State>>,
     /// In-app updater state (checks GitHub Releases, stages verified updates).
     pub updater: crate::updater::Updater,
+    /// Version recorded in preferences before this launch (for the one-time What's new banner).
+    pub last_seen_version: Option<String>,
+    /// Show the one-time "updated to this version" banner with a changelog link.
+    pub show_whats_new_banner: bool,
     /// Rune's repaint waker captured at setup; used to start the updater after preferences load.
     app_waker: Option<rune::Waker>,
     pub client: Option<GatewayClient>,
@@ -684,6 +688,8 @@ impl State {
             note: None,
             handle,
             updater: crate::updater::Updater::default(),
+            last_seen_version: None,
+            show_whats_new_banner: false,
             app_waker: None,
             client: None,
             connection: None,
@@ -892,10 +898,28 @@ impl State {
     }
 
     pub fn load_preferences(&mut self) {
-        self.apply_preferences(crate::preferences::load());
+        let prefs = crate::preferences::load();
+        let previous = prefs.last_seen_version.clone();
+        self.apply_preferences(prefs);
+        let current = crate::updater::VERSION;
+        if previous.as_deref().map(str::trim) != Some(current)
+            && crate::changelog::release_notes(current).is_some()
+        {
+            self.show_whats_new_banner = true;
+        }
+        if previous.as_deref().map(str::trim) != Some(current) {
+            self.last_seen_version = Some(current.to_owned());
+            self.persist_preferences();
+        }
     }
 
     pub fn apply_preferences(&mut self, prefs: crate::preferences::Preferences) {
+        self.last_seen_version = prefs
+            .last_seen_version
+            .as_deref()
+            .map(str::trim)
+            .filter(|version| !version.is_empty())
+            .map(str::to_owned);
         self.appearance = prefs.appearance;
         self.default_profile = prefs
             .default_profile
@@ -934,7 +958,7 @@ impl State {
         if self.demo {
             return;
         }
-        let prefs = crate::preferences::Preferences::from_state(
+        let mut prefs = crate::preferences::Preferences::from_state(
             &self.profile,
             self.default_profile.as_deref(),
             self.appearance,
@@ -944,6 +968,7 @@ impl State {
             self.tool_action_preview_mode,
             self.updater.auto_check,
         );
+        prefs.last_seen_version = self.last_seen_version.clone();
         let _ = crate::preferences::save(&prefs);
     }
 
@@ -973,6 +998,19 @@ impl State {
 
     pub fn dismiss_update_prompt(&mut self) {
         self.updater.dismiss_prompt();
+    }
+
+    /// Open the Settings › Updates changelog view (also dismisses the one-time What's new banner).
+    pub fn open_changelog(&mut self) {
+        self.show_whats_new_banner = false;
+        if !self.settings_open {
+            self.toggle_settings();
+        }
+        self.set_settings_section(SettingsSection::Updates);
+    }
+
+    pub fn dismiss_whats_new(&mut self) {
+        self.show_whats_new_banner = false;
     }
 
     pub fn set_auto_check_updates(&mut self, enabled: bool) {
@@ -9581,7 +9619,9 @@ mod tests {
             fast_mode: Some(true),
             tool_action_preview: crate::preferences::ToolActionPreview::Inline,
             auto_check: true,
+            last_seen_version: Some("0.1.0".to_owned()),
         });
+        assert_eq!(state.last_seen_version.as_deref(), Some("0.1.0"));
         assert_eq!(
             state
                 .preferred_model

@@ -61,6 +61,20 @@ jobs:
           fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
 
+      - name: Extract release notes from CHANGELOG.md
+        env:
+          NOTES_INPUT: ${{ inputs.notes }}
+        run: |
+          notes_file="$RUNNER_TEMP/release-notes.md"
+          if [[ -n "${NOTES_INPUT:-}" ]]; then
+            printf '%s\n' "$NOTES_INPUT" > "$notes_file"
+          else
+            python3 scripts/changelog.py --version "$VERSION" --require-date > "$notes_file"
+          fi
+          echo "NOTES_FILE=$notes_file" >> "$GITHUB_ENV"
+          echo "Release notes for $VERSION:"
+          cat "$notes_file"
+
       - name: Run tests and formatting check
         run: |
           cargo fmt --all -- --check
@@ -81,7 +95,6 @@ jobs:
       - name: Build signed update manifest
         env:
           HERMES_RUNE_UPDATE_SIGNING_KEY: ${{ secrets.HERMES_RUNE_UPDATE_SIGNING_KEY }}
-          NOTES: ${{ inputs.notes }}
         run: |
           if [[ -z "$HERMES_RUNE_UPDATE_SIGNING_KEY" ]]; then
             echo "::error::Missing repository secret HERMES_RUNE_UPDATE_SIGNING_KEY (base64 of the Ed25519 private key PEM)"
@@ -89,20 +102,14 @@ jobs:
           fi
           asset="hermes-rune-linux-x64.tar.zst"
           url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${asset}"
-          notes_file="$RUNNER_TEMP/release-notes.md"
-          if [[ -n "${NOTES:-}" ]]; then
-            printf '%s\n' "$NOTES" > "$notes_file"
-          else
-            printf 'Hermes Rune %s\n' "$VERSION" > "$notes_file"
-          fi
-          cp "$notes_file" dist/RELEASE_NOTES.md
+          cp "$NOTES_FILE" dist/RELEASE_NOTES.md
           python3 scripts/make-manifest.py \
             --app hermes-rune \
             --artifact desktop \
             --channel stable \
             --version "$VERSION" \
             --sequence "${{ github.run_number }}" \
-            --notes-file "$notes_file" \
+            --notes-file "$NOTES_FILE" \
             --target "linux-x64-zst=dist/${asset}@${url}" \
             --key-env HERMES_RUNE_UPDATE_SIGNING_KEY \
             --out dist/latest.json
@@ -112,17 +119,11 @@ jobs:
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          NOTES: ${{ inputs.notes }}
         run: |
-          notes_file="$RUNNER_TEMP/release-notes.md"
-          if [[ -n "${NOTES:-}" ]]; then
-            printf '%s\n' "$NOTES" > "$notes_file"
-          else
-            printf 'Hermes Rune %s\n' "$VERSION" > "$notes_file"
-          fi
           assets=(dist/hermes-rune-linux-x64.tar.zst dist/hermes-rune-linux-x64.tar.zst.sha256 dist/latest.json dist/install-linux.sh dist/SHA256SUMS)
           if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --notes-file "$NOTES_FILE"
             gh release upload "$TAG" "${assets[@]}" --clobber
           else
-            gh release create "$TAG" "${assets[@]}" --title "Hermes Rune $VERSION" --notes-file "$notes_file"
+            gh release create "$TAG" "${assets[@]}" --title "Hermes Rune $VERSION" --notes-file "$NOTES_FILE"
           fi

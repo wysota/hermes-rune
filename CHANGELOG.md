@@ -1,0 +1,56 @@
+# Changelog
+
+All notable changes to Hermes Rune are documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+Release sections use the heading form `## [X.Y.Z] - YYYY-MM-DD`; release notes published on
+GitHub and shown inside the app are extracted from the matching version section.
+
+## [Unreleased]
+
+### Added
+
+- Full support for markers authored by the original Hermes Desktop client across history,
+  Markdown and media:
+  - reference chips (`@file:`, `@folder:`, `@url:`, `@image:`, `@tool:`, `@line:`, `@terminal:`,
+    `@session:`), canonical directives (`:type[value]{name=…}`), `/skill` chips and `blob:` images
+  - history cleanup for attached context, context warnings, Discord triggering notes, hidden/system
+    rows, background-process heartbeats, `display_metadata.model_only`, embedded `data:image/` and
+    JSON `image_url` envelopes, and `image_generate` echo deduplication
+  - all gateway `display_kind` rows (`model_switch`, `auto_continue`, `personality_switch`,
+    `async_delegation_complete`, `failed_turn`, `content_refused`, `plugin_card`,
+    `skill_invocation`) and metadata (error surfaces, retry action, reactions, interrupted replies)
+  - system rows (`slash:`, `steer:`, `review:`, usage gauges), agent-to-agent notices
+  - Markdown reasoning-block stripping, citations and Gemini grounding markers, local images and
+    file links, math (`$…$`, `$$…$$`, `\(...\)`, `\[...\]`), previews, plugin directives and
+    `#session/` / `#media:` links
+  - full `MEDIA:` / `@file:` extension support with inline local audio and video playback
+- In-app Changelog and release notes, with notes embedded from this file and fetched for available
+  updates; the update banner links directly to the new version's changes.
+- Automated release notes extraction from `CHANGELOG.md` during publishing.
+
+### Changed
+
+- Prompts submitted from other clients now appear in the active transcript.
+- Image attachments (pasted, dropped and restored from history) render previews in user bubbles.
+
+### Fixed
+
+- Fixed a UI freeze caused by an unmatched backtick in streamed Markdown text (for example while
+  switching sessions during an active response).
+
+## [0.1.0] - 2026-12-22
+
+### Added
+
+- Native Linux desktop client for Hermes Agent, connecting to local or remote gateways without
+  installing or replacing the gateway runtime.
+- Session sidebar with search, rename, branch, compact, archive, delete and slash commands.
+- Streaming Markdown replies, collapsible reasoning, grouped tool calls and approval cards.
+- Model picker, reasoning effort, Fast mode and per-session policy controls.
+- File, drag-and-drop and clipboard image attachments.
+- Multiple profiles and agents with avatars, `SOUL.md`, model pinning and configuration pages.
+- Inline images and file downloads from agent replies.
+- Light/Dark/System appearance, system tray, resizable sidebar and UI zoom.
+- Linux user installer, signed Ed25519 update manifests, background updates and restart prompt.

@@ -3863,3 +3863,41 @@ fn streaming_unmatched_backtick_does_not_freeze_session_switch() {
     click(&mut rt, "session-row-1");
     assert_eq!(rt.state.selected.as_deref(), Some("demo-audit"));
 }
+
+#[test]
+fn changelog_is_visible_after_update_and_from_the_update_banner() {
+    use crate::updater::{UpdatePhase, UpdateStatus};
+
+    // The one-time post-update banner opens the embedded changelog in Settings › Updates.
+    let mut state = State::demo_scene("empty");
+    state.show_whats_new_banner = true;
+    let mut rt = runtime(state, true);
+    assert!(rt.find("whats-new-banner").is_some());
+    click(&mut rt, "whats-new-open");
+    assert!(rt.state.settings_open);
+    assert_eq!(
+        rt.state.settings_section,
+        crate::state::SettingsSection::Updates
+    );
+    assert!(!rt.state.show_whats_new_banner);
+    assert!(rt.find("settings-changelog").is_some());
+    assert!(rt.find("settings-changelog-body-0.1.0").is_some());
+
+    // An available update exposes its own "What's new" entry too.
+    let mut state = State::demo_scene("empty");
+    state.updater.status = UpdateStatus {
+        phase: UpdatePhase::Ready,
+        version: Some("0.2.0".to_owned()),
+        ..UpdateStatus::default()
+    };
+    let mut rt = runtime(state, true);
+    assert!(rt.find("update-whats-new").is_some());
+    click(&mut rt, "update-whats-new");
+    assert!(rt.state.settings_open);
+    assert_eq!(
+        rt.state.settings_section,
+        crate::state::SettingsSection::Updates
+    );
+    assert!(rt.find("settings-changelog-0.2.0").is_some());
+    assert!(rt.find("settings-changelog-0.1.0").is_some());
+}

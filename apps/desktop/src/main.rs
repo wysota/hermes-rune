@@ -8,6 +8,7 @@
 
 mod agent_avatar;
 mod agent_config;
+mod changelog;
 mod markdown;
 mod media;
 mod preferences;
