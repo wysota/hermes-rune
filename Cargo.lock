@@ -330,7 +330,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "reqwest",
@@ -345,7 +345,7 @@ dependencies = [
 
 [[package]]
 name = "hermes-rune"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "hermes-protocol",
  "reqwest",

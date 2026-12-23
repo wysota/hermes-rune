@@ -9,6 +9,8 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-23
+
 ### Added
 
 - Full support for markers authored by the original Hermes Desktop client across history,

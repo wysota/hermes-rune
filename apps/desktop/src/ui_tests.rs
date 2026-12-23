@@ -3881,7 +3881,8 @@ fn changelog_is_visible_after_update_and_from_the_update_banner() {
     );
     assert!(!rt.state.show_whats_new_banner);
     assert!(rt.find("settings-changelog").is_some());
-    assert!(rt.find("settings-changelog-body-0.1.0").is_some());
+    let current_body = format!("settings-changelog-body-{}", crate::updater::VERSION);
+    assert!(rt.find(&current_body).is_some());
 
     // An available update exposes its own "What's new" entry too.
     let mut state = State::demo_scene("empty");
@@ -3899,5 +3900,6 @@ fn changelog_is_visible_after_update_and_from_the_update_banner() {
         crate::state::SettingsSection::Updates
     );
     assert!(rt.find("settings-changelog-0.2.0").is_some());
-    assert!(rt.find("settings-changelog-0.1.0").is_some());
+    let current_block = format!("settings-changelog-{}", crate::updater::VERSION);
+    assert!(rt.find(&current_block).is_some());
 }
