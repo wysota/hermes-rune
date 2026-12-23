@@ -11,9 +11,10 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
-- Collapsible right-hand sidebar with tabs: defaults to an agent summary card (avatar, name,
-  readiness status) and opens image tabs from a chat image's context menu; image tabs close back
-  to the agent tab. The left navigation sidebar is now collapsible as well.
+- Collapsible, resizable right-hand sidebar with tabs: defaults to an agent summary card (avatar,
+  name, readiness status) and opens image tabs from a chat image's context menu; image tabs close
+  back to the agent tab and scale to fill the sidebar's full width while preserving aspect ratio.
+  The left navigation sidebar is now collapsible as well.
 - Separate `beta` release channel (`HERMES_RUNE_CHANNEL=beta`) with its own signed manifest and
   prerelease builds, independent from `stable` updates.
 

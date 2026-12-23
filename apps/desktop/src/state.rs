@@ -61,6 +61,10 @@ const TRANSCRIPT_RENDER_CHUNK_DELAY_MS: u64 = 16;
 pub const SIDEBAR_DEFAULT_WIDTH: f32 = 272.0;
 pub const SIDEBAR_MIN_WIDTH: f32 = 200.0;
 pub const SIDEBAR_MAX_WIDTH: f32 = 480.0;
+/// Right sidebar resize bounds in logical points.
+pub const RIGHT_SIDEBAR_DEFAULT_WIDTH: f32 = 320.0;
+pub const RIGHT_SIDEBAR_MIN_WIDTH: f32 = 240.0;
+pub const RIGHT_SIDEBAR_MAX_WIDTH: f32 = 480.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolActionPreviewState {
@@ -361,6 +365,8 @@ pub struct State {
     left_sidebar_open: bool,
     /// Whether the collapsible right-hand tabbed sidebar is visible.
     right_sidebar_open: bool,
+    /// Right sidebar width in logical points, adjusted by dragging its divider.
+    right_sidebar_width: f32,
     /// Tabs shown by the right sidebar; index 0 is always [`RightSidebarTab::Agent`].
     right_sidebar_tabs: Vec<RightSidebarTab>,
     right_sidebar_active: usize,
@@ -586,6 +592,7 @@ impl State {
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
             left_sidebar_open: true,
             right_sidebar_open: false,
+            right_sidebar_width: RIGHT_SIDEBAR_DEFAULT_WIDTH,
             right_sidebar_tabs: vec![RightSidebarTab::Agent],
             right_sidebar_active: 0,
             next_right_sidebar_tab_id: 1,
@@ -1226,6 +1233,31 @@ impl State {
 
     pub fn right_sidebar_open(&self) -> bool {
         self.right_sidebar_open
+    }
+
+    pub fn right_sidebar_width(&self) -> f32 {
+        if self.right_sidebar_width.is_finite() {
+            self.right_sidebar_width
+                .clamp(RIGHT_SIDEBAR_MIN_WIDTH, RIGHT_SIDEBAR_MAX_WIDTH)
+        } else {
+            RIGHT_SIDEBAR_DEFAULT_WIDTH
+        }
+    }
+
+    /// Resize the right sidebar to `width` logical points, clamped to its pane bounds.
+    /// Returns whether the stored width changed.
+    pub fn set_right_sidebar_width(&mut self, width: f32) -> bool {
+        if !width.is_finite() {
+            return false;
+        }
+        let next = width
+            .round()
+            .clamp(RIGHT_SIDEBAR_MIN_WIDTH, RIGHT_SIDEBAR_MAX_WIDTH);
+        if (next - self.right_sidebar_width).abs() < f32::EPSILON {
+            return false;
+        }
+        self.right_sidebar_width = next;
+        true
     }
 
     pub fn toggle_right_sidebar(&mut self) {
@@ -6612,6 +6644,7 @@ impl State {
         self.media = crate::media::MediaStore::default();
         self.media_players.clear();
         self.right_sidebar_open = false;
+        self.right_sidebar_width = RIGHT_SIDEBAR_DEFAULT_WIDTH;
         self.right_sidebar_tabs = vec![RightSidebarTab::Agent];
         self.right_sidebar_active = 0;
         self.image_context_menu = None;
@@ -9899,6 +9932,15 @@ mod tests {
         assert!(!state.left_sidebar_open());
         state.toggle_left_sidebar();
         assert!(state.left_sidebar_open());
+
+        assert_eq!(state.right_sidebar_width(), RIGHT_SIDEBAR_DEFAULT_WIDTH);
+        assert!(state.set_right_sidebar_width(390.0));
+        assert_eq!(state.right_sidebar_width(), 390.0);
+        assert!(!state.set_right_sidebar_width(390.4));
+        assert!(state.set_right_sidebar_width(10_000.0));
+        assert_eq!(state.right_sidebar_width(), RIGHT_SIDEBAR_MAX_WIDTH);
+        assert!(state.set_right_sidebar_width(1.0));
+        assert_eq!(state.right_sidebar_width(), RIGHT_SIDEBAR_MIN_WIDTH);
     }
 
     #[test]

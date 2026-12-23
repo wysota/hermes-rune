@@ -225,7 +225,40 @@ fn sidebar_resize_handle(p: &Palette) -> El {
         )
 }
 
-const RIGHT_SIDEBAR_WIDTH: f32 = 320.0;
+const RIGHT_SIDEBAR_PADDING: f32 = 12.0;
+const RIGHT_SIDEBAR_IMAGE_FRAME: f32 = 4.0;
+
+fn right_sidebar_resize_handle(p: &Palette) -> El {
+    el().key("right-sidebar-resize-handle")
+        .role("separator")
+        .label("Resize right sidebar")
+        .w(SIDEBAR_HANDLE_WIDTH)
+        .h_full()
+        .hit()
+        .cursor(Cursor::ResizeColumn)
+        .fill(p.sidebar)
+        .border_sides([0.0, 0.0, 0.0, 1.0], p.border_soft)
+        .hover_fill(p.hover)
+        .on_drag(
+            |state: &mut State, drag: &mut Drag, tx: &mut rune::Tx| match drag.phase {
+                DragPhase::Down => {
+                    drag.data = state.right_sidebar_width();
+                }
+                DragPhase::Move => {
+                    let zoom = if state.zoom.is_finite() && state.zoom > 0.0 {
+                        state.zoom
+                    } else {
+                        1.0
+                    };
+                    // The handle sits on the sidebar's left edge: dragging left widens it.
+                    if state.set_right_sidebar_width(drag.data - drag.dx / zoom) {
+                        tx.instant();
+                    }
+                }
+                _ => {}
+            },
+        )
+}
 
 fn right_sidebar_shell(state: &State, p: &Palette) -> El {
     let header = row()
@@ -278,26 +311,34 @@ fn right_sidebar_shell(state: &State, p: &Palette) -> El {
         }
     };
 
-    col()
+    row()
         .key("right-sidebar-shell")
-        .w(RIGHT_SIDEBAR_WIDTH)
+        .w(state.right_sidebar_width())
         .h_full()
-        .min_h(0.0)
         .fill(p.sidebar)
-        .border_sides([0.0, 0.0, 0.0, 1.0], p.border_soft)
-        .child(header)
-        .child(tabs)
+        .child(right_sidebar_resize_handle(p))
         .child(
             col()
-                .key("right-sidebar-content")
-                .w_full()
+                .key("right-sidebar-pane")
                 .grow(1.0)
+                .min_w(0.0)
+                .h_full()
                 .min_h(0.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(content)
-                .scroll_bar_styled(avatar_scroll_bar(p)),
+                .fill(p.sidebar)
+                .child(header)
+                .child(tabs)
+                .child(
+                    col()
+                        .key("right-sidebar-content")
+                        .w_full()
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(content)
+                        .scroll_bar_styled(avatar_scroll_bar(p)),
+                ),
         )
 }
 
@@ -453,11 +494,15 @@ fn right_sidebar_image_view(state: &State, index: usize, raw_source: &str, p: &P
                 .or_else(|| image.size().map(|[w, h]| [w as f32, h as f32]));
             match dims.filter(|[w, h]| *w > 0.0 && *h > 0.0) {
                 Some([width, height]) => {
-                    let max_w = RIGHT_SIDEBAR_WIDTH - 32.0;
-                    let max_h = 420.0;
-                    let scale = (max_w / width).min(max_h / height).min(1.0);
-                    let display_w = (width * scale).max(1.0);
-                    let display_h = (height * scale).max(1.0);
+                    // Scale the image to fill the sidebar's inner width (including upscaling),
+                    // keeping its intrinsic aspect ratio. The sidebar body scrolls vertically.
+                    let available_w = (state.right_sidebar_width()
+                        - SIDEBAR_HANDLE_WIDTH
+                        - 2.0 * RIGHT_SIDEBAR_PADDING
+                        - 2.0 * RIGHT_SIDEBAR_IMAGE_FRAME)
+                        .max(80.0);
+                    let display_w = available_w;
+                    let display_h = (height * display_w / width).max(1.0);
                     let open_source = source.clone();
                     let open_matched = matched.clone();
                     col()
@@ -467,7 +512,7 @@ fn right_sidebar_image_view(state: &State, index: usize, raw_source: &str, p: &P
                         .w_full()
                         .child(
                             col()
-                                .padding(4.0)
+                                .padding(RIGHT_SIDEBAR_IMAGE_FRAME)
                                 .radius(14.0)
                                 .fill(p.panel_alt)
                                 .border(1.0, p.border_soft)
@@ -533,7 +578,7 @@ fn right_sidebar_image_view(state: &State, index: usize, raw_source: &str, p: &P
         .w_full()
         .items_center()
         .gap(8.0)
-        .px(16.0)
+        .px(RIGHT_SIDEBAR_PADDING)
         .pt(18.0)
         .pb(24.0)
         .child(body)

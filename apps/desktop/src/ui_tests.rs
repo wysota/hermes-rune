@@ -3973,3 +3973,95 @@ fn chat_image_context_menu_adds_and_closes_sidebar_image_tab() {
     // Closing the tab leaves the sidebar itself open on the default Agent tab.
     assert!(rt.find("right-sidebar-shell").is_some());
 }
+
+#[test]
+fn right_sidebar_resizes_by_dragging_and_images_fill_its_width() {
+    let mut state = State::demo_scene("media");
+    let image = "/home/wysota/.hermes/cache/scratch/cat.jpg";
+    state.add_right_sidebar_image(image);
+    let mut rt = runtime(state, true);
+    let rect_of = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element `{key}`"))
+            .rect
+    };
+    assert_eq!(crate::state::RIGHT_SIDEBAR_DEFAULT_WIDTH, 320.0);
+    assert_eq!(rt.state.right_sidebar_width(), 320.0);
+    assert!(rt.find_by_role("separator", "Resize right sidebar").is_ok());
+    let shell = rect_of(&rt, "right-sidebar-shell");
+    assert!((shell[2] - 320.0).abs() < 0.5);
+    let image_before = rect_of(&rt, "right-sidebar-image-1-img");
+    let expected_before = 320.0 - 6.0 - 2.0 * 12.0 - 2.0 * 4.0;
+    assert!(
+        (image_before[2] - expected_before).abs() < 1.0,
+        "image should fill the sidebar inner width, got {image_before:?}"
+    );
+    let ratio_before = image_before[3] / image_before[2];
+    assert!(
+        (ratio_before - 0.625).abs() < 0.02,
+        "expected intrinsic 640×400 aspect, got {ratio_before}"
+    );
+
+    // Drag the divider left to widen the right sidebar; the image scales with it.
+    let handle = rect_of(&rt, "right-sidebar-resize-handle");
+    let hx = handle[0] + handle[2] * 0.5;
+    let hy = handle[1] + handle[3] * 0.5;
+    rt.pointer_move(hx, hy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.cursor(), Cursor::ResizeColumn);
+    rt.pointer_down(hx, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(hx - 100.0, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(hx - 100.0, hy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.right_sidebar_width(), 420.0);
+    let shell = rect_of(&rt, "right-sidebar-shell");
+    assert!((shell[2] - 420.0).abs() < 0.5);
+    let image_after = rect_of(&rt, "right-sidebar-image-1-img");
+    let expected_after = 420.0 - 6.0 - 2.0 * 12.0 - 2.0 * 4.0;
+    assert!(
+        (image_after[2] - expected_after).abs() < 1.0,
+        "image should track the resized width, got {image_after:?}"
+    );
+    assert!(image_after[2] > image_before[2] + 90.0);
+    assert!((image_after[3] / image_after[2] - ratio_before).abs() < 0.005);
+
+    // Dragging the other way clamps at the minimum and maximum widths.
+    let handle = rect_of(&rt, "right-sidebar-resize-handle");
+    let hx = handle[0] + handle[2] * 0.5;
+    let hy = handle[1] + handle[3] * 0.5;
+    rt.pointer_down(hx, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(hx + 1_000.0, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(hx + 1_000.0, hy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.right_sidebar_width(),
+        crate::state::RIGHT_SIDEBAR_MIN_WIDTH
+    );
+    assert!(
+        (rect_of(&rt, "right-sidebar-shell")[2] - crate::state::RIGHT_SIDEBAR_MIN_WIDTH).abs()
+            < 0.5
+    );
+    let handle = rect_of(&rt, "right-sidebar-resize-handle");
+    let hx = handle[0] + handle[2] * 0.5;
+    let hy = handle[1] + handle[3] * 0.5;
+    rt.pointer_down(hx, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(hx - 1_000.0, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(hx - 1_000.0, hy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.right_sidebar_width(),
+        crate::state::RIGHT_SIDEBAR_MAX_WIDTH
+    );
+    assert!(
+        (rect_of(&rt, "right-sidebar-shell")[2] - crate::state::RIGHT_SIDEBAR_MAX_WIDTH).abs()
+            < 0.5
+    );
+}
