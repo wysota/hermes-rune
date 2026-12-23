@@ -129,6 +129,23 @@ Packaged release builds check GitHub Releases shortly after launch and every six
 - Disable automatic checks with `HERMES_RUNE_DISABLE_AUTOUPDATE=1` or the **Automatic updates** switch in Settings.
 - Development builds (`HERMES_RUNE_CHANNEL` unset or `local`) do not run the updater.
 
+### Release channels
+
+- **stable** (default): installs and updates from the newest regular GitHub release.
+- **beta**: prerelease builds with versions such as `0.2.0-beta.1`. Beta clients read their own
+  rolling manifest at `releases/download/beta/latest.json`; stable clients stay on
+  `releases/latest` and are never offered a beta build.
+
+Install the beta channel with:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/wysota/hermes-rune/main/scripts/install-linux.sh | HERMES_RUNE_CHANNEL=beta bash
+```
+
+`hermes-rune --version` prints the active channel, for example `hermes-rune 0.2.0-beta.1 (beta)`.
+The channel is compiled into the binary; switching back to stable means reinstalling with
+`HERMES_RUNE_CHANNEL=stable`.
+
 ## Command-line reference
 
 | Option | Description |
@@ -145,7 +162,7 @@ Packaged release builds check GitHub Releases shortly after launch and every six
 | `--uninstall-linux` | Remove the user install |
 | `--help` | Show built-in help |
 
-Environment variables: `HERMES_RUNE_URL`, `HERMES_RUNE_TOKEN`, `HERMES_BIN`, `HERMES_HOME`, `HERMES_RUNE_CONFIG_DIR`, `HERMES_RUNE_HERMES_COOKIE_DB`, `HERMES_RUNE_DISABLE_AUTOUPDATE`.
+Environment variables: `HERMES_RUNE_URL`, `HERMES_RUNE_TOKEN`, `HERMES_BIN`, `HERMES_HOME`, `HERMES_RUNE_CONFIG_DIR`, `HERMES_RUNE_HERMES_COOKIE_DB`, `HERMES_RUNE_DISABLE_AUTOUPDATE`, `HERMES_RUNE_CHANNEL` (at build/install time).
 
 ## Build from source
 
@@ -199,7 +216,8 @@ python3 scripts/changelog.py --version 0.1.0
 1. Move the changes under `## [Unreleased]` in `CHANGELOG.md` into a dated `## [X.Y.Z] - YYYY-MM-DD` section.
 2. Update `workspace.package.version` in `Cargo.toml` to the same `X.Y.Z` and commit both files.
 3. Tag the commit with a matching `vX.Y.Z` tag and push the tag; GitHub Actions runs the release workflow.
-4. The workflow extracts the matching `CHANGELOG.md` section for the GitHub release notes and the signed update manifest, runs the tests, builds the stable Linux release, packages `hermes-rune-linux-x64.tar.zst`, signs `latest.json`, and publishes the archive, manifest, checksum file and `install-linux.sh` to GitHub Releases.
+4. The workflow extracts the matching `CHANGELOG.md` section for the GitHub release notes and the signed update manifest, runs the tests, builds the Linux release for the channel, packages `hermes-rune-linux-x64.tar.zst`, signs `latest.json`, and publishes the archive, manifest, checksum file and `install-linux.sh` to GitHub Releases.
+5. For a beta build use a semver prerelease such as `0.2.0-beta.1` in both `Cargo.toml` and a matching `## [0.2.0-beta.1] - YYYY-MM-DD` changelog section, then tag `v0.2.0-beta.1`. The workflow marks that GitHub release as a prerelease and also updates the rolling `beta` release manifest.
 
 The update manifest is signed with Ed25519. The matching public key is embedded in `apps/desktop/src/updater.rs`; the private key must never be committed. Generate a new pair with:
 

@@ -3,13 +3,22 @@
 # (~/.local/lib/hermes-rune, symlink in ~/.local/bin, desktop entry + icons).
 # Environment overrides:
 #   HERMES_RUNE_REPO          GitHub owner/repo (default: wysota/hermes-rune)
-#   HERMES_RUNE_MANIFEST_URL  full latest.json URL (overrides HERMES_RUNE_REPO)
-#   HERMES_RUNE_CHANNEL       release channel (default: stable)
+#   HERMES_RUNE_MANIFEST_URL  full manifest URL (overrides HERMES_RUNE_REPO and channel URL)
+#   HERMES_RUNE_CHANNEL       release channel: stable (default) or beta
 set -euo pipefail
 
 repo="${HERMES_RUNE_REPO:-wysota/hermes-rune}"
 channel="${HERMES_RUNE_CHANNEL:-stable}"
-manifest_url="${HERMES_RUNE_MANIFEST_URL:-https://github.com/$repo/releases/latest/download/latest.json}"
+if [[ -n "${HERMES_RUNE_MANIFEST_URL:-}" ]]; then
+  manifest_url="$HERMES_RUNE_MANIFEST_URL"
+elif [[ "$channel" == "beta" ]]; then
+  manifest_url="https://github.com/$repo/releases/download/beta/latest.json"
+elif [[ "$channel" == "stable" ]]; then
+  manifest_url="https://github.com/$repo/releases/latest/download/latest.json"
+else
+  echo "install-linux: unsupported channel '$channel' (expected stable or beta)" >&2
+  exit 1
+fi
 
 case "$(uname -m)" in
   x86_64 | amd64) target_key="linux-x64-zst" ;;

@@ -9,6 +9,11 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ## [Unreleased]
 
+### Added
+
+- Separate `beta` release channel (`HERMES_RUNE_CHANNEL=beta`) with its own signed manifest and
+  prerelease builds, independent from `stable` updates.
+
 ## [0.1.1] - 2026-12-23
 
 ### Added

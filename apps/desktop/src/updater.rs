@@ -43,8 +43,13 @@ const SIGNING_PUBLIC_KEY: [u8; 32] = [
 ];
 
 pub fn build_channel() -> &'static str {
-    match option_env!("HERMES_RUNE_CHANNEL") {
+    build_channel_for(option_env!("HERMES_RUNE_CHANNEL"))
+}
+
+fn build_channel_for(raw: Option<&str>) -> &'static str {
+    match raw.map(str::trim) {
         Some("stable") => "stable",
+        Some("beta") => "beta",
         Some("dev") => "dev",
         _ => "local",
     }
@@ -125,12 +130,23 @@ pub fn updates_dir() -> Option<PathBuf> {
 }
 
 fn feed_channel() -> &'static str {
-    match build_channel() {
+    feed_channel_for(build_channel(), debug_feed_url().is_some())
+}
+
+fn feed_channel_for(build: &str, has_debug_feed: bool) -> &'static str {
+    match build {
         "stable" => "stable",
+        "beta" => "beta",
         "dev" => "dev",
-        "local" if debug_feed_url().is_some() => "local",
+        "local" if has_debug_feed => "local",
         _ => "stable",
     }
+}
+
+/// Rolling manifest published on the repository's `beta` prerelease. Stable clients read
+/// `releases/latest`, which GitHub keeps pointed at the newest non-prerelease release.
+fn beta_feed_url(owner: &str, repo: &str) -> String {
+    format!("https://github.com/{owner}/{repo}/releases/download/beta/latest.json")
 }
 
 fn updater_config(auto_check: bool) -> UpdaterConfig {
@@ -196,6 +212,12 @@ fn make_feed(config: &UpdaterConfig) -> Arc<dyn rune_update::feed::Feed> {
         );
     }
     let (owner, repo) = repository();
+    if config.feed_channel == "beta" {
+        return Arc::new(
+            rune_update::feed::StaticJsonFeed::new(beta_feed_url(&owner, &repo))
+                .with_expected_identity(APP_SLUG, ARTIFACT, "beta"),
+        );
+    }
     Arc::new(GitHubReleasesFeed::latest_download(owner, repo))
 }
 
@@ -819,6 +841,22 @@ mod tests {
         assert_eq!(updater.prompt_version(), Some("0.3.0"));
         updater.status.phase = UpdatePhase::Downloading;
         assert_eq!(updater.prompt_version(), None);
+    }
+
+    #[test]
+    fn build_and_feed_channels_are_separate_and_beta_reads_its_rolling_manifest() {
+        assert_eq!(build_channel_for(Some("stable")), "stable");
+        assert_eq!(build_channel_for(Some("beta")), "beta");
+        assert_eq!(build_channel_for(Some("dev")), "dev");
+        assert_eq!(build_channel_for(None), "local");
+        assert_eq!(feed_channel_for("stable", false), "stable");
+        assert_eq!(feed_channel_for("beta", false), "beta");
+        assert_eq!(feed_channel_for("local", false), "stable");
+        assert_eq!(feed_channel_for("local", true), "local");
+        assert_eq!(
+            beta_feed_url("wysota", "hermes-rune"),
+            "https://github.com/wysota/hermes-rune/releases/download/beta/latest.json"
+        );
     }
 
     #[test]

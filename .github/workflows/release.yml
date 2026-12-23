@@ -25,8 +25,10 @@ jobs:
   linux:
     name: Build and publish Linux release
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      channel: ${{ steps.meta.outputs.channel }}
     env:
-      HERMES_RUNE_CHANNEL: stable
       HERMES_RUNE_UPDATE_REPO: ${{ github.repository }}
       TAG: ${{ inputs.tag || github.ref_name }}
     steps:
@@ -52,6 +54,7 @@ jobs:
           cargo --version
 
       - name: Verify tag matches crate version
+        id: meta
         run: |
           version="${TAG#v}"
           manifest_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
@@ -59,7 +62,19 @@ jobs:
             echo "::error::Tag $TAG does not match workspace version $manifest_version (expected v$manifest_version)"
             exit 1
           fi
+          channel="stable"
+          if [[ "$version" == *-* ]]; then
+            if [[ "$version" == *-beta || "$version" == *-beta.* ]]; then
+              channel="beta"
+            else
+              echo "::error::Prerelease version $version must use -beta.N for the beta channel"
+              exit 1
+            fi
+          fi
           echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "CHANNEL=$channel" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
 
       - name: Extract release notes from CHANGELOG.md
         env:
@@ -83,14 +98,14 @@ jobs:
 
       - name: Build release binary
         run: |
-          cargo build --locked --release -p hermes-rune
+          HERMES_RUNE_CHANNEL="$CHANNEL" cargo build --locked --release -p hermes-rune
           banner=$(./target/release/hermes-rune --version)
           echo "Binary banner: $banner"
-          [[ "$banner" == "hermes-rune $VERSION (stable)" ]]
+          [[ "$banner" == "hermes-rune $VERSION ($CHANNEL)" ]]
 
       - name: Package Linux payload
         run: |
-          bash scripts/package-linux.sh target/release/hermes-rune dist
+          HERMES_RUNE_CHANNEL="$CHANNEL" bash scripts/package-linux.sh target/release/hermes-rune dist
 
       - name: Build signed update manifest
         env:
@@ -106,7 +121,7 @@ jobs:
           python3 scripts/make-manifest.py \
             --app hermes-rune \
             --artifact desktop \
-            --channel stable \
+            --channel "$CHANNEL" \
             --version "$VERSION" \
             --sequence "${{ github.run_number }}" \
             --notes-file "$NOTES_FILE" \
@@ -116,14 +131,133 @@ jobs:
           cp scripts/install-linux.sh dist/install-linux.sh
           (cd dist && sha256sum hermes-rune-linux-x64.tar.zst latest.json install-linux.sh > SHA256SUMS)
 
+      - name: Upload beta manifest artifact
+        if: env.CHANNEL == 'beta'
+        uses: actions/upload-artifact@v4
+        with:
+          name: beta-manifest
+          path: dist/latest.json
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           assets=(dist/hermes-rune-linux-x64.tar.zst dist/hermes-rune-linux-x64.tar.zst.sha256 dist/latest.json dist/install-linux.sh dist/SHA256SUMS)
+          highest_stable=$(git tag --list 'v*' | grep -v -- '-' | sort -V | tail -n 1)
+          release_flags=(--prerelease=false --latest=false)
+          if [[ "$CHANNEL" == "beta" ]]; then
+            release_flags=(--prerelease --latest=false)
+          elif [[ "$TAG" == "$highest_stable" ]]; then
+            release_flags=(--prerelease=false --latest=true)
+          fi
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release edit "$TAG" --notes-file "$NOTES_FILE"
+            gh release edit "$TAG" --notes-file "$NOTES_FILE" "${release_flags[@]}"
             gh release upload "$TAG" "${assets[@]}" --clobber
           else
-            gh release create "$TAG" "${assets[@]}" --title "Hermes Rune $VERSION" --notes-file "$NOTES_FILE"
+            gh release create "$TAG" "${assets[@]}" --title "Hermes Rune $VERSION" --notes-file "$NOTES_FILE" "${release_flags[@]}"
+          fi
+
+  beta-manifest:
+    name: Publish rolling beta manifest
+    needs: linux
+    if: needs.linux.outputs.channel == 'beta'
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: release-beta-manifest
+      cancel-in-progress: false
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Download beta manifest artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: beta-manifest
+          path: dist
+
+      - name: Publish rolling beta manifest only when newer
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.linux.outputs.version }}
+        run: |
+          is_newer_version() {
+            python3 - "$1" "$2" <<'PY'
+          import sys
+
+          def parse(value: str):
+              value = value.strip().lstrip("vV").split("+", 1)[0]
+              core, _, pre = value.partition("-")
+              nums = []
+              for part in core.split("."):
+                  nums.append(int(part) if part else 0)
+              while len(nums) < 3:
+                  nums.append(0)
+              return tuple(nums), (pre.split(".") if pre else [])
+
+          def compare_pre(a, b):
+              if not a and not b:
+                  return 0
+              if not a:
+                  return 1
+              if not b:
+                  return -1
+              for left, right in zip(a, b):
+                  if left == right:
+                      continue
+                  left_num = left.isdigit()
+                  right_num = right.isdigit()
+                  if left_num and right_num:
+                      return -1 if int(left) < int(right) else 1
+                  if left_num != right_num:
+                      return -1 if left_num else 1
+                  return -1 if left < right else 1
+              if len(a) == len(b):
+                  return 0
+              return -1 if len(a) < len(b) else 1
+
+          old_core, old_pre = parse(sys.argv[1])
+          new_core, new_pre = parse(sys.argv[2])
+          if new_core != old_core:
+              sys.exit(0 if new_core > old_core else 1)
+          sys.exit(0 if compare_pre(new_pre, old_pre) > 0 else 1)
+          PY
+          }
+          current_version=""
+          if gh release view beta >/dev/null 2>&1; then
+            tmpdir=$(mktemp -d)
+            if gh release download beta --pattern latest.json --dir "$tmpdir" --clobber >/dev/null 2>&1; then
+              current_version=$(python3 - "$tmpdir/latest.json" <<'PY'
+          import json
+          import sys
+          try:
+              with open(sys.argv[1], encoding="utf-8") as handle:
+                  manifest = json.load(handle)
+              release = manifest.get("release") or {}
+              print(str(release.get("version") or manifest.get("version") or "").strip())
+          except Exception:
+              print("")
+          PY
+              )
+            fi
+            rm -rf "$tmpdir"
+          fi
+          if [[ -n "$current_version" ]] && ! is_newer_version "$current_version" "$VERSION"; then
+            echo "Beta manifest already has $current_version (not older than $VERSION); keeping it."
+            exit 0
+          fi
+          if gh release view beta >/dev/null 2>&1; then
+            gh release edit beta --prerelease --latest=false
+            gh release upload beta dist/latest.json --clobber
+          else
+            gh release create beta dist/latest.json \
+              --target "$(git rev-parse HEAD)" \
+              --prerelease --latest=false \
+              --title "Hermes Rune Beta channel" \
+              --notes "Rolling update manifest for the Hermes Rune beta channel."
           fi
