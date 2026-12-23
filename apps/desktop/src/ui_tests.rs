@@ -23,6 +23,21 @@ fn runtime(state: State, dark: bool) -> Runtime<State> {
     rt
 }
 
+fn runtime_with_size(state: State, dark: bool, size: (f32, f32)) -> Runtime<State> {
+    let mut rt = Runtime::new(
+        state,
+        view,
+        size,
+        Env {
+            scale: 1.0,
+            system_dark: dark,
+        },
+    );
+    rt.frame(0.0);
+    rt.frame(1.0 / 60.0);
+    rt
+}
+
 fn click(rt: &mut Runtime<State>, key: &str) {
     let (x, y) = rt
         .find(key)
@@ -3918,6 +3933,7 @@ fn sidebars_collapse_and_the_right_sidebar_shows_default_agent_info() {
     assert!(rt.find("right-sidebar-agent-avatar").is_some());
     assert!(rt.find("right-sidebar-agent-name").is_some());
     assert!(rt.find("right-sidebar-agent-status").is_some());
+    assert!(rt.find("right-sidebar-agent-description").is_some());
     assert!(rt.find("right-sidebar-tab-0").is_some());
     assert!(rt.find("right-sidebar-tab-close-0").is_none());
 
@@ -4029,7 +4045,61 @@ fn right_sidebar_resizes_by_dragging_and_images_fill_its_width() {
     assert!(image_after[2] > image_before[2] + 90.0);
     assert!((image_after[3] / image_after[2] - ratio_before).abs() < 0.005);
 
-    // Dragging the other way clamps at the minimum and maximum widths.
+    // With the left sidebar open the main column's minimum width (400) caps the right sidebar
+    // at 1240 - 272 - 400 = 568, which is well beyond the old 480 limit.
+    let handle = rect_of(&rt, "right-sidebar-resize-handle");
+    let hx = handle[0] + handle[2] * 0.5;
+    let hy = handle[1] + handle[3] * 0.5;
+    rt.pointer_down(hx, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(hx - 1_000.0, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(hx - 1_000.0, hy);
+    rt.frame(1.0 / 60.0);
+    let capped = 1240.0 - 272.0 - crate::state::MIN_MAIN_CHAT_WIDTH;
+    assert_eq!(rt.state.right_sidebar_width(), capped);
+    assert!((rect_of(&rt, "right-sidebar-shell")[2] - capped).abs() < 0.5);
+    assert!((rect_of(&rt, "main")[2] - crate::state::MIN_MAIN_CHAT_WIDTH).abs() < 1.0);
+    let image_capped = rect_of(&rt, "right-sidebar-image-1-img");
+    assert!((image_capped[3] / image_capped[2] - ratio_before).abs() < 0.005);
+
+    // Collapsing the left sidebar frees room: the main column still dictates the upper bound.
+    click(&mut rt, "left-sidebar-toggle");
+    let handle = rect_of(&rt, "right-sidebar-resize-handle");
+    let hx = handle[0] + handle[2] * 0.5;
+    let hy = handle[1] + handle[3] * 0.5;
+    rt.pointer_down(hx, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(hx - 200.0, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(hx - 200.0, hy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.right_sidebar_width(), 768.0);
+    assert!((rect_of(&rt, "right-sidebar-shell")[2] - 768.0).abs() < 0.5);
+    assert!(
+        (rect_of(&rt, "right-sidebar-image-1-img")[2] - (768.0 - 6.0 - 24.0 - 8.0)).abs() < 1.0
+    );
+    let main_left = rect_of(&rt, "main")[0];
+    let main_width = rect_of(&rt, "main")[2];
+    assert!((main_left - 0.0).abs() < 0.5);
+    assert!((main_width - 472.0).abs() < 1.0);
+
+    // Dragging to either extreme respects the main-chat minimum and the sidebar minimum.
+    let handle = rect_of(&rt, "right-sidebar-resize-handle");
+    let hx = handle[0] + handle[2] * 0.5;
+    let hy = handle[1] + handle[3] * 0.5;
+    rt.pointer_down(hx, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_move(hx - 1_000.0, hy);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_up(hx - 1_000.0, hy);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.right_sidebar_width(),
+        1240.0 - crate::state::MIN_MAIN_CHAT_WIDTH
+    );
+    assert!((rect_of(&rt, "main")[2] - crate::state::MIN_MAIN_CHAT_WIDTH).abs() < 1.0);
+
     let handle = rect_of(&rt, "right-sidebar-resize-handle");
     let hx = handle[0] + handle[2] * 0.5;
     let hy = handle[1] + handle[3] * 0.5;
@@ -4047,21 +4117,62 @@ fn right_sidebar_resizes_by_dragging_and_images_fill_its_width() {
         (rect_of(&rt, "right-sidebar-shell")[2] - crate::state::RIGHT_SIDEBAR_MIN_WIDTH).abs()
             < 0.5
     );
+}
+
+#[test]
+fn right_sidebar_keeps_minimum_width_and_saved_width_in_narrow_windows() {
+    let rect_of = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element `{key}`"))
+            .rect
+    };
+
+    // 900px: left sidebar + main minimum leaves < 240px, so the right sidebar overlays at its
+    // minimum width and dragging must not overwrite the saved width.
+    let mut state = State::demo_scene("empty");
+    state.toggle_right_sidebar();
+    assert!(state.set_right_sidebar_width(450.0));
+    let mut rt = runtime_with_size(state, true, (900.0, 800.0));
+    assert_eq!(rt.state.right_sidebar_width(), 450.0);
+    assert!(rt.find("right-sidebar-shell").is_some());
+    let shell = rect_of(&rt, "right-sidebar-shell");
+    assert!(
+        shell[2] >= crate::state::RIGHT_SIDEBAR_MIN_WIDTH - 0.5,
+        "right sidebar must not be narrower than minimum: {shell:?}"
+    );
     let handle = rect_of(&rt, "right-sidebar-resize-handle");
     let hx = handle[0] + handle[2] * 0.5;
     let hy = handle[1] + handle[3] * 0.5;
+    rt.pointer_move(hx, hy);
+    rt.frame(1.0 / 60.0);
     rt.pointer_down(hx, hy);
     rt.frame(1.0 / 60.0);
-    rt.pointer_move(hx - 1_000.0, hy);
+    rt.pointer_move(hx - 120.0, hy);
     rt.frame(1.0 / 60.0);
-    rt.pointer_up(hx - 1_000.0, hy);
+    rt.pointer_up(hx - 120.0, hy);
     rt.frame(1.0 / 60.0);
     assert_eq!(
         rt.state.right_sidebar_width(),
-        crate::state::RIGHT_SIDEBAR_MAX_WIDTH
+        450.0,
+        "dragging in a too-narrow window must not change the saved width"
+    );
+
+    // 1100px: there is room for the minimum, the rendered sidebar is capped by the available
+    // width but the stored width remains untouched.
+    let mut state = State::demo_scene("empty");
+    state.toggle_right_sidebar();
+    assert!(state.set_right_sidebar_width(450.0));
+    let rt = runtime_with_size(state, true, (1100.0, 800.0));
+    let shell = rect_of(&rt, "right-sidebar-shell");
+    assert!(
+        shell[2] >= crate::state::RIGHT_SIDEBAR_MIN_WIDTH - 0.5,
+        "right sidebar must stay visible: {shell:?}"
     );
     assert!(
-        (rect_of(&rt, "right-sidebar-shell")[2] - crate::state::RIGHT_SIDEBAR_MAX_WIDTH).abs()
-            < 0.5
+        shell[2] <= 450.0 + 0.5,
+        "right sidebar must fit available space: {shell:?}"
     );
+    assert_eq!(rt.state.right_sidebar_width(), 450.0);
 }

@@ -24,8 +24,8 @@ use crate::preferences::ToolActionPreview;
 use crate::session_source::{SourceBadge, SourceGlyph};
 use crate::state::{AttachmentKind, ComposerAttachment};
 use crate::state::{
-    ImageViewer, Phase, REASONING_EFFORTS, SignInState, State, clip, effort_label,
-    effort_short_label, normalize_effort, profile_label_for, resolved_effort,
+    ImageViewer, MIN_MAIN_CHAT_WIDTH, Phase, REASONING_EFFORTS, SignInState, State, clip,
+    effort_label, effort_short_label, normalize_effort, profile_label_for, resolved_effort,
 };
 use crate::theme::{Palette, palette};
 
@@ -105,12 +105,19 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             s.add_attachment_paths(files);
             tx.instant();
         });
+    let available_width = (window_w - left - right).max(0.0);
+    let left_width = if state.left_sidebar_open() {
+        state.sidebar_width()
+    } else {
+        0.0
+    };
+    let max_right_sidebar_width = (available_width - left_width - MIN_MAIN_CHAT_WIDTH).max(0.0);
     if state.left_sidebar_open() {
         app = app.child(sidebar_shell(state, &p, dark));
     }
     app = app.child(main(state, &p, dark, reduced_motion));
     if state.right_sidebar_open() {
-        app = app.child(right_sidebar_shell(state, &p));
+        app = app.child(right_sidebar_shell(state, &p, max_right_sidebar_width));
     }
     // Keep one stable root around the app so opening or closing an overlay never remounts the
     // transcript viewport (which would drop its scroll position back to the bottom).
@@ -228,7 +235,7 @@ fn sidebar_resize_handle(p: &Palette) -> El {
 const RIGHT_SIDEBAR_PADDING: f32 = 12.0;
 const RIGHT_SIDEBAR_IMAGE_FRAME: f32 = 4.0;
 
-fn right_sidebar_resize_handle(p: &Palette) -> El {
+fn right_sidebar_resize_handle(p: &Palette, effective_width: f32, max_width: f32) -> El {
     el().key("right-sidebar-resize-handle")
         .role("separator")
         .label("Resize right sidebar")
@@ -240,9 +247,9 @@ fn right_sidebar_resize_handle(p: &Palette) -> El {
         .border_sides([0.0, 0.0, 0.0, 1.0], p.border_soft)
         .hover_fill(p.hover)
         .on_drag(
-            |state: &mut State, drag: &mut Drag, tx: &mut rune::Tx| match drag.phase {
+            move |state: &mut State, drag: &mut Drag, tx: &mut rune::Tx| match drag.phase {
                 DragPhase::Down => {
-                    drag.data = state.right_sidebar_width();
+                    drag.data = effective_width;
                 }
                 DragPhase::Move => {
                     let zoom = if state.zoom.is_finite() && state.zoom > 0.0 {
@@ -251,7 +258,16 @@ fn right_sidebar_resize_handle(p: &Palette) -> El {
                         1.0
                     };
                     // The handle sits on the sidebar's left edge: dragging left widens it.
-                    if state.set_right_sidebar_width(drag.data - drag.dx / zoom) {
+                    // The main chat column minimum determines the upper bound at this moment.
+                    let min_width = crate::state::RIGHT_SIDEBAR_MIN_WIDTH;
+                    if max_width < min_width {
+                        // Too narrow to resize within the main-chat minimum: overlay at the
+                        // minimum width without overwriting the user's stored width.
+                        return;
+                    }
+                    let requested = drag.data - drag.dx / zoom;
+                    let target = requested.clamp(min_width, max_width);
+                    if state.set_right_sidebar_width(target) {
                         tx.instant();
                     }
                 }
@@ -260,7 +276,15 @@ fn right_sidebar_resize_handle(p: &Palette) -> El {
         )
 }
 
-fn right_sidebar_shell(state: &State, p: &Palette) -> El {
+fn right_sidebar_shell(state: &State, p: &Palette, max_width: f32) -> El {
+    let min_width = crate::state::RIGHT_SIDEBAR_MIN_WIDTH;
+    let effective_width = if max_width < min_width {
+        // Not enough room for left sidebar + minimum chat + minimum right sidebar: overlay the
+        // right sidebar at its minimum width instead of collapsing it below usability.
+        min_width
+    } else {
+        state.right_sidebar_width().clamp(min_width, max_width)
+    };
     let header = row()
         .key("right-sidebar-header")
         .w_full()
@@ -307,16 +331,16 @@ fn right_sidebar_shell(state: &State, p: &Palette) -> El {
     let content = match state.right_sidebar_tabs().get(active) {
         Some(crate::state::RightSidebarTab::Agent) | None => right_sidebar_agent_view(state, p),
         Some(crate::state::RightSidebarTab::Image { source, .. }) => {
-            right_sidebar_image_view(state, active, source, p)
+            right_sidebar_image_view(state, active, source, effective_width, p)
         }
     };
 
     row()
         .key("right-sidebar-shell")
-        .w(state.right_sidebar_width())
+        .w(effective_width)
         .h_full()
         .fill(p.sidebar)
-        .child(right_sidebar_resize_handle(p))
+        .child(right_sidebar_resize_handle(p, effective_width, max_width))
         .child(
             col()
                 .key("right-sidebar-pane")
@@ -442,7 +466,14 @@ fn sidebar_agent_status(state: &State, p: &Palette) -> (Color, &'static str) {
 fn right_sidebar_agent_view(state: &State, p: &Palette) -> El {
     let name = state.profile_label();
     let (dot, status) = sidebar_agent_status(state, p);
-    col()
+    let description = state
+        .profiles
+        .iter()
+        .find(|row| row.name == state.profile)
+        .map(|row| row.description.trim())
+        .filter(|description| !description.is_empty())
+        .map(str::to_owned);
+    let mut body = col()
         .key("right-sidebar-agent")
         .w_full()
         .items_center()
@@ -474,10 +505,29 @@ fn right_sidebar_agent_view(state: &State, p: &Palette) -> El {
                         .font(TextStyle::new(13.0, 500.0).lh(18.0))
                         .color(p.text_muted),
                 ),
-        )
+        );
+    if let Some(description) = description {
+        body = body.child(
+            text(description)
+                .key("right-sidebar-agent-description")
+                .w_full()
+                .wrap()
+                .align(Align::Center)
+                .font(TextStyle::new(13.0, 400.0).lh(19.0))
+                .color(p.text_muted)
+                .pt(6.0),
+        );
+    }
+    body
 }
 
-fn right_sidebar_image_view(state: &State, index: usize, raw_source: &str, p: &Palette) -> El {
+fn right_sidebar_image_view(
+    state: &State,
+    index: usize,
+    raw_source: &str,
+    sidebar_width: f32,
+    p: &Palette,
+) -> El {
     let normalized = media::normalize_source(raw_source);
     let source = if state.media.contains(raw_source) {
         raw_source.to_owned()
@@ -496,11 +546,11 @@ fn right_sidebar_image_view(state: &State, index: usize, raw_source: &str, p: &P
                 Some([width, height]) => {
                     // Scale the image to fill the sidebar's inner width (including upscaling),
                     // keeping its intrinsic aspect ratio. The sidebar body scrolls vertically.
-                    let available_w = (state.right_sidebar_width()
+                    let available_w = (sidebar_width
                         - SIDEBAR_HANDLE_WIDTH
                         - 2.0 * RIGHT_SIDEBAR_PADDING
                         - 2.0 * RIGHT_SIDEBAR_IMAGE_FRAME)
-                        .max(80.0);
+                        .max(40.0);
                     let display_w = available_w;
                     let display_h = (height * display_w / width).max(1.0);
                     let open_source = source.clone();

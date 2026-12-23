@@ -61,10 +61,11 @@ const TRANSCRIPT_RENDER_CHUNK_DELAY_MS: u64 = 16;
 pub const SIDEBAR_DEFAULT_WIDTH: f32 = 272.0;
 pub const SIDEBAR_MIN_WIDTH: f32 = 200.0;
 pub const SIDEBAR_MAX_WIDTH: f32 = 480.0;
-/// Right sidebar resize bounds in logical points.
+/// Right sidebar resize bounds in logical points. The view also limits the width so the main
+/// chat column keeps at least `MIN_MAIN_CHAT_WIDTH`; there is no small fixed upper bound here.
 pub const RIGHT_SIDEBAR_DEFAULT_WIDTH: f32 = 320.0;
 pub const RIGHT_SIDEBAR_MIN_WIDTH: f32 = 240.0;
-pub const RIGHT_SIDEBAR_MAX_WIDTH: f32 = 480.0;
+pub const MIN_MAIN_CHAT_WIDTH: f32 = 400.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolActionPreviewState {
@@ -1237,22 +1238,20 @@ impl State {
 
     pub fn right_sidebar_width(&self) -> f32 {
         if self.right_sidebar_width.is_finite() {
-            self.right_sidebar_width
-                .clamp(RIGHT_SIDEBAR_MIN_WIDTH, RIGHT_SIDEBAR_MAX_WIDTH)
+            self.right_sidebar_width.max(RIGHT_SIDEBAR_MIN_WIDTH)
         } else {
             RIGHT_SIDEBAR_DEFAULT_WIDTH
         }
     }
 
-    /// Resize the right sidebar to `width` logical points, clamped to its pane bounds.
+    /// Resize the right sidebar to `width` logical points, clamped only to the minimum pane
+    /// width. The view limits it further so the main chat column keeps its minimum width.
     /// Returns whether the stored width changed.
     pub fn set_right_sidebar_width(&mut self, width: f32) -> bool {
         if !width.is_finite() {
             return false;
         }
-        let next = width
-            .round()
-            .clamp(RIGHT_SIDEBAR_MIN_WIDTH, RIGHT_SIDEBAR_MAX_WIDTH);
+        let next = width.round().max(RIGHT_SIDEBAR_MIN_WIDTH);
         if (next - self.right_sidebar_width).abs() < f32::EPSILON {
             return false;
         }
@@ -9937,8 +9936,9 @@ mod tests {
         assert!(state.set_right_sidebar_width(390.0));
         assert_eq!(state.right_sidebar_width(), 390.0);
         assert!(!state.set_right_sidebar_width(390.4));
+        // No small fixed cap: the view limits the effective width from the main column minimum.
         assert!(state.set_right_sidebar_width(10_000.0));
-        assert_eq!(state.right_sidebar_width(), RIGHT_SIDEBAR_MAX_WIDTH);
+        assert_eq!(state.right_sidebar_width(), 10_000.0);
         assert!(state.set_right_sidebar_width(1.0));
         assert_eq!(state.right_sidebar_width(), RIGHT_SIDEBAR_MIN_WIDTH);
     }
