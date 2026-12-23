@@ -3903,3 +3903,73 @@ fn changelog_is_visible_after_update_and_from_the_update_banner() {
     let current_block = format!("settings-changelog-{}", crate::updater::VERSION);
     assert!(rt.find(&current_block).is_some());
 }
+
+#[test]
+fn sidebars_collapse_and_the_right_sidebar_shows_default_agent_info() {
+    let mut rt = runtime(State::demo_scene("media"), true);
+    assert!(rt.find("sidebar-shell").is_some());
+    assert!(rt.find("right-sidebar-shell").is_none());
+    assert!(rt.find("right-sidebar-toggle").is_some());
+
+    click(&mut rt, "right-sidebar-toggle");
+    assert!(rt.state.right_sidebar_open());
+    assert!(rt.find("right-sidebar-shell").is_some());
+    assert!(rt.find("right-sidebar-agent").is_some());
+    assert!(rt.find("right-sidebar-agent-avatar").is_some());
+    assert!(rt.find("right-sidebar-agent-name").is_some());
+    assert!(rt.find("right-sidebar-agent-status").is_some());
+    assert!(rt.find("right-sidebar-tab-0").is_some());
+    assert!(rt.find("right-sidebar-tab-close-0").is_none());
+
+    click(&mut rt, "right-sidebar-close");
+    assert!(!rt.state.right_sidebar_open());
+    assert!(rt.find("right-sidebar-shell").is_none());
+
+    click(&mut rt, "left-sidebar-toggle");
+    assert!(!rt.state.left_sidebar_open());
+    assert!(rt.find("sidebar-shell").is_none());
+    assert!(rt.find("sidebar-resize-handle").is_none());
+    assert!(rt.find("transcript-column").is_some());
+    click(&mut rt, "left-sidebar-toggle");
+    assert!(rt.state.left_sidebar_open());
+    assert!(rt.find("sidebar-shell").is_some());
+    assert!(rt.find("sidebar-resize-handle").is_some());
+}
+
+#[test]
+fn chat_image_context_menu_adds_and_closes_sidebar_image_tab() {
+    let mut rt = runtime(State::demo_scene("media"), true);
+    let entry_id = rt.state.timeline.entries()[1].id.clone();
+    let image_key = format!("entry-1-{entry_id}-b0-img");
+    let (x, y) = rt.find(&image_key).expect("chat image");
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+
+    assert!(rt.find("image-context-menu").is_some());
+    assert!(rt.find("image-menu-show-sidebar").is_some());
+    click(&mut rt, "image-menu-show-sidebar");
+    assert!(rt.state.right_sidebar_open());
+    assert_eq!(rt.state.right_sidebar_tabs().len(), 2);
+    assert_eq!(rt.state.right_sidebar_active(), 1);
+    assert!(rt.find("image-context-menu").is_none());
+    assert!(rt.find("right-sidebar-tab-1").is_some());
+    assert!(rt.find("right-sidebar-tab-close-1").is_some());
+    assert!(rt.find("right-sidebar-image-1").is_some());
+    assert!(rt.find("right-sidebar-image-1-img").is_some());
+
+    click(&mut rt, "right-sidebar-tab-0");
+    assert_eq!(rt.state.right_sidebar_active(), 0);
+    assert!(rt.find("right-sidebar-agent").is_some());
+    click(&mut rt, "right-sidebar-tab-1");
+    assert_eq!(rt.state.right_sidebar_active(), 1);
+    assert!(rt.find("right-sidebar-image-1").is_some());
+    click(&mut rt, "right-sidebar-tab-close-1");
+    assert_eq!(rt.state.right_sidebar_tabs().len(), 1);
+    assert_eq!(rt.state.right_sidebar_active(), 0);
+    assert!(rt.find("right-sidebar-tab-close-1").is_none());
+    assert!(rt.find("right-sidebar-agent").is_some());
+    // Closing the tab leaves the sidebar itself open on the default Agent tab.
+    assert!(rt.find("right-sidebar-shell").is_some());
+}

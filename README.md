@@ -117,6 +117,7 @@ hermes-rune --demo
 - **Message actions:** copy replies; edit the latest user message or regenerate the latest assistant reply.
 - **Approvals:** approval cards offer explicit actions before the agent continues.
 - **Profiles and agents:** use the profile switcher to change bots or open **Manage agents…** for avatars, names, colors, `SOUL.md`, model defaults, Chat/Memory/Workspace/Limits/Safety settings, Skills, Toolsets and MCP servers.
+- **Sidebars:** use the panel buttons in the chat header to collapse or show the left navigation sidebar and the right tabbed sidebar. The right sidebar opens on the agent summary and gains closable image tabs from the right-click menu on chat images.
 - **Settings:** **Appearance**, **Connection**, **Models**, **Updates** and **Privacy & data**. **Settings → Updates** also shows the changelog for the running version and any offered update. After an update, a one-time **What's new** banner links straight to the changes. Preferences save automatically to `~/.config/hermes-rune/preferences.json` (or `$XDG_CONFIG_HOME/hermes-rune/preferences.json`).
 - **Window:** the window closes to the system tray and keeps the connection alive; use the tray menu or **Quit Hermes Rune** to exit. Drag the sidebar divider to resize it. `Ctrl+=`/`Ctrl+-`/`Ctrl+0` zoom the interface.
 

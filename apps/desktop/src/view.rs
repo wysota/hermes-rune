@@ -7,8 +7,8 @@ use hermes_protocol::{
 };
 use rune::{
     Align, Color, Cursor, Curve, Cx, Drag, Easing, El, FileDialogOptions, GridTrack, HasPopup,
-    Icon, Link, LoopSpec, Phase as DragPhase, ScrollSpec, Side, Span, Spring, SurfaceFit, TextEdit,
-    TextStyle, Transition, col, el, icon, memo, rich, row, text, text_input,
+    Icon, Link, LoopSpec, Phase as DragPhase, PointerPress, ScrollSpec, Side, Span, Spring,
+    SurfaceFit, TextEdit, TextStyle, Transition, col, el, icon, memo, rich, row, text, text_input,
 };
 use rune_kit_core::{Kit, ScrollBar, ScrollBarStyle, Spinner, glyphs};
 
@@ -51,6 +51,16 @@ const TERMINAL_ICON: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M3 4.5L7 8L3 11.5M8 11.5H13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+const LEFT_PANEL_ICON: Icon = Icon {
+    name: "hermes-panel-left",
+    view: 16.0,
+    body: r#"<rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M5.75 3v10" stroke="currentColor" stroke-width="1.4"/>"#,
+};
+const RIGHT_PANEL_ICON: Icon = Icon {
+    name: "hermes-panel-right",
+    view: 16.0,
+    body: r#"<rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2" stroke="currentColor" stroke-width="1.4"/><path d="M10.25 3v10" stroke="currentColor" stroke-width="1.4"/>"#,
+};
 const H1: TextStyle = TextStyle::new(20.0, 700.0).lh(27.0);
 const H2: TextStyle = TextStyle::new(17.0, 650.0).lh(24.0);
 const H3: TextStyle = TextStyle::new(15.0, 600.0).lh(21.5);
@@ -82,7 +92,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if full_page_open {
         app = app.inert().a11y_hidden();
     }
-    let app = app
+    app = app
         .accepts_files(|_| true)
         .on_drop_hover(|s: &mut State, over, tx: &mut rune::Tx| {
             if s.drop_hover != over {
@@ -94,9 +104,14 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             s.drop_hover = false;
             s.add_attachment_paths(files);
             tx.instant();
-        })
-        .child(sidebar_shell(state, &p, dark))
-        .child(main(state, &p, dark, reduced_motion));
+        });
+    if state.left_sidebar_open() {
+        app = app.child(sidebar_shell(state, &p, dark));
+    }
+    app = app.child(main(state, &p, dark, reduced_motion));
+    if state.right_sidebar_open() {
+        app = app.child(right_sidebar_shell(state, &p));
+    }
     // Keep one stable root around the app so opening or closing an overlay never remounts the
     // transcript viewport (which would drop its scroll position back to the bottom).
     let mut root = col()
@@ -116,6 +131,26 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     if state.session_menu_open {
         root = root.child(session_menu(state, &p));
+    }
+    if state.image_context_menu.is_some() {
+        root = root.child(image_context_menu_popup(state, &p));
+    }
+    let main_has_header = !(state.phase == Phase::Connecting
+        || state.loading_initial_chat
+        || state.phase == Phase::Disconnected
+        || (state.phase == Phase::SignInRequired && state.sign_in.is_some()));
+    if !state.left_sidebar_open() && !main_has_header && !full_page_open {
+        root = root.child(
+            sidebar_toggle_button(
+                "left-sidebar-toggle",
+                "Show navigation sidebar",
+                &LEFT_PANEL_ICON,
+                false,
+                &p,
+                |s| s.toggle_left_sidebar(),
+            )
+            .absolute(16.0, 16.0),
+        );
     }
     if let Some(viewer) = state.image_viewer.as_ref() {
         root = root.child(image_viewer_overlay(viewer, state, &p, window_w, window_h));
@@ -188,6 +223,410 @@ fn sidebar_resize_handle(p: &Palette) -> El {
                 _ => {}
             },
         )
+}
+
+const RIGHT_SIDEBAR_WIDTH: f32 = 320.0;
+
+fn right_sidebar_shell(state: &State, p: &Palette) -> El {
+    let header = row()
+        .key("right-sidebar-header")
+        .w_full()
+        .h(48.0)
+        .items_center()
+        .gap(8.0)
+        .px(14.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], p.border_soft)
+        .child(
+            text("Sidebar")
+                .grow(1.0)
+                .font(SMALL_STRONG)
+                .color(p.text_muted),
+        )
+        .child(
+            row()
+                .key("right-sidebar-close")
+                .role("button")
+                .label("Close right sidebar")
+                .focusable(true)
+                .press_on_return()
+                .size(28.0, 28.0)
+                .center()
+                .radius(7.0)
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .child(icon(&glyphs::CLOSE, 13.0).color(p.text_muted).a11y_hidden())
+                .on_press(|s: &mut State| s.close_right_sidebar()),
+        );
+
+    let mut tabs = row()
+        .key("right-sidebar-tabs")
+        .w_full()
+        .flex_wrap()
+        .items_center()
+        .gap(4.0)
+        .px(10.0)
+        .py(8.0);
+    for (index, tab) in state.right_sidebar_tabs().iter().enumerate() {
+        tabs = tabs.child(right_sidebar_tab_chip(state, index, tab, p));
+    }
+
+    let active = state.right_sidebar_active();
+    let content = match state.right_sidebar_tabs().get(active) {
+        Some(crate::state::RightSidebarTab::Agent) | None => right_sidebar_agent_view(state, p),
+        Some(crate::state::RightSidebarTab::Image { source, .. }) => {
+            right_sidebar_image_view(state, active, source, p)
+        }
+    };
+
+    col()
+        .key("right-sidebar-shell")
+        .w(RIGHT_SIDEBAR_WIDTH)
+        .h_full()
+        .min_h(0.0)
+        .fill(p.sidebar)
+        .border_sides([0.0, 0.0, 0.0, 1.0], p.border_soft)
+        .child(header)
+        .child(tabs)
+        .child(
+            col()
+                .key("right-sidebar-content")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(content)
+                .scroll_bar_styled(avatar_scroll_bar(p)),
+        )
+}
+
+fn right_sidebar_tab_chip(
+    state: &State,
+    index: usize,
+    tab: &crate::state::RightSidebarTab,
+    p: &Palette,
+) -> El {
+    let active = state.right_sidebar_active() == index;
+    let (label, title, icon_ref, closable) = match tab {
+        crate::state::RightSidebarTab::Agent => (
+            "Agent".to_owned(),
+            format!("Agent: {}", state.profile_label()),
+            &glyphs::INFO,
+            false,
+        ),
+        crate::state::RightSidebarTab::Image { source, .. } => {
+            let name = media::display_name(&media::normalize_source(source));
+            (
+                clip(&name, 18),
+                format!("Image {name}"),
+                &glyphs::FILE_IMAGE,
+                true,
+            )
+        }
+    };
+    let mut chip = row()
+        .key(format!("right-sidebar-tab-chip-{index}"))
+        .items_center()
+        .gap(1.0)
+        .h(28.0)
+        .pl(8.0)
+        .pr(if closable { 3.0 } else { 8.0 })
+        .radius(8.0)
+        .fill(if active { p.accent_soft } else { p.panel_alt })
+        .border(1.0, if active { p.accent } else { p.border_soft })
+        .child(
+            row()
+                .key(format!("right-sidebar-tab-{index}"))
+                .role("button")
+                .label(format!("Open tab {title}"))
+                .focusable(true)
+                .press_on_return()
+                .items_center()
+                .gap(5.0)
+                .h_full()
+                .child(
+                    icon(icon_ref, 13.0)
+                        .color(if active { p.accent } else { p.text_muted })
+                        .a11y_hidden(),
+                )
+                .child(text(label).font(SMALL_STRONG).color(if active {
+                    p.accent
+                } else {
+                    p.text_muted
+                }))
+                .on_press(move |s: &mut State| s.select_right_sidebar_tab(index)),
+        );
+    if closable {
+        chip = chip.child(
+            row()
+                .key(format!("right-sidebar-tab-close-{index}"))
+                .role("button")
+                .label(format!("Close {title} tab"))
+                .focusable(true)
+                .press_on_return()
+                .size(22.0, 22.0)
+                .center()
+                .radius(6.0)
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .child(icon(&glyphs::CLOSE, 11.0).color(p.text_muted).a11y_hidden())
+                .on_press(move |s: &mut State| {
+                    s.close_right_sidebar_tab(index);
+                }),
+        );
+    }
+    chip
+}
+
+fn sidebar_agent_status(state: &State, p: &Palette) -> (Color, &'static str) {
+    if state.busy {
+        return (
+            p.accent,
+            if state.can_stop {
+                "Streaming"
+            } else {
+                "Starting…"
+            },
+        );
+    }
+    match state.phase {
+        Phase::Ready => (p.success, "Ready"),
+        Phase::Connecting => (p.warning, "Connecting…"),
+        Phase::SignInRequired => (p.warning, "Sign in required"),
+        Phase::Disconnected => (p.danger, "Offline"),
+    }
+}
+
+fn right_sidebar_agent_view(state: &State, p: &Palette) -> El {
+    let name = state.profile_label();
+    let (dot, status) = sidebar_agent_status(state, p);
+    col()
+        .key("right-sidebar-agent")
+        .w_full()
+        .items_center()
+        .gap(10.0)
+        .px(18.0)
+        .pt(72.0)
+        .pb(32.0)
+        .child(
+            agent_avatar_for_name(state, &state.profile, 112.0, p)
+                .key("right-sidebar-agent-avatar"),
+        )
+        .child(
+            text(name)
+                .key("right-sidebar-agent-name")
+                .w_full()
+                .wrap()
+                .align(Align::Center)
+                .font(TextStyle::new(30.0, 700.0).lh(38.0))
+                .color(p.text),
+        )
+        .child(
+            row()
+                .key("right-sidebar-agent-status")
+                .items_center()
+                .gap(7.0)
+                .child(el().size(9.0, 9.0).radius(4.5).fill(dot))
+                .child(
+                    text(status)
+                        .font(TextStyle::new(13.0, 500.0).lh(18.0))
+                        .color(p.text_muted),
+                ),
+        )
+}
+
+fn right_sidebar_image_view(state: &State, index: usize, raw_source: &str, p: &Palette) -> El {
+    let normalized = media::normalize_source(raw_source);
+    let source = if state.media.contains(raw_source) {
+        raw_source.to_owned()
+    } else {
+        normalized.clone()
+    };
+    let name = media::display_name(&source);
+    let key = format!("right-sidebar-image-{index}");
+    let matched = format!("{key}-img");
+    let body = match state.media.get(&source).map(|entry| &entry.status) {
+        Some(MediaStatus::Ready(image)) => {
+            let dims = image
+                .intrinsic_size()
+                .or_else(|| image.size().map(|[w, h]| [w as f32, h as f32]));
+            match dims.filter(|[w, h]| *w > 0.0 && *h > 0.0) {
+                Some([width, height]) => {
+                    let max_w = RIGHT_SIDEBAR_WIDTH - 32.0;
+                    let max_h = 420.0;
+                    let scale = (max_w / width).min(max_h / height).min(1.0);
+                    let display_w = (width * scale).max(1.0);
+                    let display_h = (height * scale).max(1.0);
+                    let open_source = source.clone();
+                    let open_matched = matched.clone();
+                    col()
+                        .key(format!("{key}-frame"))
+                        .items_center()
+                        .gap(8.0)
+                        .w_full()
+                        .child(
+                            col()
+                                .padding(4.0)
+                                .radius(14.0)
+                                .fill(p.panel_alt)
+                                .border(1.0, p.border_soft)
+                                .child(
+                                    el().key(matched.clone())
+                                        .w(display_w)
+                                        .h(display_h)
+                                        .radius(10.0)
+                                        .clip_rounded(10.0)
+                                        .pixels_fit(image.pixels(), SurfaceFit::Fit)
+                                        .role("button")
+                                        .label(format!("Open image {name} full size"))
+                                        .focusable(true)
+                                        .press_on_return()
+                                        .cursor(Cursor::Pointer)
+                                        .matched(matched.clone())
+                                        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                                            s.open_image_viewer(
+                                                open_source.clone(),
+                                                open_matched.clone(),
+                                            );
+                                        }),
+                                ),
+                        )
+                        .child(
+                            text(name.clone())
+                                .w_full()
+                                .wrap()
+                                .align(Align::Center)
+                                .font(SMALL_STRONG)
+                                .color(p.text_muted)
+                                .selectable(true)
+                                .selection_color(p.selection),
+                        )
+                        .child(
+                            text(format!(
+                                "{} × {}",
+                                width.round() as i64,
+                                height.round() as i64
+                            ))
+                            .font(SMALL)
+                            .color(p.text_faint)
+                            .selectable(true)
+                            .selection_color(p.selection),
+                        )
+                }
+                None => media_placeholder(&key, &name, "Decoding image…", p, false),
+            }
+        }
+        Some(MediaStatus::Loading) | None => {
+            media_placeholder(&key, &name, "Loading image…", p, false)
+        }
+        Some(MediaStatus::Failed(error)) => media_placeholder(
+            &key,
+            &name,
+            &format!("Could not load image: {error}"),
+            p,
+            true,
+        ),
+    };
+    col()
+        .key(&key)
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .px(16.0)
+        .pt(18.0)
+        .pb(24.0)
+        .child(body)
+}
+
+fn image_context_menu_popup(state: &State, p: &Palette) -> El {
+    let Some(menu) = state.image_context_menu.as_ref() else {
+        return el();
+    };
+    let matched = menu.matched.clone();
+    let source = media::normalize_source(&menu.source);
+    let name = media::display_name(&source);
+    let menu_row = |key: &str, label: &str| {
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .press_on_return()
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .h(34.0)
+            .px(10.0)
+            .radius(7.0)
+            .fill(Color::TRANSPARENT)
+            .hover_fill(p.hover)
+            .press_fill(p.selected)
+            .child(text(label).font(BODY).color(p.text))
+    };
+    let open_source = source.clone();
+    let open_matched = matched.clone();
+    let download_source = source.clone();
+    let download_name = name.clone();
+    col()
+        .key("image-context-menu")
+        .role("dialog")
+        .label(format!("Image actions for {name}"))
+        .w(220.0)
+        .padding(6.0)
+        .gap(2.0)
+        .radius(12.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .shadow(
+            16.0,
+            30.0,
+            Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.42,
+            },
+        )
+        .anchored(matched.clone(), Side::Bottom, Align::Start, 6.0)
+        .modal(true, State::close_image_context_menu)
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_image_context_menu())
+        .focus_return(matched)
+        .child(
+            menu_row("image-menu-show-sidebar", "Show in sidebar").on_press(|s: &mut State| {
+                s.show_context_image_in_sidebar();
+            }),
+        )
+        .child(
+            menu_row("image-menu-open", "Open image").on_press(move |s: &mut State| {
+                s.close_image_context_menu();
+                s.open_image_viewer(open_source.clone(), open_matched.clone());
+            }),
+        )
+        .child(menu_row("image-menu-download", "Download image…").on_press(
+            move |s: &mut State, tx: &mut rune::Tx| {
+                let options = FileDialogOptions {
+                    title: "Download image".into(),
+                    file_name: Some(download_name.clone()),
+                    confirm_label: Some("Save".into()),
+                    ..Default::default()
+                };
+                let source_for_save = download_source.clone();
+                s.close_image_context_menu();
+                tx.save_file(options, move |s: &mut State, result, tx| match result {
+                    Ok(Some(path)) => {
+                        s.save_media_image(&source_for_save, &path);
+                        tx.instant();
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        s.error = Some(format!("Download dialog unavailable: {error}"));
+                        tx.instant();
+                    }
+                });
+                tx.instant();
+            },
+        ))
 }
 
 fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
@@ -868,15 +1307,29 @@ fn chat_header(state: &State, p: &Palette) -> El {
     } else {
         format!("{} · {}", state.phase.label(), state.host)
     };
+    let left_open = state.left_sidebar_open();
+    let right_open = state.right_sidebar_open();
     row()
         .key("chat-header")
         .w_full()
         .h(64.0)
         .items_center()
         .gap(12.0)
-        .px(24.0)
+        .px(16.0)
         .fill(p.bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], p.border_soft)
+        .child(sidebar_toggle_button(
+            "left-sidebar-toggle",
+            if left_open {
+                "Hide navigation sidebar"
+            } else {
+                "Show navigation sidebar"
+            },
+            &LEFT_PANEL_ICON,
+            left_open,
+            p,
+            |s| s.toggle_left_sidebar(),
+        ))
         .child(
             col()
                 .grow(1.0)
@@ -898,6 +1351,51 @@ fn chat_header(state: &State, p: &Palette) -> El {
                 ),
         )
         .child(status_pill(state, p))
+        .child(sidebar_toggle_button(
+            "right-sidebar-toggle",
+            if right_open {
+                "Hide right sidebar"
+            } else {
+                "Show right sidebar"
+            },
+            &RIGHT_PANEL_ICON,
+            right_open,
+            p,
+            |s| s.toggle_right_sidebar(),
+        ))
+}
+
+fn sidebar_toggle_button(
+    key: &str,
+    label: &str,
+    icon_ref: &'static Icon,
+    open: bool,
+    p: &Palette,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .press_on_return()
+        .size(32.0, 32.0)
+        .center()
+        .radius(8.0)
+        .fill(if open {
+            p.accent_soft
+        } else {
+            Color::TRANSPARENT
+        })
+        .border(1.0, if open { p.accent } else { Color::TRANSPARENT })
+        .hover_fill(p.hover)
+        .press_fill(p.selected)
+        .child(
+            icon(icon_ref, 16.0)
+                .color(if open { p.accent } else { p.text_muted })
+                .a11y_hidden(),
+        )
+        .on_press(move |s: &mut State| on_press(s))
 }
 
 fn model_pill(state: &State, p: &Palette) -> El {
@@ -2372,6 +2870,8 @@ fn render_entry(
                                     let open_source = preview_key.to_owned();
                                     let open_name = name.clone();
                                     let open_matched = matched_id.clone();
+                                    let menu_source = preview_key.to_owned();
+                                    let menu_matched = matched_id.clone();
                                     attachment_col = attachment_col.child(
                                         col()
                                             .key(format!(
@@ -2401,6 +2901,16 @@ fn render_entry(
                                                             s.open_image_viewer(
                                                                 open_source.clone(),
                                                                 open_matched.clone(),
+                                                            );
+                                                        },
+                                                    )
+                                                    .on_secondary_press(
+                                                        move |s: &mut State,
+                                                              _press: PointerPress,
+                                                              _tx: &mut rune::Tx| {
+                                                            s.open_image_context_menu(
+                                                                menu_source.clone(),
+                                                                menu_matched.clone(),
                                                             );
                                                         },
                                                     ),
@@ -4522,6 +5032,8 @@ fn media_card_inner(
             let open_source = source.clone();
             let open_name = name.clone();
             let matched_id = format!("{key}-img");
+            let menu_source = source.clone();
+            let menu_matched = matched_id.clone();
             let viewer_open = state
                 .image_viewer
                 .as_ref()
@@ -4607,6 +5119,16 @@ fn media_card_inner(
                                                 open_matched.clone(),
                                             );
                                         })
+                                        .on_secondary_press(
+                                            move |s: &mut State,
+                                                  _press: PointerPress,
+                                                  _tx: &mut rune::Tx| {
+                                                s.open_image_context_menu(
+                                                    menu_source.clone(),
+                                                    menu_matched.clone(),
+                                                );
+                                            },
+                                        )
                                 })
                                 .child(download_button.pin(None, Some(8.0), Some(8.0), None)),
                         ),

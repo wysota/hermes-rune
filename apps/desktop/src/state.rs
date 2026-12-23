@@ -326,6 +326,28 @@ pub struct ImageViewer {
     pub matched: String,
 }
 
+/// A tab in the collapsible right-hand sidebar. The agent information tab is always present;
+/// image tabs are added from a chat image's context menu and can be closed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RightSidebarTab {
+    Agent,
+    Image {
+        id: u64,
+        source: String,
+        /// Session that produced this image; re-fetches use this scope even after switching.
+        session_id: Option<String>,
+        /// Profile that produced this image; re-fetches use this scope.
+        profile: String,
+    },
+}
+
+/// App-level context menu opened on a chat image, anchored to the image element.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImageContextMenu {
+    pub source: String,
+    pub matched: String,
+}
+
 pub struct State {
     pub endpoint: Endpoint,
     pub demo: bool,
@@ -335,6 +357,16 @@ pub struct State {
     pub zoom: f32,
     /// Left sidebar width in logical points, adjusted by dragging its divider.
     sidebar_width: f32,
+    /// Whether the collapsible left navigation sidebar is visible.
+    left_sidebar_open: bool,
+    /// Whether the collapsible right-hand tabbed sidebar is visible.
+    right_sidebar_open: bool,
+    /// Tabs shown by the right sidebar; index 0 is always [`RightSidebarTab::Agent`].
+    right_sidebar_tabs: Vec<RightSidebarTab>,
+    right_sidebar_active: usize,
+    next_right_sidebar_tab_id: u64,
+    /// Context menu for a chat image, if open.
+    pub image_context_menu: Option<ImageContextMenu>,
     pub phase: Phase,
     pub host: String,
     pub sessions: Vec<SessionRow>,
@@ -552,6 +584,12 @@ impl State {
             appearance: None,
             zoom: 1.0,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
+            left_sidebar_open: true,
+            right_sidebar_open: false,
+            right_sidebar_tabs: vec![RightSidebarTab::Agent],
+            right_sidebar_active: 0,
+            next_right_sidebar_tab_id: 1,
+            image_context_menu: None,
             phase: Phase::Connecting,
             host: "Connecting…".to_owned(),
             sessions: Vec::new(),
@@ -861,6 +899,7 @@ impl State {
         self.thought_expansion.clear();
         self.stream_reveal.clear();
         self.image_viewer = None;
+        self.image_context_menu = None;
         self.clear_tool_action_preview();
         self.reset_event_replay();
         self.sessions.clear();
@@ -1176,6 +1215,143 @@ impl State {
         true
     }
 
+    pub fn left_sidebar_open(&self) -> bool {
+        self.left_sidebar_open
+    }
+
+    pub fn toggle_left_sidebar(&mut self) {
+        self.left_sidebar_open = !self.left_sidebar_open;
+        self.image_context_menu = None;
+    }
+
+    pub fn right_sidebar_open(&self) -> bool {
+        self.right_sidebar_open
+    }
+
+    pub fn toggle_right_sidebar(&mut self) {
+        self.right_sidebar_open = !self.right_sidebar_open;
+        if self.right_sidebar_open {
+            let last = self.right_sidebar_tabs.len().saturating_sub(1);
+            if self.right_sidebar_active > last {
+                self.right_sidebar_active = 0;
+            }
+        }
+        self.image_context_menu = None;
+    }
+
+    pub fn close_right_sidebar(&mut self) {
+        self.right_sidebar_open = false;
+    }
+
+    pub fn right_sidebar_tabs(&self) -> &[RightSidebarTab] {
+        &self.right_sidebar_tabs
+    }
+
+    pub fn right_sidebar_active(&self) -> usize {
+        self.right_sidebar_active
+            .min(self.right_sidebar_tabs.len().saturating_sub(1))
+    }
+
+    pub fn select_right_sidebar_tab(&mut self, index: usize) {
+        if index < self.right_sidebar_tabs.len() {
+            self.right_sidebar_active = index;
+        }
+    }
+
+    /// Close a closable (image) tab and keep the active selection on a valid neighbour.
+    pub fn close_right_sidebar_tab(&mut self, index: usize) -> bool {
+        if index == 0
+            || index >= self.right_sidebar_tabs.len()
+            || !matches!(
+                self.right_sidebar_tabs[index],
+                RightSidebarTab::Image { .. }
+            )
+        {
+            return false;
+        }
+        self.right_sidebar_tabs.remove(index);
+        let last = self.right_sidebar_tabs.len().saturating_sub(1);
+        if self.right_sidebar_active > index {
+            self.right_sidebar_active -= 1;
+        } else if self.right_sidebar_active == index {
+            self.right_sidebar_active = index.saturating_sub(1);
+        }
+        self.right_sidebar_active = self.right_sidebar_active.min(last);
+        self.image_context_menu = None;
+        true
+    }
+
+    /// Add (or focus, when the same image is already open) an image tab in the right sidebar and
+    /// open the sidebar. Returns the active tab index.
+    pub fn add_right_sidebar_image(&mut self, source: impl Into<String>) -> usize {
+        let source = crate::media::normalize_source(&source.into());
+        let session_id = self
+            .selected
+            .clone()
+            .or_else(|| self.runtime_session.clone());
+        let profile = self.profile.clone();
+        if let Some(index) = self.right_sidebar_tabs.iter().position(|tab| {
+            matches!(
+                tab,
+                RightSidebarTab::Image {
+                    source: open,
+                    session_id: open_session,
+                    profile: open_profile,
+                    ..
+                } if open == &source
+                    && open_session == &session_id
+                    && open_profile == &profile
+            )
+        }) {
+            self.right_sidebar_open = true;
+            self.right_sidebar_active = index;
+            self.image_context_menu = None;
+            self.sync_media();
+            return index;
+        }
+        let id = self.next_right_sidebar_tab_id;
+        self.next_right_sidebar_tab_id = self.next_right_sidebar_tab_id.wrapping_add(1);
+        self.right_sidebar_tabs.push(RightSidebarTab::Image {
+            id,
+            source,
+            session_id,
+            profile,
+        });
+        self.right_sidebar_active = self.right_sidebar_tabs.len() - 1;
+        self.right_sidebar_open = true;
+        self.image_context_menu = None;
+        self.sync_media();
+        self.right_sidebar_active
+    }
+
+    pub fn open_image_context_menu(
+        &mut self,
+        source: impl Into<String>,
+        matched: impl Into<String>,
+    ) {
+        self.image_context_menu = Some(ImageContextMenu {
+            source: source.into(),
+            matched: matched.into(),
+        });
+        self.model_picker_open = false;
+        self.model_options_open = false;
+        self.profile_picker_open = false;
+        self.session_menu_open = false;
+    }
+
+    pub fn close_image_context_menu(&mut self) {
+        self.image_context_menu = None;
+    }
+
+    /// Act on the context menu's "Show in sidebar" item.
+    pub fn show_context_image_in_sidebar(&mut self) -> bool {
+        let Some(menu) = self.image_context_menu.take() else {
+            return false;
+        };
+        self.add_right_sidebar_image(menu.source);
+        true
+    }
+
     pub fn set_tool_action_preview_mode(&mut self, mode: ToolActionPreview) {
         self.tool_action_preview_mode = mode;
         self.persist_preferences();
@@ -1196,6 +1372,7 @@ impl State {
         let items = self.media.len();
         self.media = crate::media::MediaStore::default();
         self.media_players.clear();
+        self.sync_media();
         self.note = Some(format!("Cleared {items} cached media item(s)."));
     }
 
@@ -3920,16 +4097,47 @@ impl State {
     /// Start background fetches for image `MEDIA:` directives and tool-action images in the
     /// current transcript.
     pub fn sync_media(&mut self) {
-        let mut paths = Vec::new();
+        let current_session = self
+            .selected
+            .clone()
+            .or_else(|| self.runtime_session.clone());
+        let current_profile = self.profile.clone();
+        let mut paths: Vec<(String, Option<String>, String)> = Vec::new();
         let mut playable = Vec::new();
+        for tab in &self.right_sidebar_tabs {
+            let RightSidebarTab::Image {
+                source,
+                session_id,
+                profile,
+                ..
+            } = tab
+            else {
+                continue;
+            };
+            let reloadable = !source.starts_with("attachment:")
+                && (crate::media::is_external_url(source)
+                    || crate::media::is_image_path(source)
+                    || source.starts_with("data:image/"));
+            if !reloadable {
+                if !self.media.contains(source) {
+                    self.media
+                        .insert_failed(source, "Image unavailable.".to_owned());
+                }
+                continue;
+            }
+            if !paths.iter().any(|(existing, _, _)| existing == source) {
+                paths.push((source.clone(), session_id.clone(), profile.clone()));
+            }
+        }
         for entry in self.timeline.entries() {
             if entry.role == hermes_protocol::EntryRole::Assistant {
                 for block in crate::markdown::parse_blocks(&entry.text) {
                     match block {
                         crate::markdown::Block::Media { path }
-                            if crate::media::is_image_path(&path) && !paths.contains(&path) =>
+                            if crate::media::is_image_path(&path)
+                                && !paths.iter().any(|(existing, _, _)| existing == &path) =>
                         {
-                            paths.push(path);
+                            paths.push((path, current_session.clone(), current_profile.clone()));
                         }
                         crate::markdown::Block::Media { path }
                             if (crate::media::is_audio_path(&path)
@@ -3942,14 +4150,15 @@ impl State {
                             if (crate::media::is_external_url(&url)
                                 || crate::media::is_image_path(&url)
                                 || url.starts_with("data:image/"))
-                                && !paths.contains(&url) =>
+                                && !paths.iter().any(|(existing, _, _)| existing == &url) =>
                         {
-                            paths.push(url);
+                            paths.push((url, current_session.clone(), current_profile.clone()));
                         }
                         crate::markdown::Block::Preview { target, .. }
-                            if crate::media::is_image_path(&target) && !paths.contains(&target) =>
+                            if crate::media::is_image_path(&target)
+                                && !paths.iter().any(|(existing, _, _)| existing == &target) =>
                         {
-                            paths.push(target);
+                            paths.push((target, current_session.clone(), current_profile.clone()));
                         }
                         _ => {}
                     }
@@ -3957,22 +4166,26 @@ impl State {
             } else if entry.role == hermes_protocol::EntryRole::Tool {
                 if let Some(source) = crate::tool_content::image_source(entry)
                     && (crate::media::is_image_path(&source) || source.starts_with("data:image/"))
-                    && !paths.contains(&source)
+                    && !paths.iter().any(|(existing, _, _)| existing == &source)
                 {
-                    paths.push(source);
+                    paths.push((source, current_session.clone(), current_profile.clone()));
                 }
             } else if entry.role == hermes_protocol::EntryRole::User {
                 for source in &entry.attachment_previews {
                     if !source.is_empty()
                         && !source.starts_with("attachment:")
-                        && !paths.contains(source)
+                        && !paths.iter().any(|(existing, _, _)| existing == source)
                     {
-                        paths.push(source.clone());
+                        paths.push((
+                            source.clone(),
+                            current_session.clone(),
+                            current_profile.clone(),
+                        ));
                     }
                 }
             }
         }
-        for path in paths {
+        for (path, session_id, profile) in paths {
             if self.media.contains(&path) {
                 continue;
             }
@@ -3990,11 +4203,6 @@ impl State {
                 continue;
             };
             let endpoint = self.endpoint.clone();
-            let session_id = self
-                .selected
-                .clone()
-                .or_else(|| self.runtime_session.clone());
-            let profile = self.profile.clone();
             let source = path.clone();
             let _ = rune::task::spawn("hermes inline media", move || {
                 let result = read_gateway_media_for(
@@ -5938,6 +6146,7 @@ impl State {
         self.seed_transcript_render_window();
         self.stream_reveal.clear();
         self.image_viewer = None;
+        self.image_context_menu = None;
         self.sync_media();
         if let Some(id) = self.selected.clone() {
             self.request_transcript_results(&id);
@@ -6113,6 +6322,7 @@ impl State {
         self.thought_expansion.clear();
         self.stream_reveal.clear();
         self.image_viewer = None;
+        self.image_context_menu = None;
         self.clear_tool_action_preview();
         if self.demo {
             self.selected = Some(id.to_owned());
@@ -6209,6 +6419,7 @@ impl State {
         self.thought_expansion.clear();
         self.stream_reveal.clear();
         self.image_viewer = None;
+        self.image_context_menu = None;
         self.clear_tool_action_preview();
         self.draft.clear();
         self.pending_approval = None;
@@ -6400,6 +6611,10 @@ impl State {
         self.reset_event_replay();
         self.media = crate::media::MediaStore::default();
         self.media_players.clear();
+        self.right_sidebar_open = false;
+        self.right_sidebar_tabs = vec![RightSidebarTab::Agent];
+        self.right_sidebar_active = 0;
+        self.image_context_menu = None;
     }
 
     fn start_session_action(&mut self, action: SessionAction) {
@@ -9641,6 +9856,52 @@ mod tests {
     }
 
     #[test]
+    fn right_sidebar_tabs_track_images_and_close_back_to_agent_info() {
+        let mut state = State::demo_scene("empty");
+        assert!(state.left_sidebar_open());
+        assert!(!state.right_sidebar_open());
+        assert_eq!(state.right_sidebar_tabs(), [RightSidebarTab::Agent]);
+
+        let first = state.add_right_sidebar_image("/tmp/cat.png");
+        assert_eq!(first, 1);
+        assert!(state.right_sidebar_open());
+        assert_eq!(state.right_sidebar_active(), 1);
+        assert_eq!(state.right_sidebar_tabs().len(), 2);
+
+        // The same image focuses its existing tab instead of duplicating it.
+        assert_eq!(state.add_right_sidebar_image("/tmp/cat.png"), 1);
+        assert_eq!(state.right_sidebar_tabs().len(), 2);
+
+        state.open_image_context_menu("/tmp/dog.png", "image-anchor");
+        assert!(state.image_context_menu.is_some());
+        assert!(state.show_context_image_in_sidebar());
+        assert!(state.image_context_menu.is_none());
+        assert_eq!(state.right_sidebar_tabs().len(), 3);
+        assert_eq!(state.right_sidebar_active(), 2);
+        state.select_right_sidebar_tab(1);
+        assert_eq!(state.right_sidebar_active(), 1);
+
+        assert!(state.close_right_sidebar_tab(2));
+        assert_eq!(state.right_sidebar_tabs().len(), 2);
+        assert_eq!(state.right_sidebar_active(), 1);
+        // The persistent agent tab cannot be closed.
+        assert!(!state.close_right_sidebar_tab(0));
+        assert!(state.close_right_sidebar_tab(1));
+        assert_eq!(state.right_sidebar_tabs(), [RightSidebarTab::Agent]);
+        assert_eq!(state.right_sidebar_active(), 0);
+        assert!(state.right_sidebar_open());
+
+        state.toggle_right_sidebar();
+        assert!(!state.right_sidebar_open());
+        state.toggle_right_sidebar();
+        assert!(state.right_sidebar_open());
+        state.toggle_left_sidebar();
+        assert!(!state.left_sidebar_open());
+        state.toggle_left_sidebar();
+        assert!(state.left_sidebar_open());
+    }
+
+    #[test]
     fn navigating_while_busy_resets_the_active_turn_view() {
         let mut state = State::demo_scene("streaming");
         assert!(state.busy && state.can_stop);
@@ -11024,5 +11285,81 @@ mod tests {
         state.new_chat();
         assert_eq!(state.transcript_render_start(), 0);
         assert!(!state.transcript_render_scheduled);
+    }
+
+    #[test]
+    fn sidebar_image_tabs_store_origin_and_handle_reload_and_unavailable_sources() {
+        let mut state = State::new(Endpoint::default(), None);
+        state.selected = Some("session-a".to_owned());
+        state.runtime_session = Some("runtime-a".to_owned());
+        state.profile = "profile-a".to_owned();
+        let url = "https://host.example/render?id=1";
+        let index = state.add_right_sidebar_image(url);
+        match &state.right_sidebar_tabs()[index] {
+            RightSidebarTab::Image {
+                source,
+                session_id,
+                profile,
+                ..
+            } => {
+                assert_eq!(source, url);
+                assert_eq!(session_id.as_deref(), Some("session-a"));
+                assert_eq!(profile, "profile-a");
+            }
+            other => panic!("expected image tab, got {other:?}"),
+        }
+        // External URLs without an image extension still enter media sync and reload.
+        state.clear_media_cache();
+        assert!(
+            state.media.contains(url),
+            "external URL tab must be marked loading, not stuck forever"
+        );
+        match state.media.get(url).map(|entry| &entry.status) {
+            Some(crate::media::MediaStatus::Loading) => {}
+            _ => panic!("expected loading external image"),
+        }
+
+        // Switching session/profile does not change the tab's stored fetch scope.
+        state.selected = Some("session-b".to_owned());
+        state.runtime_session = Some("runtime-b".to_owned());
+        state.profile = "profile-b".to_owned();
+        state.clear_media_cache();
+        match &state.right_sidebar_tabs()[index] {
+            RightSidebarTab::Image {
+                session_id,
+                profile,
+                ..
+            } => {
+                assert_eq!(session_id.as_deref(), Some("session-a"));
+                assert_eq!(profile, "profile-a");
+            }
+            other => panic!("expected image tab, got {other:?}"),
+        }
+        assert!(state.media.contains(url));
+
+        // A composer-local attachment key cannot be re-fetched and must become a readable error.
+        let attachment_index = state.add_right_sidebar_image("attachment:7");
+        match &state.right_sidebar_tabs()[attachment_index] {
+            RightSidebarTab::Image {
+                source,
+                session_id,
+                profile,
+                ..
+            } => {
+                assert_eq!(source, "attachment:7");
+                assert_eq!(session_id.as_deref(), Some("session-b"));
+                assert_eq!(profile, "profile-b");
+            }
+            other => panic!("expected image tab, got {other:?}"),
+        }
+        match state.media.get("attachment:7").map(|entry| &entry.status) {
+            Some(crate::media::MediaStatus::Failed(message)) => {
+                assert!(
+                    message.contains("unavailable"),
+                    "unexpected error: {message}"
+                );
+            }
+            _ => panic!("expected failed unavailable image"),
+        }
     }
 }
