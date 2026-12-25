@@ -55,14 +55,6 @@ fn element_text(rt: &Runtime<State>, key: &str) -> String {
         .unwrap_or_default()
 }
 
-fn element_disabled(rt: &Runtime<State>, key: &str) -> bool {
-    rt.elements()
-        .into_iter()
-        .find(|element| element.key.as_deref() == Some(key))
-        .unwrap_or_else(|| panic!("element `{key}` was not found"))
-        .disabled
-}
-
 fn click(rt: &mut Runtime<State>, key: &str) {
     let (x, y) = rt
         .find(key)
