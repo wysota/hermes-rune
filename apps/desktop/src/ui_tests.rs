@@ -5,7 +5,7 @@ use rune::{Cursor, Env, Key, KeyEvent, Mods, Runtime};
 use serde_json::json;
 
 use crate::preferences::ToolActionPreview;
-use crate::state::{ApprovalReply, PendingApproval, QueuedAdmission, State};
+use crate::state::{ApprovalReply, PendingApproval, PendingServerRequest, QueuedAdmission, State};
 use crate::view::view;
 
 fn runtime(state: State, dark: bool) -> Runtime<State> {
@@ -435,6 +435,54 @@ fn skipping_from_the_clarify_card_removes_it() {
             .as_deref()
             .unwrap_or("")
             .contains("Demo: skipped")
+    );
+}
+
+#[test]
+fn server_request_card_renders_and_submits_from_the_ui() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.pending_server_request = Some(PendingServerRequest::new(
+        json!("plugin-1"),
+        "plugin.request".to_owned(),
+        &json!({
+            "session_id": "demo-runtime",
+            "plugin": "weather",
+            "name": "forecast",
+            "payload": {"city": "Gdansk"}
+        }),
+    ));
+    state.server_request_draft = rune::TextEdit::new(r#"{"temperature":21}"#);
+    let mut rt = runtime(state, true);
+    for key in [
+        "server-request-card",
+        "server-request-method",
+        "server-request-prompt",
+        "server-request-detail",
+        "server-request-input",
+        "server-request-submit",
+        "server-request-skip",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    assert!(
+        rt.elements().iter().any(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("weather"))
+        }),
+        "plugin card should name the requesting plugin"
+    );
+    click(&mut rt, "server-request-submit");
+    assert!(rt.state.pending_server_request.is_none());
+    assert!(rt.find("server-request-card").is_none());
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("Demo: answered server request `plugin.request`")
     );
 }
 

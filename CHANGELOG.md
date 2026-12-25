@@ -11,6 +11,10 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Generic server→client request cards beyond approvals: secret, sudo, vault, setup, plugin,
+  connection and theme requests open a card with details and a value field, answer over the
+  originating socket with method-specific result shapes, and safely refuse unknown methods with
+  `-32601`.
 - Browser OAuth sign-in for header-protected gateways: a connection-header preflight resolves
   external identity-provider redirects from the authorize endpoint without leaking headers
   cross-origin, and gateway-hosted authorize pages surface a clear browser limitation message

@@ -4050,6 +4050,9 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
     if let Some(pending) = &state.pending_clarify {
         column = column.child(clarify_card(pending, state, p));
     }
+    if let Some(pending) = &state.pending_server_request {
+        column = column.child(server_request_card(pending, state, p));
+    }
     let viewport = col()
         .key(transcript_key)
         .w_full()
@@ -7764,6 +7767,120 @@ fn clarify_card(pending: &crate::state::PendingClarify, state: &State, p: &Palet
                 .child(text("Skip").font(SMALL_STRONG).color(p.text)),
         );
     card.child(actions)
+}
+
+fn server_request_card(
+    pending: &crate::state::PendingServerRequest,
+    state: &State,
+    p: &Palette,
+) -> El {
+    let card = &pending.card;
+    let mut root = col()
+        .key("server-request-card")
+        .role("alert")
+        .w_full()
+        .gap(10.0)
+        .px(16.0)
+        .py(14.0)
+        .radius(13.0)
+        .fill(p.panel)
+        .border(1.0, p.accent)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(el().size(8.0, 8.0).radius(4.0).fill(p.accent))
+                .child(
+                    text(card.title.clone())
+                        .font(TextStyle::new(11.0, 700.0).lh(15.0))
+                        .color(p.accent),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    text(card.method.clone())
+                        .key("server-request-method")
+                        .font(CODE_LABEL)
+                        .color(p.text_faint),
+                ),
+        )
+        .child(
+            text(card.prompt.clone())
+                .key("server-request-prompt")
+                .w_full()
+                .wrap()
+                .font(BODY_STRONG)
+                .color(p.text),
+        );
+    if let Some(detail) = &card.detail {
+        root = root.child(
+            text(detail.clone())
+                .key("server-request-detail")
+                .w_full()
+                .wrap()
+                .selectable(true)
+                .selection_color(p.selection)
+                .font(CODE)
+                .color(p.text_muted),
+        );
+    }
+    root = root.child(
+        text_input(
+            &state.server_request_draft,
+            TextStyle::new(13.0, 400.0).lh(18.0),
+        )
+        .key("server-request-input")
+        .label(card.prompt.clone())
+        .placeholder(card.placeholder.clone(), p.text_faint)
+        .color(p.text)
+        .selection_color(p.selection)
+        .w_full()
+        .min_h(34.0)
+        .px(9.0)
+        .py(6.0)
+        .radius(8.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .on_edit(|s: &mut State| &mut s.server_request_draft),
+    );
+    let submit_label = card.submit_label.clone();
+    let cancel_label = card.cancel_label.clone();
+    root.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(
+                el().key("server-request-submit")
+                    .role("button")
+                    .label(submit_label.clone())
+                    .focusable(true)
+                    .press_on_return()
+                    .px(14.0)
+                    .py(8.0)
+                    .radius(9.0)
+                    .fill(p.accent)
+                    .border(1.0, p.accent)
+                    .hover_fill(p.accent)
+                    .on_press(|s: &mut State| s.submit_server_request())
+                    .child(text(submit_label).font(SMALL_STRONG).color(p.accent_text)),
+            )
+            .child(
+                el().key("server-request-skip")
+                    .role("button")
+                    .label(cancel_label.clone())
+                    .focusable(true)
+                    .press_on_return()
+                    .px(14.0)
+                    .py(8.0)
+                    .radius(9.0)
+                    .fill(p.panel_alt)
+                    .border(1.0, p.border)
+                    .hover_fill(p.hover)
+                    .on_press(|s: &mut State| s.skip_server_request())
+                    .child(text(cancel_label).font(SMALL_STRONG).color(p.text)),
+            ),
+    )
 }
 
 fn attach_button(state: &State, p: &Palette) -> El {

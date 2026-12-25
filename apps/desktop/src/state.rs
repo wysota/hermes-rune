@@ -46,19 +46,21 @@ use hermes_protocol::{
     ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
     PromptHistoryListResult, PromptReceiptResult, PromptRecheckDetachedHoldResult,
     PromptSubmitResult, ProtocolError, RemoteAuthInfo, RollbackCheckpoint, RollbackDiffResult,
-    RollbackListResult, RollbackRestoreResult, RollbackSessionDiffResult, SessionAccountUsage,
-    SessionActiveItem, SessionActiveListResult, SessionCompressResult, SessionControlReadResult,
-    SessionControlResult, SessionControlSnapshot, SessionCorrectionResult, SessionCreateResult,
-    SessionEventsSinceResult, SessionExportResult, SessionInfoLite, SessionInfoResult,
-    SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow, SessionSearchHit,
-    SessionSearchResult, SessionStats, SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry,
-    SlashExecResult, SubagentInterruptResult, SubagentListResult, SubagentSteerResult,
-    SubagentTailResult, Timeline, ToolsetEntry, base64_data_url, decode_data_url, encode_base64,
-    encode_path_segment, flatten_project_sessions, import_hermes_session_with_headers,
+    RollbackListResult, RollbackRestoreResult, RollbackSessionDiffResult, ServerRequestCard,
+    SessionAccountUsage, SessionActiveItem, SessionActiveListResult, SessionCompressResult,
+    SessionControlReadResult, SessionControlResult, SessionControlSnapshot,
+    SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult, SessionExportResult,
+    SessionInfoLite, SessionInfoResult, SessionListResult, SessionMessagesResult,
+    SessionResumeResult, SessionRow, SessionSearchHit, SessionSearchResult, SessionStats,
+    SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry, SlashExecResult,
+    SubagentInterruptResult, SubagentListResult, SubagentSteerResult, SubagentTailResult, Timeline,
+    ToolsetEntry, base64_data_url, decode_data_url, encode_base64, encode_path_segment,
+    flatten_project_sessions, import_hermes_session_with_headers, is_supported_server_request,
     list_local_gateway_sessions, list_remote_sessions_for_profile_with_headers,
     normalize_remote_headers, oauth_session_from_tokens_with_headers, open_browser,
     probe_remote_auth_with_headers, profile_rest_request, read_gateway_media_for, resolve_target,
-    search_gateway_sessions, sign_in_remote_with_provider_with_headers, start_native_login,
+    search_gateway_sessions, server_request_answer, sign_in_remote_with_provider_with_headers,
+    start_native_login,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -202,6 +204,23 @@ impl PendingApproval {
             return Err("Select at least one job to allow.");
         }
         Ok(Some(include))
+    }
+}
+
+/// A non-approval server→client request card (secret/sudo/vault prompt, setup, plugin request,
+/// connection confirmation, theme apply). Answered with one JSON-RPC response over the socket
+/// that sent the request.
+#[derive(Debug, Clone)]
+pub struct PendingServerRequest {
+    pub id: Value,
+    pub method: String,
+    pub card: ServerRequestCard,
+}
+
+impl PendingServerRequest {
+    pub fn new(id: Value, method: String, params: &Value) -> Self {
+        let card = ServerRequestCard::from_params(&method, params);
+        Self { id, method, card }
     }
 }
 
@@ -954,6 +973,10 @@ pub struct State {
     /// Inline command editor for the open approval card (local copy; the gateway still executes
     /// the original command, so the edited text is for copying into the composer).
     pub approval_command_draft: Option<TextEdit>,
+    /// Generic server→client request card (non-approval families).
+    pub pending_server_request: Option<PendingServerRequest>,
+    /// Text typed into the open generic server-request card.
+    pub server_request_draft: TextEdit,
     /// Server-owned pending admissions for the active session, in owner FIFO order.
     pub queued_admissions: Vec<QueuedAdmission>,
     /// True while a person's Stop holds the owner's queue until `prompt.resume_queue`.
@@ -1291,6 +1314,8 @@ impl State {
             loading_initial_chat: false,
             pending_approval: None,
             approval_command_draft: None,
+            pending_server_request: None,
+            server_request_draft: TextEdit::new(""),
             queued_admissions: Vec::new(),
             queue_held: false,
             queue_fence: None,
@@ -11518,6 +11543,71 @@ impl State {
         self.approval_command_draft = None;
     }
 
+    /// Send the generic server-request card's current input (or skip/decline it) back over the
+    /// connection that emitted the request.
+    pub fn submit_server_request(&mut self) {
+        self.answer_server_request(false);
+    }
+
+    /// Skip/decline the open generic server-request card with its documented cancel shape.
+    pub fn skip_server_request(&mut self) {
+        self.answer_server_request(true);
+    }
+
+    fn answer_server_request(&mut self, cancelled: bool) {
+        let Some(pending) = self.pending_server_request.take() else {
+            return;
+        };
+        let answer =
+            server_request_answer(&pending.method, &self.server_request_draft.text, cancelled);
+        if self.demo {
+            self.server_request_draft = TextEdit::new("");
+            self.note = Some(format!(
+                "Demo: {} server request `{}` (nothing was sent).",
+                if cancelled { "skipped" } else { "answered" },
+                pending.method
+            ));
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.pending_server_request = Some(pending);
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            self.pending_server_request = Some(pending);
+            return;
+        };
+        let connection_generation = self.connect_gen;
+        let method = pending.method.clone();
+        let id = pending.id.clone();
+        let spawned = rune::task::spawn("hermes server request response", move || {
+            let result = client.respond(id, answer);
+            handle.update(move |s, tx| {
+                if s.connect_gen != connection_generation {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        s.note = None;
+                        s.error = None;
+                    }
+                    Err(error) => {
+                        s.error = Some(format!(
+                            "Server request `{method}` answer was not delivered: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+        if spawned.is_ok() {
+            self.server_request_draft = TextEdit::new("");
+        } else {
+            self.pending_server_request = Some(pending);
+        }
+    }
+
     pub fn respond_approval(&mut self, choice: &str) {
         let Some(pending) = self.pending_approval.take() else {
             return;
@@ -11959,6 +12049,45 @@ impl State {
                                 Some(format!("Declined a malformed approval request ({error})."));
                         }
                     }
+                } else if is_supported_server_request(&method) {
+                    let wrong_session = params
+                        .get("session_id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|session| self.runtime_session.as_deref() != Some(session));
+                    if wrong_session {
+                        self.decline_server_request(
+                            id,
+                            "server request is not for the active session",
+                        );
+                        self.note = Some(
+                            "Declined a server request for a session that is not active."
+                                .to_owned(),
+                        );
+                    } else if self.pending_server_request.is_some()
+                        || self.pending_approval.is_some()
+                        || self.pending_clarify.is_some()
+                    {
+                        self.decline_server_request(
+                            id,
+                            "another prompt is already awaiting an answer",
+                        );
+                        self.note = Some(
+                            "Declined a server request while another card is awaiting an answer."
+                                .to_owned(),
+                        );
+                    } else {
+                        let pending = PendingServerRequest::new(id, method, &params);
+                        self.server_request_draft = if pending.card.secret {
+                            TextEdit::new("").secure()
+                        } else {
+                            TextEdit::new("")
+                        };
+                        self.pending_server_request = Some(pending);
+                        self.note = None;
+                    }
+                } else {
+                    self.decline_server_request(id, "unsupported server request");
+                    self.note = Some(format!("Declined unsupported server request `{method}`."));
                 }
             }
             Notice::UnsupportedServerRequest { method } => {
@@ -12520,6 +12649,8 @@ impl State {
         self.pending_clarifies.clear();
         self.clarify_drafts.clear();
         self.settled_clarify_ids.clear();
+        self.pending_server_request = None;
+        self.server_request_draft = TextEdit::new("");
     }
 
     fn restore_failed_clarify(&mut self, mut pending: PendingClarify, message: String) {
@@ -19220,5 +19351,47 @@ mod tests {
         state.client = None;
         server_a.await.unwrap();
         server_b.await.unwrap();
+    }
+
+    #[test]
+    fn extension_server_request_card_opens_answers_and_rejects_other_sessions() {
+        let mut state = State::demo_scene("empty");
+        state.selected = Some("demo-rust".to_owned());
+        state.runtime_session = Some("rt-1".to_owned());
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("secret-1"),
+            method: "secret".to_owned(),
+            params: json!({
+                "session_id": "rt-1",
+                "env_var": "API_KEY",
+                "prompt": "Paste your API key"
+            }),
+        });
+        let pending = state
+            .pending_server_request
+            .as_ref()
+            .expect("secret card opened");
+        assert_eq!(pending.method, "secret");
+        assert_eq!(pending.card.title, "SECRET REQUIRED");
+        assert_eq!(pending.card.prompt, "Paste your API key");
+        assert!(pending.card.secret);
+        state.server_request_draft = TextEdit::new("secret-value");
+        state.submit_server_request();
+        assert!(state.pending_server_request.is_none());
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Demo: answered server request `secret`")
+        );
+
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("secret-2"),
+            method: "secret".to_owned(),
+            params: json!({"session_id": "other-session", "env_var": "OTHER", "prompt": "Nope"}),
+        });
+        assert!(state.pending_server_request.is_none());
+        assert!(state.note.as_deref().unwrap_or("").contains("not active"));
     }
 }
