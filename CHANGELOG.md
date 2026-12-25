@@ -67,10 +67,11 @@ GitHub and shown inside the app are extracted from the matching version section.
   structured values (counter fields like `total_tokens` preserved), loading/error/empty ARIA
   states, demo fixtures and tests against two mock gateways.
 - Markdown transcript support for GFM task-list checkboxes, indented nested lists, footnote
-  definition blocks, literal-safe HTML text and safe Mermaid previews: in-process flowchart/graph
-  and simple sequence parsing rendered as plain text boxes/arrows with a bounded cache, source
-  block fallback on syntax/unsupported errors, ignored script/style directives and an explicit
-  deny-all HTML tag/attribute policy with XSS/link sanitization tests.
+  definition blocks, literal-safe HTML text and native Mermaid diagrams via `rune-mermaid`
+  (17 diagram types; real arrows/routing, node shapes, `-- text -->`/`-->|text|` edge labels,
+  `<br/>` breaks, `&` chains, nested subgraphs, light/dark theming and streaming with fallback to
+  source code for unsupported/invalid diagrams). Added explicit deny-all HTML tag/attribute
+  policy with XSS/link sanitization tests.
 - Connection registry entries now store credential-free profile metadata (REST origin, local
   HTTP access and an in-memory remote-session reference redacted in `Debug`) and route session
   lists, search, export, profile REST and media reads by profile key without mixing responses or

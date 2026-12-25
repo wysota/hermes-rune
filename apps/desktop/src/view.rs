@@ -5567,7 +5567,7 @@ fn thought_markdown(prefix: &str, source: &str, state: &State, p: &Palette) -> E
                 inline_text(parse_inline(text), THOUGHT_STRONG, p, p.text_muted)
                     .key(format!("{key}-text"))
             }
-            Block::Code { lang, code } => code_block(&key, lang, code, p),
+            Block::Code { lang, code } => code_block(&key, lang, code, p, false),
             Block::ListItem {
                 marker,
                 indent,
@@ -5717,7 +5717,7 @@ fn render_markdown_view(
                 };
                 maybe_reveal(inline_text(parse_inline(text), style, p, p.text), fade)
             }
-            Block::Code { lang, code } => code_block(&key, lang, code, p),
+            Block::Code { lang, code } => code_block(&key, lang, code, p, streaming),
             Block::ListItem {
                 marker,
                 indent,
@@ -7414,7 +7414,24 @@ fn open_session_link(state: &mut State, tx: &mut rune::Tx, reference: &str) {
     tx.instant();
 }
 
-fn code_block(key: &str, lang: &str, code: &str, p: &Palette) -> El {
+pub(crate) fn mermaid_style(dark: bool, p: &Palette) -> rune_mermaid::DiagramStyle {
+    let mut style = rune_mermaid::DiagramStyle::neutral(dark);
+    style.text = p.text;
+    style.muted = p.text_muted;
+    style.surface = p.bg;
+    style.surface_border = p.border_soft;
+    style.node_fill = p.panel;
+    style.node_border = p.border;
+    style.line = p.text_muted;
+    style.cluster_fill = p.panel_alt;
+    style.note_fill = p.panel_alt;
+    style.note_border = p.border;
+    style.font = TextStyle::new(12.5, 400.0).lh(17.0);
+    style.max_width = 760.0;
+    style
+}
+
+fn code_block(key: &str, lang: &str, code: &str, p: &Palette, streaming: bool) -> El {
     let code = code.trim_end_matches('\n');
     let label = if lang.trim().is_empty() {
         "code".to_owned()
@@ -7422,9 +7439,28 @@ fn code_block(key: &str, lang: &str, code: &str, p: &Palette) -> El {
         lang.trim().to_owned()
     };
     if label.eq_ignore_ascii_case("mermaid") {
-        return match crate::mermaid::parse_cached(code) {
-            Ok(diagram) => mermaid_diagram(key, &diagram, p),
-            Err(error) => mermaid_fallback(key, code, &error, p),
+        let dark = p.text.luminance() > p.bg.luminance();
+        let style = mermaid_style(dark, p);
+        let rendered = if streaming {
+            rune_mermaid::render_streaming(code, &style, rune_mermaid::Hover::Edges, p.text)
+        } else {
+            rune_mermaid::render(code, &style)
+        };
+        return match rendered {
+            Some(diagram) => col().key(key).w_full().min_w(0.0).child(
+                col()
+                    .key(format!("{key}-mermaid-diagram"))
+                    .w_full()
+                    .min_w(0.0)
+                    .child(diagram),
+            ),
+            None => {
+                let message = match rune_mermaid::try_render(code, &style) {
+                    Err(error) => error.to_string(),
+                    Ok(_) => "diagram is outside the supported Mermaid subset".to_owned(),
+                };
+                mermaid_fallback(key, code, &message, p)
+            }
         };
     }
     code_block_view(key, &label, code, p)
@@ -7437,7 +7473,7 @@ fn mermaid_fallback(key: &str, code: &str, error: &str, p: &Palette) -> El {
         .gap(4.0)
         .child(
             text(format!(
-                "Mermaid safe preview unavailable: {error}. Showing the source block."
+                "Mermaid diagram could not be rendered: {error}. Showing the source block."
             ))
             .key(format!("{key}-mermaid-fallback"))
             .w_full()
@@ -7446,132 +7482,6 @@ fn mermaid_fallback(key: &str, code: &str, error: &str, p: &Palette) -> El {
             .color(p.danger),
         )
         .child(code_block_view(&format!("{key}-code"), "mermaid", code, p))
-}
-
-fn mermaid_ranks(diagram: &crate::mermaid::MermaidDiagram) -> Vec<Vec<usize>> {
-    use std::collections::HashMap;
-    let mut ranks: HashMap<&str, usize> = HashMap::new();
-    for node in &diagram.nodes {
-        ranks.insert(node.id.as_str(), 0);
-    }
-    let limit = diagram.nodes.len().max(1);
-    for _ in 0..limit {
-        let mut changed = false;
-        for edge in &diagram.edges {
-            let from_rank = ranks.get(edge.from.as_str()).copied().unwrap_or(0);
-            let to_entry = ranks.entry(edge.to.as_str()).or_insert(0);
-            if edge.from != edge.to && *to_entry < from_rank + 1 && from_rank < limit {
-                *to_entry = from_rank + 1;
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-    let max_rank = ranks.values().copied().max().unwrap_or(0);
-    let mut layers = vec![Vec::new(); max_rank + 1];
-    for (index, node) in diagram.nodes.iter().enumerate() {
-        let rank = ranks.get(node.id.as_str()).copied().unwrap_or(0);
-        layers[rank].push(index);
-    }
-    layers
-}
-
-fn mermaid_diagram(key: &str, diagram: &crate::mermaid::MermaidDiagram, p: &Palette) -> El {
-    let layers = mermaid_ranks(diagram);
-    let mut card = col()
-        .key(key)
-        .w_full()
-        .gap(8.0)
-        .padding(10.0)
-        .radius(10.0)
-        .fill(p.panel_alt)
-        .border(1.0, p.border_soft)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(8.0)
-                .child(
-                    text(format!(
-                        "Mermaid · {} {}",
-                        diagram.kind,
-                        diagram.direction.id()
-                    ))
-                    .font(SMALL_STRONG)
-                    .color(p.text),
-                )
-                .child(
-                    text("Safe preview · plain boxes/arrows · no scripts or network")
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap()
-                        .font(SMALL)
-                        .color(p.text_faint),
-                ),
-        );
-    let mut body = col()
-        .key(format!("{key}-mermaid-diagram"))
-        .w_full()
-        .gap(8.0);
-    for (rank, layer) in layers.iter().enumerate() {
-        let mut row_el = row()
-            .key(format!("{key}-mermaid-layer-{rank}"))
-            .w_full()
-            .items_center()
-            .gap(8.0)
-            .flex_wrap();
-        for index in layer {
-            let node = &diagram.nodes[*index];
-            row_el = row_el.child(
-                col()
-                    .key(format!("{key}-mermaid-node-{index}"))
-                    .max_w(190.0)
-                    .gap(2.0)
-                    .px(10.0)
-                    .py(7.0)
-                    .radius(8.0)
-                    .fill(p.panel)
-                    .border(1.0, p.accent)
-                    .child(
-                        text(node.id.clone())
-                            .font(TextStyle::new(10.0, 500.0).lh(13.0).mono())
-                            .color(p.text_faint),
-                    )
-                    .child(
-                        text(node.label.clone())
-                            .w_full()
-                            .wrap()
-                            .font(SMALL_STRONG)
-                            .color(p.text),
-                    ),
-            );
-        }
-        body = body.child(row_el);
-    }
-    if !diagram.edges.is_empty() {
-        let mut edges = col().key(format!("{key}-mermaid-edges")).w_full().gap(3.0);
-        for (index, edge) in diagram.edges.iter().enumerate() {
-            let arrow = if edge.dashed { "⇢" } else { "→" };
-            let label = edge
-                .label
-                .as_ref()
-                .map(|label| format!(" [{label}]"))
-                .unwrap_or_default();
-            edges = edges.child(
-                text(format!("{} {arrow} {}{label}", edge.from, edge.to))
-                    .key(format!("{key}-mermaid-edge-{index}"))
-                    .w_full()
-                    .wrap()
-                    .font(TextStyle::new(12.0, 400.0).lh(17.0).mono())
-                    .color(p.text_muted),
-            );
-        }
-        body = body.child(edges);
-    }
-    card = card.child(body);
-    card
 }
 
 fn code_block_view(key: &str, label: &str, code: &str, p: &Palette) -> El {

@@ -5756,16 +5756,16 @@ fn connection_dialog_adds_switches_and_deletes_without_showing_secrets() {
 }
 
 #[test]
-fn mermaid_fences_render_as_safe_preview_or_code_fallback_and_html_stays_literal() {
+fn mermaid_fences_render_native_diagrams_or_code_fallback_and_html_stays_literal() {
     for dark in [true, false] {
         let mut state = State::demo_scene("empty");
         state.timeline = hermes_protocol::Timeline::new();
         state.timeline.apply_event(&hermes_protocol::GatewayEvent::new(
             "message.complete",
             None,
-            json!({"text": "```mermaid\nflowchart LR\nA[Start] --> B{Check}\nB -->|yes| C[Done]\n```\n\n```mermaid\npie title Not supported\n```\n\n<img src=x onerror=alert(1)>\n\n<script>alert(2)</script>"}),
+            json!({"text": "```mermaid\nflowchart TD\nSTART[\"Wyzwalacz: tick co 30 s,<br/>zmiana stanu encji, preset, tryb\"] --> READ[\"Odczyt każdego<br/>członka: temperatura\"]\nREAD --> SUP{\"Nastawa zmieniona<br/>w ostatnich 120 s?\"}\nSUP -- \"tak\" --> SETTLING[\"settling<br/>pomijany do końca karencji\"]\nSUP -- \"nie\" --> USABLE[\"Wyłączony / brak danych\"]\n```\n\n<img src=x onerror=alert(1)>\n\n<script>alert(2)</script>"}),
         ));
-        let rt = runtime(state, dark);
+        let rt = runtime_with_size(state, dark, (1240.0, 1600.0));
         let keys: Vec<String> = rt
             .elements()
             .iter()
@@ -5773,48 +5773,43 @@ fn mermaid_fences_render_as_safe_preview_or_code_fallback_and_html_stays_literal
             .collect();
         assert!(
             keys.iter().any(|key| key.ends_with("-mermaid-diagram")),
-            "valid mermaid should render a safe diagram preview"
+            "valid mermaid should render with the native diagram renderer; keys={keys:?}"
         );
         assert!(
-            keys.iter().any(|key| key.ends_with("-mermaid-fallback")),
-            "invalid mermaid should fall back to a code block with error"
+            !keys.iter().any(|key| key.ends_with("-mermaid-fallback")),
+            "supported flowchart syntax (labels with -- text --> and <br/>) must not fall back"
         );
         let texts: Vec<String> = rt
             .elements()
             .iter()
             .filter_map(|element| element.text.clone())
             .collect();
-        assert!(texts.iter().any(|text| text.contains("Start")));
-        assert!(texts.iter().any(|text| text.contains("Check")));
-        assert!(
-            texts
-                .iter()
-                .any(|text| text.contains("Mermaid · flowchart LR"))
-        );
-        assert!(
-            texts
-                .iter()
-                .any(|text| text.contains("pie title Not supported"))
-        );
-        assert!(
-            texts
-                .iter()
-                .any(|text| text.contains("<img src=x onerror=alert(1)>"))
-        );
-        assert!(
-            texts
-                .iter()
-                .any(|text| text.contains("<script>alert(2)</script>"))
-        );
-        // Stable across a re-render/streaming tick.
-        let first = keys.len();
-        assert!(
-            rt.elements()
-                .iter()
-                .filter_map(|element| element.key.as_deref())
-                .any(|key| key.ends_with("-mermaid-diagram"))
-        );
-        assert!(first > 0);
+        let joined = texts.join("\n");
+        assert!(joined.contains("<img src=x onerror=alert(1)>"));
+        assert!(joined.contains("<script>alert(2)</script>"));
+        // Unsupported type falls back to source code in a second diagram fence.
+        let mut fallback_state = State::demo_scene("empty");
+        fallback_state.timeline = hermes_protocol::Timeline::new();
+        fallback_state
+            .timeline
+            .apply_event(&hermes_protocol::GatewayEvent::new(
+                "message.complete",
+                None,
+                json!({"text": "```mermaid\nkanban\n  todo: nieobsługiwany typ\n```"}),
+            ));
+        let fallback = runtime(fallback_state, dark);
+        let keys: Vec<String> = fallback
+            .elements()
+            .iter()
+            .filter_map(|element| element.key.clone())
+            .collect();
+        assert!(keys.iter().any(|key| key.ends_with("-mermaid-fallback")));
+        let texts: Vec<String> = fallback
+            .elements()
+            .iter()
+            .filter_map(|element| element.text.clone())
+            .collect();
+        assert!(texts.iter().any(|text| text.contains("kanban")));
     }
 }
 
