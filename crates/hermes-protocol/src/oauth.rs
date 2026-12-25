@@ -793,6 +793,307 @@ pub fn exchange_native_code_with_headers(
     exchange_native_code(base_url, code, code_verifier, headers)
 }
 
+/// RFC 8628 device authorization response (`POST /api/oauth/device/code` or compatible portal).
+#[derive(Clone, PartialEq, Eq)]
+pub struct DeviceCodeResponse {
+    /// Opaque device code used only for polling; keep it out of logs and Debug output.
+    pub device_code: String,
+    /// Short code the user enters at `verification_uri`.
+    pub user_code: String,
+    pub verification_uri: String,
+    pub verification_uri_complete: Option<String>,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+impl fmt::Debug for DeviceCodeResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceCodeResponse")
+            .field("device_code", &"<redacted>")
+            .field("user_code", &self.user_code)
+            .field("verification_uri", &self.verification_uri)
+            .field("verification_uri_complete", &self.verification_uri_complete)
+            .field("expires_in", &self.expires_in)
+            .field("interval", &self.interval)
+            .finish()
+    }
+}
+
+/// Result of one device-code token poll.
+#[derive(Debug, Clone)]
+pub enum DevicePoll {
+    /// User has not approved yet (`authorization_pending`); poll again after the interval.
+    Pending,
+    /// Provider asked to slow down (`slow_down`); wait the returned interval before retrying.
+    SlowDown(Duration),
+    /// User approved and tokens are ready.
+    Authorized(OAuthTokens),
+}
+
+fn oauth_json_error(body: &Value) -> Option<String> {
+    body.get("error")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(|error| {
+            let detail = body
+                .get("error_description")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty());
+            match detail {
+                Some(detail) => format!("{error} ({detail})"),
+                None => error.to_owned(),
+            }
+        })
+}
+
+/// Request a device-code grant from a Hermes Portal/cloud endpoint
+/// (`POST {base}/api/oauth/device/code`). Custom connection headers are attached without
+/// persisting or logging credentials.
+pub fn request_device_code(
+    base_url: &str,
+    client_id: &str,
+    scope: Option<&str>,
+    headers: impl IntoIterator<Item = (String, String)>,
+) -> Result<DeviceCodeResponse, ProtocolError> {
+    let client_id = client_id.trim();
+    if client_id.is_empty() {
+        return Err(ProtocolError::Config(
+            "device sign-in needs a client_id".to_owned(),
+        ));
+    }
+    let url = endpoint_url(base_url, "/api/oauth/device/code")?.to_string();
+    let headers = normalize_remote_headers(headers)?;
+    let client = http_client_with_headers(&headers, "device authorization")?;
+    let mut form = vec![("client_id", client_id)];
+    if let Some(scope) = scope.map(str::trim).filter(|scope| !scope.is_empty()) {
+        form.push(("scope", scope));
+    }
+    let response = client
+        .post(&url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .form(&form)
+        .send()
+        .map_err(|error| {
+            ProtocolError::Transport(format!(
+                "Could not reach the device sign-in endpoint: {error}"
+            ))
+        })?;
+    let status = response.status();
+    let value: Value = response.json().map_err(|error| {
+        ProtocolError::Transport(format!(
+            "Gateway returned an invalid device-code response: {error}"
+        ))
+    })?;
+    if !status.is_success() {
+        let detail = oauth_json_error(&value).unwrap_or_else(|| token_endpoint_body_text(&value));
+        let code = status.as_u16();
+        return Err(if code >= 500 || code == 408 || code == 429 {
+            ProtocolError::Transport(format!(
+                "Gateway is temporarily unavailable during device sign-in (HTTP {code}): {detail}"
+            ))
+        } else {
+            ProtocolError::Auth(format!(
+                "Gateway refused device sign-in (HTTP {code}): {detail}"
+            ))
+        });
+    }
+    let text = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+    };
+    let device_code = text("device_code")
+        .or_else(|| text("deviceCode"))
+        .ok_or_else(|| ProtocolError::Auth("Device response missing device_code.".to_owned()))?;
+    let user_code = text("user_code")
+        .or_else(|| text("userCode"))
+        .ok_or_else(|| ProtocolError::Auth("Device response missing user_code.".to_owned()))?;
+    let verification_uri = text("verification_uri")
+        .or_else(|| text("verificationUri"))
+        .or_else(|| text("verification_url"))
+        .ok_or_else(|| {
+            ProtocolError::Auth("Device response missing verification_uri.".to_owned())
+        })?;
+    let verification_uri_complete =
+        text("verification_uri_complete").or_else(|| text("verificationUriComplete"));
+    let expires_in = value
+        .get("expires_in")
+        .or_else(|| value.get("expiresIn"))
+        .and_then(Value::as_u64)
+        .filter(|seconds| *seconds > 0)
+        .unwrap_or(600);
+    let interval = value
+        .get("interval")
+        .and_then(Value::as_u64)
+        .unwrap_or(5)
+        .max(1);
+    Ok(DeviceCodeResponse {
+        device_code,
+        user_code,
+        verification_uri,
+        verification_uri_complete,
+        expires_in,
+        interval,
+    })
+}
+
+fn token_endpoint_body_text(value: &Value) -> String {
+    oauth_json_error(value)
+        .or_else(|| {
+            value
+                .get("detail")
+                .or_else(|| value.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| value.to_string())
+}
+
+/// Poll the device token endpoint once (`POST {base}/api/oauth/token` with the RFC 8628
+/// device_code grant). Pending/slow_down responses are returned as [`DevicePoll`], an approved
+/// response yields in-memory tokens; terminal OAuth errors are returned as [`ProtocolError::Auth`].
+pub fn poll_device_token(
+    base_url: &str,
+    client_id: &str,
+    device_code: &str,
+    headers: impl IntoIterator<Item = (String, String)>,
+) -> Result<DevicePoll, ProtocolError> {
+    let client_id = client_id.trim();
+    if client_id.is_empty() || device_code.trim().is_empty() {
+        return Err(ProtocolError::Config(
+            "device token poll needs client_id and device_code".to_owned(),
+        ));
+    }
+    let url = endpoint_url(base_url, "/api/oauth/token")?.to_string();
+    let headers = normalize_remote_headers(headers)?;
+    let client = http_client_with_headers(&headers, "device token poll")?;
+    let response = client
+        .post(&url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .form(&[
+            ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
+            ("client_id", client_id),
+            ("device_code", device_code.trim()),
+        ])
+        .send()
+        .map_err(|error| {
+            ProtocolError::Transport(format!("Could not poll device sign-in token: {error}"))
+        })?;
+    let status = response.status();
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    let value: Value = response.json().map_err(|error| {
+        ProtocolError::Transport(format!(
+            "Gateway returned an invalid device-token response: {error}"
+        ))
+    })?;
+    if let Some(error) = value.get("error").and_then(Value::as_str) {
+        return match error {
+            "authorization_pending" => Ok(DevicePoll::Pending),
+            "slow_down" => {
+                let interval = value
+                    .get("interval")
+                    .and_then(Value::as_u64)
+                    .or(retry_after)
+                    .unwrap_or(5)
+                    .max(1);
+                Ok(DevicePoll::SlowDown(Duration::from_secs(interval)))
+            }
+            "expired_token" => Err(ProtocolError::Auth(
+                "Device sign-in code expired; start sign-in again.".to_owned(),
+            )),
+            "access_denied" => Err(ProtocolError::Auth(
+                "Device sign-in was denied in the browser.".to_owned(),
+            )),
+            other => Err(ProtocolError::Auth(format!(
+                "Device sign-in failed: {}",
+                oauth_json_error(&value).unwrap_or_else(|| other.to_owned())
+            ))),
+        };
+    }
+    if !status.is_success() {
+        let detail = token_endpoint_body_text(&value);
+        let code = status.as_u16();
+        return Err(if code >= 500 || code == 408 || code == 429 {
+            ProtocolError::Transport(format!(
+                "Gateway is temporarily unavailable during device sign-in (HTTP {code}): {detail}"
+            ))
+        } else {
+            ProtocolError::Auth(format!(
+                "Gateway refused device sign-in (HTTP {code}): {detail}"
+            ))
+        });
+    }
+    let mut tokens = parse_token_response(&value, None)?;
+    if tokens.expires_at <= 0.0
+        && let Some(expires_in) = value
+            .get("expires_in")
+            .or_else(|| value.get("expiresIn"))
+            .and_then(Value::as_f64)
+            .filter(|seconds| *seconds > 0.0)
+    {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_secs_f64())
+            .unwrap_or(0.0);
+        tokens.expires_at = now + expires_in;
+    }
+    Ok(DevicePoll::Authorized(tokens))
+}
+
+/// Poll until the user approves the device code, the code expires, cancellation is requested, or
+/// a terminal error occurs. Sleeps between polls on this blocking worker thread; never writes
+/// tokens to disk.
+pub fn wait_for_device_token(
+    base_url: &str,
+    client_id: &str,
+    device: &DeviceCodeResponse,
+    headers: impl IntoIterator<Item = (String, String)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<OAuthTokens, ProtocolError> {
+    let headers: Vec<(String, String)> = headers.into_iter().collect();
+    let deadline = Instant::now() + Duration::from_secs(device.expires_in);
+    let mut interval = Duration::from_secs(device.interval.max(1));
+    loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(ProtocolError::Auth("Device sign-in cancelled.".to_owned()));
+        }
+        if Instant::now() >= deadline {
+            return Err(ProtocolError::Auth(
+                "Device sign-in timed out; start sign-in again.".to_owned(),
+            ));
+        }
+        // Send the same validated headers on every poll.
+        match poll_device_token(
+            base_url,
+            client_id,
+            &device.device_code,
+            headers
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        )? {
+            DevicePoll::Authorized(tokens) => return Ok(tokens),
+            DevicePoll::Pending => {}
+            DevicePoll::SlowDown(delay) => interval = delay.max(Duration::from_secs(1)),
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(ProtocolError::Auth(
+                "Device sign-in timed out; start sign-in again.".to_owned(),
+            ));
+        }
+        std::thread::sleep(interval.min(remaining));
+    }
+}
+
 /// Refresh an OAuth token set at `/auth/native/refresh` (used by the auth lifecycle).
 pub fn refresh_native_tokens(
     base_url: &str,

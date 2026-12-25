@@ -907,3 +907,151 @@ fn authorize_preflight_without_headers_keeps_url_and_does_not_dial() {
     .expect_err("headers must never be sent to another origin");
     assert!(error.to_string().contains("gateway origin"));
 }
+
+#[test]
+fn device_flow_requests_code_polls_backoff_and_keeps_tokens_in_memory() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let polls = Arc::new(AtomicUsize::new(0));
+    let polls_for_mock = polls.clone();
+    let (base, requests, server) = spawn_mock(4, move |request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(
+            request
+                .headers
+                .get("cf-access-client-id")
+                .map(String::as_str),
+            Some("cf-id"),
+            "device flow must send connection headers on {}",
+            request.path
+        );
+        match request.path.as_str() {
+            "/api/oauth/device/code" => {
+                assert!(request.body.contains("client_id=nous-desktop"));
+                assert!(request.body.contains("scope=openid"));
+                MockResponse::json(
+                    200,
+                    r#"{"device_code":"device-secret","user_code":"ABCD-EFGH","verification_uri":"https://portal.example/device","verification_uri_complete":"https://portal.example/device?user_code=ABCD-EFGH","expires_in":600,"interval":2}"#,
+                )
+            }
+            "/api/oauth/token" => {
+                assert!(
+                    request.body.contains(
+                        "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Adevice_code"
+                    )
+                );
+                assert!(request.body.contains("client_id=nous-desktop"));
+                assert!(request.body.contains("device_code=device-secret"));
+                match polls_for_mock.fetch_add(1, Ordering::SeqCst) {
+                    0 => MockResponse::json(400, r#"{"error":"authorization_pending"}"#),
+                    1 => MockResponse::json(
+                        400,
+                        r#"{"error":"slow_down","error_description":"slow down","interval":7}"#,
+                    ),
+                    _ => MockResponse::json(
+                        200,
+                        r#"{"access_token":"access-1","refresh_token":"refresh-1","expires_in":3600,"provider":"nous","user_id":"u1"}"#,
+                    ),
+                }
+            }
+            other => panic!("unexpected path {other}"),
+        }
+    });
+    let headers = [
+        ("CF-Access-Client-Id".to_owned(), "cf-id".to_owned()),
+        ("CF-Access-Client-Secret".to_owned(), "cf-secret".to_owned()),
+    ];
+    let device = hermes_protocol::request_device_code(
+        &base,
+        "nous-desktop",
+        Some("openid"),
+        headers.clone(),
+    )
+    .expect("device code");
+    assert_eq!(device.user_code, "ABCD-EFGH");
+    assert_eq!(device.verification_uri, "https://portal.example/device");
+    assert_eq!(
+        device.verification_uri_complete.as_deref(),
+        Some("https://portal.example/device?user_code=ABCD-EFGH")
+    );
+    assert_eq!(device.expires_in, 600);
+    assert_eq!(device.interval, 2);
+    let debug = format!("{device:?}");
+    assert!(debug.contains("<redacted>"));
+    assert!(!debug.contains("device-secret"));
+
+    assert!(matches!(
+        hermes_protocol::poll_device_token(
+            &base,
+            "nous-desktop",
+            &device.device_code,
+            headers.clone()
+        )
+        .expect("pending poll"),
+        hermes_protocol::DevicePoll::Pending
+    ));
+    match hermes_protocol::poll_device_token(
+        &base,
+        "nous-desktop",
+        &device.device_code,
+        headers.clone(),
+    )
+    .expect("slow_down poll")
+    {
+        hermes_protocol::DevicePoll::SlowDown(delay) => {
+            assert_eq!(delay, Duration::from_secs(7))
+        }
+        other => panic!("expected slow_down, got {other:?}"),
+    }
+    let tokens = match hermes_protocol::poll_device_token(
+        &base,
+        "nous-desktop",
+        &device.device_code,
+        headers.clone(),
+    )
+    .expect("authorized poll")
+    {
+        hermes_protocol::DevicePoll::Authorized(tokens) => tokens,
+        other => panic!("expected authorized, got {other:?}"),
+    };
+    assert_eq!(tokens.access_token, "access-1");
+    assert_eq!(tokens.refresh_token, "refresh-1");
+    assert!(tokens.expires_at > 1_700_000_000.0);
+    assert!(!format!("{tokens:?}").contains("access-1"));
+    let session = hermes_protocol::oauth_session_from_tokens_with_headers(&base, tokens, headers)
+        .expect("in-memory oauth session");
+    assert_eq!(session.credential_kind(), CredentialKind::OAuth);
+    let debug = format!("{session:?}");
+    assert!(!debug.contains("access-1"));
+    assert!(!debug.contains("refresh-1"));
+    server.join().expect("mock server");
+    assert_eq!(requests.lock().expect("lock").len(), 4);
+}
+
+#[test]
+fn device_flow_maps_terminal_poll_errors_to_clear_auth_failures() {
+    for (error, message) in [
+        ("access_denied", "denied"),
+        ("expired_token", "expired"),
+        ("invalid_grant", "invalid_grant"),
+    ] {
+        let (base, _requests, server) = spawn_mock(1, move |_request| {
+            MockResponse::json(
+                400,
+                &format!(r#"{{"error":"{error}","error_description":"nope"}}"#),
+            )
+        });
+        let failure = hermes_protocol::poll_device_token(
+            &base,
+            "client",
+            "device",
+            std::iter::empty::<(String, String)>(),
+        )
+        .expect_err("terminal OAuth error must not be reported as pending");
+        assert!(
+            failure.to_string().contains(message),
+            "unexpected error for {error}: {failure}"
+        );
+        server.join().expect("mock server");
+    }
+}

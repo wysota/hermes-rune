@@ -21,6 +21,10 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Hermes Portal/cloud OAuth device-flow protocol helpers: request a device code with connection
+  headers, expose the user code/verification URL, poll with RFC 8628 `authorization_pending` /
+  `slow_down` backoff, map terminal errors clearly, and build in-memory OAuth sessions without
+  persisting or logging secrets.
 - Generic server→client request cards beyond approvals: secret, sudo, vault, setup, plugin,
   connection and theme requests open a card with details and a value field, answer over the
   originating socket with method-specific result shapes, and safely refuse unknown methods with
