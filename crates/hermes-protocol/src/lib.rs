@@ -11,6 +11,7 @@ pub mod auth;
 pub mod client;
 pub mod cloud_auth;
 pub mod error;
+pub mod groups;
 pub mod hermes_config;
 pub mod markers;
 pub mod model;
@@ -52,6 +53,28 @@ pub use cloud_auth::{
     map_cloud_tokens_to_gateway_session, parse_cloud_regions_config, validate_cloud_region_url,
 };
 pub use error::ProtocolError;
+pub use groups::{
+    GROUP_METHODS, GROUPS_APPROVE, GROUPS_ATTACHMENT_DOWNLOAD, GROUPS_ATTACHMENT_UPLOAD,
+    GROUPS_CAPABILITIES, GROUPS_CONTEXT, GROUPS_CONTINUE, GROUPS_CREATE, GROUPS_DISBAND,
+    GROUPS_DISCARD, GROUPS_LIST, GROUPS_LOG, GROUPS_MEMBERS_UPDATE, GROUPS_PEER_INVITE,
+    GROUPS_PEER_REGISTER, GROUPS_PEER_REVOKE, GROUPS_RENAME, GROUPS_RETRY, GROUPS_SEND,
+    GROUPS_STATE, GROUPS_STOP, GroupApprovalChoice, GroupApprovalPreview, GroupAttachment,
+    GroupAttachmentBytes, GroupAttachmentDownloadResult, GroupAttachmentUploadResult,
+    GroupCapabilities, GroupContext, GroupContextResult, GroupContinueResult, GroupDisbandResult,
+    GroupDiscardResult, GroupDriverStatus, GroupError, GroupListPage, GroupLogActor, GroupLogEvent,
+    GroupLogPage, GroupMemberActivity, GroupPeerRouteStatus, GroupPendingAction,
+    GroupPendingActionKind, GroupProfileMismatch, GroupRefusalReason, GroupRetryResult, GroupRoom,
+    GroupRoomEndpoint, GroupRoomLink, GroupRoomMember, GroupRoomMemberInput, GroupRoomResult,
+    GroupRoute, GroupRouting, GroupSendResult, GroupState, GroupStopResult, GroupTaskReceipt,
+    GroupTransportError, GroupsChanged, GroupsChangedRouter, RoutedGroupsChanged,
+    apply_group_profile, decode_group_error, decode_group_error_value, groups_approve_params,
+    groups_attachment_download_params, groups_attachment_upload_params, groups_capabilities_params,
+    groups_context_params, groups_continue_params, groups_create_params, groups_disband_params,
+    groups_discard_params, groups_list_params, groups_log_params, groups_members_update_params,
+    groups_peer_invite_params, groups_peer_register_params, groups_peer_revoke_params,
+    groups_rename_params, groups_retry_params, groups_send_params, groups_state_params,
+    groups_stop_params, validate_group_room_profile,
+};
 pub use hermes_config::{
     HermesLaunchTarget, RegistryImport, RegistryImportedConnection, default_registry_path,
     load_hermes_launch_target, load_launch_target_from, load_registry_connections,

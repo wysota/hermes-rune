@@ -59,6 +59,19 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Gateway group chat protocol foundation in `crates/hermes-protocol/src/groups.rs`: profile-scoped
+  parameter builders for every canonical `groups.*` method (capabilities, list, state, log, create,
+  rename, members.update, context, disband, send, stop, continue, retry, discard, approve,
+  attachment.upload/download and peer.register/invite/revoke) matching the gateway `_FIELDS`
+  allowlist and omitting optional/null fields; tolerant serde DTOs for capabilities, rooms/members,
+  context, driver/pending-action/activity status, log events, state, log/list pages and attachment
+  upload/download results; structured error decoding that distinguishes `-32601`, known
+  `error.data.reason` refusals, transport failures and `error.data.admitted == false` (the only
+  proof a send published nothing, never inferred from a code or reason), without retaining raw RPC
+  messages/details; and `groups.changed` parsing with per-connection/profile routing and
+  `broadcast_id` deduplication. Covered by builder allowlist/no-null/profile-scope contract tests,
+  DTO fixture tests for gateway and standalone shapes, refusal/transport tests and notification
+  routing tests.
 - Composer screenshot attachment flow: a **Screenshot** button in the composer controls opens a menu
   with **Capture window**, **Capture area…** (drag rectangle overlay with preview and Esc/Cancel)
   and **Choose image file…** fallback (image-filtered picker). Real host capture uses Rune

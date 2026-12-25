@@ -12,6 +12,7 @@ A native Linux desktop client for [Hermes Agent](https://github.com/NousResearch
 - Attachments via file picker, drag and drop, or clipboard paste.
 - Multiple profiles/bots, agent management, `SOUL.md`, model pinning and curated agent configuration pages.
 - Session search, rename, branch, compact, archive, delete and slash commands.
+- Gateway-owned group chat protocol foundation (`groups.*` builders for capabilities/list/state/log/create/rename/members/context/disband/send/stop/continue/retry/discard/approve/attachments/peers, tolerant response DTOs, structured refusal/admitted decoding and routed/deduplicated `groups.changed` notifications in `crates/hermes-protocol/src/groups.rs`); the group chat UI is not wired yet.
 - Inline images and file downloads from agent replies.
 - Light/Dark/System appearance, system tray and resizable sidebar.
 - Linux user install with signed automatic updates and an in-app changelog telling you what changed in each release.
