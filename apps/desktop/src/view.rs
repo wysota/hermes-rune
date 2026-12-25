@@ -14211,6 +14211,7 @@ fn agent_rename_dialog(state: &State, p: &Palette) -> El {
 
 fn agent_delete_dialog(state: &State, p: &Palette) -> El {
     let busy = state.agent_manage_busy;
+    let can_delete = !busy && state.agent_delete_target_is_deletable();
     let label = state
         .agent_dialog_target
         .as_deref()
@@ -14236,7 +14237,7 @@ fn agent_delete_dialog(state: &State, p: &Palette) -> El {
                 if busy { "Deleting…" } else { "Delete agent" },
                 p,
                 ButtonKind::Danger,
-                !busy,
+                can_delete,
                 |s| s.submit_agent_dialog(),
             ))
             .child(button(

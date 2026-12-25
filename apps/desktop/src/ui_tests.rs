@@ -55,6 +55,14 @@ fn element_text(rt: &Runtime<State>, key: &str) -> String {
         .unwrap_or_default()
 }
 
+fn element_disabled(rt: &Runtime<State>, key: &str) -> bool {
+    rt.elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("element `{key}` was not found"))
+        .disabled
+}
+
 fn click(rt: &mut Runtime<State>, key: &str) {
     let (x, y) = rt
         .find(key)
@@ -8568,4 +8576,48 @@ fn session_menu_stays_inside_the_window_and_flips_when_short() {
             "{label}: menu runs past the window bottom: {popup:?} window={size:?}"
         );
     }
+}
+
+#[test]
+fn agent_delete_button_is_disabled_while_busy_or_without_a_removable_target() {
+    use crate::state::AgentDialog;
+
+    let mut rt = runtime(State::demo_scene("agents"), true);
+    let research_index = rt
+        .state
+        .profiles
+        .iter()
+        .position(|row| row.name == "research")
+        .unwrap();
+    click(&mut rt, &format!("agent-row-{research_index}"));
+    click(&mut rt, "agent-delete");
+    assert!(rt.find("agent-delete-dialog").is_some());
+    assert!(!element_disabled(&rt, "agent-delete-submit"));
+
+    rt.update(|state, tx| {
+        state.agent_manage_busy = true;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(element_disabled(&rt, "agent-delete-submit"));
+    assert!(
+        rt.elements()
+            .into_iter()
+            .any(|element| element.text.as_deref() == Some("Deleting…")),
+        "busy delete should label the button as in progress"
+    );
+
+    // A dialog left pointing at the default agent must not offer a button that only fails.
+    rt.update(|state, tx| {
+        state.agent_manage_busy = false;
+        state.agent_dialog = AgentDialog::Delete;
+        state.agent_dialog_target = Some("default".to_owned());
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(element_disabled(&rt, "agent-delete-submit"));
+    let before = rt.state.profiles.len();
+    click(&mut rt, "agent-delete-submit");
+    assert_eq!(rt.state.profiles.len(), before);
+    assert!(rt.state.agent_error.is_none());
 }

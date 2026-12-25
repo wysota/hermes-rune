@@ -8893,6 +8893,19 @@ impl State {
         });
     }
 
+    /// Whether the Delete dialog has something it may remove: a known agent that is not the
+    /// default. Drives the submit button; `submit_agent_delete` keeps the same guard.
+    pub fn agent_delete_target_is_deletable(&self) -> bool {
+        let Some(name) = self.agent_dialog_target.as_deref() else {
+            return false;
+        };
+        self.profiles
+            .iter()
+            .any(|row| row.name == name && !row.is_default)
+            && name != "default"
+            && !self.is_default_agent(name)
+    }
+
     fn submit_agent_delete(&mut self) {
         if self.agent_manage_busy {
             return;
