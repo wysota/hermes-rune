@@ -11,6 +11,11 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Fixed
 
+- Compaction handoff rows no longer render their raw `[CONTEXT COMPACTION — REFERENCE ONLY]` /
+  `[CONTEXT SUMMARY]:` model instructions as ordinary chat bubbles: the timeline now mirrors
+  Hermes's display projection, hiding pure handoffs and compressor continuation markers while
+  unwrapping merged prior-tail/live-ask carriers (including hidden-flagged and REST-refreshed rows)
+  so only the preserved user ask or reply appears.
 - Updated the pinned Rune revision to `fe9b5cfd` which includes the image-atlas residency and
   visible-slot pinning fixes, so avatars and inline images no longer disappear until hover
   triggers a repaint.

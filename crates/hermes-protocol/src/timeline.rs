@@ -246,16 +246,21 @@ impl Timeline {
         let mut stopped_bubble: Option<usize> = None;
         let mut generated_images: Vec<String> = Vec::new();
         for message in messages {
-            let display_kind = message.display_kind.as_deref();
-            if display_kind == Some("hidden")
-                || crate::markers::metadata_bool(message.display_metadata.as_ref(), "model_only")
-            {
+            if crate::markers::metadata_bool(message.display_metadata.as_ref(), "model_only") {
                 continue;
             }
+            let Some(projection) = transcript_projection(message) else {
+                continue;
+            };
             let role = message.role.as_str();
-            let text = transcript_text(message);
-            let visible = transcript_display_text(message);
+            let text = projection.raw;
+            let visible = projection.visible;
             let meta = message.display_metadata.as_ref();
+            let display_kind = if projection.cleared_hidden {
+                None
+            } else {
+                message.display_kind.as_deref()
+            };
             let display_kind = display_kind.or_else(|| {
                 if role == "user"
                     && text
@@ -748,31 +753,41 @@ impl Timeline {
         let mut missing: Vec<MissingUserRow> = Vec::new();
         for message in messages {
             if message.role != "user"
-                || matches!(
-                    message.display_kind.as_deref(),
-                    Some(
-                        "hidden"
-                            | "model_switch"
-                            | "auto_continue"
-                            | "personality_switch"
-                            | "failed_turn"
-                            | "content_refused"
-                            | "plugin_card"
-                            | "process_complete"
-                            | "async_delegation_complete"
-                    )
-                )
                 || crate::markers::metadata_bool(message.display_metadata.as_ref(), "model_only")
             {
                 continue;
             }
-            let visible = transcript_display_text(message);
+            let Some(projection) = transcript_projection(message) else {
+                continue;
+            };
+            let display_kind = if projection.cleared_hidden {
+                None
+            } else {
+                message.display_kind.as_deref()
+            };
+            if matches!(
+                display_kind,
+                Some(
+                    "hidden"
+                        | "model_switch"
+                        | "auto_continue"
+                        | "personality_switch"
+                        | "failed_turn"
+                        | "content_refused"
+                        | "plugin_card"
+                        | "process_complete"
+                        | "async_delegation_complete"
+                )
+            ) {
+                continue;
+            }
+            let visible = projection.visible;
             if crate::markers::hidden_user_text(&visible) {
                 continue;
             }
             let parsed = crate::markers::parse_user_prompt(&visible);
             if crate::notice::process_notice(
-                message.display_kind.as_deref(),
+                display_kind,
                 message.display_metadata.as_ref(),
                 &visible,
             )
@@ -1402,6 +1417,98 @@ fn clip(text: &str, max_chars: usize) -> String {
     out
 }
 
+struct TranscriptProjection {
+    raw: String,
+    visible: String,
+    cleared_hidden: bool,
+}
+
+fn compressed_summary_flag(message: &TranscriptMessage) -> bool {
+    message
+        .compressed_summary
+        .as_ref()
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+        || crate::markers::metadata_bool(message.display_metadata.as_ref(), "_compressed_summary")
+}
+
+/// Gateway `display_content` plus client-side compaction projection. Returns `None` for rows the
+/// original Hermes desktop would not paint: hidden scaffolding, pure compaction handoffs,
+/// continuation markers, and model-only micro-compaction copies.
+fn transcript_projection(message: &TranscriptMessage) -> Option<TranscriptProjection> {
+    use crate::markers::{CompactionProjection, project_compaction_text};
+
+    let hidden = message.display_kind.as_deref() == Some("hidden");
+    let flagged = compressed_summary_flag(message);
+    let raw = transcript_text(message);
+    let display_override = message
+        .display_content
+        .as_ref()
+        .filter(|value| !value.is_null())
+        .map(transcript_value_text);
+
+    match project_compaction_text(&raw, flagged) {
+        CompactionProjection::Hidden => {
+            if hidden {
+                return None;
+            }
+            let display = display_override?;
+            if display.trim().is_empty() {
+                return None;
+            }
+            match project_compaction_text(&display, false) {
+                CompactionProjection::Hidden => None,
+                CompactionProjection::Visible(text) => Some(TranscriptProjection {
+                    raw: text.clone(),
+                    visible: text,
+                    cleared_hidden: false,
+                }),
+                CompactionProjection::NotCompaction => Some(TranscriptProjection {
+                    raw: display.clone(),
+                    visible: display,
+                    cleared_hidden: false,
+                }),
+            }
+        }
+        CompactionProjection::Visible(unwrapped) => {
+            let visible = match display_override {
+                Some(display) if !display.trim().is_empty() => {
+                    match project_compaction_text(&display, false) {
+                        CompactionProjection::Hidden => unwrapped,
+                        CompactionProjection::Visible(text) => text,
+                        CompactionProjection::NotCompaction => display,
+                    }
+                }
+                _ => unwrapped,
+            };
+            Some(TranscriptProjection {
+                raw: visible.clone(),
+                visible,
+                cleared_hidden: hidden,
+            })
+        }
+        CompactionProjection::NotCompaction => {
+            if hidden {
+                return None;
+            }
+            let visible = display_override.unwrap_or_else(|| transcript_text(message));
+            match project_compaction_text(&visible, false) {
+                CompactionProjection::Hidden => None,
+                CompactionProjection::Visible(text) => Some(TranscriptProjection {
+                    raw: text.clone(),
+                    visible: text,
+                    cleared_hidden: false,
+                }),
+                CompactionProjection::NotCompaction => Some(TranscriptProjection {
+                    raw,
+                    visible,
+                    cleared_hidden: false,
+                }),
+            }
+        }
+    }
+}
+
 /// Text for a transcript row: `text` first, then common `content` encodings.
 fn transcript_text(message: &TranscriptMessage) -> String {
     if let Some(text) = message.text.as_deref()
@@ -1414,14 +1521,6 @@ fn transcript_text(message: &TranscriptMessage) -> String {
         .as_ref()
         .map(transcript_value_text)
         .unwrap_or_default()
-}
-
-/// Display projection: a gateway-supplied `display_content` wins over the model-facing row.
-fn transcript_display_text(message: &TranscriptMessage) -> String {
-    match message.display_content.as_ref() {
-        Some(value) if !value.is_null() => transcript_value_text(value),
-        _ => transcript_text(message),
-    }
 }
 
 fn transcript_value_text(content: &Value) -> String {
@@ -2405,5 +2504,149 @@ mod tests {
         assert_eq!(entries[0].text, "Command: make\nOutput:\nok");
         assert_eq!(entries[1].role, EntryRole::Assistant);
         assert_eq!(entries[1].text, "It finished.");
+    }
+
+    #[test]
+    fn history_projects_compaction_handoffs_like_the_original_client() {
+        use crate::markers::COMPACTION_END_MARKER;
+        let summary = format!(
+            "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted into the summary below.\n\n## Historical Task Snapshot\nold work\n\n{COMPACTION_END_MARKER}"
+        );
+        let mut timeline = Timeline::new();
+        timeline.load_history(&[
+            // Pure standalone handoff: model-facing scaffolding only, never painted.
+            serde_json::from_value(json!({"role": "user", "content": summary, "row_id": 1}))
+                .unwrap(),
+            // Handoff with the live ask preserved after the end marker: paint only the ask.
+            serde_json::from_value(json!({
+                "role": "user",
+                "content": format!("{summary}\n\nREAL ASK"),
+                "row_id": 2
+            }))
+            .unwrap(),
+            // Merged carrier: preserved prior tail before the summary marker.
+            serde_json::from_value(json!({
+                "role": "user",
+                "content": "prior tail question\n\n[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]\n[CONTEXT COMPACTION — REFERENCE ONLY] summary",
+                "row_id": 3
+            }))
+            .unwrap(),
+            // Same merged form when the compressor wrapped the prior tail in its header.
+            serde_json::from_value(json!({
+                "role": "user",
+                "content": "[PRIOR CONTEXT — for reference only; not a new message]\nprior tail after header\n\n[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]\n[CONTEXT SUMMARY]: summary",
+                "row_id": 4
+            }))
+            .unwrap(),
+            // A legacy hidden flag on a merged carrier must not hide its preserved live ask.
+            serde_json::from_value(json!({
+                "role": "user",
+                "content": format!("{summary}\n\nhidden carrier ask"),
+                "display_kind": "hidden",
+                "row_id": 5
+            }))
+            .unwrap(),
+            // A summary prepended to an assistant tail keeps the real reply.
+            serde_json::from_value(json!({
+                "role": "assistant",
+                "content": format!("{summary}\n\nActual answer."),
+                "row_id": 6
+            }))
+            .unwrap(),
+            // Legacy summary prefix and the compressor continuation marker are scaffolding too.
+            serde_json::from_value(json!({
+                "role": "user",
+                "content": "[CONTEXT SUMMARY]: old compacted history",
+                "row_id": 7
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "role": "user",
+                "content": "Continue from the compressed conversation context above. This marker exists because no human user turn was available.",
+                "row_id": 8
+            }))
+            .unwrap(),
+            // A metadata-flagged summary is hidden even when the prefix is absent.
+            serde_json::from_value(json!({
+                "role": "user",
+                "content": "plain summary body",
+                "_compressed_summary": true,
+                "row_id": 9
+            }))
+            .unwrap(),
+            // A normal prompt quoting the marker is not a handoff.
+            serde_json::from_value(json!({
+                "role": "user",
+                "content": "Please explain [CONTEXT COMPACTION — REFERENCE ONLY] in the docs",
+                "row_id": 10
+            }))
+            .unwrap(),
+        ]);
+        let entries = timeline.entries();
+        assert_eq!(entries.len(), 6, "{entries:#?}");
+        assert_eq!(entries[0].role, EntryRole::User);
+        assert_eq!(entries[0].text, "REAL ASK");
+        assert_eq!(entries[0].row_id, Some(2));
+        assert_eq!(entries[1].text, "prior tail question");
+        assert_eq!(entries[1].row_id, Some(3));
+        assert_eq!(entries[2].text, "prior tail after header");
+        assert_eq!(entries[2].row_id, Some(4));
+        assert_eq!(entries[3].text, "hidden carrier ask");
+        assert_eq!(entries[3].row_id, Some(5));
+        assert_eq!(entries[4].role, EntryRole::Assistant);
+        assert_eq!(entries[4].text, "Actual answer.");
+        assert_eq!(entries[4].row_id, Some(6));
+        assert_eq!(
+            entries[5].text,
+            "Please explain [CONTEXT COMPACTION — REFERENCE ONLY] in the docs"
+        );
+        assert!(
+            entries
+                .iter()
+                .all(|entry| !entry.text.contains("Earlier turns were compacted"))
+        );
+    }
+
+    #[test]
+    fn merging_peer_prompts_skips_compaction_handoffs_and_merges_unwrapped_asks() {
+        let summary = "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted.\n\n--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---";
+        let mut timeline = Timeline::new();
+        timeline.load_history(&[serde_json::from_value(
+            json!({"role": "user", "content": "existing ask", "row_id": 1}),
+        )
+        .unwrap()]);
+        let merged = timeline.merge_user_messages(
+            &[
+                serde_json::from_value(json!({"role": "user", "content": summary, "row_id": 2}))
+                    .unwrap(),
+                serde_json::from_value(json!({
+                    "role": "user",
+                    "content": format!("{summary}\n\nexisting ask"),
+                    "row_id": 1
+                }))
+                .unwrap(),
+                serde_json::from_value(json!({
+                    "role": "user",
+                    "content": format!("{summary}\n\nnew peer ask"),
+                    "row_id": 3
+                }))
+                .unwrap(),
+            ],
+            None,
+        );
+        assert!(merged);
+        let texts: Vec<&str> = timeline
+            .entries()
+            .iter()
+            .filter(|entry| entry.role == EntryRole::User)
+            .map(|entry| entry.text.as_str())
+            .collect();
+        assert_eq!(texts, ["existing ask", "new peer ask"]);
+        assert!(
+            timeline
+                .entries()
+                .iter()
+                .all(|entry| !entry.text.contains("CONTEXT COMPACTION"))
+        );
     }
 }

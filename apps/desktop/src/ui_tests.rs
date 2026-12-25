@@ -6012,3 +6012,41 @@ fn chat_width_setting_controls_transcript_panel_width_and_persists_choice() {
         crate::preferences::ChatWidth::Standard
     );
 }
+
+#[test]
+fn compaction_handoff_scaffolding_is_hidden_and_preserved_live_asks_render() {
+    let summary = "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted into the summary below.\n\n--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---";
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.timeline.load_history(&[
+        serde_json::from_value(json!({
+            "role": "user",
+            "content": summary,
+            "row_id": 1
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "role": "user",
+            "content": format!("{summary}\n\nREAL ASK"),
+            "row_id": 2
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "role": "assistant",
+            "content": format!("{summary}\n\nActual answer."),
+            "row_id": 3
+        }))
+        .unwrap(),
+    ]);
+    let rt = runtime(state, true);
+    let texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect();
+    let joined = texts.join("\n");
+    assert!(!joined.contains("CONTEXT COMPACTION"), "{joined}");
+    assert!(!joined.contains("Earlier turns were compacted"), "{joined}");
+    assert!(joined.contains("REAL ASK"), "{joined}");
+    assert!(joined.contains("Actual answer."), "{joined}");
+}

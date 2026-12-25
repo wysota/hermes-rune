@@ -216,6 +216,74 @@ fn percent_decode(value: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// What a durable transcript row's compaction scaffolding projects to for display.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CompactionProjection {
+    /// Ordinary row, not a compaction handoff carrier.
+    NotCompaction,
+    /// Model-only compaction scaffolding (or a continuation marker) with nothing to paint.
+    Hidden,
+    /// The preserved live ask or prior tail content already present in a merged carrier.
+    Visible(String),
+}
+
+/// Exact boundary the compressor writes between a compaction summary and the live content below it.
+pub const COMPACTION_END_MARKER: &str =
+    "--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---";
+const MERGED_PRIOR_CONTEXT_HEADER: &str = "[PRIOR CONTEXT — for reference only; not a new message]";
+const MERGED_COMPACTION_DELIMITER: &str = "[END OF PRIOR CONTEXT — COMPACTION SUMMARY BELOW]";
+const COMPACTION_PREFIX_MARKER: &str = "[CONTEXT COMPACTION";
+const LEGACY_COMPACTION_PREFIX: &str = "[CONTEXT SUMMARY]:";
+const COMPRESSION_CONTINUATION_MARKERS: [&str; 2] = [
+    "Continue from the compressed conversation context above. This marker exists because no human user turn was available.",
+    "Continue from the compressed conversation context above. This marker exists because the compacted transcript contained no preserved user turn.",
+];
+
+fn begins_compaction_summary(text: &str) -> bool {
+    let head = text.trim_start();
+    head.starts_with(COMPACTION_PREFIX_MARKER) || head.starts_with(LEGACY_COMPACTION_PREFIX)
+}
+
+fn is_compression_continuation_marker(text: &str) -> bool {
+    let trimmed = text.trim();
+    COMPRESSION_CONTINUATION_MARKERS.contains(&trimmed)
+}
+
+/// Mirror Hermes's display projection for compaction handoff carriers: drop the model-facing
+/// `[CONTEXT COMPACTION — REFERENCE ONLY]` scaffold (and the legacy `[CONTEXT SUMMARY]:` form),
+/// hide continuation markers, and keep only the prior tail / live user ask embedded in merged rows.
+/// Mirrors `agent.compaction_display.project_compaction_message_for_display` and
+/// `session_rules.turns._strip_context_summary_handoff_message`.
+pub fn project_compaction_text(text: &str, compressed_summary_flag: bool) -> CompactionProjection {
+    if is_compression_continuation_marker(text) {
+        return CompactionProjection::Hidden;
+    }
+    if let Some(index) = text.find(MERGED_COMPACTION_DELIMITER) {
+        let suffix = text[index + MERGED_COMPACTION_DELIMITER.len()..].trim_start();
+        if compressed_summary_flag || begins_compaction_summary(suffix) {
+            let mut prior = text[..index].trim();
+            if let Some(rest) = prior.strip_prefix(MERGED_PRIOR_CONTEXT_HEADER) {
+                prior = rest.trim_start();
+            }
+            return if prior.is_empty() {
+                CompactionProjection::Hidden
+            } else {
+                CompactionProjection::Visible(prior.to_owned())
+            };
+        }
+    }
+    if !compressed_summary_flag && !begins_compaction_summary(text) {
+        return CompactionProjection::NotCompaction;
+    }
+    if let Some(index) = text.find(COMPACTION_END_MARKER) {
+        let remainder = text[index + COMPACTION_END_MARKER.len()..].trim();
+        if !remainder.is_empty() {
+            return CompactionProjection::Visible(remainder.to_owned());
+        }
+    }
+    CompactionProjection::Hidden
+}
+
 /// A hidden row carries model-facing scaffolding, not a visible transcript entry.
 pub fn hidden_user_text(text: &str) -> bool {
     let trimmed = text.trim_start();

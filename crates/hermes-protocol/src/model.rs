@@ -849,6 +849,9 @@ pub struct TranscriptMessage {
     pub display_kind: Option<String>,
     #[serde(default)]
     pub display_metadata: Option<Value>,
+    /// Stored marker for an in-process compressed summary carrier (`_compressed_summary`).
+    #[serde(default, rename = "_compressed_summary")]
+    pub compressed_summary: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
