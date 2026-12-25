@@ -67,6 +67,16 @@ GitHub and shown inside the app are extracted from the matching version section.
   hidden from listings; session/profile/connection changes cancel in-flight loads and clear the
   browser. Includes protocol mock-HTTP/local filesystem tests, a deterministic `files` demo scene
   and headless UI tests.
+- Read-only file/code preview tabs for the right-sidebar project file browser: clicking a file opens
+  a closable preview owned by the active profile workspace (preserved across profile switches,
+  cleared on session/new-chat/reconnect changes) with numbered lines, per-extension syntax
+  highlighting, language/byte/line metadata, and explicit binary, oversized/truncated (512 KiB
+  preview cap, 1000 rendered lines), empty, loading, and error+Retry states; interrupted loads settle
+  into a Retry message instead of spinning. **Copy content** (loaded text only) and **Copy path**
+  work through Rune's clipboard and are verified in headless tests with a memory clipboard. Fetching
+  uses the authenticated profile-scoped `/api/fs/read-text` route (or loopback local gateway) with
+  path validation; previews are memory-only and never persisted. Includes protocol UTF-8 truncation,
+  State workspace-isolation and headless Rune tests, plus a deterministic `file-preview` demo scene.
 - Command-palette quality pass: deterministic fuzzy ranking with Polish diacritic folding,
   multi-token matching and stable category/title/id tie-breaks; per-profile recent commands
   (max 8 static safe `cmd.*`/`settings.*` ids, secrets/dynamic ids rejected, persisted in

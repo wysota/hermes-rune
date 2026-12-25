@@ -1124,6 +1124,124 @@ fn workspace_file_browser_lists_folders_breadcrumbs_and_states() {
 }
 
 #[test]
+fn file_preview_renders_lines_highlights_and_copies_content_and_path() {
+    let mut state = State::demo_scene("demo");
+    state.open_files_tab();
+    state.open_workspace_child_dir("src");
+    let mut rt = runtime(state, true);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.frame(1.0 / 60.0);
+
+    // Clicking a file in the tree opens its read-only preview tab.
+    click(&mut rt, "files-entry-1");
+    assert!(rt.state.files.previews.len() == 1);
+    assert!(matches!(
+        &rt.state.files.previews[0].status,
+        crate::state::FilePreviewStatus::Ready(file) if file.language == "rust"
+    ));
+    for key in [
+        "right-sidebar-file-preview",
+        "file-preview-title",
+        "file-preview-path",
+        "file-preview-meta",
+        "file-preview-copy-content",
+        "file-preview-copy-path",
+        "file-preview-close",
+        "file-preview-code",
+        "file-preview-line-1",
+        "file-preview-line-number-1",
+        "file-preview-line-code-1",
+        "file-preview-line-4",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("fn main()"), "{rendered}");
+    assert!(rendered.contains("Hello from Hermes Rune"), "{rendered}");
+    assert!(rendered.contains("READ-ONLY"), "{rendered}");
+    assert!(rendered.contains("RUST"), "{rendered}");
+
+    click(&mut rt, "file-preview-copy-content");
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some(
+            "fn main() {\n    let greeting = \"Hello from Hermes Rune\";\n    println!(\"{greeting}\");\n}\n"
+        )
+    );
+    click(&mut rt, "file-preview-copy-path");
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some("/demo/project/src/main.rs")
+    );
+
+    // The in-panel Close action closes only the preview tab, leaving the browser open.
+    let tabs_before = rt.state.right_sidebar_tabs().len();
+    click(&mut rt, "file-preview-close");
+    assert_eq!(rt.state.right_sidebar_tabs().len(), tabs_before - 1);
+    assert!(rt.state.files.previews.is_empty());
+    assert!(rt.find("files-list").is_some());
+}
+
+#[test]
+fn file_preview_binary_large_and_error_states_are_explicit() {
+    let mut binary = State::demo_scene("demo");
+    binary.open_files_tab();
+    binary.open_workspace_file_preview("assets/logo.png");
+    let rt = runtime(binary, true);
+    assert!(rt.find("file-preview-binary").is_some());
+    assert!(rt.find("file-preview-code").is_none());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("Binary file"), "{rendered}");
+    assert!(rendered.contains("image/png"), "{rendered}");
+
+    let mut large = State::demo_scene("demo");
+    large.open_files_tab();
+    large.open_workspace_file_preview("large.log");
+    let rt = runtime(large, true);
+    assert!(rt.find("file-preview-truncated").is_some());
+    assert!(rt.find("file-preview-line-1").is_some());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("too large"), "{rendered}");
+    assert!(rendered.contains("showing the first"), "{rendered}");
+
+    let mut error = State::demo_scene("demo");
+    error.open_files_tab();
+    error.open_workspace_file_preview("missing.txt");
+    let mut rt = runtime(error, true);
+    assert!(rt.find("file-preview-error").is_some());
+    assert!(rt.find("file-preview-retry").is_some());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("not found"), "{rendered}");
+    click(&mut rt, "file-preview-retry");
+    assert!(rt.find("file-preview-error").is_some());
+    assert!(matches!(
+        &rt.state.files.previews[0].status,
+        crate::state::FilePreviewStatus::Error(_)
+    ));
+}
+
+#[test]
 fn server_request_card_renders_and_submits_from_the_ui() {
     let mut state = State::demo_scene("empty");
     state.selected = Some("demo-rust".to_owned());

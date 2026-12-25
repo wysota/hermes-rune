@@ -211,8 +211,8 @@ pub fn read_local_workspace_preview(
     file.take(read_limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|error| ProtocolError::Config(format!("Could not read file: {error}")))?;
-    let truncated = byte_size > read_limit;
-    if bytes.len() as u64 > read_limit {
+    let truncated = byte_size > read_limit || bytes.len() as u64 > read_limit;
+    if bytes.len() > MAX_WORKSPACE_PREVIEW_BYTES {
         bytes.truncate(MAX_WORKSPACE_PREVIEW_BYTES);
     }
     let probe_len = bytes.len().min(4096);
@@ -292,8 +292,13 @@ pub fn parse_workspace_file_preview(value: Value) -> Result<WorkspaceFilePreview
     if preview.language.trim().is_empty() {
         preview.language = workspace_language_for_path(&preview.path).to_owned();
     }
-    if preview.truncated && preview.text.len() > MAX_WORKSPACE_PREVIEW_BYTES {
-        preview.text.truncate(MAX_WORKSPACE_PREVIEW_BYTES);
+    if preview.text.len() > MAX_WORKSPACE_PREVIEW_BYTES {
+        let mut end = MAX_WORKSPACE_PREVIEW_BYTES;
+        while end > 0 && !preview.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        preview.text.truncate(end);
+        preview.truncated = true;
     }
     Ok(preview)
 }
@@ -521,6 +526,39 @@ mod tests {
         assert!(listing.truncated);
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn remote_preview_truncation_respects_utf8_boundaries() {
+        let text = "ą".repeat(MAX_WORKSPACE_PREVIEW_BYTES / 2 + 16);
+        let preview = parse_workspace_file_preview(serde_json::json!({
+            "binary": false,
+            "byteSize": text.len(),
+            "language": "text",
+            "mimeType": "text/plain",
+            "path": "/p/notes.txt",
+            "text": text,
+            "truncated": true
+        }))
+        .unwrap();
+        assert!(preview.text.len() <= MAX_WORKSPACE_PREVIEW_BYTES);
+        assert!(preview.truncated);
+        assert!(preview.text.chars().all(|ch| ch == 'ą'));
+
+        // Even a server claiming `truncated: false` cannot exceed the preview byte cap.
+        let oversized = "x".repeat(MAX_WORKSPACE_PREVIEW_BYTES + 64);
+        let preview = parse_workspace_file_preview(serde_json::json!({
+            "binary": false,
+            "byteSize": oversized.len(),
+            "language": "text",
+            "mimeType": "text/plain",
+            "path": "/p/big.txt",
+            "text": oversized,
+            "truncated": false
+        }))
+        .unwrap();
+        assert_eq!(preview.text.len(), MAX_WORKSPACE_PREVIEW_BYTES);
+        assert!(preview.truncated);
     }
 
     #[test]

@@ -366,6 +366,7 @@ fn main() {
             ("palette", |s| *s = State::demo_scene("palette")),
             ("palette-light", |s| *s = State::demo_scene("palette-light")),
             ("files", |s| *s = State::demo_scene("files")),
+            ("file-preview", |s| *s = State::demo_scene("file-preview")),
         ],
         on_key: Some(on_key),
         ..AppSpec::new(

@@ -739,6 +739,9 @@ fn right_sidebar_shell(state: &State, p: &Palette, max_width: f32) -> El {
             right_sidebar_diagram_view(active, source, effective_width, p)
         }
         Some(crate::state::RightSidebarTab::Files { .. }) => right_sidebar_files_view(state, p),
+        Some(crate::state::RightSidebarTab::FilePreview { id, name }) => {
+            right_sidebar_file_preview_view(state, *id, name, p)
+        }
     };
 
     row()
@@ -805,6 +808,12 @@ fn right_sidebar_tab_chip(
             "Files".to_owned(),
             "Project files".to_owned(),
             &glyphs::FOLDER,
+            true,
+        ),
+        crate::state::RightSidebarTab::FilePreview { name, .. } => (
+            clip(name, 18),
+            format!("File {name}"),
+            &glyphs::FILE_CODE,
             true,
         ),
     };
@@ -1015,6 +1024,12 @@ fn right_sidebar_files_view(state: &State, p: &Palette) -> El {
                     .hover_fill(p.hover)
                     .press_fill(p.selected)
                     .on_press(move |s: &mut State| s.open_workspace_child_dir(&folder));
+            } else {
+                let file = name.clone();
+                row_el = row_el
+                    .hover_fill(p.hover)
+                    .press_fill(p.selected)
+                    .on_press(move |s: &mut State| s.open_workspace_file_preview(&file));
             }
             list = list.child(row_el);
         }
@@ -1031,6 +1046,363 @@ fn right_sidebar_files_view(state: &State, p: &Palette) -> El {
                 .font(SMALL)
                 .color(p.warning),
             );
+        }
+    }
+    body
+}
+
+const FILE_PREVIEW_MAX_LINES: usize = 1000;
+
+fn format_file_preview_bytes(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1024 * 1024 {
+        format!("{:.1} KB", bytes as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn preview_copy_button(
+    key: &str,
+    label: &str,
+    enabled: bool,
+    p: &Palette,
+    content: Option<String>,
+) -> El {
+    let mut button = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(enabled)
+        .press_on_return()
+        .h(30.0)
+        .px(10.0)
+        .center()
+        .radius(8.0)
+        .fill(if enabled { p.panel_alt } else { p.panel })
+        .border(1.0, p.border_soft)
+        .child(
+            text(label)
+                .font(SMALL_STRONG)
+                .color(if enabled { p.text } else { p.text_faint }),
+        );
+    if enabled && let Some(content) = content {
+        button = button
+            .hover_fill(p.hover)
+            .press_fill(p.selected)
+            .on_press(move |_: &mut State, tx: &mut rune::Tx| tx.copy(&content));
+    } else {
+        button = button.disabled(true);
+    }
+    button
+}
+
+fn file_preview_line_spans(spans: &[SyntaxSpan], start: usize, end: usize) -> Vec<SyntaxSpan> {
+    spans
+        .iter()
+        .filter_map(|span| {
+            let line_start = span.start.max(start);
+            let line_end = span.end.min(end);
+            if line_start < line_end {
+                Some(SyntaxSpan {
+                    start: line_start - start,
+                    end: line_end - start,
+                    class: span.class,
+                })
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn file_preview_code_view(source: &str, language: &str, p: &Palette) -> El {
+    let total_lines = source.lines().count();
+    let rendered_source = if total_lines > FILE_PREVIEW_MAX_LINES {
+        source
+            .lines()
+            .take(FILE_PREVIEW_MAX_LINES)
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        source.lines().collect::<Vec<_>>().join("\n")
+    };
+    let lines: Vec<&str> = if total_lines == 0 {
+        Vec::new()
+    } else {
+        rendered_source.split('\n').collect()
+    };
+    let syntax = highlight_code(language, &rendered_source);
+    let mut rows = col()
+        .key("file-preview-lines")
+        .w_full()
+        .min_w(0.0)
+        .gap(1.0)
+        .selection_group(true);
+    let mut offset = 0usize;
+    for (index, line) in lines.iter().enumerate() {
+        let number = index + 1;
+        let line = *line;
+        let start = offset;
+        let end = start + line.len();
+        offset = end + 1;
+        let line_spans = file_preview_line_spans(&syntax, start, end);
+        let code_text = if line.is_empty() { " " } else { line };
+        let mut code_el = if line_spans.is_empty() {
+            text(code_text.to_owned())
+        } else {
+            rich(code_text.to_owned(), syntax_spans(&line_spans, p))
+        };
+        code_el = code_el
+            .key(format!("file-preview-line-code-{number}"))
+            .grow(1.0)
+            .min_w(0.0)
+            .wrap()
+            .font(CODE)
+            .color(p.text)
+            .selectable(true)
+            .selection_color(p.selection);
+        rows = rows.child(
+            row()
+                .key(format!("file-preview-line-{number}"))
+                .w_full()
+                .min_w(0.0)
+                .items_start()
+                .gap(10.0)
+                .child(
+                    text(number.to_string())
+                        .key(format!("file-preview-line-number-{number}"))
+                        .w(36.0)
+                        .font(CODE_LABEL)
+                        .color(p.text_faint)
+                        .align(Align::End),
+                )
+                .child(code_el),
+        );
+    }
+    let mut container = col()
+        .key("file-preview-code")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(10.0)
+                .radius(10.0)
+                .clip_rounded(10.0)
+                .fill(p.code_bg)
+                .border(1.0, p.border_soft)
+                .child(rows),
+        );
+    if total_lines > FILE_PREVIEW_MAX_LINES {
+        container = container.child(
+            text(format!(
+                "Showing the first {FILE_PREVIEW_MAX_LINES} of {total_lines} lines. Copy content copies all loaded text."
+            ))
+            .key("file-preview-line-limit")
+            .w_full()
+            .wrap()
+            .font(SMALL)
+            .color(p.warning),
+        );
+    }
+    container
+}
+
+fn right_sidebar_file_preview_view(state: &State, id: u64, name: &str, p: &Palette) -> El {
+    let Some(preview) = state.file_preview_by_id(id) else {
+        return col()
+            .key("file-preview-missing")
+            .w_full()
+            .px(RIGHT_SIDEBAR_PADDING)
+            .pt(14.0)
+            .child(
+                text("File preview is no longer available.".to_owned())
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.text_muted),
+            );
+    };
+    let display_path = preview.display_path.clone();
+    let status = preview.status.clone();
+    let meta = match &status {
+        crate::state::FilePreviewStatus::Loading => "READ-ONLY · Loading…".to_owned(),
+        crate::state::FilePreviewStatus::Error(_) => "READ-ONLY · Unavailable".to_owned(),
+        crate::state::FilePreviewStatus::Ready(file) => {
+            let language = if file.language.trim().is_empty() {
+                "text".to_owned()
+            } else {
+                file.language.trim().to_ascii_uppercase()
+            };
+            let line_count = file.text.lines().count();
+            let lines = if line_count == 0 {
+                "no text lines".to_owned()
+            } else {
+                format!("{line_count} lines")
+            };
+            format!(
+                "READ-ONLY · {language} · {} · {lines}",
+                format_file_preview_bytes(file.byte_size)
+            )
+        }
+    };
+    let header = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(3.0)
+        .child(
+            text(name.to_owned())
+                .key("file-preview-title")
+                .w_full()
+                .truncate()
+                .font(SMALL_STRONG)
+                .color(p.text),
+        )
+        .child(
+            text(clip(&display_path, 220))
+                .key("file-preview-path")
+                .w_full()
+                .wrap()
+                .font(CODE_LABEL)
+                .color(p.text_faint),
+        )
+        .child(
+            text(meta)
+                .key("file-preview-meta")
+                .w_full()
+                .wrap()
+                .font(SMALL_REGULAR)
+                .color(p.text_muted),
+        );
+    let copy_content = match &status {
+        crate::state::FilePreviewStatus::Ready(file) if !file.binary && !file.text.is_empty() => {
+            Some(file.text.clone())
+        }
+        _ => None,
+    };
+    let can_copy_content = copy_content.is_some();
+    let mut actions = row()
+        .key("file-preview-actions")
+        .w_full()
+        .flex_wrap()
+        .items_center()
+        .gap(6.0);
+    if matches!(status, crate::state::FilePreviewStatus::Error(_)) {
+        actions = actions.child(agent_action_button(
+            "file-preview-retry",
+            "Retry",
+            true,
+            p,
+            move |s| s.retry_file_preview(id),
+        ));
+    }
+    actions = actions
+        .child(preview_copy_button(
+            "file-preview-copy-content",
+            "Copy content",
+            can_copy_content,
+            p,
+            copy_content,
+        ))
+        .child(preview_copy_button(
+            "file-preview-copy-path",
+            "Copy path",
+            true,
+            p,
+            Some(display_path),
+        ))
+        .child(agent_action_button(
+            "file-preview-close",
+            "Close",
+            true,
+            p,
+            move |s| {
+                s.close_file_preview(id);
+            },
+        ));
+    let mut body = col()
+        .key("right-sidebar-file-preview")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .px(RIGHT_SIDEBAR_PADDING)
+        .pt(14.0)
+        .pb(24.0)
+        .child(header)
+        .child(actions);
+    match status {
+        crate::state::FilePreviewStatus::Loading => {
+            body = body.child(
+                text("Loading file…".to_owned())
+                    .key("file-preview-loading")
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.text_muted),
+            );
+        }
+        crate::state::FilePreviewStatus::Error(error) => {
+            body = body.child(
+                text(error)
+                    .key("file-preview-error")
+                    .role("alert")
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.danger),
+            );
+        }
+        crate::state::FilePreviewStatus::Ready(file) => {
+            if file.binary {
+                let mime = if file.mime_type.trim().is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {}", file.mime_type.trim())
+                };
+                body = body.child(
+                    text(format!(
+                        "Binary file — preview is not available ({}{mime}).",
+                        format_file_preview_bytes(file.byte_size)
+                    ))
+                    .key("file-preview-binary")
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.warning),
+                );
+            } else {
+                if file.truncated {
+                    body = body.child(
+                        text(format!(
+                            "File is too large for a full preview; showing the first {} of {} bytes. Copy content copies only the loaded text.",
+                            format_file_preview_bytes(file.text.len() as u64),
+                            format_file_preview_bytes(file.byte_size)
+                        ))
+                        .key("file-preview-truncated")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.warning),
+                    );
+                }
+                if file.text.is_empty() {
+                    body = body.child(
+                        text("File is empty.".to_owned())
+                            .key("file-preview-empty")
+                            .w_full()
+                            .wrap()
+                            .font(SMALL)
+                            .color(p.text_faint),
+                    );
+                } else {
+                    body = body.child(file_preview_code_view(&file.text, &file.language, p));
+                }
+            }
         }
     }
     body

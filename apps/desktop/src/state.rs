@@ -1003,6 +1003,10 @@ pub enum RightSidebarTab {
     Files {
         id: u64,
     },
+    FilePreview {
+        id: u64,
+        name: String,
+    },
 }
 
 /// App-level context menu opened on a chat image, anchored to the image element.
@@ -1012,6 +1016,25 @@ pub struct ImageContextMenu {
     pub matched: String,
     /// True for a Mermaid diagram card, false for an image.
     pub diagram: bool,
+}
+
+/// Status of one read-only file preview tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FilePreviewStatus {
+    Loading,
+    Ready(hermes_protocol::WorkspaceFilePreview),
+    Error(String),
+}
+
+/// One open read-only file preview owned by the active profile workspace.
+#[derive(Debug, Clone)]
+pub struct FilePreviewState {
+    pub id: u64,
+    pub root: String,
+    pub relative_path: String,
+    pub display_path: String,
+    pub status: FilePreviewStatus,
+    pub seq: u64,
 }
 
 /// Right-sidebar project file browser state (active profile/session scoped).
@@ -1024,6 +1047,7 @@ pub struct WorkspaceFilesState {
     pub error: Option<String>,
     pub truncated: bool,
     pub seq: u64,
+    pub previews: Vec<FilePreviewState>,
 }
 
 /// One per-session result of a bulk sidebar action (partial failures stay visible).
@@ -1165,6 +1189,9 @@ struct ProfileWorkspace {
     tool_action_preview_seq: u64,
     connection_key: Option<String>,
     connection_instance: Option<u64>,
+    right_sidebar_tabs: Vec<RightSidebarTab>,
+    right_sidebar_active: usize,
+    files: WorkspaceFilesState,
 }
 
 #[derive(Clone, Default)]
@@ -1199,6 +1226,8 @@ pub struct State {
     right_sidebar_tabs: Vec<RightSidebarTab>,
     right_sidebar_active: usize,
     next_right_sidebar_tab_id: u64,
+    /// Monotonic generation for in-flight read-only file preview loads.
+    file_preview_seq: u64,
     /// Right-sidebar project file browser (bounded, profile-scoped, validated paths).
     pub files: WorkspaceFilesState,
     /// Context menu for a chat image, if open.
@@ -1770,6 +1799,7 @@ impl State {
             right_sidebar_tabs: vec![RightSidebarTab::Agent],
             right_sidebar_active: 0,
             next_right_sidebar_tab_id: 1,
+            file_preview_seq: 0,
             files: WorkspaceFilesState::default(),
             image_context_menu: None,
             phase: Phase::Connecting,
@@ -2455,6 +2485,15 @@ impl State {
             &mut self.tool_action_preview_seq,
             &mut workspace.tool_action_preview_seq,
         );
+        std::mem::swap(
+            &mut self.right_sidebar_tabs,
+            &mut workspace.right_sidebar_tabs,
+        );
+        std::mem::swap(
+            &mut self.right_sidebar_active,
+            &mut workspace.right_sidebar_active,
+        );
+        std::mem::swap(&mut self.files, &mut workspace.files);
     }
 
     fn start_routed_notice_bridge(&mut self) {
@@ -2668,6 +2707,7 @@ impl State {
         if let Some(mut saved) = self.profile_workspaces.remove(name) {
             self.swap_profile_workspace(&mut saved);
             self.connection_instance = saved.connection_instance;
+            self.settle_interrupted_file_loads_on_restore();
             if self.note.is_none() {
                 self.note = Some(format!("Switched to {}", self.profile_label()));
             }
@@ -2675,6 +2715,7 @@ impl State {
         } else {
             self.connection_instance = None;
         }
+        self.ensure_right_sidebar_agent_tab();
     }
 
     pub fn select_profile(&mut self, name: &str) {
@@ -3642,7 +3683,7 @@ impl State {
         self.right_sidebar_tabs.push(RightSidebarTab::Files { id });
         self.right_sidebar_active = self.right_sidebar_tabs.len() - 1;
         self.right_sidebar_open = true;
-        self.files = WorkspaceFilesState::default();
+        self.clear_files_browser();
         self.ensure_files_root();
         self.load_workspace_directory();
     }
@@ -3686,7 +3727,7 @@ impl State {
         while index < self.right_sidebar_tabs.len() {
             if matches!(
                 self.right_sidebar_tabs[index],
-                RightSidebarTab::Files { .. }
+                RightSidebarTab::Files { .. } | RightSidebarTab::FilePreview { .. }
             ) {
                 self.right_sidebar_tabs.remove(index);
                 if self.right_sidebar_active > index {
@@ -3753,6 +3794,260 @@ impl State {
         } else {
             self.files.root.clone()
         }
+    }
+
+    /// Clear the browser pane while keeping open preview tabs for this profile workspace.
+    fn clear_files_browser(&mut self) {
+        self.files.root.clear();
+        self.files.current_path.clear();
+        self.files.entries.clear();
+        self.files.loading = false;
+        self.files.error = None;
+        self.files.truncated = false;
+        self.files.seq = self.files.seq.wrapping_add(1);
+    }
+
+    fn ensure_right_sidebar_agent_tab(&mut self) {
+        if self.right_sidebar_tabs.is_empty() {
+            self.right_sidebar_tabs.push(RightSidebarTab::Agent);
+        }
+        let last = self.right_sidebar_tabs.len().saturating_sub(1);
+        self.right_sidebar_active = self.right_sidebar_active.min(last);
+    }
+
+    /// Opening another profile interrupts in-flight file loads; keep the tabs and let the user
+    /// retry explicitly instead of showing an infinite spinner.
+    fn settle_interrupted_file_loads_on_restore(&mut self) {
+        if self.files.loading {
+            self.files.loading = false;
+            self.files.error =
+                Some("Folder load was interrupted. Refresh to try again.".to_owned());
+        }
+        for preview in &mut self.files.previews {
+            if matches!(preview.status, FilePreviewStatus::Loading) {
+                preview.status = FilePreviewStatus::Error(
+                    "Preview load was interrupted. Retry to try again.".to_owned(),
+                );
+            }
+        }
+    }
+
+    pub fn file_preview_by_id(&self, id: u64) -> Option<&FilePreviewState> {
+        self.files.previews.iter().find(|preview| preview.id == id)
+    }
+
+    /// Open (or focus) a read-only preview tab for one file in the current folder.
+    pub fn open_workspace_file_preview(&mut self, name: &str) {
+        self.ensure_files_root();
+        let relative = if self.files.current_path.trim().is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}/{}", self.files.current_path.trim_end_matches('/'), name)
+        };
+        let relative = match hermes_protocol::validate_workspace_relative_path(&relative) {
+            Ok(path) => path.to_string_lossy().replace('\\', "/"),
+            Err(error) => {
+                self.note = Some(friendly_error(&error));
+                return;
+            }
+        };
+        if relative.is_empty() {
+            return;
+        }
+        let root = self.files.root.clone();
+        let display_path = hermes_protocol::join_workspace_full_path(&root, &relative)
+            .unwrap_or_else(|_| {
+                format!(
+                    "{}/{}",
+                    root.trim_end_matches('/'),
+                    relative.trim_start_matches('/')
+                )
+            });
+        let existing = self
+            .files
+            .previews
+            .iter()
+            .find(|preview| preview.root == root && preview.relative_path == relative)
+            .map(|preview| {
+                (
+                    preview.id,
+                    matches!(preview.status, FilePreviewStatus::Error(_)),
+                )
+            });
+        if let Some((id, retry)) = existing {
+            if let Some(index) = self.right_sidebar_tabs.iter().position(|tab| {
+                matches!(tab, RightSidebarTab::FilePreview { id: tab_id, .. } if *tab_id == id)
+            }) {
+                self.right_sidebar_open = true;
+                self.right_sidebar_active = index;
+            }
+            if retry {
+                self.load_file_preview(id);
+            }
+            return;
+        }
+        let id = self.next_right_sidebar_tab_id;
+        self.next_right_sidebar_tab_id = self.next_right_sidebar_tab_id.wrapping_add(1);
+        let name = relative
+            .rsplit('/')
+            .next()
+            .unwrap_or(relative.as_str())
+            .to_owned();
+        self.files.previews.push(FilePreviewState {
+            id,
+            root,
+            relative_path: relative,
+            display_path,
+            status: FilePreviewStatus::Loading,
+            seq: 0,
+        });
+        self.right_sidebar_tabs.push(RightSidebarTab::FilePreview {
+            id,
+            name: name.clone(),
+        });
+        self.right_sidebar_active = self.right_sidebar_tabs.len() - 1;
+        self.right_sidebar_open = true;
+        self.load_file_preview(id);
+    }
+
+    pub fn retry_file_preview(&mut self, id: u64) {
+        self.load_file_preview(id);
+    }
+
+    pub fn close_file_preview(&mut self, id: u64) -> bool {
+        let Some(index) = self.right_sidebar_tabs.iter().position(
+            |tab| matches!(tab, RightSidebarTab::FilePreview { id: tab_id, .. } if *tab_id == id),
+        ) else {
+            return false;
+        };
+        self.close_right_sidebar_tab(index)
+    }
+
+    fn load_file_preview(&mut self, id: u64) {
+        let Some(index) = self.files.previews.iter().position(|p| p.id == id) else {
+            return;
+        };
+        self.file_preview_seq = self.file_preview_seq.wrapping_add(1);
+        let seq = self.file_preview_seq;
+        {
+            let preview = &mut self.files.previews[index];
+            preview.seq = seq;
+            preview.status = FilePreviewStatus::Loading;
+        }
+        let root = self.files.previews[index].root.clone();
+        let relative = self.files.previews[index].relative_path.clone();
+        let profile = self.profile.clone();
+        let generation = self.connect_gen;
+        let key = self.active_connection_key();
+        if self.demo {
+            let result = demo_workspace_preview(&root, &relative);
+            self.apply_file_preview_result(seq, &profile, generation, key.as_deref(), id, result);
+            return;
+        }
+        let Some(route) = self.route_for_profile(&profile) else {
+            self.apply_file_preview_result(
+                seq,
+                &profile,
+                generation,
+                key.as_deref(),
+                id,
+                Err(ProtocolError::Config(
+                    "Connect to a gateway to preview project files.".to_owned(),
+                )),
+            );
+            return;
+        };
+        let profile_home = self
+            .profiles
+            .iter()
+            .find(|row| row.name == profile)
+            .map(|row| row.path.trim().to_owned())
+            .filter(|path| !path.is_empty());
+        let session_id = self
+            .selected
+            .clone()
+            .or_else(|| self.runtime_session.clone());
+        let Some(handle) = self.handle.clone() else {
+            let result = hermes_protocol::fetch_workspace_file_preview(
+                route.endpoint(),
+                route.local_http(),
+                profile_home.as_deref(),
+                &root,
+                &relative,
+                &profile,
+                session_id.as_deref(),
+            );
+            self.apply_file_preview_result(seq, &profile, generation, key.as_deref(), id, result);
+            return;
+        };
+        let _ = rune::task::spawn("hermes workspace file preview", move || {
+            let result = hermes_protocol::fetch_workspace_file_preview(
+                route.endpoint(),
+                route.local_http(),
+                profile_home.as_deref(),
+                &root,
+                &relative,
+                &profile,
+                session_id.as_deref(),
+            );
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.profile != profile
+                    || key
+                        .as_deref()
+                        .is_some_and(|key| s.active_connection_key().as_deref() != Some(key))
+                {
+                    return;
+                }
+                let Some(preview) = s
+                    .files
+                    .previews
+                    .iter_mut()
+                    .find(|preview| preview.id == id && preview.seq == seq)
+                else {
+                    return;
+                };
+                preview.status = match result {
+                    Ok(preview) => FilePreviewStatus::Ready(preview),
+                    Err(error) => FilePreviewStatus::Error(format!(
+                        "Could not read file: {}",
+                        friendly_error(&error)
+                    )),
+                };
+                tx.instant();
+            });
+        });
+    }
+
+    fn apply_file_preview_result(
+        &mut self,
+        seq: u64,
+        profile: &str,
+        generation: u64,
+        key: Option<&str>,
+        id: u64,
+        result: Result<hermes_protocol::WorkspaceFilePreview, ProtocolError>,
+    ) {
+        if self.connect_gen != generation
+            || self.profile != profile
+            || key.is_some_and(|key| self.active_connection_key().as_deref() != Some(key))
+        {
+            return;
+        }
+        let Some(preview) = self
+            .files
+            .previews
+            .iter_mut()
+            .find(|preview| preview.id == id && preview.seq == seq)
+        else {
+            return;
+        };
+        preview.status = match result {
+            Ok(preview) => FilePreviewStatus::Ready(preview),
+            Err(error) => {
+                FilePreviewStatus::Error(format!("Could not read file: {}", friendly_error(&error)))
+            }
+        };
     }
 
     fn load_workspace_directory(&mut self) {
@@ -3897,13 +4192,20 @@ impl State {
                 RightSidebarTab::Image { .. }
                     | RightSidebarTab::Diagram { .. }
                     | RightSidebarTab::Files { .. }
+                    | RightSidebarTab::FilePreview { .. }
             )
         {
             return false;
         }
         let removed = self.right_sidebar_tabs.remove(index);
-        if matches!(removed, RightSidebarTab::Files { .. }) {
-            self.files = WorkspaceFilesState::default();
+        match removed {
+            RightSidebarTab::Files { .. } => {
+                self.clear_files_browser();
+            }
+            RightSidebarTab::FilePreview { id, .. } => {
+                self.files.previews.retain(|preview| preview.id != id);
+            }
+            _ => {}
         }
         let last = self.right_sidebar_tabs.len().saturating_sub(1);
         if self.right_sidebar_active > index {
@@ -12628,6 +12930,7 @@ impl State {
         self.right_sidebar_width = RIGHT_SIDEBAR_DEFAULT_WIDTH;
         self.right_sidebar_tabs = vec![RightSidebarTab::Agent];
         self.right_sidebar_active = 0;
+        self.files = WorkspaceFilesState::default();
         self.image_context_menu = None;
     }
 
@@ -17740,6 +18043,15 @@ impl State {
             state.draft = TextEdit::new("Explain the approval bridge");
             state.open_files_tab();
         }
+        if name == "file-preview" {
+            state.selected = Some("demo-rust".to_owned());
+            state.title = "File preview demo".to_owned();
+            state.timeline = demo_timeline();
+            state.draft = TextEdit::new("Explain the approval bridge");
+            state.open_files_tab();
+            state.open_workspace_child_dir("src");
+            state.open_workspace_file_preview("main.rs");
+        }
         if name == "palette" || name == "palette-light" {
             state.selected = Some("demo-rust".to_owned());
             state.title = "Command palette demo".to_owned();
@@ -19344,6 +19656,77 @@ fn demo_workspace_listing(
         error: None,
         truncated: false,
     })
+}
+
+fn demo_workspace_preview(
+    root: &str,
+    relative: &str,
+) -> Result<hermes_protocol::WorkspaceFilePreview, ProtocolError> {
+    let normalized = hermes_protocol::validate_workspace_relative_path(relative)?;
+    let relative = normalized.to_string_lossy().replace('\\', "/");
+    let display_path = hermes_protocol::join_workspace_full_path(root, &relative)?;
+    let preview =
+        |text: &str, language: &str, mime_type: &str| hermes_protocol::WorkspaceFilePreview {
+            binary: false,
+            byte_size: text.len() as u64,
+            language: language.to_owned(),
+            mime_type: mime_type.to_owned(),
+            path: display_path.clone(),
+            text: text.to_owned(),
+            truncated: false,
+        };
+    let mut preview = match relative.as_str() {
+        "src/main.rs" => preview(
+            "fn main() {\n    let greeting = \"Hello from Hermes Rune\";\n    println!(\"{greeting}\");\n}\n",
+            "rust",
+            "text/plain",
+        ),
+        "src/lib.rs" => preview(
+            "//! Demo fixture for the read-only file preview.\npub fn answer() -> u32 {\n    // Comments, keywords and strings highlight by language.\n    42\n}\n",
+            "rust",
+            "text/plain",
+        ),
+        "Cargo.toml" => preview(
+            "[package]\nname = \"demo-project\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            "toml",
+            "text/plain",
+        ),
+        "README.md" => preview(
+            "# Demo workspace\n\nThis deterministic fixture exercises the read-only file preview.\n",
+            "markdown",
+            "text/plain",
+        ),
+        "large.log" => hermes_protocol::WorkspaceFilePreview {
+            byte_size: (hermes_protocol::MAX_WORKSPACE_PREVIEW_BYTES as u64) + 4096,
+            text: (1..=40)
+                .map(|line| {
+                    format!("log line {line:02}: the demo file is larger than the preview limit\n")
+                })
+                .collect(),
+            language: "text".to_owned(),
+            mime_type: "text/plain".to_owned(),
+            truncated: true,
+            ..preview("", "text", "text/plain")
+        },
+        "assets/logo.png" => hermes_protocol::WorkspaceFilePreview {
+            binary: true,
+            byte_size: 2048,
+            language: "text".to_owned(),
+            mime_type: "image/png".to_owned(),
+            path: display_path.clone(),
+            text: String::new(),
+            truncated: false,
+        },
+        _ => {
+            return Err(ProtocolError::Config(
+                "File was not found in the demo workspace.".to_owned(),
+            ));
+        }
+    };
+    if preview.language.trim().is_empty() {
+        preview.language = hermes_protocol::workspace_language_for_path(&preview.path).to_owned();
+    }
+    Ok(preview)
 }
 
 fn demo_clarify() -> PendingClarify {
@@ -21792,6 +22175,188 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(1),
             "empty query took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn file_preview_loads_text_binary_large_error_and_closes_tabs_cleanly() {
+        let mut state = State::demo_scene("demo");
+        state.open_files_tab();
+        assert_eq!(state.files.root, "/demo/project");
+        state.open_workspace_child_dir("src");
+        state.open_workspace_file_preview("main.rs");
+        assert_eq!(state.files.previews.len(), 1);
+        let preview_id = state.files.previews[0].id;
+        let preview = state.file_preview_by_id(preview_id).expect("preview state");
+        assert_eq!(preview.relative_path, "src/main.rs");
+        assert_eq!(preview.display_path, "/demo/project/src/main.rs");
+        match &preview.status {
+            FilePreviewStatus::Ready(file) => {
+                assert_eq!(file.language, "rust");
+                assert!(!file.binary);
+                assert!(file.text.contains("fn main()"));
+                assert_eq!(file.byte_size as usize, file.text.len());
+            }
+            other => panic!("expected ready preview, got {other:?}"),
+        }
+        assert!(state.right_sidebar_open());
+        assert!(matches!(
+            state.right_sidebar_tabs().get(state.right_sidebar_active()),
+            Some(RightSidebarTab::FilePreview { id, .. }) if *id == preview_id
+        ));
+
+        // Reopening the same file focuses the existing tab instead of duplicating it.
+        let tabs_before = state.right_sidebar_tabs().len();
+        state.open_workspace_file_preview("main.rs");
+        assert_eq!(state.files.previews.len(), 1);
+        assert_eq!(state.right_sidebar_tabs().len(), tabs_before);
+
+        // Binary, oversized (truncated) and missing files each produce a clear state.
+        state.open_workspace_directory(String::new());
+        state.open_workspace_file_preview("README.md");
+        assert!(matches!(
+            state.file_preview_by_id(state.files.previews[1].id).map(|preview| &preview.status),
+            Some(FilePreviewStatus::Ready(file)) if file.language == "markdown"
+        ));
+        state.open_workspace_file_preview("assets/logo.png");
+        let binary = state
+            .file_preview_by_id(state.files.previews[2].id)
+            .expect("binary preview");
+        assert!(matches!(
+            &binary.status,
+            FilePreviewStatus::Ready(file) if file.binary && file.text.is_empty()
+        ));
+        state.open_workspace_file_preview("large.log");
+        let large = state
+            .file_preview_by_id(state.files.previews[3].id)
+            .expect("large preview");
+        match &large.status {
+            FilePreviewStatus::Ready(file) => {
+                assert!(file.truncated);
+                assert!(file.byte_size as usize > hermes_protocol::MAX_WORKSPACE_PREVIEW_BYTES);
+                assert!(!file.text.is_empty());
+            }
+            other => panic!("expected truncated preview, got {other:?}"),
+        }
+        state.open_workspace_file_preview("missing.txt");
+        let missing = state
+            .file_preview_by_id(state.files.previews[4].id)
+            .expect("missing preview");
+        match &missing.status {
+            FilePreviewStatus::Error(error) => {
+                assert!(error.contains("Could not read file"), "{error}");
+                assert!(error.contains("not found"), "{error}");
+            }
+            other => panic!("expected error preview, got {other:?}"),
+        }
+        state.retry_file_preview(state.files.previews[4].id);
+        assert!(matches!(
+            state
+                .file_preview_by_id(state.files.previews[4].id)
+                .map(|preview| &preview.status),
+            Some(FilePreviewStatus::Error(_))
+        ));
+
+        // Traversal attempts never create a tab or reveal the rejected path.
+        let note_before = state.note.clone();
+        let tab_count = state.right_sidebar_tabs().len();
+        state.open_workspace_file_preview("../secret");
+        assert_eq!(state.right_sidebar_tabs().len(), tab_count);
+        assert_eq!(state.files.previews.len(), 5);
+        assert_ne!(state.note, note_before);
+
+        // Closing a preview tab removes only that preview; closing the browser keeps previews.
+        let main_id = preview_id;
+        assert!(state.close_file_preview(main_id));
+        assert!(state.file_preview_by_id(main_id).is_none());
+        assert_eq!(state.files.previews.len(), 4);
+        let files_index = state
+            .right_sidebar_tabs()
+            .iter()
+            .position(|tab| matches!(tab, RightSidebarTab::Files { .. }))
+            .expect("files tab");
+        assert!(state.close_right_sidebar_tab(files_index));
+        assert!(state.files.root.is_empty());
+        assert_eq!(state.files.previews.len(), 4);
+        let remaining: Vec<u64> = state
+            .files
+            .previews
+            .iter()
+            .map(|preview| preview.id)
+            .collect();
+        for id in remaining {
+            assert!(state.close_file_preview(id));
+        }
+        assert!(state.files.previews.is_empty());
+        assert_eq!(state.right_sidebar_tabs(), [RightSidebarTab::Agent]);
+    }
+
+    #[test]
+    fn file_previews_are_preserved_per_profile_workspace_without_leaking() {
+        let mut state = State::demo_scene("demo");
+        state.profile = "alpha".to_owned();
+        state.open_files_tab();
+        state.open_workspace_child_dir("src");
+        state.open_workspace_file_preview("main.rs");
+        state.open_workspace_file_preview("lib.rs");
+        assert_eq!(state.files.previews.len(), 2);
+        assert!(
+            state
+                .files
+                .previews
+                .iter()
+                .all(|preview| matches!(preview.status, FilePreviewStatus::Ready(_)))
+        );
+        let alpha_active = state.right_sidebar_active();
+        let alpha_tabs = state.right_sidebar_tabs().len();
+        assert_eq!(alpha_tabs, 4);
+
+        state.switch_profile_state("beta");
+        assert_eq!(state.profile, "beta");
+        assert!(state.files.previews.is_empty());
+        assert!(state.files.root.is_empty());
+        assert_eq!(state.right_sidebar_tabs(), [RightSidebarTab::Agent]);
+        state.open_files_tab();
+        state.open_workspace_file_preview("README.md");
+        assert_eq!(state.files.previews.len(), 1);
+        let beta_preview = state.files.previews[0].id;
+        assert_eq!(state.files.previews[0].relative_path, "README.md");
+
+        state.switch_profile_state("alpha");
+        assert_eq!(state.profile, "alpha");
+        assert_eq!(state.files.current_path, "src");
+        assert_eq!(state.files.previews.len(), 2);
+        assert!(
+            state
+                .files
+                .previews
+                .iter()
+                .all(|preview| preview.relative_path.starts_with("src/"))
+        );
+        assert!(state.file_preview_by_id(beta_preview).is_none());
+        assert_eq!(state.right_sidebar_tabs().len(), alpha_tabs);
+        assert_eq!(state.right_sidebar_active(), alpha_active);
+        assert!(matches!(
+            state.right_sidebar_tabs().get(alpha_active),
+            Some(RightSidebarTab::FilePreview { name, .. }) if name == "lib.rs"
+        ));
+
+        // A loading preview interrupted by a profile switch settles into an explicit retry state.
+        state.files.previews[0].status = FilePreviewStatus::Loading;
+        state.files.loading = true;
+        state.switch_profile_state("beta");
+        state.switch_profile_state("alpha");
+        assert!(matches!(
+            state.files.previews[0].status,
+            FilePreviewStatus::Error(ref error) if error.contains("interrupted")
+        ));
+        assert!(!state.files.loading);
+        assert!(
+            state
+                .files
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("interrupted"))
         );
     }
 
