@@ -27,8 +27,124 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  test:
+    name: Test workspace
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake pkg-config binutils             libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev \
+            libxcb1-dev libdbus-1-dev libudev-dev
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - name: Cache Rust test build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-linux-test
+          cache-on-failure: true
+          save-if: ${{ github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || github.ref == 'refs/heads/main' }}
+
+      - name: Run tests and formatting check
+        run: |
+          cargo fmt --all -- --check
+          cargo test --workspace --locked
+
+  build:
+    name: Build Linux release binary
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      channel: ${{ steps.meta.outputs.channel }}
+    env:
+      HERMES_RUNE_UPDATE_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.tag || github.ref_name }}
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang cmake pkg-config binutils zstd \
+            libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev \
+            libxcb1-dev libdbus-1-dev libudev-dev
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - name: Cache Rust release build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-linux-build
+          cache-on-failure: true
+          save-if: ${{ github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || github.ref == 'refs/heads/main' }}
+
+      - name: Verify tag matches crate version
+        id: meta
+        run: |
+          version="${TAG#v}"
+          manifest_version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          if [[ "$version" != "$manifest_version" ]]; then
+            echo "::error::Tag $TAG does not match workspace version $manifest_version (expected v$manifest_version)"
+            exit 1
+          fi
+          channel="stable"
+          if [[ "$version" == *-* ]]; then
+            if [[ "$version" == *-beta || "$version" == *-beta.* ]]; then
+              channel="beta"
+            else
+              echo "::error::Prerelease version $version must use -beta.N for the beta channel"
+              exit 1
+            fi
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+          echo "CHANNEL=$channel" >> "$GITHUB_ENV"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "channel=$channel" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binary
+        run: |
+          HERMES_RUNE_CHANNEL="$CHANNEL" cargo build --locked --release -p hermes-rune
+          banner=$(./target/release/hermes-rune --version)
+          echo "Binary banner: $banner"
+          [[ "$banner" == "hermes-rune $VERSION ($CHANNEL)" ]]
+
+      - name: Upload release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release-binary
+          path: target/release/hermes-rune
+          if-no-files-found: error
+          retention-days: 1
+
   linux:
-    name: Build and publish Linux release
+    name: Package and publish Linux release
+    needs: [test, build]
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -44,26 +160,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install system dependencies
+      - name: Install packaging tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            clang cmake pkg-config binutils zstd jq curl openssl \
-            libfontconfig1-dev libxkbcommon-dev libwayland-dev libx11-dev \
-            libxcb1-dev libdbus-1-dev libudev-dev
-
-      - name: Install Rust toolchain
-        run: |
-          rustup toolchain install
-          rustc --version
-          cargo --version
-
-      - name: Cache Rust build artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: release-linux
-          cache-on-failure: true
-          save-if: ${{ github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || github.ref == 'refs/heads/main' }}
+          sudo apt-get install -y --no-install-recommends zstd jq curl openssl
 
       - name: Verify tag matches crate version
         id: meta
@@ -102,22 +202,15 @@ jobs:
           echo "Release notes for $VERSION:"
           cat "$notes_file"
 
-      - name: Run tests and formatting check
-        env:
-          CARGO_INCREMENTAL: "0"
-        run: |
-          cargo fmt --all -- --check
-          cargo test --workspace --locked
-
-      - name: Build release binary
-        run: |
-          HERMES_RUNE_CHANNEL="$CHANNEL" cargo build --locked --release -p hermes-rune
-          banner=$(./target/release/hermes-rune --version)
-          echo "Binary banner: $banner"
-          [[ "$banner" == "hermes-rune $VERSION ($CHANNEL)" ]]
+      - name: Download release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: linux-release-binary
+          path: target/release
 
       - name: Package Linux payload
         run: |
+          chmod +x target/release/hermes-rune
           HERMES_RUNE_CHANNEL="$CHANNEL" bash scripts/package-linux.sh target/release/hermes-rune dist
 
       - name: Build signed update manifest
