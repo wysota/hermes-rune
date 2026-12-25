@@ -43,6 +43,8 @@ GitHub and shown inside the app are extracted from the matching version section.
 - Operational-module protocol foundation: typed catalog for cron, usage/billing, logs, capabilities,
   messaging, webhooks, inbox and starmap plus namespace-guarded RPC routing through the existing
   authenticated gateway transport and unit tests.
+- Device-code sign-in card for Hermes Portal/cloud gateways with user code, verification link,
+  polling/cancel and in-memory session installation.
 - Hermes Portal/cloud OAuth device-flow protocol helpers: request a device code with connection
   headers, expose the user code/verification URL, poll with RFC 8628 `authorization_pending` /
   `slow_down` backoff, map terminal errors clearly, and build in-memory OAuth sessions without

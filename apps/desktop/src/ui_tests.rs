@@ -439,6 +439,31 @@ fn skipping_from_the_clarify_card_removes_it() {
 }
 
 #[test]
+fn device_code_signin_card_renders_code_link_and_cancel() {
+    let mut state = State::demo_scene("signin-oauth");
+    state.sign_in.as_mut().unwrap().device_login = Some(hermes_protocol::DeviceCodeResponse {
+        device_code: "dev-secret".to_owned(),
+        user_code: "ABCD-EFGH".to_owned(),
+        verification_uri: "https://portal.example/device".to_owned(),
+        verification_uri_complete: Some(
+            "https://portal.example/device?user_code=ABCD-EFGH".to_owned(),
+        ),
+        expires_in: 600,
+        interval: 2,
+    });
+    let rt = runtime(state, true);
+    assert!(rt.find("signin-device").is_some());
+    assert!(rt.find("signin-device-waiting").is_some());
+    assert!(rt.find("signin-device-code").is_some());
+    assert!(rt.find("signin-device-url").is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|element| element.text.as_deref() == Some("ABCD-EFGH"))
+    );
+}
+
+#[test]
 fn server_request_card_renders_and_submits_from_the_ui() {
     let mut state = State::demo_scene("empty");
     state.selected = Some("demo-rust".to_owned());

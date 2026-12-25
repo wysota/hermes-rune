@@ -3898,6 +3898,68 @@ fn sign_in_view(sign_in: &SignInState, p: &Palette) -> El {
                 .child(oauth),
         );
 
+        if !submitting && sign_in.supports_native_oauth() {
+            card = card.child(
+                row().w_full().gap(8.0).child(
+                    el().key("signin-device")
+                        .role("button")
+                        .label("Sign in with device code")
+                        .focusable(true)
+                        .press_on_return()
+                        .h(36.0)
+                        .px(14.0)
+                        .center()
+                        .radius(9.0)
+                        .fill(p.panel_alt)
+                        .border(1.0, p.border)
+                        .child(
+                            text("Use device code (Portal/cloud)")
+                                .font(SMALL_STRONG)
+                                .color(p.text),
+                        )
+                        .on_press(|s: &mut State| s.begin_device_sign_in()),
+                ),
+            );
+        }
+        if let Some(device) = &sign_in.device_login {
+            card = card.child(
+                col()
+                    .key("signin-device-waiting")
+                    .w_full()
+                    .gap(6.0)
+                    .px(12.0)
+                    .py(10.0)
+                    .radius(10.0)
+                    .fill(p.panel_alt)
+                    .border(1.0, p.border_soft)
+                    .child(
+                        text("Open the verification page and enter this code:")
+                            .w_full()
+                            .wrap()
+                            .font(SMALL)
+                            .color(p.text_muted),
+                    )
+                    .child(
+                        text(device.user_code.clone())
+                            .key("signin-device-code")
+                            .font(TextStyle::new(20.0, 700.0).lh(26.0).mono())
+                            .color(p.accent),
+                    )
+                    .child(
+                        text(
+                            device
+                                .verification_uri_complete
+                                .clone()
+                                .unwrap_or_else(|| device.verification_uri.clone()),
+                        )
+                        .key("signin-device-url")
+                        .w_full()
+                        .wrap()
+                        .font(TextStyle::new(11.5, 400.0).lh(17.0).mono())
+                        .color(p.text_muted),
+                    ),
+            );
+        }
         if let Some(url) = &sign_in.oauth_url {
             let mut cancel = el()
                 .key("signin-oauth-cancel")

@@ -571,6 +571,8 @@ pub struct SignInState {
     pub submitting: bool,
     pub oauth_url: Option<String>,
     pub oauth_cancel: Option<Arc<AtomicBool>>,
+    /// Active RFC 8628 device-code login (user code + verification URL).
+    pub device_login: Option<hermes_protocol::DeviceCodeResponse>,
     /// True when this card is asking to re-authenticate an expired remote session rather than
     /// starting a fresh connection.
     pub reauth: bool,
@@ -598,6 +600,7 @@ impl SignInState {
             submitting: false,
             oauth_url: None,
             oauth_cancel: None,
+            device_login: None,
             reauth: false,
             reauth_message: None,
             error: None,
@@ -7102,6 +7105,145 @@ impl State {
         });
     }
 
+    /// Start Hermes Portal/cloud RFC 8628 device-code sign-in. Shows the user code and
+    /// verification link, polls in the background and installs the resulting session in memory.
+    pub fn begin_device_sign_in(&mut self) {
+        let Some(sign_in) = self.sign_in.as_ref() else {
+            return;
+        };
+        if sign_in.submitting {
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            if let Some(sign_in) = self.sign_in.as_mut() {
+                sign_in.error =
+                    Some("Sign-in needs the running app; this is a static preview.".to_owned());
+            }
+            return;
+        };
+        let url = sign_in.url.clone();
+        let headers = sign_in.headers.clone();
+        let client_id = if sign_in.provider.trim().is_empty() {
+            "hermes-desktop".to_owned()
+        } else {
+            sign_in.provider.clone()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_worker = cancel.clone();
+        if let Some(sign_in) = self.sign_in.as_mut() {
+            sign_in.submitting = true;
+            sign_in.error = None;
+            sign_in.oauth_url = None;
+            sign_in.device_login = None;
+            sign_in.oauth_cancel = Some(cancel);
+            sign_in.device_login = None;
+        }
+        self.error = None;
+        self.note = Some("Requesting a device sign-in code…".to_owned());
+        let generation = self.connect_gen;
+        let _ = rune::task::spawn("hermes device sign in", move || {
+            let headers_vec: Vec<(String, String)> = headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            let device = match hermes_protocol::request_device_code(
+                &url,
+                &client_id,
+                None,
+                headers_vec.iter().cloned(),
+            ) {
+                Ok(device) => device,
+                Err(error) => {
+                    let cancel_for_ui = cancel_for_worker.clone();
+                    handle.update(move |s, tx| {
+                        if !oauth_attempt_current(s, generation, &cancel_for_ui) {
+                            return;
+                        }
+                        s.note = None;
+                        if let Some(sign_in) = s.sign_in.as_mut() {
+                            sign_in.submitting = false;
+                            sign_in.oauth_cancel = None;
+                            sign_in.error = Some(friendly_error(&error));
+                        }
+                        tx.instant();
+                    });
+                    return;
+                }
+            };
+            let device_for_ui = device.clone();
+            let verification_url = device
+                .verification_uri_complete
+                .clone()
+                .unwrap_or_else(|| device.verification_uri.clone());
+            let open_url = device.verification_uri.clone();
+            let cancel_for_ui = cancel_for_worker.clone();
+            handle.update(move |s, tx| {
+                if !oauth_attempt_current(s, generation, &cancel_for_ui) {
+                    return;
+                }
+                let _ = open_browser(&open_url);
+                if let Some(sign_in) = s.sign_in.as_mut() {
+                    sign_in.oauth_url = Some(verification_url);
+                    sign_in.device_login = Some(device_for_ui);
+                }
+                s.note = Some("Enter the device code in your browser…".to_owned());
+                tx.instant();
+            });
+            let tokens = hermes_protocol::wait_for_device_token(
+                &url,
+                &client_id,
+                &device,
+                headers_vec.iter().cloned(),
+                Some(&cancel_for_worker),
+            );
+            let outcome = tokens.and_then(|tokens| {
+                let session = hermes_protocol::oauth_session_from_tokens_with_headers(
+                    &url,
+                    tokens,
+                    headers_vec.iter().cloned(),
+                )?;
+                let session = Arc::new(session);
+                let _ = session.gateway_target()?;
+                Ok(session)
+            });
+            let cancel_for_ui = cancel_for_worker.clone();
+            handle.update(move |s, tx| {
+                if !oauth_attempt_current(s, generation, &cancel_for_ui) {
+                    return;
+                }
+                match outcome {
+                    Ok(session) => {
+                        s.endpoint = Endpoint::RemoteSignIn { session };
+                        s.sign_in = None;
+                        s.note = None;
+                        s.error = None;
+                        s.start_connect();
+                    }
+                    Err(error) => {
+                        let cancelled = cancel_for_ui.load(Ordering::Acquire);
+                        s.note = if cancelled {
+                            Some("Sign-in cancelled.".to_owned())
+                        } else {
+                            None
+                        };
+                        if let Some(sign_in) = s.sign_in.as_mut() {
+                            sign_in.submitting = false;
+                            sign_in.oauth_url = None;
+                            sign_in.oauth_cancel = None;
+                            sign_in.device_login = None;
+                            sign_in.error = if cancelled {
+                                None
+                            } else {
+                                Some(friendly_error(&error))
+                            };
+                        }
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
     /// Start native browser OAuth sign-in (PKCE loopback). The browser URL is shown in the card
     /// while we wait for the loopback callback; cancellation is cooperative via an AtomicBool.
     pub fn begin_oauth_sign_in(&mut self) {
@@ -7301,6 +7443,7 @@ impl State {
             sign_in.oauth_cancel = None;
             sign_in.submitting = false;
             sign_in.oauth_url = None;
+            sign_in.device_login = None;
             sign_in.error = None;
         }
         self.note = Some("Sign-in cancelled.".to_owned());
