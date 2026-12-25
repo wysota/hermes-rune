@@ -2224,7 +2224,17 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
         );
     } else {
         let mut delete_rendered = false;
+        let pinned_count = visible
+            .iter()
+            .filter(|session| state.is_session_pinned(&session.id))
+            .count();
         for (index, session) in visible.iter().enumerate() {
+            if index == 0 && pinned_count > 0 {
+                list = list.child(sidebar_section_label("pinned-sessions-header", "PINNED", p));
+            }
+            if index == pinned_count && pinned_count > 0 && pinned_count < visible.len() {
+                list = list.child(sidebar_section_label("sessions-recent-header", "RECENT", p));
+            }
             list = list.child(session_row(index, session, state, p, dark));
             if state.confirm_delete.as_deref() == Some(session.id.as_str()) {
                 list = list.child(session_delete_panel(p));
@@ -2349,6 +2359,14 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
     sidebar
 }
 
+fn sidebar_section_label(key: &str, label: &str, p: &Palette) -> El {
+    row().key(key).w_full().px(8.0).pt(8.0).pb(2.0).child(
+        text(label)
+            .font(TextStyle::new(10.0, 700.0).lh(13.0))
+            .color(p.text_faint),
+    )
+}
+
 fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, dark: bool) -> El {
     let selected = state.selected.as_deref() == Some(session.id.as_str());
     // Gateway list rows mark any session active in the last 300s via `is_active`; that heuristic
@@ -2360,7 +2378,12 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, d
     let title = session.display_title().to_owned();
     let id = session.id.clone();
     let source_badge = crate::session_source::messaging_badge(&session.source);
-    let mut meta = format!("{} messages", session.message_count);
+    let pinned = state.is_session_pinned(&session.id);
+    let mut meta = if pinned {
+        format!("Pinned · {} messages", session.message_count)
+    } else {
+        format!("{} messages", session.message_count)
+    };
     if let Some(label) = crate::session_source::source_label(&session.source) {
         meta = format!("{} · {}", label, meta);
     }
@@ -2444,6 +2467,14 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, d
                 .font(if selected { BODY_STRONG } else { BODY })
                 .color(if selected { p.text } else { p.text_muted }),
         );
+        if pinned {
+            title_row = title_row.child(
+                text("Pinned")
+                    .key(format!("session-pinned-badge-{index}"))
+                    .font(TextStyle::new(9.0, 700.0).lh(12.0))
+                    .color(p.accent),
+            );
+        }
         main = main
             .child(title_row)
             .child(session_meta_row(index, source_badge, &meta, p));
@@ -2549,6 +2580,9 @@ fn session_menu(state: &State, p: &Palette) -> El {
         return el();
     };
     let id = session.id.clone();
+    let pin_id = session.id.clone();
+    let pinned = state.is_session_pinned(&session.id);
+    let pin_label = if pinned { "Unpin" } else { "Pin" };
     let export_name = state.suggested_export_filename();
     let transcript_markdown = state.transcript_markdown();
     let menu_row = |key: &str, label: &str, danger: bool| {
@@ -2604,6 +2638,12 @@ fn session_menu(state: &State, p: &Palette) -> El {
                 tx.focus("session-rename-input", true);
             },
         ))
+        .child(
+            menu_row("session-menu-pin", pin_label, false).on_press(move |s: &mut State| {
+                s.close_session_menu();
+                s.set_session_pinned(&pin_id, !pinned);
+            }),
+        )
         .child(
             menu_row("session-menu-branch", "Branch", false).on_press(|s: &mut State| {
                 s.close_session_menu();

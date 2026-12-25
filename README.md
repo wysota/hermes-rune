@@ -111,7 +111,7 @@ hermes-rune --demo
 
 ## Using the app
 
-- **Sessions:** the sidebar lists stored chats for the active profile. Use search, **Load more sessions**, and the `···` menu for **Rename…**, **Branch**, **Compact**, **Copy ID**, **Archive** and **Delete**.
+- **Sessions:** the sidebar lists stored chats for the active profile. Use search, **Load more sessions**, and the `···` menu for **Rename…**, **Pin**/**Unpin**, **Branch**, **Compact**, **Copy ID**, **Archive** and **Delete**. Pinned sessions are ordered in a dedicated **PINNED** section at the top of the sidebar with a per-row **Pinned** badge; pin order is stored per profile in safe local preferences (opaque session ids only) and survives restarts/profile switches, while stale or deleted ids are ignored and archiving/deleting removes the pin.
 - **Composer:** `Enter` sends; `Shift+Enter` and `Ctrl+J` insert a newline. While a turn is running, the composer stays available with **Queue**, **Steer** and **Stop**.
 - **Slash commands:** `/help`, `/undo`, `/retry`, `/branch` (`/fork`), `/compact` (`/compress`) `[focus]`, `/rename` (`/title`) `<title>`, `/new` (`/reset`), `/archive` and `/delete` are handled locally (matching the gateway's desktop-owned action list, whose `slash.exec` refuses those commands for local sessions). Other slash commands run through gateway `slash.exec`, falling back to `command.dispatch` on older gateways.
 - **Attachments:** use **+ Attach**, drag files onto the window, or paste images/files. Files are uploaded when you send the message; the local attachment policy validates size limits, optional extension allowlists and profile-scoped ACL before upload.

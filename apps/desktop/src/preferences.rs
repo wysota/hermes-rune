@@ -131,6 +131,9 @@ pub struct Preferences {
     /// Active saved connection id.
     #[serde(default)]
     pub active_connection: Option<String>,
+    /// Per-profile pinned session ids (opaque ids only; ordered by pin priority).
+    #[serde(default)]
+    pub pinned_sessions: BTreeMap<String, Vec<String>>,
 }
 
 pub fn default_auto_check() -> bool {
@@ -172,6 +175,7 @@ impl Default for Preferences {
             chat_width: ChatWidth::default(),
             connections: Vec::new(),
             active_connection: None,
+            pinned_sessions: BTreeMap::new(),
         }
     }
 }
@@ -216,6 +220,7 @@ impl Preferences {
             chat_width: ChatWidth::default(),
             connections: Vec::new(),
             active_connection: None,
+            pinned_sessions: BTreeMap::new(),
         }
     }
 }
@@ -357,5 +362,24 @@ mod tests {
         assert_eq!(ChatWidth::Wide.max_width(), Some(1200.0));
         let defaulted: Preferences = serde_json::from_str("{}").unwrap();
         assert_eq!(defaulted.chat_width, ChatWidth::Standard);
+    }
+
+    #[test]
+    fn pinned_sessions_preferences_roundtrip_per_profile_without_secrets() {
+        let mut prefs = Preferences::default();
+        assert!(prefs.pinned_sessions.is_empty());
+        prefs
+            .pinned_sessions
+            .insert("work".to_owned(), vec!["s-2".to_owned(), "s-1".to_owned()]);
+        prefs
+            .pinned_sessions
+            .insert("personal".to_owned(), vec!["p-1".to_owned()]);
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(json.contains("\"pinned_sessions\""));
+        assert!(!json.contains("token"));
+        let restored: Preferences = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.pinned_sessions, prefs.pinned_sessions);
+        let defaulted: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(defaulted.pinned_sessions.is_empty());
     }
 }

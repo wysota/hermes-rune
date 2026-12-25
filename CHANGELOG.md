@@ -41,6 +41,11 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Sidebar session pinning: the session `···` menu offers **Pin**/**Unpin**, pinned chats
+  appear in a **PINNED** section above recents with a **Pinned** badge, and the ordered per-profile
+  pin list persists in safe local preferences (ids only). Stale/removed ids are ignored and
+  archive/delete clear the pin; unit, state and headless UI tests cover ordering, persistence,
+  profile isolation and cleanup.
 - Local attachment policy (`AttachmentPolicy`) for size limits, extension allowlists and
   profile-scoped ACL checks across path/bytes/paste/drop inputs, media-source validation before
   fetch/decode and preview cleanup when removing attachments.

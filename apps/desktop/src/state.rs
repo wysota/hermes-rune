@@ -762,6 +762,27 @@ const DEMO_AT_ITEMS: &[(&str, &str, &str)] = &[
     ("@staged", "@staged", "Staged changes"),
 ];
 
+fn sanitize_pinned_sessions(raw: BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for (profile, ids) in raw {
+        let profile = profile.trim();
+        if profile.is_empty() {
+            continue;
+        }
+        let mut cleaned: Vec<String> = Vec::new();
+        for id in ids {
+            let id = id.trim();
+            if !id.is_empty() && !cleaned.iter().any(|existing| existing == id) {
+                cleaned.push(id.to_owned());
+            }
+        }
+        if !cleaned.is_empty() {
+            out.insert(profile.to_owned(), cleaned);
+        }
+    }
+    out
+}
+
 fn session_row_from_search_hit(hit: &SessionSearchHit) -> SessionRow {
     let snippet = hit.snippet.trim();
     SessionRow {
@@ -1233,6 +1254,8 @@ pub struct State {
     pub confirm_delete: Option<String>,
     /// Session action (`…`) menu for the selected row.
     pub session_menu_open: bool,
+    /// Pinned session ids per profile (safe local preference; ids only).
+    pub pinned_sessions: BTreeMap<String, Vec<String>>,
     pub settings_open: bool,
     pub settings_section: SettingsSection,
     pub settings_search: TextEdit,
@@ -1709,6 +1732,7 @@ impl State {
             rename_draft: TextEdit::new(""),
             confirm_delete: None,
             session_menu_open: false,
+            pinned_sessions: BTreeMap::new(),
             settings_open: false,
             settings_section: SettingsSection::default(),
             settings_search: TextEdit::new(""),
@@ -2547,6 +2571,7 @@ impl State {
         self.keybinding_editing = None;
         self.keybinding_draft = TextEdit::new("");
         self.keybinding_error = None;
+        self.pinned_sessions = sanitize_pinned_sessions(prefs.pinned_sessions);
         self.saved_connections = prefs.connections.clone();
         self.active_connection_id = prefs.active_connection.clone();
         if let Some(active) = self
@@ -2604,6 +2629,7 @@ impl State {
         prefs.keybindings = self.keybinding_overrides();
         prefs.connections = self.saved_connections.clone();
         prefs.active_connection = self.active_connection_id.clone();
+        prefs.pinned_sessions = self.pinned_sessions.clone();
         prefs
     }
 
@@ -9833,15 +9859,106 @@ impl State {
         self.session_menu_open = false;
     }
 
+    pub fn pinned_session_ids(&self) -> &[String] {
+        self.pinned_sessions
+            .get(&self.profile)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn is_session_pinned(&self, id: &str) -> bool {
+        self.pinned_session_ids().iter().any(|pinned| pinned == id)
+    }
+
+    /// Pin or unpin one loaded session for the active profile. Local preference is
+    /// authoritative and persisted; stale ids in old preferences never affect the list.
+    pub fn set_session_pinned(&mut self, id: &str, pinned: bool) {
+        let id = id.trim();
+        if id.is_empty() {
+            return;
+        }
+        let known = self.sessions.iter().any(|row| row.id == id)
+            || self.session_search_hits.iter().any(|row| row.id == id);
+        if pinned && !known {
+            self.error = Some("That session is no longer available.".to_owned());
+            return;
+        }
+        let profile = self.profile.clone();
+        let entry = self.pinned_sessions.entry(profile).or_default();
+        if pinned {
+            if !entry.iter().any(|existing| existing == id) {
+                entry.push(id.to_owned());
+            }
+        } else {
+            entry.retain(|existing| existing != id);
+        }
+        let remove_profile = entry.is_empty();
+        if remove_profile {
+            self.pinned_sessions.remove(&self.profile);
+        }
+        for row in self
+            .sessions
+            .iter_mut()
+            .chain(self.session_search_hits.iter_mut())
+        {
+            if row.id == id {
+                row.pinned = pinned;
+            }
+        }
+        self.persist_preferences();
+        self.note = Some(
+            if pinned {
+                "Session pinned."
+            } else {
+                "Session unpinned."
+            }
+            .to_owned(),
+        );
+        self.error = None;
+    }
+
+    fn forget_pinned_session(&mut self, id: &str) {
+        let profile = self.profile.clone();
+        let mut changed = false;
+        if let Some(ids) = self.pinned_sessions.get_mut(&profile) {
+            let before = ids.len();
+            ids.retain(|existing| existing != id);
+            changed = ids.len() != before;
+            if ids.is_empty() {
+                self.pinned_sessions.remove(&profile);
+            }
+        }
+        if changed {
+            self.persist_preferences();
+        }
+    }
+
+    fn order_pinned_sessions<'a>(&self, rows: Vec<&'a SessionRow>) -> Vec<&'a SessionRow> {
+        let pinned_ids = self.pinned_session_ids();
+        if pinned_ids.is_empty() || rows.is_empty() {
+            return rows;
+        }
+        let mut remaining = rows;
+        let mut ordered = Vec::with_capacity(remaining.len());
+        for id in pinned_ids {
+            if let Some(index) = remaining.iter().position(|row| row.id == *id) {
+                ordered.push(remaining.remove(index));
+            }
+        }
+        ordered.extend(remaining);
+        ordered
+    }
+
     pub fn visible_sessions(&self) -> Vec<&SessionRow> {
         let raw_query = self.session_search.text.trim();
         let query = raw_query.to_lowercase();
         // The gateway search query keeps the user's original casing; compare it exactly
         // (trimmed) while the local substring filter below stays case-insensitive.
         if !query.is_empty() && self.session_search_remote_query == raw_query {
-            return self.session_search_hits.iter().collect();
+            return self.order_pinned_sessions(self.session_search_hits.iter().collect());
         }
-        self.sessions
+        let rows: Vec<&SessionRow> = self
+            .sessions
             .iter()
             .filter(|row| {
                 query.is_empty()
@@ -9849,7 +9966,8 @@ impl State {
                     || row.title.to_lowercase().contains(&query)
                     || row.preview.to_lowercase().contains(&query)
             })
-            .collect()
+            .collect();
+        self.order_pinned_sessions(rows)
     }
 
     /// Debounced server-side sidebar search. Every edit invalidates older responses; a gateway
@@ -10077,6 +10195,7 @@ impl State {
         if self.demo {
             if let Some(id) = self.selected.clone() {
                 self.sessions.retain(|row| row.id != id);
+                self.forget_pinned_session(&id);
                 self.clear_active_after_removal();
                 self.note = Some("Demo: session archived locally.".to_owned());
             }
@@ -10132,6 +10251,7 @@ impl State {
         }
         if self.demo {
             self.sessions.retain(|row| row.id != id);
+            self.forget_pinned_session(&id);
             if self.selected.as_deref() == Some(id.as_str()) {
                 self.clear_active_after_removal();
             }
@@ -10242,6 +10362,7 @@ impl State {
                             SessionAction::Archive(_) => {
                                 if let Some(id) = active_id.clone() {
                                     s.sessions.retain(|row| row.id != id);
+                                    s.forget_pinned_session(&id);
                                     s.clear_active_after_removal();
                                 }
                                 s.sessions_total = s.sessions.len() as i64;
@@ -10292,6 +10413,7 @@ impl State {
                                     active_id.clone().or(outcome.stored_session_id.clone());
                                 if let Some(id) = removed {
                                     s.sessions.retain(|row| row.id != id);
+                                    s.forget_pinned_session(&id);
                                     if s.selected.as_deref() == Some(id.as_str()) {
                                         s.clear_active_after_removal();
                                     }
@@ -23102,5 +23224,72 @@ mod tests {
             state.build_preferences(false).chat_width,
             ChatWidth::Standard
         );
+    }
+
+    #[test]
+    fn pinned_sessions_order_persist_per_profile_and_ignore_stale_ids() {
+        let mut state = State::demo_scene("empty");
+        state.sessions = ["s-a", "s-b", "s-c"]
+            .into_iter()
+            .map(|id| SessionRow {
+                id: id.to_owned(),
+                title: id.to_owned(),
+                ..SessionRow::default()
+            })
+            .collect();
+        let ids = |s: &State| -> Vec<String> {
+            s.visible_sessions()
+                .into_iter()
+                .map(|row| row.id.clone())
+                .collect()
+        };
+        assert_eq!(ids(&state), ["s-a", "s-b", "s-c"]);
+        state.set_session_pinned("s-c", true);
+        state.set_session_pinned("s-a", true);
+        assert_eq!(ids(&state), ["s-c", "s-a", "s-b"]);
+        // Re-pinning an already pinned row is a no-op (no duplicates).
+        state.set_session_pinned("s-c", true);
+        assert_eq!(ids(&state), ["s-c", "s-a", "s-b"]);
+        let prefs = state.build_preferences_for_tests();
+        assert_eq!(prefs.pinned_sessions["default"], ["s-c", "s-a"]);
+
+        // Restoring preferences per profile keeps the ordering; stale ids are ignored.
+        let mut restored = State::demo_scene("empty");
+        let mut pinned = prefs.pinned_sessions.clone();
+        pinned
+            .get_mut("default")
+            .unwrap()
+            .push("missing-session".to_owned());
+        pinned.insert("beta".to_owned(), vec!["s-b".to_owned()]);
+        restored.apply_preferences(crate::preferences::Preferences {
+            pinned_sessions: pinned,
+            ..Default::default()
+        });
+        restored.sessions = state.sessions.clone();
+        assert_eq!(ids(&restored), ["s-c", "s-a", "s-b"]);
+        restored.profile = "beta".to_owned();
+        assert_eq!(ids(&restored), ["s-b", "s-a", "s-c"]);
+        restored.profile = "default".to_owned();
+        // Active search results obey the same pinned-first order.
+        restored.session_search = TextEdit::new("s-");
+        assert_eq!(ids(&restored), ["s-c", "s-a", "s-b"]);
+        restored.session_search.clear();
+        restored.set_session_pinned("s-c", false);
+        assert_eq!(ids(&restored), ["s-a", "s-b", "s-c"]);
+        assert!(!restored.is_session_pinned("s-c"));
+
+        // Archiving/deleting a pinned session removes its pin.
+        restored.selected = Some("s-a".to_owned());
+        restored.archive_current();
+        assert!(!restored.is_session_pinned("s-a"));
+        assert_eq!(ids(&restored), ["s-b", "s-c"]);
+        let mut local = State::demo_scene("empty");
+        local.sessions = state.sessions.clone();
+        local.set_session_pinned("s-b", true);
+        local.selected = Some("s-b".to_owned());
+        local.confirm_delete = Some("s-b".to_owned());
+        local.confirm_delete_session();
+        assert!(!local.is_session_pinned("s-b"));
+        assert_eq!(ids(&local), ["s-a", "s-c"]);
     }
 }

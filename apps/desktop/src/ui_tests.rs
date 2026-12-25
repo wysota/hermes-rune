@@ -6050,3 +6050,38 @@ fn compaction_handoff_scaffolding_is_hidden_and_preserved_live_asks_render() {
     assert!(joined.contains("REAL ASK"), "{joined}");
     assert!(joined.contains("Actual answer."), "{joined}");
 }
+
+#[test]
+fn session_pin_menu_moves_row_to_pinned_section_and_persists() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-audit".to_owned());
+    state.session_menu_open = true;
+    let mut rt = runtime(state, true);
+    assert!(rt.find("session-menu-popup").is_some());
+    assert!(rt.find("session-menu-pin").is_some());
+    assert!(rt.find("pinned-sessions-header").is_none());
+
+    click(&mut rt, "session-menu-pin");
+    assert!(rt.state.is_session_pinned("demo-audit"));
+    assert_eq!(rt.state.visible_sessions()[0].id, "demo-audit");
+    assert!(rt.find("pinned-sessions-header").is_some());
+    assert!(rt.find("sessions-recent-header").is_some());
+    assert!(rt.find("session-pinned-badge-0").is_some());
+    assert_eq!(
+        rt.state.build_preferences_for_tests().pinned_sessions["default"],
+        ["demo-audit"]
+    );
+
+    click(&mut rt, "session-menu-button");
+    assert!(rt.find("session-menu-pin").is_some());
+    click(&mut rt, "session-menu-pin");
+    assert!(!rt.state.is_session_pinned("demo-audit"));
+    assert_eq!(rt.state.visible_sessions()[0].id, "demo-rust");
+    assert!(rt.find("pinned-sessions-header").is_none());
+    assert!(
+        !rt.state
+            .build_preferences_for_tests()
+            .pinned_sessions
+            .contains_key("default")
+    );
+}
