@@ -214,7 +214,7 @@ async fn full_roundtrip_handshake_events_server_request_and_close() {
 
     let closed = next_matching(&notices, |notice| matches!(notice, Notice::Closed { .. }));
     match closed {
-        Notice::Closed { reason } => {
+        Notice::Closed { reason, .. } => {
             assert!(reason.contains("1000"), "unexpected reason: {reason}")
         }
         _ => unreachable!(),
@@ -957,6 +957,38 @@ async fn profile_management_and_model_pin_rpcs_route_and_parse() {
     assert!(described.toolsets_pinned);
     assert_eq!(described.mcp_servers[0].name, "github");
     assert_eq!(described.mcp_servers[0].transport, "stdio");
+    server.await.unwrap();
+    connection.join();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn relay_close_code_survives_in_the_closed_notice() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        mock_handshake(&mut ws).await;
+        let _ = ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Library(hermes_protocol::WS_CLOSE_GATEWAY_UNAVAILABLE),
+                reason: "gateway unavailable".into(),
+            }))
+            .await;
+    });
+    let target = resolve_remote(&format!("ws://{addr}"), None).unwrap();
+    let mut connection = GatewayClient::connect(target, ClientIdentity::default()).unwrap();
+    let notices = connection.take_notices().unwrap();
+    let closed = next_matching(&notices, |notice| matches!(notice, Notice::Closed { .. }));
+    match closed {
+        Notice::Closed { reason, code } => {
+            assert_eq!(code, Some(4513));
+            assert!(reason.contains("4513"));
+            assert!(reason.contains("gateway unavailable"));
+            assert!(hermes_protocol::is_relay_gateway_close_code(code));
+        }
+        _ => unreachable!(),
+    }
     server.await.unwrap();
     connection.join();
 }

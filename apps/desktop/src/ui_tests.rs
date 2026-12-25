@@ -250,6 +250,53 @@ fn approving_from_the_card_removes_it() {
 }
 
 #[test]
+fn clarifying_from_the_card_selects_a_choice_and_answers() {
+    let mut rt = runtime(State::demo_scene("clarify"), true);
+    assert!(rt.find("clarify-card").is_some());
+    assert!(rt.find("clarify-choice-0-0").is_some());
+    assert!(rt.find("clarify-input-0").is_some());
+    click(&mut rt, "clarify-choice-0-1");
+    assert!(
+        rt.state
+            .pending_clarify
+            .as_ref()
+            .is_some_and(|pending| pending.is_selected("demo-clarify", "staging gateway"))
+    );
+    click(&mut rt, "clarify-submit");
+    assert!(rt.state.pending_clarify.is_none());
+    assert!(rt.find("clarify-card").is_none());
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("Demo: answered")
+    );
+    assert!(
+        rt.state
+            .timeline
+            .entries()
+            .iter()
+            .any(|entry| entry.text.contains("staging gateway"))
+    );
+}
+
+#[test]
+fn skipping_from_the_clarify_card_removes_it() {
+    let mut rt = runtime(State::demo_scene("clarify"), true);
+    click(&mut rt, "clarify-skip");
+    assert!(rt.state.pending_clarify.is_none());
+    assert!(rt.find("clarify-card").is_none());
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("Demo: skipped")
+    );
+}
+
+#[test]
 fn active_session_row_shows_an_animated_working_spinner() {
     let mut state = State::demo_scene("streaming");
     state.runtime_session = Some("demo-runtime".to_owned());

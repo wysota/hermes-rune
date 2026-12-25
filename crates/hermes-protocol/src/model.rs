@@ -25,6 +25,22 @@ where
         .unwrap_or_default())
 }
 
+fn string_map_default<'de, D>(deserializer: D) -> Result<HashMap<String, String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value
+        .and_then(|value| value.as_object().cloned())
+        .map(|object| {
+            object
+                .into_iter()
+                .filter_map(|(key, value)| value.as_str().map(|text| (key, text.to_owned())))
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
 fn vec_default<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -1009,6 +1025,128 @@ impl ApprovalRequest {
     }
 }
 
+/// One question of a clarify prompt. A single-question prompt is normalized to this shape by
+/// [`ClarifyPrompt::normalized_questions`] (the gateway sends one question card per question
+/// unless the batch capability is negotiated).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ClarifyQuestion {
+    #[serde(default, deserialize_with = "string_default")]
+    pub qid: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub question: String,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub multi_select: Option<bool>,
+}
+
+impl ClarifyQuestion {
+    pub fn allows_multiple(&self) -> bool {
+        self.multi_select.unwrap_or(false) && !self.choices.is_empty()
+    }
+}
+
+/// A canonical `clarify.request` event payload or one entry of a resume snapshot's `prompts`.
+/// Older single-question payloads carry `question`/`choices`/`multi_select`; batch payloads carry
+/// `questions[]` and optionally the `answers` already locked on the owner.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ClarifyPrompt {
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default, deserialize_with = "string_default")]
+    pub session_id: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub prompt_id: String,
+    #[serde(default)]
+    pub execution_generation: Option<i64>,
+    #[serde(default, deserialize_with = "string_default")]
+    pub question: String,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub choices: Vec<String>,
+    #[serde(default)]
+    pub multi_select: Option<bool>,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub questions: Vec<ClarifyQuestion>,
+    #[serde(default, deserialize_with = "string_map_default")]
+    pub answers: HashMap<String, String>,
+    #[serde(default)]
+    pub timeout_s: Option<f64>,
+    #[serde(default)]
+    pub created_at: Option<f64>,
+    #[serde(default)]
+    pub deadline_at: Option<f64>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl ClarifyPrompt {
+    pub fn from_params(params: &Value) -> Result<Self, serde_json::Error> {
+        serde_json::from_value(params.clone())
+    }
+
+    /// True when the payload itself carried a batch `questions[]` array (and therefore is
+    /// answered through `clarify.lock` per question on gateways that support it).
+    pub fn is_batch(&self) -> bool {
+        !self.questions.is_empty()
+    }
+
+    /// Non-empty questions in display order. A legacy single-question payload becomes a one item
+    /// list whose `qid` is the prompt id (matching Desktop's `canonicalPromptParams`).
+    pub fn normalized_questions(&self) -> Vec<ClarifyQuestion> {
+        let mut normalized: Vec<ClarifyQuestion> = self
+            .questions
+            .iter()
+            .filter_map(|question| {
+                let text = question.question.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                let choices: Vec<String> = question
+                    .choices
+                    .iter()
+                    .filter(|choice| !choice.trim().is_empty())
+                    .cloned()
+                    .collect();
+                let qid = question.qid.trim();
+                Some(ClarifyQuestion {
+                    qid: if qid.is_empty() {
+                        format!("question-{text}")
+                    } else {
+                        qid.to_owned()
+                    },
+                    question: text.to_owned(),
+                    multi_select: Some(question.allows_multiple() && !choices.is_empty()),
+                    choices,
+                })
+            })
+            .collect();
+        if !normalized.is_empty() {
+            return normalized;
+        }
+        let text = self.question.trim();
+        if text.is_empty() {
+            return Vec::new();
+        }
+        let qid = if self.prompt_id.trim().is_empty() {
+            "question-0".to_owned()
+        } else {
+            self.prompt_id.trim().to_owned()
+        };
+        normalized.push(ClarifyQuestion {
+            qid,
+            question: text.to_owned(),
+            choices: self
+                .choices
+                .iter()
+                .filter(|choice| !choice.trim().is_empty())
+                .cloned()
+                .collect(),
+            multi_select: Some(self.multi_select.unwrap_or(false) && !self.choices.is_empty()),
+        });
+        normalized
+    }
+}
+
 pub fn string_list(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }
@@ -1188,5 +1326,54 @@ mod tests {
         assert_eq!(request.offered_choices(), ["once", "deny"]);
         assert_eq!(request.subject(), "/tmp/x");
         assert_eq!(request.extra["access"], "read");
+    }
+
+    #[test]
+    fn clarify_prompt_parses_single_question_and_normalizes_it() {
+        let prompt: ClarifyPrompt = serde_json::from_str(
+            r#"{"kind":"clarify","prompt_id":"c1","execution_generation":7,"question":"Which target?","choices":["staging","prod"],"multi_select":false,"answers":null,"extra_field":1}"#,
+        )
+        .expect("clarify parses");
+        assert!(!prompt.is_batch());
+        assert_eq!(prompt.prompt_id, "c1");
+        assert_eq!(prompt.execution_generation, Some(7));
+        assert_eq!(prompt.answers.len(), 0);
+        let questions = prompt.normalized_questions();
+        assert_eq!(questions.len(), 1);
+        assert_eq!(questions[0].qid, "c1");
+        assert_eq!(questions[0].question, "Which target?");
+        assert_eq!(questions[0].choices, ["staging", "prod"]);
+        assert!(!questions[0].allows_multiple());
+    }
+
+    #[test]
+    fn clarify_prompt_parses_batch_questions_answers_and_nulls() {
+        let prompt: ClarifyPrompt = serde_json::from_str(
+            r#"{"kind":"clarify","prompt_id":"batch-1","execution_generation":9,
+                "choices":null,"questions":[
+                  {"qid":"q1","question":"Which target?","choices":["staging","prod"],"multi_select":false},
+                  {"qid":"q2","question":"Which modes?","choices":["read","write"],"multi_select":true},
+                  {"qid":"","question":"Ignored missing qid"}
+                ],
+                "answers":{"q1":"staging"}}"#,
+        )
+        .expect("batch clarify parses");
+        assert!(prompt.is_batch());
+        assert_eq!(
+            prompt.answers.get("q1").map(String::as_str),
+            Some("staging")
+        );
+        let questions = prompt.normalized_questions();
+        assert_eq!(
+            questions.len(),
+            3,
+            "missing qid gets a deterministic fallback"
+        );
+        assert_eq!(questions[0].qid, "q1");
+        assert!(!questions[0].allows_multiple());
+        assert_eq!(questions[1].qid, "q2");
+        assert!(questions[1].allows_multiple());
+        assert_eq!(questions[2].choices.len(), 0);
+        assert!(!questions[2].allows_multiple());
     }
 }

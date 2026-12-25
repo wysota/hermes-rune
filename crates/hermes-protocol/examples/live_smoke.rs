@@ -144,7 +144,7 @@ fn main() {
             Ok(Notice::UnsupportedServerRequest { method }) => {
                 eprintln!("unsupported server request: {method}");
             }
-            Ok(Notice::Closed { reason }) => {
+            Ok(Notice::Closed { reason, .. }) => {
                 eprintln!("connection closed: {reason}");
                 break;
             }

@@ -2695,6 +2695,9 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
     if let Some(pending) = &state.pending_approval {
         column = column.child(approval_card(pending, p));
     }
+    if let Some(pending) = &state.pending_clarify {
+        column = column.child(clarify_card(pending, state, p));
+    }
     let viewport = col()
         .key(transcript_key)
         .w_full()
@@ -5820,6 +5823,174 @@ fn approval_card(pending: &crate::state::PendingApproval, p: &Palette) -> El {
         );
     }
     card.child(choices)
+}
+
+fn clarify_card(pending: &crate::state::PendingClarify, state: &State, p: &Palette) -> El {
+    let total = pending.questions.len();
+    let mut card = col()
+        .key("clarify-card")
+        .role("alert")
+        .w_full()
+        .gap(10.0)
+        .px(16.0)
+        .py(14.0)
+        .radius(13.0)
+        .fill(p.panel)
+        .border(1.0, p.accent)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(el().size(8.0, 8.0).radius(4.0).fill(p.accent))
+                .child(
+                    text("CLARIFY")
+                        .font(TextStyle::new(11.0, 700.0).lh(15.0))
+                        .color(p.accent),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    text(if total > 1 {
+                        format!("{total} questions")
+                    } else {
+                        "gateway question".to_owned()
+                    })
+                    .font(CODE_LABEL)
+                    .color(p.text_faint),
+                ),
+        );
+
+    for (index, question) in pending.questions.iter().enumerate() {
+        let mut block = col()
+            .key(format!("clarify-question-{index}"))
+            .w_full()
+            .gap(8.0);
+        if total > 1 {
+            block = block.child(
+                text(format!("Question {} of {total}", index + 1))
+                    .font(CODE_LABEL)
+                    .color(p.text_faint),
+            );
+        }
+        block = block.child(
+            text(question.question.clone())
+                .w_full()
+                .wrap()
+                .font(BODY_STRONG)
+                .color(p.text),
+        );
+        if !question.choices.is_empty() {
+            let mut choices = row().w_full().gap(8.0).flex_wrap();
+            for (choice_index, choice) in question.choices.iter().enumerate() {
+                let selected = pending.is_selected(&question.qid, choice);
+                let qid = question.qid.clone();
+                let value = choice.clone();
+                let label = choice.clone();
+                choices = choices.child(
+                    el().key(format!("clarify-choice-{index}-{choice_index}"))
+                        .role("button")
+                        .label(label.clone())
+                        .focusable(true)
+                        .press_on_return()
+                        .px(12.0)
+                        .py(7.0)
+                        .radius(9.0)
+                        .fill(if selected { p.accent } else { p.panel_alt })
+                        .border(1.0, if selected { p.accent } else { p.border })
+                        .hover_fill(if selected { p.accent } else { p.hover })
+                        .on_press(move |s: &mut State| s.clarify_select_choice(&qid, &value))
+                        .child(
+                            text(if selected {
+                                format!("✓ {label}")
+                            } else {
+                                label
+                            })
+                            .font(SMALL_STRONG)
+                            .color(if selected {
+                                p.accent_text
+                            } else {
+                                p.text
+                            }),
+                        ),
+                );
+            }
+            block = block.child(choices);
+        }
+        let draft_key = pending.draft_key(&question.qid);
+        let empty = TextEdit::new("");
+        let draft = state.clarify_draft(&draft_key).unwrap_or(&empty);
+        let edit_key = draft_key.clone();
+        block = block.child(
+            text_input(draft, TextStyle::new(13.0, 400.0).lh(18.0))
+                .key(format!("clarify-input-{index}"))
+                .label(format!("Answer for {}", question.question))
+                .placeholder(
+                    if question.choices.is_empty() {
+                        "Type your answer…"
+                    } else {
+                        "Or type a different answer…"
+                    },
+                    p.text_faint,
+                )
+                .color(p.text)
+                .selection_color(p.selection)
+                .w_full()
+                .min_h(34.0)
+                .px(9.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(p.panel_alt)
+                .border(1.0, p.border_soft)
+                .on_edit(move |s: &mut State| s.clarify_draft_mut(&edit_key)),
+        );
+        card = card.child(block);
+    }
+
+    if let Some(error) = &pending.error {
+        card = card.child(
+            text(error.clone())
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.danger),
+        );
+    }
+
+    let actions = row()
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(
+            el().key("clarify-submit")
+                .role("button")
+                .label("Send answer")
+                .focusable(true)
+                .press_on_return()
+                .px(14.0)
+                .py(8.0)
+                .radius(9.0)
+                .fill(p.accent)
+                .border(1.0, p.accent)
+                .hover_fill(p.accent)
+                .on_press(|s: &mut State| s.submit_clarify())
+                .child(text("Send answer").font(SMALL_STRONG).color(p.accent_text)),
+        )
+        .child(
+            el().key("clarify-skip")
+                .role("button")
+                .label("Skip question")
+                .focusable(true)
+                .press_on_return()
+                .px(14.0)
+                .py(8.0)
+                .radius(9.0)
+                .fill(p.panel_alt)
+                .border(1.0, p.border)
+                .hover_fill(p.hover)
+                .on_press(|s: &mut State| s.skip_clarify())
+                .child(text("Skip").font(SMALL_STRONG).color(p.text)),
+        );
+    card.child(actions)
 }
 
 fn attach_button(state: &State, p: &Palette) -> El {

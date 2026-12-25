@@ -7,35 +7,38 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hermes_protocol::requests::{
-    approval_respond_params, archive_mutate_params, branch_mutate_params, clarify_skip_params,
-    compress_mutate_params, create_session_params_with_selection, delete_mutate_params,
-    events_since_params, fast_config_set_params, file_attach_data_url_params, fresh_id,
-    image_attach_bytes_params, interrupt_params, model_mutate_confirm_params, model_mutate_params,
-    model_options_params, profile_bot_meta_params, profile_clear_asset_params,
-    profile_create_params, profile_describe_params, profile_description_params,
-    profile_get_asset_params, profile_mcp_servers_params, profile_model_params,
-    profile_set_asset_params, profile_skills_params, profile_soul_params, profile_toolsets_params,
-    profiles_list_params, reasoning_mutate_params, reattach_session_params, rename_mutate_params,
-    resume_session_params, rewind_mutate_params, session_delete_params, session_list_params,
+    approval_respond_params, archive_mutate_params, branch_mutate_params, clarify_lock_params,
+    clarify_respond_params, clarify_skip_params, compress_mutate_params,
+    create_session_params_with_selection, delete_mutate_params, events_since_params,
+    fast_config_set_params, file_attach_data_url_params, fresh_id, image_attach_bytes_params,
+    interrupt_params, model_mutate_confirm_params, model_mutate_params, model_options_params,
+    profile_bot_meta_params, profile_clear_asset_params, profile_create_params,
+    profile_describe_params, profile_description_params, profile_get_asset_params,
+    profile_mcp_servers_params, profile_model_params, profile_set_asset_params,
+    profile_skills_params, profile_soul_params, profile_toolsets_params, profiles_list_params,
+    reasoning_mutate_params, reattach_session_params, rename_mutate_params, resume_session_params,
+    rewind_mutate_params, session_delete_params, session_list_params,
     show_reasoning_config_set_params, steer_params, submit_prompt_params,
     submit_prompt_params_with_attachments,
 };
 use hermes_protocol::{
-    ApprovalRequest, AttachedImageResult, AuthProvider, ClientIdentity, ConfigFieldSchema,
-    ConfigSchemaResponse, ConfigSetReceipt, Connection, Endpoint, Entry, FileAttachResult,
-    GatewayClient, GatewayEvent, LocalGatewayAccess, McpServerEntry, ModelCapabilities,
-    ModelMutationReceipt, ModelOptionsResult, ModelProvider, Notice, ProfileModelPin, ProfileRow,
-    ProfilesConfigureResult, ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult,
-    ProfilesListResult, ProfilesSetAssetResult, PromptSubmitResult, ProtocolError,
-    SessionCompressResult, SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult,
-    SessionInfoLite, SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow,
-    SkillEntry, Timeline, ToolsetEntry, base64_data_url, decode_data_url, encode_base64,
-    encode_path_segment, flatten_project_sessions, import_hermes_session,
-    list_local_gateway_sessions, list_remote_sessions_for_profile, probe_remote_auth,
-    profile_rest_request, read_gateway_media_for, resolve_target, sign_in_remote_with_provider,
+    ApprovalRequest, AttachedImageResult, AuthProvider, ClarifyPrompt, ClarifyQuestion,
+    ClientIdentity, ConfigFieldSchema, ConfigSchemaResponse, ConfigSetReceipt, Connection,
+    Endpoint, Entry, FileAttachResult, GatewayClient, GatewayEvent, LocalGatewayAccess,
+    McpServerEntry, ModelCapabilities, ModelMutationReceipt, ModelOptionsResult, ModelProvider,
+    Notice, ProfileModelPin, ProfileRow, ProfilesConfigureResult, ProfilesCreateResult,
+    ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
+    PromptSubmitResult, ProtocolError, SessionCompressResult, SessionCorrectionResult,
+    SessionCreateResult, SessionEventsSinceResult, SessionInfoLite, SessionListResult,
+    SessionMessagesResult, SessionResumeResult, SessionRow, SkillEntry, Timeline, ToolsetEntry,
+    base64_data_url, decode_data_url, encode_base64, encode_path_segment, flatten_project_sessions,
+    import_hermes_session, list_local_gateway_sessions, list_remote_sessions_for_profile,
+    probe_remote_auth, profile_rest_request, read_gateway_media_for, resolve_target,
+    sign_in_remote_with_provider,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -119,6 +122,91 @@ pub enum ApprovalReply {
 pub struct PendingApproval {
     pub reply: ApprovalReply,
     pub request: ApprovalRequest,
+}
+
+#[derive(Debug, Clone)]
+pub enum ClarifyReply {
+    /// Fixture card; answering only updates local state.
+    Demo,
+    /// Canonical gateway: a `clarify.request` event answered with `clarify.respond` (single
+    /// question) or one `clarify.lock` per question (batch).
+    Canonical {
+        prompt_id: String,
+        execution_generation: i64,
+        /// Runtime session id that owns this prompt; answers must be sent for this runtime,
+        /// never re-read from whatever session happens to be active later.
+        runtime: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingClarify {
+    pub reply: ClarifyReply,
+    pub prompt_id: String,
+    pub questions: Vec<ClarifyQuestion>,
+    /// True when the payload carried a batch `questions[]` array (answered with `clarify.lock`).
+    pub batch: bool,
+    /// Picked choice or free-text answer keyed by question id.
+    pub answers: HashMap<String, String>,
+    /// Selected choices of a multi-select question keyed by question id.
+    pub selections: HashMap<String, Vec<String>>,
+    /// Question ids already locked on the gateway (snapshot `answers` or successful
+    /// `clarify.lock` calls), skipped on retry.
+    pub locked_qids: HashSet<String>,
+    pub error: Option<String>,
+}
+
+impl PendingClarify {
+    fn new(reply: ClarifyReply, mut request: ClarifyPrompt) -> Self {
+        let prompt_id = match &reply {
+            ClarifyReply::Demo => request.prompt_id.clone(),
+            ClarifyReply::Canonical { prompt_id, .. } => prompt_id.clone(),
+        };
+        request.prompt_id = prompt_id.clone();
+        let batch = request.is_batch();
+        let questions = request.normalized_questions();
+        let mut answers = HashMap::new();
+        let mut selections = HashMap::new();
+        let mut locked_qids = HashSet::new();
+        for question in &questions {
+            let Some(locked) = request.answers.get(&question.qid) else {
+                continue;
+            };
+            locked_qids.insert(question.qid.clone());
+            if question.allows_multiple() {
+                let values = serde_json::from_str::<Vec<String>>(locked)
+                    .unwrap_or_else(|_| vec![locked.clone()]);
+                selections.insert(question.qid.clone(), values);
+            } else {
+                answers.insert(question.qid.clone(), locked.clone());
+            }
+        }
+        Self {
+            reply,
+            prompt_id,
+            questions,
+            batch,
+            answers,
+            selections,
+            locked_qids,
+            error: None,
+        }
+    }
+
+    pub fn draft_key(&self, qid: &str) -> String {
+        format!("{}:{qid}", self.prompt_id)
+    }
+
+    pub fn is_selected(&self, qid: &str, choice: &str) -> bool {
+        let question = self.questions.iter().find(|question| question.qid == qid);
+        if question.is_some_and(ClarifyQuestion::allows_multiple) {
+            self.selections
+                .get(qid)
+                .is_some_and(|selected| selected.iter().any(|value| value == choice))
+        } else {
+            self.answers.get(qid).is_some_and(|value| value == choice)
+        }
+    }
 }
 
 /// A provider/model pair selected in the picker.
@@ -415,6 +503,11 @@ pub struct State {
     /// so the main pane keeps the Connecting view instead of flashing the empty-chat welcome.
     pub loading_initial_chat: bool,
     pub pending_approval: Option<PendingApproval>,
+    pub pending_clarify: Option<PendingClarify>,
+    pending_clarifies: VecDeque<PendingClarify>,
+    clarify_drafts: HashMap<String, TextEdit>,
+    /// Prompt ids already settled by the gateway; late RPC failures must not resurrect them.
+    pub settled_clarify_ids: HashSet<String>,
     pub sign_in: Option<SignInState>,
     // ── multi-profile / bots ────────────────────────────────────────────────────────────────
     pub profile: String,
@@ -541,6 +634,15 @@ pub struct State {
     /// monotonic seq watermark deduplicates the overlap without skipping a gap.
     buffering_events: bool,
     buffered_events: VecDeque<GatewayEvent>,
+    /// A `session.replay_gap` arrived and the transcript must be refreshed from a fresh snapshot
+    /// instead of silently missing events.
+    replay_gap_pending: bool,
+    /// Refresh attempts performed for replay gaps on this session selection/connection; at most
+    /// one automatic refresh is allowed to avoid a snapshot/gap loop.
+    replay_gap_refreshes: u8,
+    /// True while a `session.events.since` answer and parked live frames are being applied, so a
+    /// replay-gap refresh waits for the current replay pass to finish.
+    applying_replay: bool,
     /// A prompt we rendered optimistically is waiting for its own `message.start`. Any other
     /// `message.start` on the selected session belongs to another client and has no local user row.
     own_prompt_pending: bool,
@@ -573,6 +675,8 @@ pub struct State {
     /// connection reattaches it from a fresh snapshot instead of showing a stale transcript.
     pending_resume: bool,
     reconnect_attempt: u32,
+    /// Per-client seed mixed into reconnect backoff jitter so clients do not redial together.
+    reconnect_jitter_seed: u64,
     /// True while start_connect is running an attempt scheduled by the reconnect backoff.
     auto_reconnect: bool,
     models_seq: u64,
@@ -581,6 +685,48 @@ pub struct State {
     model_option_seq: u64,
     next_attachment_id: u64,
     session_action_seq: u64,
+}
+
+/// Base reconnect delay before per-attempt deterministic jitter.
+fn reconnect_base_delay_ms(attempt: u32) -> u64 {
+    match attempt {
+        0 | 1 => 500,
+        2 => 1_000,
+        3 => 2_000,
+        4 => 3_000,
+        5 => 5_000,
+        6 => 8_000,
+        _ => 10_000,
+    }
+}
+
+static NEXT_CLIENT_SEED: AtomicU64 = AtomicU64::new(1);
+
+fn mix64(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    value ^ (value >> 31)
+}
+
+fn fresh_reconnect_seed() -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let pid = u64::from(std::process::id());
+    let counter = NEXT_CLIENT_SEED.fetch_add(1, Ordering::Relaxed);
+    mix64(now ^ pid.rotate_left(32) ^ counter.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+}
+
+/// Capped exponential backoff with per-client jitter so multiple clients do not redial a
+/// restarted gateway in lockstep.
+fn reconnect_backoff(attempt: u32, client_seed: u64) -> Duration {
+    let base = reconnect_base_delay_ms(attempt);
+    let seed_jitter = mix64(client_seed) % 250;
+    let attempt_spread = (u64::from(attempt).wrapping_mul(137)) % 250;
+    let jitter = (seed_jitter + attempt_spread) % 250;
+    Duration::from_millis(base + jitter)
 }
 
 impl State {
@@ -624,6 +770,10 @@ impl State {
             loading_history: false,
             loading_initial_chat: false,
             pending_approval: None,
+            pending_clarify: None,
+            pending_clarifies: VecDeque::new(),
+            clarify_drafts: HashMap::new(),
+            settled_clarify_ids: HashSet::new(),
             sign_in: None,
             profile: "default".to_owned(),
             profiles: Vec::new(),
@@ -724,6 +874,9 @@ impl State {
             replay_seq: 0,
             buffering_events: false,
             buffered_events: VecDeque::new(),
+            replay_gap_pending: false,
+            replay_gap_refreshes: 0,
+            applying_replay: false,
             own_prompt_pending: false,
             external_turn: false,
             external_turn_insert_at: None,
@@ -746,6 +899,7 @@ impl State {
             auto_selected: false,
             pending_resume: false,
             reconnect_attempt: 0,
+            reconnect_jitter_seed: fresh_reconnect_seed(),
             auto_reconnect: false,
             models_seq: 0,
             active_model_seq: 0,
@@ -838,6 +992,7 @@ impl State {
             return;
         }
         self.history_seq = self.history_seq.wrapping_add(1);
+        self.replay_gap_refreshes = 0;
         self.profile = name.to_owned();
         self.profile_picker_open = false;
         self.selected = None;
@@ -850,6 +1005,7 @@ impl State {
         self.stream_reveal.clear();
         self.image_viewer = None;
         self.pending_approval = None;
+        self.clear_clarify_prompts();
         self.pending_resume = false;
         self.busy = false;
         self.can_stop = false;
@@ -4462,6 +4618,8 @@ impl State {
         self.transcript_refresh_seq = self.transcript_refresh_seq.wrapping_add(1);
         self.buffering_events = false;
         self.buffered_events.clear();
+        self.replay_gap_pending = false;
+        self.applying_replay = false;
         self.own_prompt_pending = false;
         self.external_turn = false;
         self.external_turn_insert_at = None;
@@ -4914,6 +5072,7 @@ impl State {
         }
         self.connect_gen += 1;
         let generation = self.connect_gen;
+        self.replay_gap_refreshes = 0;
         // Invalidate all in-flight work from the previous connection.
         self.sessions_seq += 1;
         self.history_seq += 1;
@@ -4936,6 +5095,7 @@ impl State {
         self.loading_initial_chat = false;
         self.loading_more_sessions = false;
         self.pending_approval = None;
+        self.clear_clarify_prompts();
         self.runtime_session = None;
         self.execution_generation = None;
         self.session_revision = None;
@@ -5117,6 +5277,7 @@ impl State {
                 s.loading_initial_chat = s.selected.is_none() && !s.auto_selected;
                 s.loading_more_sessions = false;
                 s.pending_approval = None;
+                s.clear_clarify_prompts();
                 s.timeline.finalize_streaming();
                 let should_resume = s.pending_resume && s.selected.is_some();
                 s.pending_resume = false;
@@ -5189,8 +5350,11 @@ impl State {
         self.loading_initial_chat = false;
         self.loading_more_sessions = false;
         self.pending_approval = None;
+        self.clear_clarify_prompts();
         self.buffering_events = false;
         self.buffered_events.clear();
+        self.replay_gap_pending = false;
+        self.applying_replay = false;
         self.transcript_refresh_seq = self.transcript_refresh_seq.wrapping_add(1);
         self.own_prompt_pending = false;
         self.external_turn = false;
@@ -5203,20 +5367,12 @@ impl State {
         {
             self.reconnect_attempt += 1;
             let attempt = self.reconnect_attempt;
-            let delay_ms: u64 = match attempt {
-                1 => 500,
-                2 => 1_000,
-                3 => 2_000,
-                4 => 3_000,
-                5 => 5_000,
-                6 => 8_000,
-                _ => 10_000,
-            };
-            let delay = Duration::from_millis(delay_ms);
+            let delay = reconnect_backoff(attempt, self.reconnect_jitter_seed);
+            let delay_ms = delay.as_millis() as u64;
             let wait = if delay_ms < 1_000 {
                 format!("{delay_ms} ms")
             } else {
-                format!("{} s", delay_ms / 1_000)
+                format!("{:.2} s", delay.as_secs_f64())
             };
             self.phase = Phase::Connecting;
             self.error = None;
@@ -6093,9 +6249,12 @@ impl State {
         self.loading_more_sessions = false;
         self.buffering_events = true;
         self.buffered_events.clear();
+        self.replay_gap_pending = false;
+        self.applying_replay = false;
         self.runtime_session = None;
         self.execution_generation = None;
         self.pending_approval = None;
+        self.clear_clarify_prompts();
         self.busy = false;
         self.can_stop = false;
         self.error = None;
@@ -6189,8 +6348,10 @@ impl State {
         self.busy = running;
         self.can_stop = running && self.execution_generation.is_some();
         self.pending_approval = None;
+        self.clear_clarify_prompts();
+        self.replay_gap_pending = false;
         // Outstanding prompts arrive inside the snapshot on canonical owners; feed them through
-        // the same handler as live events so an approval card is restored (or a clarify skipped).
+        // the same handler as live events so approval and clarify cards are restored.
         for prompt in prompts {
             let Some(kind) = prompt
                 .get("kind")
@@ -6264,6 +6425,39 @@ impl State {
         }
     }
 
+    /// A `session.replay_gap` means the gateway's replay ring cannot fill the gap. Refresh the
+    /// attached session from a full snapshot instead of continuing with a transcript that may be
+    /// missing events; without a live connection the note points the user at reopening it.
+    fn refresh_after_replay_gap(&mut self) {
+        if !self.replay_gap_pending {
+            return;
+        }
+        self.replay_gap_pending = false;
+        let can_refresh = self.phase == Phase::Ready
+            && self.selected.is_some()
+            && self.runtime_session.is_some()
+            && self.client.is_some()
+            && self.handle.is_some()
+            && !self.loading_history
+            && self.replay_gap_refreshes == 0;
+        if can_refresh {
+            self.replay_gap_refreshes = self.replay_gap_refreshes.saturating_add(1);
+            self.note = Some("Refreshing the session after a replay gap…".to_owned());
+            self.resume_active_session();
+            if !self.loading_history {
+                self.note = Some(
+                    "The gateway could not replay every missed event; reopen the session to refresh."
+                        .to_owned(),
+                );
+            }
+        } else {
+            self.note = Some(
+                "The gateway could not replay every missed event; reopen the session to refresh."
+                    .to_owned(),
+            );
+        }
+    }
+
     fn drain_buffered_events(&mut self) {
         self.buffering_events = false;
         let buffered: Vec<GatewayEvent> = self.buffered_events.drain(..).collect();
@@ -6277,6 +6471,7 @@ impl State {
     /// sequence watermark drops duplicates between the two streams without creating a gap.
     fn finish_event_replay(&mut self, result: Result<SessionEventsSinceResult, ProtocolError>) {
         self.buffering_events = false;
+        self.applying_replay = true;
         let buffered: Vec<GatewayEvent> = self.buffered_events.drain(..).collect();
         match result {
             Ok(replay) => {
@@ -6299,7 +6494,9 @@ impl State {
                             count += 1;
                         }
                     }
-                    if replay.latest_seq > self.last_event_seq.unwrap_or(0) {
+                    if !self.replay_gap_pending
+                        && replay.latest_seq > self.last_event_seq.unwrap_or(0)
+                    {
                         self.last_event_seq = Some(replay.latest_seq);
                     }
                     if count > 0 && self.error.is_none() {
@@ -6317,6 +6514,10 @@ impl State {
         for event in buffered {
             self.handle_event(event);
         }
+        self.applying_replay = false;
+        if self.replay_gap_pending {
+            self.refresh_after_replay_gap();
+        }
     }
 
     /// Open a stored session and attach its live event stream from a full `session.resume`
@@ -6330,6 +6531,8 @@ impl State {
         self.busy = false;
         self.can_stop = false;
         self.pending_approval = None;
+        self.clear_clarify_prompts();
+        self.replay_gap_refreshes = 0;
         self.pending_resume = false;
         self.reconnect_attempt = 0;
         self.auto_reconnect = false;
@@ -6369,15 +6572,19 @@ impl State {
         self.selected = Some(id.to_owned());
         self.runtime_session = None;
         self.execution_generation = None;
+        self.replay_gap_refreshes = 0;
         self.title = row.display_title().to_owned();
         self.timeline = Timeline::new();
         self.reset_transcript_render_window();
         self.pending_approval = None;
+        self.clear_clarify_prompts();
         self.error = None;
         self.note = None;
         self.loading_history = true;
         self.buffering_events = true;
         self.buffered_events.clear();
+        self.replay_gap_pending = false;
+        self.applying_replay = false;
         self.history_seq += 1;
         let seq = self.history_seq;
         let generation = self.connect_gen;
@@ -6422,6 +6629,7 @@ impl State {
         if matches!(self.phase, Phase::SignInRequired | Phase::Connecting) {
             return;
         }
+        self.replay_gap_refreshes = 0;
         self.busy = false;
         self.can_stop = false;
         self.pending_resume = false;
@@ -6454,6 +6662,7 @@ impl State {
         self.clear_tool_action_preview();
         self.draft.clear();
         self.pending_approval = None;
+        self.clear_clarify_prompts();
         self.error = None;
         self.note = None;
         self.loading_history = false;
@@ -6634,6 +6843,7 @@ impl State {
         self.stream_reveal.clear();
         self.image_viewer = None;
         self.pending_approval = None;
+        self.clear_clarify_prompts();
         self.pending_resume = false;
         self.attachments.clear();
         self.editing = None;
@@ -7043,6 +7253,7 @@ impl State {
         self.busy = true;
         self.can_stop = false;
         self.pending_approval = None;
+        self.clear_clarify_prompts();
         self.note = Some("Starting Hermes…".to_owned());
 
         let turn = TurnRequest {
@@ -7451,6 +7662,7 @@ impl State {
                         s.can_stop = false;
                         s.note = Some("Stopped.".to_owned());
                         s.pending_approval = None;
+                        s.clear_clarify_prompts();
                         s.timeline.finalize_streaming();
                     }
                     Err(error) => {
@@ -7541,6 +7753,290 @@ impl State {
         }
     }
 
+    pub fn clarify_draft(&self, key: &str) -> Option<&TextEdit> {
+        self.clarify_drafts.get(key)
+    }
+
+    pub fn clarify_draft_mut(&mut self, key: &str) -> &mut TextEdit {
+        self.clarify_drafts
+            .entry(key.to_owned())
+            .or_insert_with(|| TextEdit::new(""))
+    }
+
+    /// Pick or toggle a choice on the open clarify card. Single-select replaces the answer;
+    /// multi-select toggles membership. Choosing a choice clears any typed override.
+    pub fn clarify_select_choice(&mut self, qid: &str, choice: &str) {
+        let Some(pending) = self.pending_clarify.as_mut() else {
+            return;
+        };
+        let Some(question) = pending
+            .questions
+            .iter()
+            .find(|question| question.qid == qid)
+            .cloned()
+        else {
+            return;
+        };
+        let draft_key = pending.draft_key(qid);
+        pending.error = None;
+        if question.allows_multiple() {
+            let selected = pending.selections.entry(qid.to_owned()).or_default();
+            if let Some(position) = selected.iter().position(|value| value == choice) {
+                selected.remove(position);
+            } else {
+                selected.push(choice.to_owned());
+            }
+            pending.answers.remove(qid);
+        } else {
+            if pending
+                .answers
+                .get(qid)
+                .is_some_and(|existing| existing == choice)
+            {
+                pending.answers.remove(qid);
+            } else {
+                pending.answers.insert(qid.to_owned(), choice.to_owned());
+            }
+            pending.selections.remove(qid);
+        }
+        self.clarify_drafts.remove(&draft_key);
+    }
+
+    pub fn submit_clarify(&mut self) {
+        self.answer_clarify(false);
+    }
+
+    pub fn skip_clarify(&mut self) {
+        self.answer_clarify(true);
+    }
+
+    fn clarify_answer_for(&self, pending: &PendingClarify, qid: &str) -> Option<String> {
+        if let Some(draft) = self.clarify_drafts.get(&pending.draft_key(qid)) {
+            let text = draft.text.trim();
+            if !text.is_empty() {
+                return Some(text.to_owned());
+            }
+        }
+        let question = pending
+            .questions
+            .iter()
+            .find(|question| question.qid == qid)?;
+        if question.allows_multiple() {
+            let selected = pending
+                .selections
+                .get(qid)
+                .filter(|selected| !selected.is_empty())?;
+            return Some(serde_json::to_string(selected).unwrap_or_default());
+        }
+        pending
+            .answers
+            .get(qid)
+            .map(|answer| answer.trim())
+            .filter(|answer| !answer.is_empty())
+            .map(str::to_owned)
+    }
+
+    fn record_clarify_answer(
+        &mut self,
+        pending: &PendingClarify,
+        answers: &[(String, Option<String>)],
+        skipped: bool,
+    ) {
+        if skipped && answers.iter().all(|(_, answer)| answer.is_none()) {
+            let questions = pending
+                .questions
+                .iter()
+                .map(|question| question.question.clone())
+                .collect::<Vec<_>>()
+                .join(" / ");
+            self.timeline
+                .push_notice(format!("Clarify skipped: {questions}"));
+            return;
+        }
+        let lines: Vec<String> = pending
+            .questions
+            .iter()
+            .map(|question| {
+                let answer = answers
+                    .iter()
+                    .find(|(qid, _)| qid == &question.qid)
+                    .and_then(|(_, answer)| answer.clone());
+                match answer {
+                    Some(answer) => format!("{} — {}", question.question, answer),
+                    None => format!("{} — skipped", question.question),
+                }
+            })
+            .collect();
+        self.timeline
+            .push_notice(format!("Clarify: {}", lines.join("; ")));
+    }
+
+    fn answer_clarify(&mut self, skip: bool) {
+        let Some(pending) = self.pending_clarify.take() else {
+            return;
+        };
+        let answers: Vec<(String, Option<String>)> = pending
+            .questions
+            .iter()
+            .map(|question| {
+                let answer = if skip {
+                    None
+                } else {
+                    self.clarify_answer_for(&pending, &question.qid)
+                };
+                (question.qid.clone(), answer)
+            })
+            .collect();
+        let any_answer = answers.iter().any(|(_, answer)| answer.is_some());
+        if !pending.batch && !skip && !any_answer {
+            let mut pending = pending;
+            pending.error = Some("Choose an option or type an answer first.".to_owned());
+            self.pending_clarify = Some(pending);
+            return;
+        }
+        if self.demo || matches!(pending.reply, ClarifyReply::Demo) {
+            for question in &pending.questions {
+                self.clarify_drafts
+                    .remove(&pending.draft_key(&question.qid));
+            }
+            self.record_clarify_answer(&pending, &answers, skip || !any_answer);
+            self.pending_clarify = self.pending_clarifies.pop_front();
+            self.note = Some(
+                if skip || !any_answer {
+                    "Demo: skipped the clarify question (nothing was sent)."
+                } else {
+                    "Demo: answered the clarify question (nothing was sent)."
+                }
+                .to_owned(),
+            );
+            return;
+        }
+        let ClarifyReply::Canonical {
+            prompt_id,
+            execution_generation,
+            runtime,
+        } = pending.reply.clone()
+        else {
+            unreachable!("handled demo above");
+        };
+        if self.runtime_session.as_deref() != Some(runtime.as_str()) {
+            self.pending_clarify = Some(pending);
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            self.pending_clarify = Some(pending);
+            return;
+        };
+        let connection_generation = self.connect_gen;
+        let selected = self.selected.clone();
+        let batch = pending.batch;
+        let retry_template = pending.clone();
+        let answers_for_task = answers.clone();
+        let batch_answers = pending_clarify_locks(&answers, &pending.locked_qids);
+        let runtime_for_ui = runtime.clone();
+        let selected_for_ui = selected.clone();
+        let spawned = rune::task::spawn("hermes clarify answer", move || {
+            let mut retry = retry_template;
+            let result: Result<(), ProtocolError> = if batch {
+                let mut outcome = Ok(());
+                for (qid, answer) in &batch_answers {
+                    let params = clarify_lock_params(&prompt_id, qid, answer.as_deref());
+                    match client.request("clarify.lock", params) {
+                        Ok(_) => {
+                            retry.locked_qids.insert(qid.clone());
+                        }
+                        Err(error) => {
+                            outcome = Err(error);
+                            break;
+                        }
+                    }
+                }
+                outcome
+            } else if skip {
+                client
+                    .request(
+                        "clarify.respond",
+                        clarify_skip_params(&runtime, execution_generation, &prompt_id),
+                    )
+                    .map(|_| ())
+            } else {
+                let answer = answers_for_task
+                    .first()
+                    .and_then(|(_, answer)| answer.clone())
+                    .unwrap_or_default();
+                client
+                    .request(
+                        "clarify.respond",
+                        clarify_respond_params(&runtime, execution_generation, &prompt_id, &answer),
+                    )
+                    .map(|_| ())
+            };
+            let pending = retry;
+            let _ = handle.update(move |s, tx| {
+                s.apply_clarify_answer_outcome(
+                    &runtime_for_ui,
+                    selected_for_ui.as_deref(),
+                    connection_generation,
+                    pending,
+                    skip,
+                    result,
+                );
+                tx.instant();
+            });
+        });
+        if spawned.is_ok() {
+            self.record_clarify_answer(&pending, &answers, skip || !any_answer);
+            for question in &pending.questions {
+                self.clarify_drafts
+                    .remove(&pending.draft_key(&question.qid));
+            }
+            self.pending_clarify = self.pending_clarifies.pop_front();
+        } else {
+            self.restore_failed_clarify(pending, "Clarify answer could not start.".to_owned());
+        }
+    }
+
+    fn apply_clarify_answer_outcome(
+        &mut self,
+        runtime: &str,
+        selected: Option<&str>,
+        connection_generation: u64,
+        pending: PendingClarify,
+        skipped: bool,
+        result: Result<(), ProtocolError>,
+    ) {
+        if self.connect_gen != connection_generation
+            || self.runtime_session.as_deref() != Some(runtime)
+            || self.selected.as_deref() != selected
+        {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                self.note = Some(
+                    if skipped {
+                        "Skipped the clarify question."
+                    } else {
+                        "Answered the clarify question."
+                    }
+                    .to_owned(),
+                );
+                self.error = None;
+            }
+            Err(error) => {
+                if self.settled_clarify_ids.contains(&pending.prompt_id) {
+                    return;
+                }
+                let message = format!(
+                    "Clarify answer was not delivered: {}",
+                    friendly_error(&error)
+                );
+                self.error = Some(message.clone());
+                self.restore_failed_clarify(pending, message);
+            }
+        }
+    }
+
     fn handle_notice(&mut self, notice: Notice) {
         match notice {
             Notice::Event(event) => self.handle_event(event),
@@ -7585,7 +8081,7 @@ impl State {
                     "Gateway asked for unsupported request `{method}`; the spike declined it."
                 ));
             }
-            Notice::Closed { reason } => {
+            Notice::Closed { reason, .. } => {
                 // Keep the section visible; reconnecting reattaches it from a fresh snapshot.
                 self.model_picker_open = false;
                 self.model_options_open = false;
@@ -7595,6 +8091,7 @@ impl State {
                     self.pending_resume = true;
                 }
                 self.pending_approval = None;
+                self.clear_clarify_prompts();
                 self.timeline.finalize_streaming();
                 let message = format!("Connection lost: {}", clip(&reason, 160));
                 self.fail_connect_attempt(true, message);
@@ -7629,28 +8126,39 @@ impl State {
             self.buffered_events.push_back(event);
             return;
         }
-        if let Some(seq) = event.seq {
-            let seq = seq as i64;
-            let same_epoch = match (&event.replay_epoch, &self.replay_epoch) {
-                (Some(event_epoch), Some(current)) => event_epoch == current,
-                _ => true,
-            };
-            if !same_epoch {
-                self.last_event_seq = None;
-                self.replay_epoch = event.replay_epoch.clone();
+        // Watermarks belong to the attached session: an event for another session must not
+        // advance (or deduplicate against) the active transcript's replay cursor.
+        let tracks_cursor = match event.session_id.as_deref() {
+            Some(session_id) => self.runtime_session.as_deref() == Some(session_id),
+            None => true,
+        };
+        if tracks_cursor {
+            if let Some(seq) = event.seq {
+                let seq = seq as i64;
+                let same_epoch = match (&event.replay_epoch, &self.replay_epoch) {
+                    (Some(event_epoch), Some(current)) => event_epoch == current,
+                    _ => true,
+                };
+                if !same_epoch {
+                    self.last_event_seq = None;
+                    self.replay_epoch = event.replay_epoch.clone();
+                }
+                if self.last_event_seq.is_some_and(|last| seq <= last) {
+                    return;
+                }
+                self.last_event_seq = Some(seq);
             }
-            if self.last_event_seq.is_some_and(|last| seq <= last) {
-                return;
+            if let Some(epoch) = &event.replay_epoch
+                && self.replay_epoch.as_deref() != Some(epoch.as_str())
+            {
+                self.replay_epoch = Some(epoch.clone());
             }
-            self.last_event_seq = Some(seq);
-        }
-        if let Some(epoch) = &event.replay_epoch
-            && self.replay_epoch.as_deref() != Some(epoch.as_str())
-        {
-            self.replay_epoch = Some(epoch.clone());
         }
         self.handle_event_inner(event);
         self.sync_media();
+        if self.replay_gap_pending && !self.applying_replay {
+            self.refresh_after_replay_gap();
+        }
     }
 
     fn handle_event_inner(&mut self, event: GatewayEvent) {
@@ -7677,7 +8185,13 @@ impl State {
                 }
             }
             "clarify.request" => {
-                self.skip_canonical_clarify(&event, event_generation);
+                self.on_canonical_clarify_request(&event, event_generation);
+            }
+            "clarify.settled" => {
+                let prompt_id = event.payload.get("prompt_id").and_then(Value::as_str);
+                if let Some(prompt_id) = prompt_id {
+                    self.settle_clarify(prompt_id);
+                }
             }
             "session.info" | "session.updated" => {
                 if event.session_id.as_deref() == self.runtime_session.as_deref()
@@ -7744,10 +8258,17 @@ impl State {
                 }
             }
             "session.replay_gap" => {
-                self.note = Some(
-                    "The gateway could not replay every missed event; reopen the session to refresh."
-                        .to_owned(),
-                );
+                let for_active = event
+                    .session_id
+                    .as_deref()
+                    .is_none_or(|session_id| self.runtime_session.as_deref() == Some(session_id));
+                if for_active {
+                    self.replay_gap_pending = true;
+                    self.note = Some(
+                        "The gateway could not replay every missed event; refreshing the session snapshot…"
+                            .to_owned(),
+                    );
+                }
             }
             "message.start"
             | "message.delta"
@@ -7802,6 +8323,7 @@ impl State {
                     self.own_prompt_pending = false;
                     self.note = None;
                     self.pending_approval = None;
+                    self.clear_clarify_prompts();
                     let external = self.external_turn;
                     let insert_at = self.external_turn_insert_at.take();
                     self.external_turn = false;
@@ -7895,36 +8417,145 @@ impl State {
         }
     }
 
-    fn skip_canonical_clarify(&mut self, event: &GatewayEvent, event_generation: Option<i64>) {
+    fn on_canonical_clarify_request(
+        &mut self,
+        event: &GatewayEvent,
+        event_generation: Option<i64>,
+    ) {
         let Some(runtime) = self.runtime_session.clone() else {
             return;
         };
         if event.session_id.as_deref() != Some(runtime.as_str()) {
             return;
         }
-        let prompt_id = event
+        let Some(prompt_id) = event
             .payload
             .get("prompt_id")
             .and_then(Value::as_str)
-            .map(str::to_owned);
-        let generation = event
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+        else {
+            self.note = Some("Ignored a malformed clarify prompt (no prompt_id).".to_owned());
+            return;
+        };
+        if self.settled_clarify_ids.contains(&prompt_id)
+            || self
+                .pending_clarify
+                .as_ref()
+                .is_some_and(|pending| pending.prompt_id == prompt_id)
+            || self
+                .pending_clarifies
+                .iter()
+                .any(|pending| pending.prompt_id == prompt_id)
+        {
+            return;
+        }
+        let Some(generation) = event
             .payload
             .get("execution_generation")
             .and_then(Value::as_i64)
-            .or(event_generation);
-        let (Some(prompt_id), Some(generation), Some(client)) =
-            (prompt_id, generation, self.client.clone())
+            .or(event_generation)
         else {
+            self.note =
+                Some("Ignored a malformed clarify prompt (no execution_generation).".to_owned());
             return;
         };
-        let params = clarify_skip_params(&runtime, generation, &prompt_id);
+
+        let current = self.execution_generation;
+        self.note_generation(Some(generation));
+        if current.is_some_and(|current| generation < current) {
+            self.send_canonical_clarify_skip(&runtime, generation, &prompt_id);
+            self.note =
+                Some("Skipped a clarify question from an earlier execution generation.".to_owned());
+            return;
+        }
+
+        let request = match ClarifyPrompt::from_params(&event.payload) {
+            Ok(request) => request,
+            Err(error) => {
+                self.send_canonical_clarify_skip(&runtime, generation, &prompt_id);
+                self.note = Some(format!("Skipped a malformed clarify prompt ({error})."));
+                return;
+            }
+        };
+        let pending = PendingClarify::new(
+            ClarifyReply::Canonical {
+                prompt_id,
+                execution_generation: generation,
+                runtime: runtime.clone(),
+            },
+            request,
+        );
+        if pending.questions.is_empty() {
+            if let ClarifyReply::Canonical { prompt_id, .. } = &pending.reply {
+                self.send_canonical_clarify_skip(&runtime, generation, prompt_id);
+            }
+            self.note = Some("Skipped a clarify prompt with no question text.".to_owned());
+            return;
+        }
+        if self.pending_clarify.is_none() {
+            self.pending_clarify = Some(pending);
+            self.note = None;
+        } else {
+            self.pending_clarifies.push_back(pending);
+            self.note = Some("A new clarify question is waiting behind the open one.".to_owned());
+        }
+    }
+
+    fn send_canonical_clarify_skip(&self, runtime: &str, generation: i64, prompt_id: &str) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let params = clarify_skip_params(runtime, generation, prompt_id);
         let _ = rune::task::spawn("hermes clarify.respond", move || {
             let _ = client.request("clarify.respond", params);
         });
-        self.note = Some(
-            "Skipped a clarify question: the Phase 0 spike has no clarify UI. The agent was told the answer is empty."
-                .to_owned(),
-        );
+    }
+
+    fn settle_clarify(&mut self, prompt_id: &str) {
+        self.settled_clarify_ids.insert(prompt_id.to_owned());
+        if self
+            .pending_clarify
+            .as_ref()
+            .is_some_and(|pending| pending.prompt_id == prompt_id)
+        {
+            self.advance_clarify_queue();
+            return;
+        }
+        if let Some(position) = self
+            .pending_clarifies
+            .iter()
+            .position(|pending| pending.prompt_id == prompt_id)
+        {
+            self.pending_clarifies.remove(position);
+        }
+    }
+
+    fn advance_clarify_queue(&mut self) {
+        if let Some(done) = self.pending_clarify.take() {
+            for question in &done.questions {
+                self.clarify_drafts.remove(&done.draft_key(&question.qid));
+            }
+        }
+        self.pending_clarify = self.pending_clarifies.pop_front();
+    }
+
+    fn clear_clarify_prompts(&mut self) {
+        self.pending_clarify = None;
+        self.pending_clarifies.clear();
+        self.clarify_drafts.clear();
+        self.settled_clarify_ids.clear();
+    }
+
+    fn restore_failed_clarify(&mut self, mut pending: PendingClarify, message: String) {
+        if self.settled_clarify_ids.contains(&pending.prompt_id) {
+            return;
+        }
+        pending.error = Some(message);
+        if let Some(current) = self.pending_clarify.take() {
+            self.pending_clarifies.push_front(current);
+        }
+        self.pending_clarify = Some(pending);
     }
 
     fn send_canonical_approval(
@@ -7961,6 +8592,14 @@ impl State {
                 state.phase = Phase::Connecting;
                 state.host = "192.168.1.146:9119".to_owned();
                 state.title = "Connecting".to_owned();
+            }
+            "clarify" => {
+                state.selected = Some("demo-rust".to_owned());
+                state.title = "Porting the Hermes UI to Rune".to_owned();
+                state.timeline = demo_timeline();
+                state.busy = true;
+                state.can_stop = true;
+                state.pending_clarify = Some(demo_clarify());
             }
             "approval" => {
                 state.selected = Some("demo-rust".to_owned());
@@ -8198,6 +8837,16 @@ impl State {
     }
 }
 
+fn pending_clarify_locks(
+    answers: &[(String, Option<String>)],
+    locked_qids: &HashSet<String>,
+) -> Vec<(String, Option<String>)> {
+    answers
+        .iter()
+        .filter(|(qid, _)| !locked_qids.contains(qid))
+        .cloned()
+        .collect()
+}
 /// Fetch raw REST transcript rows (including user prompts and tool result bodies) for one session.
 fn fetch_session_messages(
     endpoint: &Endpoint,
@@ -8889,6 +9538,7 @@ fn rewrite_turn_blocking(
             s.busy = true;
             s.can_stop = false;
             s.pending_approval = None;
+            s.clear_clarify_prompts();
             s.note = Some("Sending…".to_owned());
             tx.instant();
         });
@@ -9447,6 +10097,19 @@ pub fn demo_sessions() -> Vec<SessionRow> {
             ..SessionRow::default()
         },
     ]
+}
+
+fn demo_clarify() -> PendingClarify {
+    let request = serde_json::from_value(json!({
+        "kind": "clarify",
+        "prompt_id": "demo-clarify",
+        "execution_generation": 1,
+        "question": "Which environment should the replay test target?",
+        "choices": ["local mock gateway", "staging gateway"],
+        "multi_select": false
+    }))
+    .unwrap_or_default();
+    PendingClarify::new(ClarifyReply::Demo, request)
 }
 
 fn demo_approval() -> ApprovalRequest {
@@ -10124,6 +10787,354 @@ mod tests {
     }
 
     #[test]
+    fn clarify_demo_card_answers_from_a_choice_and_records_it() {
+        let mut state = State::demo_scene("clarify");
+        assert!(state.pending_clarify.is_some());
+        state.clarify_select_choice("demo-clarify", "staging gateway");
+        assert!(
+            state
+                .pending_clarify
+                .as_ref()
+                .is_some_and(|pending| pending.is_selected("demo-clarify", "staging gateway"))
+        );
+        state.submit_clarify();
+        assert!(state.pending_clarify.is_none());
+        assert!(
+            state
+                .timeline
+                .entries()
+                .iter()
+                .any(|entry| entry.text.contains("staging gateway"))
+        );
+        assert!(state.note.as_deref().unwrap_or("").contains("Demo"));
+    }
+
+    #[test]
+    fn clarify_demo_card_accepts_typed_answer_override_and_skip() {
+        let mut state = State::demo_scene("clarify");
+        let key = state
+            .pending_clarify
+            .as_ref()
+            .expect("clarify card")
+            .draft_key("demo-clarify");
+        state.clarify_draft_mut(&key).insert("custom answer");
+        state.submit_clarify();
+        assert!(state.pending_clarify.is_none());
+        assert!(
+            state
+                .timeline
+                .entries()
+                .iter()
+                .any(|entry| entry.text.contains("custom answer"))
+        );
+
+        let mut skipped = State::demo_scene("clarify");
+        skipped.skip_clarify();
+        assert!(skipped.pending_clarify.is_none());
+        assert!(
+            skipped
+                .timeline
+                .entries()
+                .iter()
+                .any(|entry| entry.text.contains("Clarify skipped"))
+        );
+    }
+
+    #[test]
+    fn canonical_clarify_opens_a_card_instead_of_auto_skipping_and_settles() {
+        let mut state = live_state("rt-1", 2);
+        state.handle_event(GatewayEvent {
+            kind: "clarify.request".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(2),
+            payload: json!({
+                "kind": "clarify",
+                "prompt_id": "prompt-c1",
+                "execution_generation": 2,
+                "question": "Which target?",
+                "choices": ["staging", "prod"],
+                "multi_select": false
+            }),
+            ..GatewayEvent::default()
+        });
+        let pending = state
+            .pending_clarify
+            .as_ref()
+            .expect("clarify card opens without auto-skip");
+        assert_eq!(pending.prompt_id, "prompt-c1");
+        assert_eq!(pending.questions.len(), 1);
+        assert_eq!(pending.questions[0].qid, "prompt-c1");
+        assert_eq!(pending.questions[0].choices, ["staging", "prod"]);
+        assert!(!pending.batch);
+        assert!(state.note.is_none());
+
+        state.clarify_select_choice("prompt-c1", "prod");
+        assert!(
+            state
+                .pending_clarify
+                .as_ref()
+                .is_some_and(|pending| pending.is_selected("prompt-c1", "prod"))
+        );
+
+        // Without a live client the answer is not silently dropped: the card is restored.
+        state.submit_clarify();
+        assert!(state.pending_clarify.is_some());
+        assert!(
+            state
+                .pending_clarify
+                .as_ref()
+                .unwrap()
+                .is_selected("prompt-c1", "prod")
+        );
+
+        state.handle_event(GatewayEvent {
+            kind: "clarify.settled".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            payload: json!({"prompt_id": "prompt-c1", "kind": "clarify"}),
+            ..GatewayEvent::default()
+        });
+        assert!(state.pending_clarify.is_none());
+    }
+
+    #[test]
+    fn clarify_requests_queue_behind_the_open_question_and_batch_restores_locks() {
+        let mut state = live_state("rt-1", 3);
+        let clarify = |prompt_id: &str, question: &str| GatewayEvent {
+            kind: "clarify.request".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            payload: json!({
+                "kind": "clarify",
+                "prompt_id": prompt_id,
+                "execution_generation": 3,
+                "question": question,
+                "choices": ["a", "b"]
+            }),
+            ..GatewayEvent::default()
+        };
+        state.handle_event(clarify("first", "First?"));
+        state.handle_event(clarify("second", "Second?"));
+        assert_eq!(
+            state.pending_clarify.as_ref().map(|p| p.prompt_id.as_str()),
+            Some("first")
+        );
+        state.handle_event(GatewayEvent {
+            kind: "clarify.settled".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            payload: json!({"prompt_id": "first"}),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(
+            state.pending_clarify.as_ref().map(|p| p.prompt_id.as_str()),
+            Some("second")
+        );
+
+        let batch_prompt: ClarifyPrompt = serde_json::from_value(json!({
+            "kind": "clarify",
+            "prompt_id": "batch-1",
+            "execution_generation": 3,
+            "questions": [
+                {"qid": "q1", "question": "Target?", "choices": ["staging", "prod"], "multi_select": false},
+                {"qid": "q2", "question": "Modes?", "choices": ["read", "write"], "multi_select": true}
+            ],
+            "answers": {"q1": "staging"}
+        }))
+        .expect("batch prompt parses");
+        let pending = PendingClarify::new(
+            ClarifyReply::Canonical {
+                prompt_id: "batch-1".to_owned(),
+                execution_generation: 3,
+                runtime: "rt-1".to_owned(),
+            },
+            batch_prompt,
+        );
+        assert!(pending.batch);
+        assert_eq!(pending.questions.len(), 2);
+        assert!(pending.is_selected("q1", "staging"));
+        assert!(!pending.is_selected("q2", "read"));
+    }
+
+    fn clarify_event(prompt_id: &str, question: &str) -> GatewayEvent {
+        GatewayEvent {
+            kind: "clarify.request".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            payload: json!({
+                "kind": "clarify",
+                "prompt_id": prompt_id,
+                "execution_generation": 3,
+                "question": question,
+                "choices": ["a", "b"]
+            }),
+            ..GatewayEvent::default()
+        }
+    }
+
+    #[test]
+    fn clarify_failed_answer_only_restores_in_the_originating_session() {
+        let mut state = live_state("rt-1", 3);
+        state.selected = Some("stored-1".to_owned());
+        state.handle_event(clarify_event("c1", "First?"));
+        let pending = state.pending_clarify.take().expect("clarify pending");
+        let connection_generation = state.connect_gen;
+
+        // A failure in the same session restores the card with the error.
+        state.apply_clarify_answer_outcome(
+            "rt-1",
+            Some("stored-1"),
+            connection_generation,
+            pending.clone(),
+            false,
+            Err(ProtocolError::Transport("timeout".to_owned())),
+        );
+        assert_eq!(
+            state.pending_clarify.as_ref().map(|p| p.prompt_id.as_str()),
+            Some("c1")
+        );
+        assert!(
+            state
+                .pending_clarify
+                .as_ref()
+                .and_then(|p| p.error.as_deref())
+                .is_some_and(|error| error.contains("not delivered"))
+        );
+
+        // A late failure after switching to another session is dropped.
+        let pending = state.pending_clarify.take().expect("clarify pending");
+        state.runtime_session = Some("rt-2".to_owned());
+        state.selected = Some("stored-2".to_owned());
+        state.clear_clarify_prompts();
+        state.note = None;
+        state.error = None;
+        state.apply_clarify_answer_outcome(
+            "rt-1",
+            Some("stored-1"),
+            connection_generation,
+            pending,
+            false,
+            Err(ProtocolError::Transport("timeout".to_owned())),
+        );
+        assert!(state.pending_clarify.is_none());
+        assert!(
+            !state
+                .timeline
+                .entries()
+                .iter()
+                .any(|entry| entry.text.contains("c1"))
+        );
+    }
+
+    #[test]
+    fn settled_clarify_is_not_resurrected_and_failed_answer_preserves_queue() {
+        let mut state = live_state("rt-1", 3);
+        state.selected = Some("stored-1".to_owned());
+        state.handle_event(clarify_event("first", "First?"));
+        state.handle_event(clarify_event("second", "Second?"));
+        let connection_generation = state.connect_gen;
+
+        // Simulate an in-flight first answer that already advanced to the second prompt.
+        let first = state.pending_clarify.take().expect("first pending");
+        state.pending_clarify = state.pending_clarifies.pop_front();
+        assert_eq!(
+            state.pending_clarify.as_ref().map(|p| p.prompt_id.as_str()),
+            Some("second")
+        );
+
+        // The gateway settles first while the RPC is still in flight; a late failure must not
+        // bring the settled card back (and must not clobber the current second card).
+        state.handle_event(GatewayEvent {
+            kind: "clarify.settled".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            payload: json!({"prompt_id": "first"}),
+            ..GatewayEvent::default()
+        });
+        assert!(state.settled_clarify_ids.contains("first"));
+        state.apply_clarify_answer_outcome(
+            "rt-1",
+            Some("stored-1"),
+            connection_generation,
+            first.clone(),
+            false,
+            Err(ProtocolError::Transport("timeout".to_owned())),
+        );
+        assert_eq!(
+            state.pending_clarify.as_ref().map(|p| p.prompt_id.as_str()),
+            Some("second")
+        );
+        assert!(state.error.is_none(), "settled late failure is ignored");
+
+        // An unsettled failure restores its card to the front and pushes the current prompt
+        // back into the queue instead of dropping it.
+        state.settled_clarify_ids.clear();
+        let mut failed = first;
+        failed.prompt_id = "first-again".to_owned();
+        state.apply_clarify_answer_outcome(
+            "rt-1",
+            Some("stored-1"),
+            connection_generation,
+            failed,
+            false,
+            Err(ProtocolError::Transport("timeout".to_owned())),
+        );
+        assert_eq!(
+            state.pending_clarify.as_ref().map(|p| p.prompt_id.as_str()),
+            Some("first-again")
+        );
+        assert_eq!(
+            state
+                .pending_clarifies
+                .front()
+                .map(|p| p.prompt_id.as_str()),
+            Some("second"),
+            "queued prompt must survive a failed answer"
+        );
+
+        // A spawn failure while a queue exists keeps both the current card and the queue.
+        let current = state.pending_clarify.take().expect("current pending");
+        state.restore_failed_clarify(current, "Clarify answer could not start.".to_owned());
+        assert_eq!(
+            state.pending_clarify.as_ref().map(|p| p.prompt_id.as_str()),
+            Some("first-again")
+        );
+        assert_eq!(
+            state
+                .pending_clarifies
+                .front()
+                .map(|p| p.prompt_id.as_str()),
+            Some("second")
+        );
+    }
+
+    #[test]
+    fn reattach_snapshot_restores_an_open_clarify_card() {
+        let snapshot: SessionResumeResult = serde_json::from_value(json!({
+            "session_id": "rt-1",
+            "stored_session_id": "stored-1",
+            "messages": [{"role": "user", "text": "Hello"}],
+            "running": true,
+            "execution_generation": 4,
+            "last_sequence": 12,
+            "replay_epoch": "epoch-1",
+            "prompts": [{
+                "kind": "clarify",
+                "prompt_id": "clarify-4",
+                "execution_generation": 4,
+                "question": "Which target?",
+                "choices": ["staging", "prod"]
+            }]
+        }))
+        .expect("snapshot parses");
+        let mut state = State::new(Endpoint::default(), None);
+        state.phase = Phase::Ready;
+        state.selected = Some("stored-1".to_owned());
+        state.apply_resumed_session(snapshot, "stored-1");
+        let pending = state
+            .pending_clarify
+            .as_ref()
+            .expect("open clarify restored from the snapshot");
+        assert_eq!(pending.prompt_id, "clarify-4");
+        assert_eq!(pending.questions[0].choices, ["staging", "prod"]);
+    }
+
+    #[test]
     fn demo_send_is_blocked_while_busy() {
         let mut state = State::demo_scene("streaming");
         state.draft = TextEdit::new("ignored");
@@ -10509,6 +11520,27 @@ mod tests {
     }
 
     #[test]
+    fn reconnect_backoff_is_capped_and_jittered() {
+        assert_eq!(reconnect_base_delay_ms(1), 500);
+        assert_eq!(reconnect_base_delay_ms(2), 1_000);
+        assert_eq!(reconnect_base_delay_ms(99), 10_000);
+        let first = reconnect_backoff(1, 11);
+        assert!(first >= Duration::from_millis(500) && first < Duration::from_millis(750));
+        let late_a = reconnect_backoff(7, 11);
+        let late_b = reconnect_backoff(8, 11);
+        assert!(late_b >= Duration::from_millis(10_000));
+        assert!(late_b <= Duration::from_millis(10_250));
+        assert_ne!(late_a, late_b, "jitter differs by attempt");
+        let client_a = reconnect_backoff(1, 111);
+        let client_b = reconnect_backoff(1, 222);
+        assert_ne!(
+            client_a, client_b,
+            "different client seeds must not redial in lockstep"
+        );
+        assert_ne!(fresh_reconnect_seed(), fresh_reconnect_seed());
+    }
+
+    #[test]
     fn connection_loss_keeps_the_selected_session_for_reattach() {
         let mut state = live_state("rt-1", 2);
         state.phase = Phase::Ready;
@@ -10516,6 +11548,7 @@ mod tests {
         state.handle = None; // no scheduler in a unit test -> terminal disconnect path
         state.handle_notice(Notice::Closed {
             reason: "gateway closed the socket".to_owned(),
+            code: None,
         });
         assert_eq!(state.phase, Phase::Disconnected);
         assert!(
@@ -10655,6 +11688,161 @@ mod tests {
         );
         assert_eq!(state.last_event_seq, Some(13));
         assert!(state.note.as_deref().unwrap_or("").contains("Replayed 2"));
+    }
+
+    #[test]
+    fn events_for_another_session_do_not_advance_the_active_replay_cursor() {
+        let mut state = live_state("rt-1", 2);
+        state.replay_epoch = Some("epoch-1".to_owned());
+        state.last_event_seq = Some(5);
+        state.handle_event(GatewayEvent {
+            kind: "message.delta".to_owned(),
+            session_id: Some("rt-2".to_owned()),
+            execution_generation: Some(2),
+            seq: Some(99),
+            replay_epoch: Some("other-epoch".to_owned()),
+            payload: json!({"text": "other"}),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(state.last_event_seq, Some(5));
+        assert_eq!(state.replay_epoch.as_deref(), Some("epoch-1"));
+        assert!(state.timeline.is_empty());
+
+        state.handle_event(GatewayEvent {
+            kind: "message.delta".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(2),
+            seq: Some(6),
+            replay_epoch: Some("epoch-1".to_owned()),
+            payload: json!({"text": "active"}),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(state.last_event_seq, Some(6));
+        assert_eq!(state.timeline.entries()[0].text, "active");
+
+        // A duplicate of the active frame is still dropped.
+        state.handle_event(GatewayEvent {
+            kind: "message.delta".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(2),
+            seq: Some(6),
+            replay_epoch: Some("epoch-1".to_owned()),
+            payload: json!({"text": "dup"}),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(state.timeline.entries().len(), 1);
+        assert_eq!(state.timeline.entries()[0].text, "active");
+    }
+
+    #[test]
+    fn replay_gap_requests_a_snapshot_or_records_the_manual_fallback() {
+        let mut state = live_state("rt-1", 2);
+        state.phase = Phase::Ready;
+        state.selected = Some("stored-1".to_owned());
+        state.handle_event(GatewayEvent {
+            kind: "session.replay_gap".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            payload: json!({"latest_seq": 12}),
+            ..GatewayEvent::default()
+        });
+        assert!(!state.replay_gap_pending);
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("reopen the session"),
+            "without a live handle the gap falls back to reopening: {:?}",
+            state.note
+        );
+    }
+
+    #[test]
+    fn repeated_replay_gap_does_not_refresh_in_a_loop() {
+        let mut state = live_state("rt-1", 2);
+        state.phase = Phase::Ready;
+        state.selected = Some("stored-1".to_owned());
+        // Simulate having already spent the one automatic refresh for this selection.
+        state.replay_gap_refreshes = 1;
+        state.replay_gap_pending = true;
+        state.handle_event(GatewayEvent {
+            kind: "session.replay_gap".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            payload: json!({"latest_seq": 12}),
+            ..GatewayEvent::default()
+        });
+        assert!(!state.replay_gap_pending);
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("reopen the session"),
+            "second gap must ask the user to reopen instead of looping: {:?}",
+            state.note
+        );
+        assert_eq!(
+            state.replay_gap_refreshes, 1,
+            "no further automatic refresh was started"
+        );
+
+        // Selecting a session resets the one-refresh budget.
+        state.replay_gap_refreshes = 1;
+        state.selected = Some("stored-2".to_owned());
+        state.select_session("demo-rust");
+        assert_eq!(state.replay_gap_refreshes, 0);
+    }
+
+    #[test]
+    fn replay_gap_inside_a_replay_waits_for_parked_frames_then_refreshes() {
+        let mut state = live_state("rt-1", 2);
+        state.selected = Some("stored-1".to_owned());
+        state.replay_epoch = Some("epoch-1".to_owned());
+        state.last_event_seq = Some(10);
+        state.buffering_events = true;
+        state.handle_event(GatewayEvent {
+            kind: "message.delta".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(2),
+            seq: Some(12),
+            replay_epoch: Some("epoch-1".to_owned()),
+            payload: json!({"text": "live"}),
+            ..GatewayEvent::default()
+        });
+        let replay: SessionEventsSinceResult = serde_json::from_value(json!({
+            "events": [
+                {
+                    "type": "session.replay_gap",
+                    "session_id": "rt-1",
+                    "payload": {"latest_seq": 20}
+                },
+                {
+                    "type": "message.delta",
+                    "session_id": "rt-1",
+                    "execution_generation": 2,
+                    "seq": 11,
+                    "replay_epoch": "epoch-1",
+                    "payload": {"text": "missed"}
+                }
+            ],
+            "latest_seq": 20,
+            "truncated": false,
+            "epoch": "epoch-1"
+        }))
+        .expect("replay parses");
+        state.finish_event_replay(Ok(replay));
+        assert!(!state.replay_gap_pending);
+        assert!(!state.applying_replay);
+        assert_eq!(state.timeline.entries().len(), 1);
+        assert_eq!(state.timeline.entries()[0].text, "missedlive");
+        assert_eq!(state.last_event_seq, Some(12));
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("reopen the session")
+        );
     }
 
     #[test]
@@ -11403,5 +12591,81 @@ mod tests {
             }
             _ => panic!("expected failed unavailable image"),
         }
+    }
+
+    #[test]
+    fn clarify_request_deduplicates_open_queued_and_settled_prompts() {
+        let mut state = live_state("rt-1", 3);
+        state.selected = Some("stored-1".to_owned());
+        state.handle_event(clarify_event("dup-open", "First?"));
+        state.handle_event(clarify_event("queued", "Second?"));
+        state.handle_event(clarify_event("dup-open", "Duplicate open?"));
+        state.handle_event(clarify_event("queued", "Duplicate queued?"));
+        assert_eq!(
+            state.pending_clarify.as_ref().map(|p| p.prompt_id.as_str()),
+            Some("dup-open")
+        );
+        assert_eq!(
+            state
+                .pending_clarify
+                .as_ref()
+                .map(|p| p.questions[0].question.as_str()),
+            Some("First?"),
+            "duplicate must not replace the open card"
+        );
+        assert_eq!(state.pending_clarifies.len(), 1);
+        assert_eq!(state.pending_clarifies[0].prompt_id, "queued");
+        assert_eq!(state.pending_clarifies[0].questions[0].question, "Second?");
+
+        state.handle_event(GatewayEvent {
+            kind: "clarify.settled".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            payload: json!({"prompt_id": "dup-open"}),
+            ..GatewayEvent::default()
+        });
+        state.handle_event(clarify_event("dup-open", "After settle?"));
+        assert_eq!(
+            state.pending_clarify.as_ref().map(|p| p.prompt_id.as_str()),
+            Some("queued"),
+            "settled prompt must not reopen"
+        );
+        assert!(state.pending_clarifies.is_empty());
+    }
+    #[test]
+    fn clarify_batch_skips_already_locked_questions_and_tracks_partial_success() {
+        let batch_prompt: ClarifyPrompt = serde_json::from_value(json!({
+            "kind": "clarify",
+            "prompt_id": "batch-locks",
+            "execution_generation": 3,
+            "questions": [
+                {"qid": "q1", "question": "Locked already?", "choices": ["a", "b"]},
+                {"qid": "q2", "question": "Needs lock?", "choices": ["c", "d"]}
+            ],
+            "answers": {"q1": "a"}
+        }))
+        .unwrap();
+        let mut pending = PendingClarify::new(
+            ClarifyReply::Canonical {
+                prompt_id: "batch-locks".to_owned(),
+                execution_generation: 3,
+                runtime: "rt-1".to_owned(),
+            },
+            batch_prompt,
+        );
+        assert!(pending.batch);
+        assert!(pending.locked_qids.contains("q1"));
+        assert!(!pending.locked_qids.contains("q2"));
+
+        let answers = vec![
+            ("q1".to_owned(), Some("a".to_owned())),
+            ("q2".to_owned(), Some("c".to_owned())),
+        ];
+        let locks = pending_clarify_locks(&answers, &pending.locked_qids);
+        assert_eq!(locks.len(), 1);
+        assert_eq!(locks[0].0, "q2");
+
+        // After the gateway accepts q2, a retry must not lock either question again.
+        pending.locked_qids.insert("q2".to_owned());
+        assert!(pending_clarify_locks(&answers, &pending.locked_qids).is_empty());
     }
 }

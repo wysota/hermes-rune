@@ -31,8 +31,35 @@ const PING_EVERY: Duration = Duration::from_secs(10);
 const SILENCE_DEADLINE: Duration = Duration::from_secs(40);
 /// User-facing default for ordinary RPCs.
 pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Relay close code: the standalone `hermes serve` relay could not reach the gateway.
+pub const WS_CLOSE_GATEWAY_UNAVAILABLE: u16 = 4513;
+/// Relay close code: the relay lost its loopback socket to the gateway without a close frame.
+pub const WS_CLOSE_GATEWAY_LOST: u16 = 4514;
 /// Server requests this client can actually answer. Anything else receives JSON-RPC -32601.
 const SUPPORTED_SERVER_REQUESTS: &[&str] = &["approval"];
+
+/// True for close codes emitted by the relay when the upstream gateway is unavailable or lost.
+pub fn is_relay_gateway_close_code(code: Option<u16>) -> bool {
+    matches!(
+        code,
+        Some(WS_CLOSE_GATEWAY_UNAVAILABLE | WS_CLOSE_GATEWAY_LOST)
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Heartbeat {
+    every: Duration,
+    silence: Duration,
+}
+
+impl Default for Heartbeat {
+    fn default() -> Self {
+        Self {
+            every: PING_EVERY,
+            silence: SILENCE_DEADLINE,
+        }
+    }
+}
 
 /// Something that happened on the gateway connection and needs UI-thread attention.
 #[derive(Debug, Clone)]
@@ -48,8 +75,10 @@ pub enum Notice {
     /// The gateway asked for a capability Phase 0 does not implement; the client already answered
     /// with a JSON-RPC method-not-found error so the gateway is not left waiting.
     UnsupportedServerRequest { method: String },
-    /// The socket ended. No further requests can succeed on this client.
-    Closed { reason: String },
+    /// The socket ended. No further requests can succeed on this client. `code` is the
+    /// WebSocket close code when the peer sent a close frame (relay codes 4513/4514 are
+    /// [`WS_CLOSE_GATEWAY_UNAVAILABLE`] / [`WS_CLOSE_GATEWAY_LOST`]).
+    Closed { reason: String, code: Option<u16> },
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -211,6 +240,14 @@ impl GatewayClient {
         target: GatewayTarget,
         identity: ClientIdentity,
     ) -> Result<Connection, ProtocolError> {
+        Self::connect_with_heartbeat(target, identity, Heartbeat::default())
+    }
+
+    fn connect_with_heartbeat(
+        target: GatewayTarget,
+        identity: ClientIdentity,
+        heartbeat: Heartbeat,
+    ) -> Result<Connection, ProtocolError> {
         let (command_tx, command_rx) = unbounded_channel();
         let (notice_tx, notice_rx) = channel();
         let (ready_tx, ready_rx) = sync_channel(1);
@@ -244,6 +281,7 @@ impl GatewayClient {
                     notice_tx,
                     ready_tx,
                     identity,
+                    heartbeat,
                 ));
             })
             .map_err(|error| {
@@ -468,6 +506,8 @@ fn apply_profile(method: &str, params: Value, profile: Option<&str>) -> Value {
             | "session.redirect"
             | "session.interrupt"
             | "approval.respond"
+            | "clarify.respond"
+            | "clarify.lock"
             | "config.set"
             | "model.options"
             | "image.attach"
@@ -502,6 +542,7 @@ async fn connection_main(
     notice_tx: Sender<Notice>,
     ready_tx: SyncSender<Result<CapabilitiesResult, ProtocolError>>,
     identity: ClientIdentity,
+    heartbeat: Heartbeat,
 ) {
     let result = establish(&target, &notice_tx, &identity).await;
     let (mut sink, mut stream, capabilities, ready_event) = match result {
@@ -521,10 +562,11 @@ async fn connection_main(
 
     let mut pending: HashMap<u64, SyncSender<Result<Value, ProtocolError>>> = HashMap::new();
     let mut last_inbound = Instant::now();
-    let mut ping = tokio::time::interval(PING_EVERY);
+    let mut ping = tokio::time::interval(heartbeat.every);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ping.tick().await; // consume the immediately-ready first tick
     let reason;
+    let mut close_code: Option<u16> = None;
     let mut intentional = false;
 
     'outer: loop {
@@ -624,9 +666,18 @@ async fn connection_main(
                         last_inbound = Instant::now();
                     }
                     Some(Ok(Message::Close(frame))) => {
-                        reason = frame
-                            .map(|f| format!("gateway closed the socket ({} {})", u16::from(f.code), f.reason))
-                            .unwrap_or_else(|| "gateway closed the socket".to_owned());
+                        let (message, code) = match frame {
+                            Some(frame) => {
+                                let code = u16::from(frame.code);
+                                (
+                                    format!("gateway closed the socket ({code} {})", frame.reason),
+                                    Some(code),
+                                )
+                            }
+                            None => ("gateway closed the socket".to_owned(), None),
+                        };
+                        reason = message;
+                        close_code = code;
                         break 'outer;
                     }
                     Some(Ok(Message::Binary(_) | Message::Frame(_))) => {}
@@ -641,7 +692,7 @@ async fn connection_main(
                 }
             }
             _ = ping.tick() => {
-                if last_inbound.elapsed() > SILENCE_DEADLINE {
+                if last_inbound.elapsed() > heartbeat.silence {
                     reason = "gateway stopped responding to heartbeats".to_owned();
                     break 'outer;
                 }
@@ -659,7 +710,10 @@ async fn connection_main(
         let _ = reply.send(Err(failure.clone()));
     }
     if !intentional {
-        let _ = notice_tx.send(Notice::Closed { reason });
+        let _ = notice_tx.send(Notice::Closed {
+            reason,
+            code: close_code,
+        });
     }
 }
 
@@ -847,7 +901,15 @@ mod tests {
                 json!({"prompt_id": "p"}),
                 Some("karolina")
             ),
-            json!({"prompt_id": "p"})
+            json!({"prompt_id": "p", "profile": "karolina"})
+        );
+        assert_eq!(
+            apply_profile(
+                "clarify.lock",
+                json!({"request_id": "b", "question_id": "q1", "answer": "x"}),
+                Some("karolina")
+            ),
+            json!({"request_id": "b", "question_id": "q1", "answer": "x", "profile": "karolina"})
         );
         assert_eq!(
             apply_profile("session.list", json!({"limit": 5}), None),
@@ -873,5 +935,107 @@ mod tests {
             parse_frame(r#"{"jsonrpc":"2.0","method":"event","params":{"no_type":1}}"#),
             Err(ProtocolError::InvalidFrame(_))
         ));
+    }
+
+    #[test]
+    fn event_envelope_keeps_seq_epoch_generation_and_replayed_flag() {
+        let frame = r#"{"jsonrpc":"2.0","method":"event","params":{"type":"message.delta","session_id":"s1","seq":42,"replay_epoch":"epoch-7","execution_generation":9,"replayed":true,"payload":{"text":"hi"}}}"#;
+        match parse_frame(frame).unwrap() {
+            ClassifiedFrame::Event(event) => {
+                assert_eq!(event.seq, Some(42));
+                assert_eq!(event.replay_epoch.as_deref(), Some("epoch-7"));
+                assert_eq!(event.execution_generation, Some(9));
+                assert!(event.replayed);
+            }
+            other => panic!("expected event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn relay_close_codes_are_classified_and_normal_closes_are_not() {
+        assert!(is_relay_gateway_close_code(Some(
+            WS_CLOSE_GATEWAY_UNAVAILABLE
+        )));
+        assert!(is_relay_gateway_close_code(Some(WS_CLOSE_GATEWAY_LOST)));
+        assert!(!is_relay_gateway_close_code(Some(1000)));
+        assert!(!is_relay_gateway_close_code(None));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn silent_gateway_is_dropped_by_the_liveness_deadline() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        use crate::resolve_remote;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "event",
+                    "params": {"type": "gateway.ready", "payload": {}}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            let mut caps_sent = false;
+            while !caps_sent {
+                if let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+                    if frame["method"] == "client.capabilities" {
+                        ws.send(Message::Text(
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": frame["id"],
+                                "result": {"server_requests": ["approval"]}
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        caps_sent = true;
+                    }
+                }
+            }
+            // Stay connected without reading or answering the client's pings.
+            tokio::time::sleep(Duration::from_millis(900)).await;
+            drop(ws);
+        });
+
+        let target = resolve_remote(&format!("ws://{addr}"), None).unwrap();
+        let mut connection = GatewayClient::connect_with_heartbeat(
+            target,
+            ClientIdentity::default(),
+            Heartbeat {
+                every: Duration::from_millis(30),
+                silence: Duration::from_millis(120),
+            },
+        )
+        .unwrap();
+        let notices = connection.take_notices().expect("notices available");
+        let closed = loop {
+            let notice = notices
+                .recv_timeout(Duration::from_secs(2))
+                .expect("liveness close before deadline");
+            if let Notice::Closed { reason, code } = notice {
+                break (reason, code);
+            }
+        };
+        assert!(
+            closed.0.contains("heartbeats"),
+            "unexpected close reason: {}",
+            closed.0
+        );
+        assert_eq!(closed.1, None);
+        connection.join();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     }
 }

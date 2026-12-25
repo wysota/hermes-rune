@@ -531,18 +531,40 @@ pub fn approval_respond_params(
     })
 }
 
-/// `clarify.respond` with an empty answer asks the owner to skip the clarification. The spike has
-/// no clarify UI, but must answer so the owner is never left waiting until its timeout.
-pub fn clarify_skip_params(
+/// `clarify.respond` for a single clarify prompt (or a skip, whose documented answer is the empty
+/// string). `answer` may also be a JSON array string for a multi-select prompt.
+pub fn clarify_respond_params(
     runtime_session_id: &str,
     execution_generation: i64,
     prompt_id: &str,
+    answer: &str,
 ) -> Value {
     json!({
         "session_id": runtime_session_id,
         "execution_generation": execution_generation,
         "prompt_id": prompt_id,
-        "answer": "",
+        "answer": answer,
+    })
+}
+
+/// `clarify.respond` with an empty answer asks the owner to skip the clarification. Kept as an
+/// explicit builder for callers that mean "skip"; a clarify card sends the user's answer instead.
+pub fn clarify_skip_params(
+    runtime_session_id: &str,
+    execution_generation: i64,
+    prompt_id: &str,
+) -> Value {
+    clarify_respond_params(runtime_session_id, execution_generation, prompt_id, "")
+}
+
+/// `clarify.lock` for one question of a batch clarify prompt. `answer` is `None` for a skipped
+/// question (serialized as JSON null) and a string for a picked or typed answer; the profile is
+/// added by the client's profile envelope. The batch resolves after its last question is locked.
+pub fn clarify_lock_params(request_id: &str, question_id: &str, answer: Option<&str>) -> Value {
+    json!({
+        "request_id": request_id,
+        "question_id": question_id,
+        "answer": answer,
     })
 }
 
@@ -756,6 +778,22 @@ mod tests {
         assert_eq!(
             clarify,
             json!({"session_id": "rt-1", "execution_generation": 3, "prompt_id": "prompt-10", "answer": ""})
+        );
+        assert_eq!(
+            clarify_respond_params("rt-1", 3, "prompt-10", "staging"),
+            json!({"session_id": "rt-1", "execution_generation": 3, "prompt_id": "prompt-10", "answer": "staging"})
+        );
+        assert_eq!(
+            clarify_lock_params("batch-1", "q1", Some("staging")),
+            json!({"request_id": "batch-1", "question_id": "q1", "answer": "staging"})
+        );
+        assert_eq!(
+            clarify_lock_params("batch-1", "q2", None),
+            json!({"request_id": "batch-1", "question_id": "q2", "answer": null})
+        );
+        assert_eq!(
+            clarify_lock_params("batch-1", "q3", Some("[\"read\",\"write\"]")),
+            json!({"request_id": "batch-1", "question_id": "q3", "answer": "[\"read\",\"write\"]"})
         );
     }
 
