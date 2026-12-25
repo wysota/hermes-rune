@@ -8621,3 +8621,65 @@ fn agent_delete_button_is_disabled_while_busy_or_without_a_removable_target() {
     assert_eq!(rt.state.profiles.len(), before);
     assert!(rt.state.agent_error.is_none());
 }
+
+#[test]
+fn settings_and_agent_navigation_use_distinct_icons_and_one_escape_hint() {
+    use crate::state::SettingsSection;
+    let sections = [
+        SettingsSection::Preferences,
+        SettingsSection::Connection,
+        SettingsSection::Models,
+        SettingsSection::Updates,
+        SettingsSection::Privacy,
+        SettingsSection::KeybindingsNotifications,
+        SettingsSection::LanguageBackup,
+        SettingsSection::PluginsBilling,
+        SettingsSection::Operations,
+        SettingsSection::Billing,
+        SettingsSection::System,
+    ];
+    let icons: Vec<*const rune::Icon> = sections
+        .iter()
+        .map(|section| crate::view::settings_nav_icon_for_test(*section) as *const rune::Icon)
+        .collect();
+    for (index, icon) in icons.iter().enumerate() {
+        for other in &icons[index + 1..] {
+            assert!(
+                !std::ptr::eq(*icon, *other),
+                "settings navigation icons must be unique: {:?} and {:?} share one",
+                sections[index],
+                sections[icons.iter().position(|i| std::ptr::eq(*i, *other)).unwrap()]
+            );
+        }
+    }
+
+    let mut settings = State::demo_scene("empty");
+    settings.settings_open = true;
+    let rt = runtime(settings, true);
+    let escape_hints = rt
+        .elements()
+        .into_iter()
+        .filter(|element| element.text.as_deref() == Some("Esc returns to the application"))
+        .count();
+    assert_eq!(escape_hints, 1, "settings should show one Escape hint");
+
+    let agents = State::demo_scene("agents");
+    let rt = runtime(agents, true);
+    let texts: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "Esc returns to the application"),
+        "agent configuration should use the same Escape hint"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text == "Esc returns to application"),
+        "the old Escape hint wording must be gone"
+    );
+}

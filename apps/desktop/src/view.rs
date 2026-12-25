@@ -12356,6 +12356,12 @@ fn agents_panel(state: &State, p: &Palette) -> El {
                         ),
                 )
                 .scroll_bar_styled(avatar_scroll_bar(p)),
+        )
+        .child(
+            text("Esc returns to the application")
+                .w_full()
+                .font(SMALL)
+                .color(p.text_faint),
         );
 
     let subtitle = match state.agent_dialog {
@@ -12414,9 +12420,7 @@ fn agents_panel(state: &State, p: &Palette) -> El {
                 .font(SMALL)
                 .color(p.accent)
         } else {
-            text("Esc returns to application")
-                .font(SMALL)
-                .color(p.text_faint)
+            el()
         });
 
     let mut detail = col().key("agent-detail").w_full().gap(12.0);
@@ -12893,7 +12897,7 @@ fn agent_section_tabs(state: &State, p: &Palette) -> El {
             crate::state::AgentSection::General,
             "General",
             "agent-tab-general",
-            &glyphs::CURSOR_TEXT,
+            &glyphs::CIRCLE_CHECK,
         ),
         (
             crate::state::AgentSection::Instructions,
@@ -12911,7 +12915,7 @@ fn agent_section_tabs(state: &State, p: &Palette) -> El {
             crate::state::AgentSection::Chat,
             "Chat",
             "agent-tab-chat",
-            &glyphs::CHECK,
+            &glyphs::KEYBOARD,
         ),
         (
             crate::state::AgentSection::Memory,
@@ -12953,7 +12957,7 @@ fn agent_section_tabs(state: &State, p: &Palette) -> El {
             crate::state::AgentSection::McpServers,
             "MCP servers",
             "agent-tab-mcp",
-            &glyphs::INFO,
+            &glyphs::ARROW_RIGHT,
         ),
     ];
     let mut tabs = col().key("agent-tabs").w_full().gap(3.0);
@@ -15395,6 +15399,14 @@ fn settings_choice_button(
         )
 }
 
+/// Icon of a settings navigation entry; exposed for headless tests.
+#[cfg(test)]
+pub(crate) fn settings_nav_icon_for_test(
+    section: crate::state::SettingsSection,
+) -> &'static rune::Icon {
+    settings_nav_meta(section).3
+}
+
 fn settings_nav_meta(
     section: crate::state::SettingsSection,
 ) -> (
@@ -15415,7 +15427,7 @@ fn settings_nav_meta(
             "settings-nav-connection",
             "Connection",
             "connection host profile bot sessions refresh gateway",
-            &glyphs::INFO,
+            &glyphs::CIRCLE_CHECK,
         ),
         SettingsSection::Models => (
             "settings-nav-models",
@@ -15427,7 +15439,7 @@ fn settings_nav_meta(
             "settings-nav-updates",
             "Updates",
             "updates update version check automatic restart release github changelog what's new release notes changes",
-            &glyphs::INFO,
+            &glyphs::FILE_TEXT,
         ),
         SettingsSection::Privacy => (
             "settings-nav-privacy",
@@ -15439,31 +15451,31 @@ fn settings_nav_meta(
             "settings-nav-keybindings",
             "Keybindings & notifications",
             "keybindings keyboard shortcuts sound notifications alerts",
-            &glyphs::STAR,
+            &glyphs::KEYBOARD,
         ),
         SettingsSection::LanguageBackup => (
             "settings-nav-language",
             "Language & backup",
             "language locale polish english backup vault export encrypted",
-            &glyphs::INFO,
+            &glyphs::COPY,
         ),
         SettingsSection::PluginsBilling => (
             "settings-nav-plugins-billing",
             "Plugins & billing",
             "plugins billing usage alerts subscriptions system",
-            &glyphs::INFO,
+            &glyphs::FILE_CODE,
         ),
         SettingsSection::Operations => (
             "settings-nav-operations",
             "Operations",
             "operations cron schedule usage billing logs maintenance capabilities messaging webhooks inbox starmap modules",
-            &glyphs::INFO,
+            &glyphs::CLOCK,
         ),
         SettingsSection::Billing => (
             "settings-nav-billing",
             "Billing & usage",
             "billing usage tokens cost subscription credits plan invoice",
-            &glyphs::INFO,
+            &glyphs::FILE,
         ),
         SettingsSection::System => (
             "settings-nav-system",
