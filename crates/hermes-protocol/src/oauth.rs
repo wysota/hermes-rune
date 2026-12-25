@@ -692,15 +692,24 @@ pub fn resolve_native_authorize_url(
             )));
         }
         if status.is_success() {
+            // The gateway served its own authorize page. Probe the same URL without custom
+            // headers to see whether a normal browser can load it; only report the limitation
+            // when the page actually depends on those headers.
+            let public_page = browser_can_open_authorize(&authorize);
             return Ok(NativeAuthorizeLaunch {
                 url: authorize.to_string(),
                 resolved_redirect: false,
-                browser_limitation: Some(
-                    "This gateway serves its browser sign-in page directly, and browsers cannot \
-                     attach custom connection headers to it. If the page is blocked, sign in with \
-                     Hermes Desktop, use password sign-in, or configure a static deployment token."
-                        .to_owned(),
-                ),
+                browser_limitation: if public_page {
+                    None
+                } else {
+                    Some(
+                        "This gateway serves its browser sign-in page directly, and browsers \
+                         cannot attach custom connection headers to it. If the page is blocked, \
+                         sign in with Hermes Desktop, use password sign-in, or configure a static \
+                         deployment token."
+                            .to_owned(),
+                    )
+                },
             });
         }
         let message = token_endpoint_body(response);
@@ -717,6 +726,24 @@ pub fn resolve_native_authorize_url(
     Err(ProtocolError::Auth(format!(
         "Gateway browser sign-in redirected more than {NATIVE_AUTHORIZE_REDIRECT_LIMIT} times."
     )))
+}
+
+fn browser_can_open_authorize(authorize_url: &Url) -> bool {
+    let Ok(client) = reqwest::blocking::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(10))
+        .connect_timeout(Duration::from_secs(6))
+        .user_agent(format!("hermes-rune/{}", env!("CARGO_PKG_VERSION")))
+        .build()
+    else {
+        return false;
+    };
+    client
+        .get(authorize_url.as_str())
+        .header(reqwest::header::ACCEPT, "text/html,application/xhtml+xml")
+        .send()
+        .map(|response| response.status().is_success() || response.status().is_redirection())
+        .unwrap_or(false)
 }
 
 fn post_native_tokens(

@@ -838,15 +838,17 @@ fn authorize_preflight_follows_same_origin_redirects_and_keeps_headers_on_gatewa
 
 #[test]
 fn authorize_preflight_reports_browser_limitation_or_refusal_clearly() {
-    let (base, _requests, server) = spawn_mock(1, |request| {
-        assert_eq!(
-            request
-                .headers
-                .get("cf-access-client-id")
-                .map(String::as_str),
-            Some("cf-id")
-        );
-        MockResponse::json(200, "<html>consent</html>")
+    let (base, _requests, server) = spawn_mock(2, |request| {
+        if request
+            .headers
+            .get("cf-access-client-id")
+            .map(String::as_str)
+            == Some("cf-id")
+        {
+            MockResponse::json(200, "<html>consent</html>")
+        } else {
+            MockResponse::json(403, "<html>header required</html>")
+        }
     });
     let gateway = format!("{base}/hermes");
     let authorize = format!("{gateway}/auth/native/authorize?state=s2");
@@ -863,6 +865,23 @@ fn authorize_preflight_reports_browser_limitation_or_refusal_clearly() {
         .expect("browser limitation is reported");
     assert!(limitation.contains("browsers cannot attach custom connection headers"));
     assert!(limitation.contains("Hermes Desktop"));
+    server.join().expect("mock server");
+
+    // A gateway-hosted page that is public works in a normal browser without headers.
+    let (base, _requests, server) = spawn_mock(2, |_request| {
+        MockResponse::json(200, "<html>consent</html>")
+    });
+    let gateway = format!("{base}/hermes");
+    let authorize = format!("{gateway}/auth/native/authorize?state=public");
+    let launch = hermes_protocol::resolve_native_authorize_url(
+        &gateway,
+        &authorize,
+        [("CF-Access-Client-Id".to_owned(), "cf-id".to_owned())],
+    )
+    .expect("public gateway page launch");
+    assert_eq!(launch.url, authorize);
+    assert!(!launch.resolved_redirect);
+    assert!(launch.browser_limitation.is_none());
     server.join().expect("mock server");
 
     for status in [401, 403] {
