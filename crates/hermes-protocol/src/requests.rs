@@ -568,9 +568,89 @@ pub fn clarify_lock_params(request_id: &str, question_id: &str, answer: Option<&
     })
 }
 
+/// `commands.catalog` request params. The active profile is added by the client's profile
+/// envelope; `session_id` binds skill discovery to a session's project/workspace when present.
+pub fn commands_catalog_params(session_id: Option<&str>) -> Value {
+    let mut params = json!({});
+    if let Some(session_id) = session_id.map(str::trim).filter(|id| !id.is_empty()) {
+        params["session_id"] = json!(session_id);
+    }
+    params
+}
+
+/// `complete.slash` for the typed slash token (`/...`) or its argument text.
+pub fn complete_slash_params(text: &str, session_id: Option<&str>) -> Value {
+    let mut params = json!({"text": text});
+    if let Some(session_id) = session_id.map(str::trim).filter(|id| !id.is_empty()) {
+        params["session_id"] = json!(session_id);
+    }
+    params
+}
+
+/// `complete.path` for an `@` reference token, optionally bound to a session/cwd.
+pub fn complete_path_params(word: &str, session_id: Option<&str>, cwd: Option<&str>) -> Value {
+    let mut params = json!({"word": word});
+    if let Some(session_id) = session_id.map(str::trim).filter(|id| !id.is_empty()) {
+        params["session_id"] = json!(session_id);
+    }
+    if let Some(cwd) = cwd.map(str::trim).filter(|cwd| !cwd.is_empty()) {
+        params["cwd"] = json!(cwd);
+    }
+    params
+}
+
+/// `slash.exec` for a slash command typed into the composer against a live runtime session.
+pub fn slash_exec_params(session_id: &str, command: &str) -> Value {
+    json!({"session_id": session_id, "command": command})
+}
+
+/// `command.dispatch` for a canonical command name/argument (gateway-driven directive flow).
+pub fn command_dispatch_params(name: &str, arg: Option<&str>, session_id: Option<&str>) -> Value {
+    let mut params = json!({"name": name});
+    if let Some(arg) = arg.map(str::trim).filter(|arg| !arg.is_empty()) {
+        params["arg"] = json!(arg);
+    }
+    if let Some(session_id) = session_id.map(str::trim).filter(|id| !id.is_empty()) {
+        params["session_id"] = json!(session_id);
+    }
+    params
+}
+
+/// `prompt.history.list` request params (profile is added by the client envelope).
+pub fn prompt_history_list_params() -> Value {
+    json!({})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_and_completion_params_match_the_contract() {
+        assert_eq!(commands_catalog_params(None), json!({}));
+        assert_eq!(
+            commands_catalog_params(Some("rt-1")),
+            json!({"session_id": "rt-1"})
+        );
+        assert_eq!(
+            complete_slash_params("/mod", Some("rt-1")),
+            json!({"text": "/mod", "session_id": "rt-1"})
+        );
+        assert_eq!(
+            complete_path_params("@file:src", Some("rt-1"), Some("/work")),
+            json!({"word": "@file:src", "session_id": "rt-1", "cwd": "/work"})
+        );
+        assert_eq!(complete_path_params("@", None, None), json!({"word": "@"}));
+        assert_eq!(
+            slash_exec_params("rt-1", "/help"),
+            json!({"session_id": "rt-1", "command": "/help"})
+        );
+        assert_eq!(
+            command_dispatch_params("model", Some("--provider anthropic"), Some("rt-1")),
+            json!({"name": "model", "arg": "--provider anthropic", "session_id": "rt-1"})
+        );
+        assert_eq!(prompt_history_list_params(), json!({}));
+    }
 
     #[test]
     fn create_uses_canonical_source_and_request_id_only() {

@@ -43,17 +43,19 @@ pub use hermes_config::{
     HermesLaunchTarget, default_registry_path, load_hermes_launch_target, load_launch_target_from,
 };
 pub use model::{
-    ApprovalRequest, AttachInfo, AttachedImageResult, CapabilitiesResult, ClarifyPrompt,
-    ClarifyQuestion, ClientIdentity, ConfigFieldSchema, ConfigSchemaResponse, ConfigSetReceipt,
+    ApprovalRequest, AttachInfo, AttachedImageResult, CapabilitiesResult, CatalogEntry,
+    ClarifyPrompt, ClarifyQuestion, ClientIdentity, CommandCatalogMeta, CommandCategory,
+    CommandDispatchResult, CommandsCatalogResult, CompleteSlashResult, CompletionItem,
+    CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse, ConfigSetReceipt,
     FileAttachResult, GatewayEvent, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
     ModelOptionsResult, ModelProvider, NON_CHAT_SESSION_SOURCES, PaginatedSessions,
     ProfileModelPin, ProfileRow, ProfilesConfigureApplied, ProfilesConfigureResult,
     ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult,
-    ProfilesSetAssetResult, ProjectsTreeResult, PromptSubmitResult, SessionCompressResult,
-    SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult, SessionHistoryResult,
-    SessionInfoLite, SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow,
-    SkillEntry, ToolsetEntry, TranscriptMessage, UiMetaConflict, count_tree_sessions,
-    flatten_project_sessions,
+    ProfilesSetAssetResult, ProjectsTreeResult, PromptHistoryListResult, PromptSubmitResult,
+    SessionCompressResult, SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult,
+    SessionHistoryResult, SessionInfoLite, SessionListResult, SessionMessagesResult,
+    SessionResumeResult, SessionRow, SkillEntry, SlashExecResult, ToolsetEntry, TranscriptMessage,
+    UiMetaConflict, count_tree_sessions, flatten_project_sessions,
 };
 pub use oauth::{
     DEFAULT_LOGIN_TIMEOUT, LoopbackError, NATIVE_FLOW_ID, NativeAuthorizeParams,
@@ -65,14 +67,16 @@ pub use oauth::{
 };
 pub use requests::{
     approval_respond_params, archive_mutate_params, branch_mutate_params, clarify_lock_params,
-    clarify_respond_params, clarify_skip_params, compress_mutate_params, create_session_params,
+    clarify_respond_params, clarify_skip_params, command_dispatch_params, commands_catalog_params,
+    complete_path_params, complete_slash_params, compress_mutate_params, create_session_params,
     create_session_params_with_model, create_session_params_with_selection, delete_mutate_params,
     events_since_params, fast_config_set_params, file_attach_data_url_params, fresh_id,
     image_attach_bytes_params, interrupt_params, model_mutate_confirm_params, model_mutate_params,
     model_options_params, profile_description_params, profile_mcp_servers_params,
-    profile_skills_params, profile_toolsets_params, profiles_list_params, reasoning_mutate_params,
-    reattach_session_params, rename_mutate_params, resume_session_params, rewind_mutate_params,
-    scoped_params, session_delete_params, session_list_params, show_reasoning_config_set_params,
-    steer_params, submit_prompt_params, submit_prompt_params_with_attachments,
+    profile_skills_params, profile_toolsets_params, profiles_list_params,
+    prompt_history_list_params, reasoning_mutate_params, reattach_session_params,
+    rename_mutate_params, resume_session_params, rewind_mutate_params, scoped_params,
+    session_delete_params, session_list_params, show_reasoning_config_set_params,
+    slash_exec_params, steer_params, submit_prompt_params, submit_prompt_params_with_attachments,
 };
 pub use timeline::{Entry, EntryNotice, EntryRole, EntryStatus, Timeline, ToolGroup};

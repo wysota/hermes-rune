@@ -49,6 +49,12 @@ impl ProtocolError {
         }
     }
 
+    /// True when a gateway does not implement the JSON-RPC method (older gateway feature
+    /// detection, e.g. optional command/completion methods).
+    pub fn is_method_not_found(&self) -> bool {
+        matches!(self, Self::Rpc { code: -32601, .. })
+    }
+
     /// Whether retrying the same logical request could succeed.
     pub fn is_transient(&self) -> bool {
         matches!(

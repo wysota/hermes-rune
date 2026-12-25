@@ -4306,3 +4306,190 @@ fn settings_connection_exposes_request_header_editor() {
     assert!(rt.find("settings-headers").is_some());
     assert!(rt.find("settings-apply-headers").is_some());
 }
+
+#[test]
+fn completion_enter_on_exact_command_sends_it_instead_of_rewriting() {
+    let mut state = State::demo_scene("empty");
+    state.draft = rune::TextEdit::new("/help");
+    state.draft.set_caret(5);
+    state.refresh_completions();
+    assert!(state.completion.open);
+    assert!(state.completion_selected_matches_token());
+    let mut rt = runtime(state, true);
+    click(&mut rt, "composer");
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.completion.open);
+    assert!(rt.state.draft.text.is_empty(), "exact command should send");
+    assert!(
+        rt.state.note.as_deref().unwrap_or("").contains("Commands:"),
+        "Enter should execute /help, note was {:?}",
+        rt.state.note
+    );
+}
+
+#[test]
+fn completion_slash_popover_opens_and_accepts_on_click() {
+    let mut state = State::demo_scene("empty");
+    state.draft = rune::TextEdit::new("/he");
+    state.draft.set_caret(3);
+    state.refresh_completions();
+    let mut rt = runtime(state, true);
+    assert!(rt.state.completion.open);
+    assert_eq!(
+        rt.state.completion.trigger,
+        Some(crate::state::CompletionTrigger::Slash)
+    );
+    assert!(rt.find("completion-popover").is_some());
+    assert!(rt.find("completion-title").is_some());
+    assert!(rt.find("completion-item-0").is_some());
+    click(&mut rt, "completion-item-0");
+    assert_eq!(rt.state.draft.text, "/help");
+    assert!(!rt.state.completion.open);
+    assert!(rt.find("completion-popover").is_none());
+    assert!(rt.state.timeline.is_empty());
+}
+
+#[test]
+fn completion_keyboard_navigation_accept_and_escape() {
+    let mut state = State::demo_scene("empty");
+    state.draft = rune::TextEdit::new("/");
+    state.draft.set_caret(1);
+    state.refresh_completions();
+    let mut rt = runtime(state, true);
+    assert!(rt.state.completion.items.len() >= 3);
+    click(&mut rt, "composer");
+
+    let key = |key: Key| KeyEvent {
+        key,
+        mods: Mods::default(),
+    };
+    rt.key(key(Key::Down));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.completion.selected, 1);
+    rt.key(key(Key::Up));
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.completion.selected, 0);
+    rt.key(key(Key::Escape));
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.completion.open);
+    assert!(rt.find("completion-popover").is_none());
+
+    // Reopen with a debounced edit and accept with Tab or Enter without sending.
+    for accept in [Key::Tab, Key::Enter] {
+        let mut state = State::demo_scene("empty");
+        state.draft = rune::TextEdit::new("/he");
+        state.draft.set_caret(3);
+        state.refresh_completions();
+        let mut rt = runtime(state, true);
+        click(&mut rt, "composer");
+        rt.key(key(accept));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.draft.text, "/help");
+        assert!(!rt.state.completion.open);
+        assert!(rt.state.timeline.is_empty());
+    }
+}
+
+#[test]
+fn completion_opens_while_typing_and_ctrl_j_closes_it() {
+    let mut rt = runtime(State::demo_scene("empty"), true);
+    click(&mut rt, "composer");
+    for ch in ['/', 'h', 'e'] {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::default(),
+        });
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.draft.text, "/he");
+    assert!(rt.state.completion.open);
+    assert!(rt.find("completion-popover").is_some());
+    assert_eq!(rt.state.completion.items[0].text, "/help");
+
+    rt.key(KeyEvent {
+        key: Key::Text("j".to_owned()),
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.draft.text, "/he\n");
+    assert!(!rt.state.completion.open);
+    assert!(rt.find("completion-popover").is_none());
+}
+
+#[test]
+fn completion_at_popover_accepts_reference() {
+    let mut state = State::demo_scene("empty");
+    state.draft = rune::TextEdit::new("see @fi");
+    state.draft.set_caret(state.draft.text.len());
+    state.refresh_completions();
+    let mut rt = runtime(state, true);
+    assert_eq!(
+        rt.state.completion.trigger,
+        Some(crate::state::CompletionTrigger::At)
+    );
+    assert!(rt.find("completion-popover").is_some());
+    assert!(rt.find("completion-title").is_some());
+    click(&mut rt, "completion-item-0");
+    assert_eq!(rt.state.draft.text, "see @file:src/main.rs");
+}
+
+#[test]
+fn completion_up_on_empty_composer_opens_history() {
+    let mut rt = runtime(State::demo_scene("empty"), true);
+    click(&mut rt, "composer");
+    assert!(!rt.state.completion.open);
+    rt.key(KeyEvent {
+        key: Key::Up,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.completion.open);
+    assert_eq!(
+        rt.state.completion.trigger,
+        Some(crate::state::CompletionTrigger::History)
+    );
+    assert!(rt.find("completion-popover").is_some());
+    assert!(rt.find("completion-item-0").is_some());
+    rt.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.draft.text, "Summarize today's sessions");
+    assert!(!rt.state.completion.open);
+}
+
+#[test]
+fn completion_popover_renders_loading_error_and_empty_states() {
+    use crate::state::CompletionTrigger;
+
+    let mut state = State::demo_scene("empty");
+    state.completion.open = true;
+    state.completion.trigger = Some(CompletionTrigger::Slash);
+    state.completion.loading = true;
+    let mut rt = runtime(state, true);
+    assert!(rt.find("completion-popover").is_some());
+    assert!(rt.find("completion-loading").is_some());
+
+    rt.update(|s, tx| {
+        s.completion.loading = false;
+        s.completion.error = Some("boom".to_owned());
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("completion-error").is_some());
+
+    rt.update(|s, tx| {
+        s.completion.error = None;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("completion-empty").is_some());
+}

@@ -24,8 +24,9 @@ use crate::preferences::ToolActionPreview;
 use crate::session_source::{SourceBadge, SourceGlyph};
 use crate::state::{AttachmentKind, ComposerAttachment};
 use crate::state::{
-    ImageViewer, MIN_MAIN_CHAT_WIDTH, Phase, REASONING_EFFORTS, SignInState, State, clip,
-    effort_label, effort_short_label, normalize_effort, profile_label_for, resolved_effort,
+    CompletionTrigger, ImageViewer, MIN_MAIN_CHAT_WIDTH, Phase, REASONING_EFFORTS, SignInState,
+    State, clip, effort_label, effort_short_label, normalize_effort, profile_label_for,
+    resolved_effort,
 };
 use crate::theme::{Palette, palette};
 
@@ -132,6 +133,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     if state.model_options_open {
         root = root.child(model_options_popup(state, &p));
+    }
+    if state.completion.open
+        && let Some(popup) = completion_popover(state, &p)
+    {
+        root = root.child(popup);
     }
     if state.profile_picker_open {
         root = root.child(profile_picker(state, &p));
@@ -10330,6 +10336,178 @@ fn settings_popup(state: &State, p: &Palette) -> El {
         .child(main)
 }
 
+fn completion_popover(state: &State, p: &Palette) -> Option<El> {
+    let completion = &state.completion;
+    if !completion.open {
+        return None;
+    }
+    let title = match completion.trigger {
+        Some(CompletionTrigger::Slash) => "Commands",
+        Some(CompletionTrigger::At) => "References",
+        Some(CompletionTrigger::History) => "History",
+        None => "Suggestions",
+    };
+    let title = if completion.query.is_empty() {
+        title.to_owned()
+    } else {
+        format!("{title} · {}", completion.query)
+    };
+
+    let count = completion.items.len();
+    let selected = completion.selected_index().unwrap_or(0);
+    let counter = completion
+        .selected_item()
+        .map(|_| format!("{}/{}", selected + 1, count))
+        .unwrap_or_default();
+
+    let mut list = col().key("completion-list").w_full().gap(2.0);
+    if completion.loading && completion.items.is_empty() {
+        list = list.child(
+            row()
+                .key("completion-loading")
+                .w_full()
+                .items_center()
+                .px(10.0)
+                .py(8.0)
+                .child(text("Loading suggestions…").font(SMALL).color(p.text_muted)),
+        );
+    } else if let Some(error) = completion.error.as_ref() {
+        list = list.child(
+            row()
+                .key("completion-error")
+                .w_full()
+                .items_center()
+                .px(10.0)
+                .py(8.0)
+                .child(text(error.clone()).font(SMALL).color(p.danger).wrap()),
+        );
+    } else if completion.items.is_empty() {
+        list = list.child(
+            row()
+                .key("completion-empty")
+                .w_full()
+                .items_center()
+                .px(10.0)
+                .py(8.0)
+                .child(text("No matches").font(SMALL).color(p.text_muted)),
+        );
+    } else {
+        for (index, item) in completion.items.iter().enumerate() {
+            let is_selected = index == selected;
+            let label = item.label().to_owned();
+            let meta = item.meta.clone();
+            let kind = item.kind.clone();
+            let accessibility_label = format!("{} {}", item.label(), item.meta).trim().to_owned();
+            list = list.child(
+                row()
+                    .key(format!("completion-item-{index}"))
+                    .role("option")
+                    .label(accessibility_label)
+                    .checked(is_selected)
+                    .position_in_set(index + 1, count)
+                    .focusable(false)
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .min_h(34.0)
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(8.0)
+                    .fill(if is_selected { p.accent_soft } else { p.panel })
+                    .border(1.0, if is_selected { p.accent } else { p.border_soft })
+                    .hover_fill(p.hover)
+                    .on_press(move |s: &mut State| {
+                        if index < s.completion.items.len() {
+                            s.completion.selected = index;
+                            s.completion_accept_selected();
+                        }
+                    })
+                    .child(
+                        text(label)
+                            .font(if is_selected { SMALL_STRONG } else { SMALL })
+                            .color(if is_selected { p.accent } else { p.text })
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
+                    )
+                    .child(el().grow(1.0))
+                    .child(if let Some(kind) = kind {
+                        text(kind).font(SMALL_REGULAR).color(p.text_faint)
+                    } else {
+                        text("")
+                    })
+                    .child(
+                        text(meta)
+                            .font(SMALL_REGULAR)
+                            .color(p.text_faint)
+                            .shrink()
+                            .min_w(0.0)
+                            .truncate(),
+                    ),
+            );
+        }
+    }
+
+    Some(
+        col()
+            .key("completion-popover")
+            .role("listbox")
+            .labelled_by("completion-title")
+            .w(520.0)
+            .padding(8.0)
+            .gap(6.0)
+            .radius(13.0)
+            .fill(p.panel)
+            .border(1.0, p.border)
+            .shadow(
+                16.0,
+                30.0,
+                Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.42,
+                },
+            )
+            .anchored("composer-shell", Side::Top, Align::Start, 8.0)
+            .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_completions())
+            .child(
+                row()
+                    .key("completion-title")
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .px(4.0)
+                    .pt(2.0)
+                    .child(text(title).font(SMALL_STRONG).color(p.text_muted))
+                    .child(el().grow(1.0))
+                    .child(text(counter).font(SMALL_REGULAR).color(p.text_faint))
+                    .child(text("Esc close").font(SMALL_REGULAR).color(p.text_faint)),
+            )
+            .child(
+                col()
+                    .key("completion-list-scroll")
+                    .w_full()
+                    .max_h(280.0)
+                    .radius(10.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .scroll_edge_fade(12.0)
+                    .padding(2.0)
+                    .child(list)
+                    .scroll_bar_styled(avatar_scroll_bar(p)),
+            )
+            .child(
+                row().w_full().px(4.0).pb(2.0).child(
+                    text("↑↓ navigate · Enter/Tab insert · Esc close")
+                        .font(SMALL_REGULAR)
+                        .color(p.text_faint),
+                ),
+            ),
+    )
+}
+
 fn composer(state: &State, p: &Palette) -> El {
     let input_enabled = (state.phase == Phase::Ready || state.demo) && !state.loading_history;
     let field = text_input(&state.draft, TextStyle::new(14.0, 400.0).lh(21.5))
@@ -10349,13 +10527,75 @@ fn composer(state: &State, p: &Palette) -> El {
         .on_input_key(|s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
             if is_ctrl_j(event) {
                 s.draft.insert("\n");
+                s.close_completions();
                 tx.instant();
-                true
-            } else {
-                false
+                return true;
             }
+            let bare = event.mods == rune::Mods::default();
+            if s.completion.open && bare {
+                match event.key {
+                    rune::Key::Down => {
+                        s.completion_move(1);
+                        tx.instant();
+                        return true;
+                    }
+                    rune::Key::Up => {
+                        s.completion_move(-1);
+                        tx.instant();
+                        return true;
+                    }
+                    rune::Key::Tab => {
+                        if !s.completion.items.is_empty() {
+                            s.completion_accept_selected();
+                        } else {
+                            s.close_completions();
+                        }
+                        tx.instant();
+                        return true;
+                    }
+                    rune::Key::Enter => {
+                        if !s.completion.items.is_empty() {
+                            if s.completion_selected_matches_token() {
+                                s.close_completions();
+                                if s.busy {
+                                    s.queue_current();
+                                } else {
+                                    s.send();
+                                }
+                                tx.instant();
+                                return true;
+                            }
+                            s.completion_accept_selected();
+                            tx.instant();
+                            return true;
+                        }
+                        s.close_completions();
+                        return false;
+                    }
+                    rune::Key::Escape => {
+                        s.close_completions();
+                        tx.instant();
+                        return true;
+                    }
+                    _ => {}
+                }
+            } else if bare && event.key == rune::Key::Up && s.draft.text.trim().is_empty() {
+                s.open_history_completions();
+                if s.completion.open {
+                    tx.instant();
+                    return true;
+                }
+            }
+            s.schedule_completion_refresh();
+            false
         })
         .on_edit(|s: &mut State| &mut s.draft)
+        .on_input_change(|s: &mut State, _tx: &mut rune::Tx| {
+            s.schedule_completion_refresh();
+        })
+        .on_input_selection(|s: &mut State, _tx: &mut rune::Tx| {
+            s.schedule_completion_refresh();
+        })
         .on_submit(|s: &mut State, _| {
             if s.busy {
                 s.queue_current();
@@ -10378,6 +10618,7 @@ fn composer(state: &State, p: &Palette) -> El {
                     handled = true;
                 }
                 if handled {
+                    s.schedule_completion_refresh();
                     tx.instant();
                 }
                 handled

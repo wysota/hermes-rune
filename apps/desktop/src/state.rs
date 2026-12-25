@@ -12,7 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hermes_protocol::requests::{
     approval_respond_params, archive_mutate_params, branch_mutate_params, clarify_lock_params,
-    clarify_respond_params, clarify_skip_params, compress_mutate_params,
+    clarify_respond_params, clarify_skip_params, command_dispatch_params, commands_catalog_params,
+    complete_path_params, complete_slash_params, compress_mutate_params,
     create_session_params_with_selection, delete_mutate_params, events_since_params,
     fast_config_set_params, file_attach_data_url_params, fresh_id, image_attach_bytes_params,
     interrupt_params, model_mutate_confirm_params, model_mutate_params, model_options_params,
@@ -20,22 +21,23 @@ use hermes_protocol::requests::{
     profile_describe_params, profile_description_params, profile_get_asset_params,
     profile_mcp_servers_params, profile_model_params, profile_set_asset_params,
     profile_skills_params, profile_soul_params, profile_toolsets_params, profiles_list_params,
-    reasoning_mutate_params, reattach_session_params, rename_mutate_params, resume_session_params,
-    rewind_mutate_params, session_delete_params, session_list_params,
-    show_reasoning_config_set_params, steer_params, submit_prompt_params,
-    submit_prompt_params_with_attachments,
+    prompt_history_list_params, reasoning_mutate_params, reattach_session_params,
+    rename_mutate_params, resume_session_params, rewind_mutate_params, session_delete_params,
+    session_list_params, show_reasoning_config_set_params, slash_exec_params, steer_params,
+    submit_prompt_params, submit_prompt_params_with_attachments,
 };
 use hermes_protocol::{
     ApprovalRequest, AttachedImageResult, AuthProvider, ClarifyPrompt, ClarifyQuestion,
-    ClientIdentity, ConfigFieldSchema, ConfigSchemaResponse, ConfigSetReceipt, Connection,
+    ClientIdentity, CommandsCatalogResult, CompleteSlashResult, CompletionItem,
+    CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse, ConfigSetReceipt, Connection,
     DEFAULT_LOGIN_TIMEOUT, Endpoint, Entry, FileAttachResult, GatewayClient, GatewayEvent,
     LocalGatewayAccess, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
     ModelOptionsResult, ModelProvider, Notice, ProfileModelPin, ProfileRow,
     ProfilesConfigureResult, ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult,
-    ProfilesListResult, ProfilesSetAssetResult, PromptSubmitResult, ProtocolError, RemoteAuthInfo,
+    ProfilesListResult, ProfilesSetAssetResult, PromptHistoryListResult, PromptSubmitResult, ProtocolError, RemoteAuthInfo,
     SessionCompressResult, SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult,
     SessionInfoLite, SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow,
-    SkillEntry, Timeline, ToolsetEntry, base64_data_url, decode_data_url, encode_base64,
+    SkillEntry, SlashExecResult, Timeline, ToolsetEntry, base64_data_url, decode_data_url, encode_base64,
     encode_path_segment, flatten_project_sessions, import_hermes_session_with_headers,
     list_local_gateway_sessions, list_remote_sessions_for_profile_with_headers,
     normalize_remote_headers, oauth_session_from_tokens_with_headers, open_browser,
@@ -476,6 +478,195 @@ impl SignInState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompletionTrigger {
+    Slash,
+    At,
+    History,
+}
+
+/// Composer autocomplete popover state. Filled from the gateway's `complete.slash` /
+/// `complete.path` RPCs or the local/demo fallback when a gateway does not support them.
+#[derive(Debug, Clone, Default)]
+pub struct ComposerCompletion {
+    pub open: bool,
+    pub trigger: Option<CompletionTrigger>,
+    pub query: String,
+    pub items: Vec<CompletionItem>,
+    pub selected: usize,
+    pub replace_from: Option<usize>,
+    pub loading: bool,
+    pub error: Option<String>,
+    token_start: usize,
+    token_end: usize,
+}
+
+impl ComposerCompletion {
+    pub fn selected_item(&self) -> Option<&CompletionItem> {
+        self.items.get(self.selected)
+    }
+
+    pub fn selected_index(&self) -> Option<usize> {
+        if self.items.is_empty() {
+            None
+        } else {
+            Some(self.selected.min(self.items.len() - 1))
+        }
+    }
+}
+
+/// Local commands still handled by the Rune client itself and offered in the `/` popover
+/// when the gateway does not provide a catalog/completion answer.
+const LOCAL_SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/help", "Show available commands"),
+    ("/undo", "Undo the last turn"),
+    ("/retry", "Retry the latest reply"),
+    ("/branch", "Branch this session"),
+    ("/compact", "Compact the conversation (optional focus)"),
+    ("/rename", "Rename the session: /rename <title>"),
+    ("/archive", "Archive the session"),
+    ("/delete", "Delete the session"),
+];
+
+const DEMO_SLASH_COMMANDS: &[(&str, &str)] = &[
+    ("/help", "Show available commands"),
+    ("/undo", "Undo the last turn"),
+    ("/retry", "Retry the latest reply"),
+    ("/branch", "Branch this session"),
+    ("/compact", "Compact the conversation (optional focus)"),
+    ("/rename", "Rename the session: /rename <title>"),
+    ("/archive", "Archive the session"),
+    ("/delete", "Delete the session"),
+    ("/model", "Switch the model for this chat"),
+    ("/reasoning", "Change reasoning effort"),
+    ("/deep-research", "Run a deep research skill"),
+];
+
+const DEMO_AT_ITEMS: &[(&str, &str, &str)] = &[
+    ("@file:src/main.rs", "src/main.rs", "Rust source"),
+    ("@file:src/state.rs", "src/state.rs", "Rust source"),
+    ("@folder:fixtures", "fixtures", "Folder"),
+    ("@diff", "@diff", "Working tree diff"),
+    ("@staged", "@staged", "Staged changes"),
+];
+
+fn cursor_byte_boundary(text: &str, cursor: usize) -> usize {
+    let mut cursor = cursor.min(text.len());
+    while cursor > 0 && !text.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    cursor
+}
+
+/// Detect the completion trigger at the cursor: a slash command line (including its argument
+/// text) or an `@` reference token. Returns `(kind, query, token_start_byte, token_end_byte)`.
+fn detect_completion_token(
+    text: &str,
+    cursor: usize,
+) -> Option<(CompletionTrigger, String, usize, usize)> {
+    let cursor = cursor_byte_boundary(text, cursor);
+    let before = &text[..cursor];
+    let line_start = before.rfind('\n').map(|index| index + 1).unwrap_or(0);
+    let line = &text[line_start..cursor];
+    let trimmed_offset = line.len() - line.trim_start().len();
+    let line_lead = &line[trimmed_offset..];
+    if line_lead.starts_with('/') {
+        let slash_start = line_start + trimmed_offset;
+        return Some((
+            CompletionTrigger::Slash,
+            line_lead.to_owned(),
+            slash_start,
+            cursor,
+        ));
+    }
+    // `@` token: scan back over non-whitespace to the start of the token, requiring the token
+    // itself to begin with `@` and the preceding character to be whitespace or line start.
+    let rel = line
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map(|(index, ch)| index + ch.len_utf8())
+        .unwrap_or(0);
+    let token = &line[rel..];
+    if token.starts_with('@') && !token.chars().any(char::is_whitespace) {
+        return Some((
+            CompletionTrigger::At,
+            token.to_owned(),
+            line_start + rel,
+            cursor,
+        ));
+    }
+    None
+}
+
+fn local_slash_items(query: &str, catalog: Option<&CommandsCatalogResult>) -> Vec<CompletionItem> {
+    if query.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    let needle = query.trim_start_matches('/').to_ascii_lowercase();
+    let mut items = Vec::new();
+    let mut seen = HashSet::new();
+    if let Some(catalog) = catalog {
+        for entry in catalog.entries() {
+            let name = entry.text.trim_start_matches('/').to_ascii_lowercase();
+            if (needle.is_empty() || name.starts_with(&needle)) && seen.insert(name) {
+                items.push(CompletionItem {
+                    text: entry.text.clone(),
+                    display: entry.text,
+                    meta: entry.meta,
+                    kind: entry.kind,
+                });
+            }
+        }
+    }
+    for (command, meta) in LOCAL_SLASH_COMMANDS {
+        let name = command.trim_start_matches('/').to_ascii_lowercase();
+        if (needle.is_empty() || name.starts_with(&needle)) && seen.insert(name) {
+            items.push(CompletionItem {
+                text: (*command).to_owned(),
+                display: (*command).to_owned(),
+                meta: (*meta).to_owned(),
+                kind: Some("command".to_owned()),
+            });
+        }
+    }
+    items
+}
+
+fn demo_slash_items(query: &str) -> Vec<CompletionItem> {
+    if query.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    let needle = query.trim_start_matches('/').to_ascii_lowercase();
+    DEMO_SLASH_COMMANDS
+        .iter()
+        .filter(|(command, _)| {
+            let name = command.trim_start_matches('/').to_ascii_lowercase();
+            needle.is_empty() || name.starts_with(&needle)
+        })
+        .map(|(command, meta)| CompletionItem {
+            text: (*command).to_owned(),
+            display: (*command).to_owned(),
+            meta: (*meta).to_owned(),
+            kind: Some("command".to_owned()),
+        })
+        .collect()
+}
+
+fn demo_at_items(query: &str) -> Vec<CompletionItem> {
+    let needle = query.to_ascii_lowercase();
+    DEMO_AT_ITEMS
+        .iter()
+        .filter(|(text, _, _)| text.to_ascii_lowercase().starts_with(&needle))
+        .map(|(text, display, meta)| CompletionItem {
+            text: (*text).to_owned(),
+            display: (*display).to_owned(),
+            meta: (*meta).to_owned(),
+            kind: None,
+        })
+        .collect()
+}
+
 /// Full-window image preview state: the normalized source and the matched-motion id
 /// shared with the inline chat image so opening/closing can zoom between the two.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -559,6 +750,16 @@ pub struct State {
     /// Streaming assistant replies reveal buffered text one source line at a time.
     stream_reveal: HashMap<String, StreamRevealState>,
     pub draft: TextEdit,
+    /// Composer autocomplete popover (`/` commands, `@` references, history).
+    pub completion: ComposerCompletion,
+    command_catalog: Option<CommandsCatalogResult>,
+    command_catalog_supported: Option<bool>,
+    prompt_history: Vec<String>,
+    completion_seq: u64,
+    completion_debounce_seq: u64,
+    /// Draft snapshot when a slash command was dispatched; slash prefill/send only overwrite an
+    /// unchanged (or still empty) composer.
+    slash_expected_draft: String,
     /// A send/resume/turn is in flight; session switching and another send wait for it.
     pub busy: bool,
     /// The prompt has been admitted and `session.interrupt` can stop it.
@@ -833,6 +1034,13 @@ impl State {
             tool_action_preview: None,
             stream_reveal: HashMap::new(),
             draft: TextEdit::new(""),
+            completion: ComposerCompletion::default(),
+            command_catalog: None,
+            command_catalog_supported: None,
+            prompt_history: Vec::new(),
+            completion_seq: 0,
+            completion_debounce_seq: 0,
+            slash_expected_draft: String::new(),
             busy: false,
             can_stop: false,
             loading_history: false,
@@ -5274,6 +5482,10 @@ impl State {
         self.loading_more_sessions = false;
         self.pending_approval = None;
         self.clear_clarify_prompts();
+        self.close_completions();
+        self.command_catalog = None;
+        self.command_catalog_supported = None;
+        self.prompt_history.clear();
         self.runtime_session = None;
         self.execution_generation = None;
         self.session_revision = None;
@@ -5520,6 +5732,8 @@ impl State {
                 s.fetch_profiles();
                 s.fetch_model_defaults(false);
                 s.refresh_sessions();
+                s.fetch_command_catalog();
+                s.fetch_prompt_history();
                 if should_resume {
                     s.resume_active_session();
                 }
@@ -6839,6 +7053,7 @@ impl State {
         if let Some(id) = self.selected.clone() {
             self.request_transcript_results(&id);
         }
+        self.fetch_command_catalog();
         self.loading_history = false;
         self.error = None;
         self.note = None;
@@ -7028,6 +7243,7 @@ impl State {
         }
         self.busy = false;
         self.can_stop = false;
+        self.close_completions();
         self.pending_approval = None;
         self.clear_clarify_prompts();
         self.replay_gap_refreshes = 0;
@@ -7159,6 +7375,7 @@ impl State {
         self.image_context_menu = None;
         self.clear_tool_action_preview();
         self.draft.clear();
+        self.close_completions();
         self.pending_approval = None;
         self.clear_clarify_prompts();
         self.error = None;
@@ -7598,6 +7815,632 @@ impl State {
         });
     }
 
+    pub fn close_completions(&mut self) {
+        if self.completion.open || !self.completion.items.is_empty() {
+            self.completion = ComposerCompletion::default();
+        } else {
+            self.completion = ComposerCompletion::default();
+        }
+        self.completion_seq = self.completion_seq.wrapping_add(1);
+    }
+
+    /// Debounced refresh after any composer edit/cursor movement. Invalidates in-flight
+    /// completion responses immediately, then asks again after the debounce window.
+    pub fn schedule_completion_refresh(&mut self) {
+        self.completion_seq = self.completion_seq.wrapping_add(1);
+        self.completion_debounce_seq = self.completion_debounce_seq.wrapping_add(1);
+        let debounce = self.completion_debounce_seq;
+        let generation = self.connect_gen;
+        if let Some(handle) = self.handle.clone() {
+            let _ = rune::task::spawn_after(
+                "hermes completion debounce",
+                Duration::from_millis(70),
+                move || {
+                    handle.update(move |s, tx| {
+                        if s.connect_gen == generation && s.completion_debounce_seq == debounce {
+                            s.refresh_completions();
+                            tx.instant();
+                        }
+                    });
+                },
+            );
+        } else {
+            self.refresh_completions();
+        }
+    }
+
+    /// Recompute the token at the cursor and populate/refresh the completion popover.
+    pub fn refresh_completions(&mut self) {
+        let text = self.draft.text.clone();
+        let cursor = cursor_byte_boundary(&text, self.draft.focus);
+        let selection = (self.draft.anchor, self.draft.focus);
+        if selection.0 != selection.1
+            || (!self.demo && (self.phase != Phase::Ready || self.loading_history))
+        {
+            self.close_completions();
+            return;
+        }
+        let Some((trigger, query, token_start, token_end)) = detect_completion_token(&text, cursor)
+        else {
+            self.close_completions();
+            return;
+        };
+        if self.completion.open
+            && !self.completion.loading
+            && self.completion.trigger == Some(trigger)
+            && self.completion.query == query
+            && self.completion.token_start == token_start
+            && self.completion.token_end == token_end
+        {
+            return;
+        }
+        let mut next = ComposerCompletion {
+            open: true,
+            trigger: Some(trigger),
+            query: query.clone(),
+            token_start,
+            token_end,
+            loading: true,
+            ..ComposerCompletion::default()
+        };
+        if self.demo {
+            next.items = match trigger {
+                CompletionTrigger::Slash => demo_slash_items(&query),
+                CompletionTrigger::At => demo_at_items(&query),
+                CompletionTrigger::History => Vec::new(),
+            };
+            next.replace_from = None;
+            next.loading = false;
+            self.completion = next;
+            return;
+        }
+        if trigger == CompletionTrigger::Slash && query == "/" {
+            if let Some(catalog) = &self.command_catalog {
+                next.items = catalog
+                    .entries()
+                    .into_iter()
+                    .map(|entry| CompletionItem {
+                        text: entry.text.clone(),
+                        display: entry.text,
+                        meta: entry.meta,
+                        kind: entry.kind,
+                    })
+                    .collect();
+                next.replace_from = Some(1);
+                next.loading = false;
+                self.completion = next;
+                return;
+            }
+        }
+        let Some(client) = self.client.clone() else {
+            next.loading = false;
+            self.completion = next;
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            next.loading = false;
+            self.completion = next;
+            return;
+        };
+        self.completion_seq = self.completion_seq.wrapping_add(1);
+        let seq = self.completion_seq;
+        let generation = self.connect_gen;
+        let runtime = self.runtime_session.clone();
+        self.completion = next;
+        let params = match trigger {
+            CompletionTrigger::Slash => complete_slash_params(&query, runtime.as_deref()),
+            CompletionTrigger::At => complete_path_params(&query, runtime.as_deref(), None),
+            CompletionTrigger::History => return,
+        };
+        let _ = rune::task::spawn("hermes composer completion", move || {
+            let result: Result<(Vec<CompletionItem>, Option<usize>), ProtocolError> = match trigger
+            {
+                CompletionTrigger::Slash => client
+                    .request("complete.slash", params)
+                    .and_then(|value| parse_value::<CompleteSlashResult>(value, "complete.slash"))
+                    .map(|result| (result.items, result.replace_from)),
+                CompletionTrigger::At => client
+                    .request("complete.path", params)
+                    .and_then(|value| parse_value::<CompletionItemsResult>(value, "complete.path"))
+                    .map(|result| (result.items, None)),
+                CompletionTrigger::History => Ok((Vec::new(), None)),
+            };
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.completion_seq != seq
+                    || !s.completion.open
+                    || s.completion.trigger != Some(trigger)
+                    || s.completion.query != query
+                {
+                    return;
+                }
+                match result {
+                    Ok((items, replace_from)) => {
+                        s.apply_completion_result(items, replace_from, None);
+                    }
+                    Err(error) if error.is_method_not_found() => {
+                        if trigger == CompletionTrigger::Slash {
+                            s.command_catalog_supported = Some(false);
+                        }
+                        let items = match trigger {
+                            CompletionTrigger::Slash => {
+                                local_slash_items(&query, s.command_catalog.as_ref())
+                            }
+                            CompletionTrigger::At | CompletionTrigger::History => Vec::new(),
+                        };
+                        s.apply_completion_result(items, None, None);
+                    }
+                    Err(error) => {
+                        s.apply_completion_result(Vec::new(), None, Some(friendly_error(&error)));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    fn apply_completion_result(
+        &mut self,
+        items: Vec<CompletionItem>,
+        replace_from: Option<usize>,
+        error: Option<String>,
+    ) {
+        self.completion.items = items;
+        self.completion.selected = 0;
+        self.completion.replace_from = replace_from;
+        self.completion.loading = false;
+        self.completion.error = error;
+    }
+
+    /// True when the highlighted completion item exactly equals the typed token (for example
+    /// `/help`), so Enter should submit instead of rewriting the same text.
+    pub fn completion_selected_matches_token(&self) -> bool {
+        let Some(item) = self.completion.items.get(self.completion.selected) else {
+            return false;
+        };
+        let text = &self.draft.text;
+        let cursor = cursor_byte_boundary(text, self.draft.focus);
+        let Some((_, _, start, end)) = detect_completion_token(text, cursor) else {
+            return false;
+        };
+        let Some(token) = text.get(start..end) else {
+            return false;
+        };
+        !token.trim().is_empty() && item.text.trim() == token.trim()
+    }
+
+    pub fn completion_move(&mut self, delta: i32) {
+        let len = self.completion.items.len();
+        if !self.completion.open || len == 0 {
+            return;
+        }
+        let current = self.completion.selected.min(len - 1) as i32;
+        let next = (current + delta).rem_euclid(len as i32) as usize;
+        self.completion.selected = next;
+    }
+
+    /// Open prompt-history suggestions (composer Up on an empty draft).
+    pub fn open_history_completions(&mut self) {
+        if self.prompt_history.is_empty() {
+            return;
+        }
+        let items = self
+            .prompt_history
+            .iter()
+            .rev()
+            .map(|entry| CompletionItem {
+                text: entry.clone(),
+                display: entry.clone(),
+                meta: "history".to_owned(),
+                kind: None,
+            })
+            .collect();
+        self.completion = ComposerCompletion {
+            open: true,
+            trigger: Some(CompletionTrigger::History),
+            query: String::new(),
+            items,
+            selected: 0,
+            replace_from: None,
+            loading: false,
+            error: None,
+            token_start: 0,
+            token_end: cursor_byte_boundary(&self.draft.text, self.draft.focus),
+        };
+    }
+
+    fn replace_draft_range(&mut self, start: usize, end: usize, replacement: &str) {
+        let text_len = self.draft.text.len();
+        let mut start = start.min(text_len);
+        while start > 0 && !self.draft.text.is_char_boundary(start) {
+            start -= 1;
+        }
+        let mut end = end.min(text_len);
+        while end > 0 && !self.draft.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        let end = end.max(start);
+        self.draft.set_selection(start, end);
+        self.draft.insert(replacement);
+        let new_cursor = start + replacement.len();
+        self.draft
+            .set_caret(cursor_byte_boundary(&self.draft.text, new_cursor));
+    }
+
+    /// Replace the active completion token with the selected item.
+    pub fn completion_accept_selected(&mut self) -> bool {
+        if !self.completion.open {
+            return false;
+        }
+        let Some(item) = self.completion.items.get(self.completion.selected).cloned() else {
+            return false;
+        };
+        let trigger = self.completion.trigger;
+        let query = self.completion.query.clone();
+        let start = self.completion.token_start;
+        let end = self.completion.token_end;
+        let replace_from = self.completion.replace_from;
+        match trigger {
+            Some(CompletionTrigger::Slash) => {
+                let replacement = if let Some(column) = replace_from.filter(|column| *column > 1) {
+                    let prefix_len = query
+                        .char_indices()
+                        .nth(column)
+                        .map(|(index, _)| index)
+                        .unwrap_or(query.len());
+                    format!("{}{}", &query[..prefix_len], item.text)
+                } else if query.starts_with('/') && !item.text.starts_with('/') {
+                    format!("/{}", item.text)
+                } else {
+                    item.text.clone()
+                };
+                self.replace_draft_range(start, end, &replacement);
+            }
+            Some(CompletionTrigger::At) => {
+                let replacement = if query.starts_with('@') && !item.text.starts_with('@') {
+                    format!("@{}", item.text)
+                } else {
+                    item.text.clone()
+                };
+                self.replace_draft_range(start, end, &replacement);
+            }
+            Some(CompletionTrigger::History) => {
+                let len = self.draft.text.len();
+                self.replace_draft_range(0, len, &item.text);
+            }
+            None => return false,
+        }
+        self.close_completions();
+        true
+    }
+
+    fn fetch_command_catalog(&mut self) {
+        if self.demo {
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
+        let generation = self.connect_gen;
+        let runtime = self.runtime_session.clone();
+        let params = commands_catalog_params(runtime.as_deref());
+        let _ = rune::task::spawn("hermes commands catalog", move || {
+            let result = client
+                .request("commands.catalog", params)
+                .and_then(|value| parse_value::<CommandsCatalogResult>(value, "commands.catalog"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation {
+                    return;
+                }
+                match result {
+                    Ok(catalog) => {
+                        s.command_catalog = Some(catalog);
+                        s.command_catalog_supported = Some(true);
+                        if s.completion.open
+                            && s.completion.trigger == Some(CompletionTrigger::Slash)
+                            && s.completion.query == "/"
+                            && let Some(catalog) = &s.command_catalog
+                        {
+                            s.completion.items = catalog
+                                .entries()
+                                .into_iter()
+                                .map(|entry| CompletionItem {
+                                    text: entry.text.clone(),
+                                    display: entry.text,
+                                    meta: entry.meta,
+                                    kind: entry.kind,
+                                })
+                                .collect();
+                            s.completion.replace_from = Some(1);
+                            s.completion.loading = false;
+                        }
+                    }
+                    Err(error) if error.is_method_not_found() => {
+                        s.command_catalog_supported = Some(false);
+                    }
+                    Err(_) => {}
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    fn fetch_prompt_history(&mut self) {
+        if self.demo {
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
+        let generation = self.connect_gen;
+        let _ = rune::task::spawn("hermes prompt history", move || {
+            let result = client
+                .request("prompt.history.list", prompt_history_list_params())
+                .and_then(|value| {
+                    parse_value::<PromptHistoryListResult>(value, "prompt.history.list")
+                });
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation {
+                    return;
+                }
+                if let Ok(history) = result {
+                    s.prompt_history = history
+                        .entries
+                        .into_iter()
+                        .filter(|entry| !entry.trim().is_empty())
+                        .take(64)
+                        .collect();
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    fn split_slash_command(command: &str) -> (&str, Option<&str>) {
+        let trimmed = command.trim();
+        let without_slash = trimmed.strip_prefix('/').unwrap_or(trimmed);
+        let mut parts = without_slash.splitn(2, char::is_whitespace);
+        let name = parts.next().unwrap_or("").trim();
+        let arg = parts.next().map(str::trim).filter(|arg| !arg.is_empty());
+        (name, arg)
+    }
+
+    /// Run a slash command: gateway `slash.exec` first (then `command.dispatch` on an older
+    /// gateway that lacks it), falling back to the client's local handlers when the gateway
+    /// answers method-not-found.
+    fn run_slash_command(&mut self, command: &str) {
+        if self.demo {
+            self.handle_slash_command(command);
+            return;
+        }
+        let (Some(runtime), Some(client), Some(handle)) = (
+            self.runtime_session.clone(),
+            self.client.clone(),
+            self.handle.clone(),
+        ) else {
+            if self.is_local_slash_command(command) {
+                self.handle_slash_command(command);
+            } else if self.phase == Phase::Ready {
+                self.error = Some(
+                    "Gateway commands need an active conversation; open or start a chat first."
+                        .to_owned(),
+                );
+            }
+            return;
+        };
+        let generation = self.connect_gen;
+        let view_seq = self.history_seq;
+        let command = command.to_owned();
+        let retry_command = command.clone();
+        self.slash_expected_draft = self.draft.text.clone();
+        self.note = Some(format!("Running {}…", clip(&command, 48)));
+        let _ = rune::task::spawn("hermes slash command", move || {
+            let result = (|| -> Result<SlashExecResult, ProtocolError> {
+                match client.request("slash.exec", slash_exec_params(&runtime, &command)) {
+                    Ok(value) => parse_value::<SlashExecResult>(value, "slash.exec"),
+                    Err(error) if error.is_method_not_found() => {
+                        let (name, arg) = State::split_slash_command(&command);
+                        client
+                            .request(
+                                "command.dispatch",
+                                command_dispatch_params(name, arg, Some(runtime.as_str())),
+                            )
+                            .and_then(|value| {
+                                parse_value::<SlashExecResult>(value, "command.dispatch")
+                            })
+                    }
+                    Err(error) => Err(error),
+                }
+            })();
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.history_seq != view_seq {
+                    return;
+                }
+                match result {
+                    Ok(result) => {
+                        s.note = None;
+                        s.error = None;
+                        s.apply_slash_result(result);
+                    }
+                    Err(error) if error.is_method_not_found() => {
+                        s.note = None;
+                        if s.is_local_slash_command(&retry_command) {
+                            s.handle_slash_command(&retry_command);
+                        } else {
+                            s.error = Some(format!(
+                                "This gateway does not support the `{}` command.",
+                                retry_command
+                            ));
+                        }
+                    }
+                    Err(error) => {
+                        s.note = None;
+                        s.error = Some(format!("Command failed: {}", friendly_error(&error)));
+                        if s.draft.text.is_empty() {
+                            s.draft = TextEdit::new(retry_command);
+                            let end = s.draft.text.len();
+                            s.draft.set_caret(end);
+                        }
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    fn is_local_slash_command(&self, command: &str) -> bool {
+        let (name, _) = Self::split_slash_command(command);
+        matches!(
+            name.to_ascii_lowercase().as_str(),
+            "help" | "undo" | "retry" | "branch" | "compact" | "rename" | "archive" | "delete"
+        )
+    }
+
+    fn slash_draft_available(&self) -> bool {
+        self.draft.text.trim().is_empty() || self.draft.text == self.slash_expected_draft
+    }
+
+    fn prefill_slash_message(&mut self, message: String, note: &str) -> bool {
+        if !self.slash_draft_available() {
+            self.note =
+                Some("Command result was not applied because the composer changed.".to_owned());
+            return false;
+        }
+        self.draft = TextEdit::new(message);
+        let end = self.draft.text.len();
+        self.draft.set_caret(end);
+        self.note = Some(note.to_owned());
+        true
+    }
+
+    fn show_slash_output(&mut self, result: &SlashExecResult) {
+        let non_empty = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned)
+        };
+        let primary = non_empty(&result.display)
+            .or_else(|| non_empty(&result.output))
+            .or_else(|| non_empty(&result.notice));
+        if let Some(text) = primary {
+            self.timeline.push_notice(text);
+        }
+        if let Some(warning) = non_empty(&result.warning) {
+            self.timeline.push_notice(format!("Warning: {warning}"));
+        }
+        if let Some(notice) = non_empty(&result.notice) {
+            if result.display.is_none() && result.output.is_none() {
+                // `notice` was already chosen as primary above; nothing more to add.
+            } else {
+                self.timeline.push_notice(notice);
+            }
+        }
+        if let Some(status) = non_empty(&result.status)
+            && result.display.is_none()
+            && result.output.is_none()
+            && result.notice.is_none()
+        {
+            self.note = Some(format!("Command status: {status}"));
+        }
+    }
+
+    /// Map one structured `slash.exec` / `command.dispatch` directive into UI state.
+    fn apply_slash_result(&mut self, result: SlashExecResult) {
+        let kind = result
+            .kind
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let message = result
+            .message
+            .clone()
+            .map(|message| message.trim().to_owned())
+            .filter(|message| !message.is_empty());
+        match kind.as_str() {
+            "send" => {
+                if let Some(message) = message {
+                    if !self.slash_draft_available() {
+                        self.note = Some(
+                            "Command result was not sent because the composer changed.".to_owned(),
+                        );
+                        return;
+                    }
+                    if self.busy {
+                        self.draft = TextEdit::new(message);
+                        if self.can_queue() {
+                            self.queue_current();
+                        } else {
+                            self.draft.clear();
+                            self.note = Some(
+                                "Command result was not sent because the gateway is not ready to queue."
+                                    .to_owned(),
+                            );
+                        }
+                    } else {
+                        self.draft = TextEdit::new(message);
+                        self.send();
+                    }
+                } else {
+                    self.show_slash_output(&result);
+                }
+            }
+            "prefill" | "skill" => {
+                if let Some(message) = message {
+                    self.prefill_slash_message(
+                        message,
+                        if kind == "skill" {
+                            "Skill ready to send — review and press Enter."
+                        } else {
+                            "Command prefilled — review and press Enter."
+                        },
+                    );
+                } else {
+                    self.show_slash_output(&result);
+                }
+            }
+            "alias" => {
+                if let Some(target) = result
+                    .target
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|target| !target.is_empty())
+                {
+                    if target.starts_with('/') {
+                        if !self.slash_draft_available() {
+                            self.note = Some(
+                                "Alias result was not sent because the composer changed."
+                                    .to_owned(),
+                            );
+                            return;
+                        }
+                        self.draft = TextEdit::new(target.to_owned());
+                        if self.busy {
+                            if self.can_queue() {
+                                self.queue_current();
+                            } else {
+                                self.note = Some(
+                                    "Alias result was not sent because the gateway is not ready to queue."
+                                        .to_owned(),
+                                );
+                            }
+                        } else {
+                            self.send();
+                        }
+                    } else {
+                        self.prefill_slash_message(target.to_owned(), "Alias expanded.");
+                    }
+                } else {
+                    self.show_slash_output(&result);
+                }
+            }
+            "exec" | "plugin" => self.show_slash_output(&result),
+            _ => self.show_slash_output(&result),
+        }
+    }
+
     fn handle_slash_command(&mut self, command: &str) {
         let mut parts = command.splitn(2, char::is_whitespace);
         let name = parts.next().unwrap_or("").to_lowercase();
@@ -7668,6 +8511,7 @@ impl State {
     }
 
     pub fn send(&mut self) {
+        self.close_completions();
         if self.editing.is_some() {
             self.send_edit();
             return;
@@ -7676,7 +8520,7 @@ impl State {
         if !self.busy && trimmed.starts_with('/') && (self.demo || self.phase == Phase::Ready) {
             self.draft.clear();
             self.error = None;
-            self.handle_slash_command(&trimmed);
+            self.run_slash_command(&trimmed);
             return;
         }
         if !self.can_send() {
@@ -9230,6 +10074,10 @@ impl State {
         state.auto_reconnect = false;
         state.profiles = demo_profiles();
         state.profile = "default".to_owned();
+        state.prompt_history = vec![
+            "Explain the approval bridge".to_owned(),
+            "Summarize today's sessions".to_owned(),
+        ];
         state.model_providers = demo_model_providers();
         let default_model = ModelChoice {
             provider: "anthropic".to_owned(),
@@ -11290,6 +12138,236 @@ mod tests {
     }
 
     #[test]
+    fn slash_commands_local_fallback_and_directive_mapping() {
+        let mut state = State::new(Endpoint::default(), None);
+        state.run_slash_command("/help");
+        assert!(state.note.as_deref().unwrap_or("").contains("/compact"));
+
+        let mut exec = State::new(Endpoint::default(), None);
+        exec.phase = Phase::Ready;
+        exec.apply_slash_result(SlashExecResult {
+            kind: Some("exec".to_owned()),
+            output: Some("gateway says hi".to_owned()),
+            warning: Some("check this".to_owned()),
+            ..SlashExecResult::default()
+        });
+        let texts: Vec<&str> = exec
+            .timeline
+            .entries()
+            .iter()
+            .map(|entry| entry.text.as_str())
+            .collect();
+        assert!(texts.iter().any(|text| *text == "gateway says hi"));
+        assert!(texts.iter().any(|text| text.contains("check this")));
+
+        exec.apply_slash_result(SlashExecResult {
+            kind: Some("prefill".to_owned()),
+            message: Some("/model anthropic".to_owned()),
+            ..SlashExecResult::default()
+        });
+        assert_eq!(exec.draft.text, "/model anthropic");
+        assert_eq!(exec.draft.focus, exec.draft.text.len());
+
+        exec.draft.clear();
+        exec.apply_slash_result(SlashExecResult {
+            kind: Some("alias".to_owned()),
+            target: Some("review my changes".to_owned()),
+            ..SlashExecResult::default()
+        });
+        assert_eq!(exec.draft.text, "review my changes");
+        assert!(
+            exec.note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Alias expanded")
+        );
+
+        let mut send = State::demo_scene("empty");
+        send.apply_slash_result(SlashExecResult {
+            kind: Some("send".to_owned()),
+            message: Some("hello from a command".to_owned()),
+            ..SlashExecResult::default()
+        });
+        assert_eq!(send.timeline.entries().len(), 2);
+        assert!(
+            send.timeline.entries()[0]
+                .text
+                .contains("hello from a command")
+        );
+        assert!(send.draft.text.is_empty());
+
+        assert_eq!(
+            State::split_slash_command("/rename My title"),
+            ("rename", Some("My title"))
+        );
+    }
+
+    #[test]
+    fn completion_token_detection_handles_slash_at_line_and_boundaries() {
+        assert_eq!(
+            detect_completion_token("/he", 3),
+            Some((CompletionTrigger::Slash, "/he".to_owned(), 0, 3))
+        );
+        assert_eq!(
+            detect_completion_token("/personality alic", 17),
+            Some((
+                CompletionTrigger::Slash,
+                "/personality alic".to_owned(),
+                0,
+                17
+            ))
+        );
+        assert_eq!(
+            detect_completion_token("hello @fi", 9),
+            Some((CompletionTrigger::At, "@fi".to_owned(), 6, 9))
+        );
+        assert_eq!(detect_completion_token("email@host", 10), None);
+        assert_eq!(
+            detect_completion_token("line1\n  /he", 11),
+            Some((CompletionTrigger::Slash, "/he".to_owned(), 8, 11))
+        );
+        assert_eq!(detect_completion_token("hello", 5), None);
+        assert_eq!(
+            detect_completion_token("/hé", 4),
+            Some((CompletionTrigger::Slash, "/hé".to_owned(), 0, 4))
+        );
+        // Multi-byte token and a cursor inside a code point stay on a char boundary.
+        let (_, query, _, end) = detect_completion_token("/é", 3).expect("slash token");
+        assert_eq!(query, "/é");
+        assert_eq!(end, 3);
+        let (_, query, _, end) = detect_completion_token("/é", 2).expect("slash token");
+        assert_eq!(query, "/");
+        assert_eq!(end, 1);
+    }
+
+    #[test]
+    fn completion_refresh_does_not_stick_loading_when_token_is_unchanged() {
+        let mut state = State::new(Endpoint::default(), None);
+        state.phase = Phase::Ready;
+        state.draft = TextEdit::new("/he");
+        state.draft.set_caret(3);
+        state.completion = ComposerCompletion {
+            open: true,
+            trigger: Some(CompletionTrigger::Slash),
+            query: "/he".to_owned(),
+            token_start: 0,
+            token_end: 3,
+            loading: true,
+            ..ComposerCompletion::default()
+        };
+        // A selection callback with no token change invalidates the in-flight request and
+        // schedules another refresh; it must not leave the popover stuck on Loading.
+        state.schedule_completion_refresh();
+        assert!(
+            !state.completion.loading,
+            "refresh after an invalidated in-flight request must issue a new attempt"
+        );
+    }
+
+    #[test]
+    fn demo_completion_slash_at_history_and_selection_navigation() {
+        let mut state = State::demo_scene("empty");
+        state.draft = TextEdit::new("/he");
+        state.draft.set_caret(3);
+        state.refresh_completions();
+        assert!(state.completion.open);
+        assert_eq!(state.completion.trigger, Some(CompletionTrigger::Slash));
+        assert!(
+            state
+                .completion
+                .items
+                .iter()
+                .any(|item| item.text == "/help")
+        );
+        assert!(
+            state
+                .completion
+                .items
+                .iter()
+                .all(|item| item.text.starts_with("/he"))
+        );
+        assert!(state.completion_accept_selected());
+        assert_eq!(state.draft.text, "/help");
+        assert!(!state.completion.open);
+
+        let mut at = State::demo_scene("empty");
+        at.draft = TextEdit::new("look at @fi");
+        at.draft.set_caret(at.draft.text.len());
+        at.refresh_completions();
+        assert_eq!(at.completion.trigger, Some(CompletionTrigger::At));
+        assert_eq!(at.completion.items[0].text, "@file:src/main.rs");
+        assert!(at.completion_accept_selected());
+        assert_eq!(at.draft.text, "look at @file:src/main.rs");
+
+        let mut history = State::demo_scene("empty");
+        assert!(history.prompt_history.len() >= 2);
+        history.open_history_completions();
+        assert_eq!(history.completion.trigger, Some(CompletionTrigger::History));
+        history.completion_move(1);
+        let expected = history.completion.items[1].text.clone();
+        assert!(history.completion_accept_selected());
+        assert_eq!(history.draft.text, expected);
+
+        let mut nav = State::demo_scene("empty");
+        nav.draft = TextEdit::new("/");
+        nav.draft.set_caret(1);
+        nav.refresh_completions();
+        let len = nav.completion.items.len();
+        assert!(len >= 3);
+        nav.completion_move(-1);
+        assert_eq!(nav.completion.selected, len - 1);
+        nav.completion_move(1);
+        assert_eq!(nav.completion.selected, 0);
+    }
+
+    #[test]
+    fn completion_accepts_argument_replace_from_and_local_fallback_items() {
+        let mut state = State::demo_scene("empty");
+        let query = "/personality alic";
+        state.draft = TextEdit::new(query);
+        state.draft.set_caret(query.len());
+        state.completion = ComposerCompletion {
+            open: true,
+            trigger: Some(CompletionTrigger::Slash),
+            query: query.to_owned(),
+            items: vec![CompletionItem {
+                text: "alice".to_owned(),
+                display: "Alice".to_owned(),
+                meta: "personality".to_owned(),
+                kind: Some("command".to_owned()),
+            }],
+            selected: 0,
+            replace_from: Some(13),
+            loading: false,
+            error: None,
+            token_start: 0,
+            token_end: query.len(),
+        };
+        assert!(state.completion_accept_selected());
+        assert_eq!(state.draft.text, "/personality alice");
+
+        let items = local_slash_items("/re", None);
+        let names: Vec<&str> = items.iter().map(|item| item.text.as_str()).collect();
+        assert!(names.contains(&"/rename"));
+        assert!(names.contains(&"/retry"));
+        assert!(!names.contains(&"/help"));
+
+        let mut fallback = State::live_state_for_tests();
+        fallback.completion = ComposerCompletion {
+            open: true,
+            trigger: Some(CompletionTrigger::Slash),
+            query: "/he".to_owned(),
+            loading: true,
+            ..ComposerCompletion::default()
+        };
+        let items = local_slash_items("/he", fallback.command_catalog.as_ref());
+        fallback.apply_completion_result(items, None, None);
+        assert!(!fallback.completion.loading);
+        assert_eq!(fallback.completion.items[0].text, "/help");
+        assert!(fallback.completion.error.is_none());
+    }
+
+    #[test]
     fn reauth_required_keeps_the_selected_chat_and_transcript_for_resume() {
         let mut state = State::new(Endpoint::default(), None);
         state.phase = Phase::Ready;
@@ -11989,6 +13067,14 @@ mod tests {
         state.execution_generation = Some(generation);
         state.busy = true;
         state
+    }
+
+    impl State {
+        fn live_state_for_tests() -> Self {
+            let mut state = State::new(Endpoint::default(), None);
+            state.phase = Phase::Ready;
+            state
+        }
     }
 
     #[test]
@@ -13506,5 +14592,76 @@ mod tests {
         // After the gateway accepts q2, a retry must not lock either question again.
         pending.locked_qids.insert("q2".to_owned());
         assert!(pending_clarify_locks(&answers, &pending.locked_qids).is_empty());
+    }
+
+    #[test]
+    fn slash_results_do_not_overwrite_draft_changed_in_flight() {
+        let mut state = State::demo_scene("empty");
+        state.slash_expected_draft = String::new();
+        state.draft = TextEdit::new("user is typing");
+        state.apply_slash_result(SlashExecResult {
+            kind: Some("prefill".to_owned()),
+            message: Some("/model anthropic".to_owned()),
+            ..SlashExecResult::default()
+        });
+        assert_eq!(state.draft.text, "user is typing");
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("composer changed")
+        );
+
+        state.draft = TextEdit::new("still typing");
+        state.apply_slash_result(SlashExecResult {
+            kind: Some("send".to_owned()),
+            message: Some("prompt from command".to_owned()),
+            ..SlashExecResult::default()
+        });
+        assert_eq!(state.draft.text, "still typing");
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("composer changed")
+        );
+
+        state.draft = TextEdit::new("typing alias");
+        state.apply_slash_result(SlashExecResult {
+            kind: Some("alias".to_owned()),
+            target: Some("/compact".to_owned()),
+            ..SlashExecResult::default()
+        });
+        assert_eq!(state.draft.text, "typing alias");
+
+        // Unchanged expected draft still applies normally.
+        let mut unchanged = State::demo_scene("empty");
+        unchanged.slash_expected_draft = "expected".to_owned();
+        unchanged.draft = TextEdit::new("expected");
+        unchanged.apply_slash_result(SlashExecResult {
+            kind: Some("prefill".to_owned()),
+            message: Some("/model anthropic".to_owned()),
+            ..SlashExecResult::default()
+        });
+        assert_eq!(unchanged.draft.text, "/model anthropic");
+
+        // A send directive while busy queues instead of leaving the message stranded in the draft.
+        let mut busy = State::demo_scene("empty");
+        busy.busy = true;
+        busy.slash_expected_draft = String::new();
+        busy.apply_slash_result(SlashExecResult {
+            kind: Some("send".to_owned()),
+            message: Some("queued from slash".to_owned()),
+            ..SlashExecResult::default()
+        });
+        assert!(busy.draft.text.is_empty());
+        assert!(
+            busy.note
+                .as_deref()
+                .unwrap_or("")
+                .contains("queued from slash")
+        );
     }
 }

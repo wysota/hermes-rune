@@ -522,6 +522,12 @@ fn apply_profile(method: &str, params: Value, profile: Option<&str>) -> Value {
             | "profiles.create"
             | "config.get"
             | "projects.tree"
+            | "commands.catalog"
+            | "complete.slash"
+            | "complete.path"
+            | "slash.exec"
+            | "command.dispatch"
+            | "prompt.history.list"
     );
     if !accepts_profile {
         return params;
@@ -925,6 +931,34 @@ mod tests {
                 Some("karolina")
             ),
             json!({"request_id": "b", "question_id": "q1", "answer": "x", "profile": "karolina"})
+        );
+        assert_eq!(
+            apply_profile("complete.slash", json!({"text": "/he"}), Some("karolina")),
+            json!({"text": "/he", "profile": "karolina"})
+        );
+        assert_eq!(
+            apply_profile(
+                "complete.path",
+                json!({"word": "@file:src"}),
+                Some("karolina")
+            ),
+            json!({"word": "@file:src", "profile": "karolina"})
+        );
+        assert_eq!(
+            apply_profile("commands.catalog", json!({}), Some("karolina")),
+            json!({"profile": "karolina"})
+        );
+        assert_eq!(
+            apply_profile(
+                "slash.exec",
+                json!({"session_id": "rt", "command": "/help"}),
+                Some("karolina")
+            ),
+            json!({"session_id": "rt", "command": "/help", "profile": "karolina"})
+        );
+        assert_eq!(
+            apply_profile("prompt.history.list", json!({}), Some("karolina")),
+            json!({"profile": "karolina"})
         );
         assert_eq!(
             apply_profile("session.list", json!({"limit": 5}), None),

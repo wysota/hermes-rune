@@ -4,7 +4,7 @@
 //! optional fields. Wire names match the OpenRPC contract in
 //! `hermes-agent/apps/shared/src/gateway-contract.openrpc.json`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -1147,6 +1147,240 @@ impl ClarifyPrompt {
     }
 }
 
+fn string_pairs_default<'de, D>(deserializer: D) -> Result<Vec<(String, String)>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = Option::<Vec<Value>>::deserialize(deserializer)?.unwrap_or_default();
+    let mut pairs = Vec::new();
+    for value in values {
+        let (name, meta) = match &value {
+            Value::Array(items) => (
+                items
+                    .first()
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned(),
+                items
+                    .get(1)
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned(),
+            ),
+            Value::Object(map) => (
+                ["name", "command", "text"]
+                    .iter()
+                    .find_map(|key| map.get(*key).and_then(Value::as_str))
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned(),
+                ["meta", "description", "summary"]
+                    .iter()
+                    .find_map(|key| map.get(*key).and_then(Value::as_str))
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned(),
+            ),
+            Value::String(name) => (name.trim().to_owned(), String::new()),
+            other => (other.to_string(), String::new()),
+        };
+        if !name.is_empty() {
+            pairs.push((name, meta));
+        }
+    }
+    Ok(pairs)
+}
+
+/// One row of a slash-command popover from `complete.slash` or `complete.path`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct CompletionItem {
+    #[serde(default, deserialize_with = "string_default")]
+    pub text: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub display: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub meta: String,
+    #[serde(default)]
+    pub kind: Option<String>,
+}
+
+impl CompletionItem {
+    /// Human-readable label falling back to the inserted text.
+    pub fn label(&self) -> &str {
+        if self.display.trim().is_empty() {
+            &self.text
+        } else {
+            &self.display
+        }
+    }
+}
+
+/// `complete.slash` result. `replace_from` is the column the accepted item replaces from
+/// (1 for the leading `/`; larger for argument completions).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CompleteSlashResult {
+    #[serde(default)]
+    pub items: Vec<CompletionItem>,
+    #[serde(default)]
+    pub replace_from: Option<usize>,
+}
+
+/// `complete.path` result.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CompletionItemsResult {
+    #[serde(default)]
+    pub items: Vec<CompletionItem>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CommandCatalogMeta {
+    #[serde(default)]
+    pub argument_mode: Option<String>,
+    #[serde(default)]
+    pub desktop: Option<String>,
+    #[serde(default)]
+    pub desktop_subcommands: Vec<String>,
+    #[serde(default)]
+    pub slash_exec: Option<bool>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CommandCategory {
+    #[serde(default, deserialize_with = "string_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "string_pairs_default")]
+    pub pairs: Vec<(String, String)>,
+}
+
+/// One flattened catalog row for the composer popover.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CatalogEntry {
+    pub text: String,
+    pub meta: String,
+    pub kind: Option<String>,
+    pub group: Option<String>,
+}
+
+/// `commands.catalog` result. The gateway may answer categorized (`categories`) and/or with a
+/// flat `pairs` list plus aliases/retired maps and per-command metadata.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct CommandsCatalogResult {
+    #[serde(default, deserialize_with = "string_pairs_default")]
+    pub pairs: Vec<(String, String)>,
+    #[serde(default)]
+    pub sub: HashMap<String, Vec<String>>,
+    #[serde(default)]
+    pub canon: HashMap<String, String>,
+    #[serde(default)]
+    pub commands: HashMap<String, CommandCatalogMeta>,
+    #[serde(default)]
+    pub categories: Vec<CommandCategory>,
+    #[serde(default)]
+    pub skills: HashMap<String, Value>,
+    #[serde(default)]
+    pub skill_count: Option<i64>,
+    #[serde(default)]
+    pub warning: Option<String>,
+    #[serde(default)]
+    pub plugin_discovery_error: Option<String>,
+    #[serde(default)]
+    pub plugin_commands: HashMap<String, String>,
+    #[serde(default)]
+    pub plugin_busy_commands: Vec<String>,
+    #[serde(default)]
+    pub retired: HashMap<String, String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl CommandsCatalogResult {
+    /// Flatten categories then uncategorized pairs, preserving order and dropping duplicates.
+    pub fn entries(&self) -> Vec<CatalogEntry> {
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        let mut push = |text: String, meta: String, group: Option<String>| {
+            let key = text.to_ascii_lowercase();
+            if text.trim().is_empty() || !seen.insert(key) {
+                return;
+            }
+            let kind = self.commands.get(&text).map(|meta| {
+                if meta.slash_exec == Some(true) {
+                    "command".to_owned()
+                } else if meta.desktop.is_some() || meta.argument_mode.is_some() {
+                    "command".to_owned()
+                } else {
+                    "skill".to_owned()
+                }
+            });
+            entries.push(CatalogEntry {
+                text,
+                meta,
+                kind,
+                group,
+            });
+        };
+        for category in &self.categories {
+            for (text, meta) in &category.pairs {
+                push(text.clone(), meta.clone(), Some(category.name.clone()));
+            }
+        }
+        for (text, meta) in &self.pairs {
+            push(text.clone(), meta.clone(), None);
+        }
+        entries
+    }
+
+    /// Resolve an alias or retired command name to its canonical name.
+    pub fn canonical_name<'a>(&'a self, name: &'a str) -> &'a str {
+        self.canon.get(name).map(String::as_str).unwrap_or(name)
+    }
+}
+
+/// `slash.exec` result (also the shape of `command.dispatch` directives). `kind` is `exec`,
+/// `alias`, `plugin`, `send`, `skill` or `prefill`; `output`/`message`/`display`/`notice` are
+/// displayed, while `message` is never sent as a prompt without explicit client handling.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SlashExecResult {
+    #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub warning: Option<String>,
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub notice: Option<String>,
+    #[serde(default)]
+    pub goal_resume: Option<String>,
+    #[serde(default)]
+    pub display: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub attachments_used: Option<bool>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `command.dispatch` result has the same directive shape as `slash.exec`.
+pub type CommandDispatchResult = SlashExecResult;
+
+/// `prompt.history.list` result: previously submitted prompts for composer suggestions.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PromptHistoryListResult {
+    #[serde(default)]
+    pub entries: Vec<String>,
+}
+
 pub fn string_list(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }
@@ -1154,6 +1388,7 @@ pub fn string_list(values: &[&str]) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn unknown_fields_and_null_strings_do_not_break_session_rows() {
@@ -1375,5 +1610,66 @@ mod tests {
         assert!(questions[1].allows_multiple());
         assert_eq!(questions[2].choices.len(), 0);
         assert!(!questions[2].allows_multiple());
+    }
+
+    #[test]
+    fn command_catalog_and_completion_results_parse_tolerantly() {
+        let catalog: CommandsCatalogResult = serde_json::from_value(json!({
+            "pairs": [["/help", "Show help"], ["/skill-x", "Skill"]],
+            "categories": [{"name": "Session", "pairs": [["/new", "New chat"], ["/help", "dup"]]}],
+            "sub": {"/skills": ["list", "review"]},
+            "canon": {"/reset": "/new"},
+            "commands": {"/new": {"argument_mode": "text", "slash_exec": true, "desktop": "new"}},
+            "skills": {"/skill-x": {"description": "x"}},
+            "retired": {"/old": "/new"},
+            "warning": "partial",
+            "future_field": 1
+        }))
+        .expect("catalog parses");
+        assert_eq!(catalog.canonical_name("/reset"), "/new");
+        assert_eq!(catalog.canonical_name("/unknown"), "/unknown");
+        assert_eq!(catalog.sub["/skills"], ["list", "review"]);
+        let entries = catalog.entries();
+        assert_eq!(entries.len(), 3, "category + flat rows are deduped");
+        assert_eq!(entries[0].text, "/new");
+        assert_eq!(entries[0].group.as_deref(), Some("Session"));
+        assert_eq!(entries[0].kind.as_deref(), Some("command"));
+        assert_eq!(entries[1].text, "/help");
+        assert_eq!(entries[2].text, "/skill-x");
+        assert_eq!(entries[2].group, None);
+
+        let slash: CompleteSlashResult = serde_json::from_value(json!({
+            "items": [
+                {"text": "/help", "display": "Help", "meta": "Show commands", "kind": "command"},
+                {"text": "alice", "meta": "personality"}
+            ],
+            "replace_from": 14
+        }))
+        .unwrap();
+        assert_eq!(slash.replace_from, Some(14));
+        assert_eq!(slash.items[0].label(), "Help");
+        assert_eq!(slash.items[1].label(), "alice");
+        assert_eq!(slash.items[1].kind, None);
+
+        let paths: CompletionItemsResult = serde_json::from_value(json!({
+            "items": [{"text": "@file:src/main.rs", "display": "src/main.rs", "meta": "Rust"}]
+        }))
+        .unwrap();
+        assert_eq!(paths.items[0].text, "@file:src/main.rs");
+
+        let exec: SlashExecResult = serde_json::from_value(json!({
+            "type": "exec", "output": "done", "warning": "careful", "status": "ok",
+            "unknown": 7
+        }))
+        .unwrap();
+        assert_eq!(exec.kind.as_deref(), Some("exec"));
+        assert_eq!(exec.output.as_deref(), Some("done"));
+        assert_eq!(exec.extra["unknown"], 7);
+
+        let history: PromptHistoryListResult = serde_json::from_value(json!({
+            "entries": ["first prompt", "second"]
+        }))
+        .unwrap();
+        assert_eq!(history.entries.len(), 2);
     }
 }
