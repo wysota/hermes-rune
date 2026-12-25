@@ -1379,3 +1379,102 @@ fn search_gateway_sessions_dispatches_token_remote_and_local_metadata_errors() {
         "local ticket failure must fall back to local filtering: {error}"
     );
 }
+
+#[test]
+fn archive_list_and_fenced_restore_helpers_use_profile_scoped_rest_and_hide_tokens() {
+    use hermes_protocol::{
+        archived_session_list_path, parse_restore_snapshot, profile_rest_request,
+        restore_session_patch_body, restore_session_patch_path, restore_session_snapshot_path,
+    };
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_for_mock = calls.clone();
+    let (base, _requests, server) = spawn_mock(5, move |request| {
+        assert_eq!(
+            request
+                .headers
+                .get("x-hermes-session-token")
+                .map(String::as_str),
+            Some("secret-token")
+        );
+        let index = calls_for_mock.fetch_add(1, Ordering::SeqCst);
+        match (index, request.method.as_str(), request.path.as_str()) {
+            (0, "GET", path)
+                if path.starts_with(
+                    "/api/sessions?limit=40&offset=0&min_messages=0&archived=only",
+                ) =>
+            {
+                assert!(path.contains("profile=work"));
+                MockResponse::json(200, r#"{"sessions":[],"total":0,"limit":40,"offset":0}"#)
+            }
+            (1, "GET", "/api/sessions/s1/mutation-snapshot?profile=work") => MockResponse::json(
+                200,
+                r#"{"exists":true,"runtime_revision":5,"runtime_generation":2}"#,
+            ),
+            (2, "PATCH", "/api/sessions/s1?profile=work") => {
+                let body: serde_json::Value =
+                    serde_json::from_str(&request.body).expect("patch body");
+                assert_eq!(body["archived"], false);
+                assert_eq!(body["request_id"], "restore-1");
+                assert_eq!(body["expected_revision"], 5);
+                assert_eq!(body["expected_generation"], 2);
+                assert_eq!(body["profile"], "work");
+                MockResponse::json(200, r#"{"ok":true}"#)
+            }
+            (3, "GET", "/api/sessions/s2/mutation-snapshot?profile=work") => MockResponse::json(
+                200,
+                r#"{"exists":true,"runtime_revision":6,"runtime_generation":3}"#,
+            ),
+            (4, "PATCH", "/api/sessions/s2?profile=work") => {
+                MockResponse::json(409, r#"{"detail":"revision_conflict"}"#)
+            }
+            other => MockResponse::json(500, &format!("unexpected archive request {other:?}")),
+        }
+    });
+    let endpoint = hermes_protocol::Endpoint::Remote {
+        url: base,
+        token: Some("secret-token".to_owned()),
+        headers: Default::default(),
+    };
+    let list_path = archived_session_list_path(40, 0, Some("work"));
+    let paginated: hermes_protocol::PaginatedSessions = serde_json::from_value(
+        profile_rest_request(&endpoint, None, None, "GET", &list_path, None).expect("archive list"),
+    )
+    .expect("parse archive list");
+    assert_eq!(paginated.total, 0);
+
+    let snapshot_path = restore_session_snapshot_path("s1", Some("work"));
+    let snapshot =
+        profile_rest_request(&endpoint, None, None, "GET", &snapshot_path, None).expect("snapshot");
+    let parsed = parse_restore_snapshot(&snapshot).expect("valid snapshot");
+    let body = restore_session_patch_body(Some("work"), parsed, "restore-1");
+    profile_rest_request(
+        &endpoint,
+        None,
+        None,
+        "PATCH",
+        &restore_session_patch_path("s1", Some("work")),
+        Some(&body),
+    )
+    .expect("restore patch");
+
+    let snapshot_path = restore_session_snapshot_path("s2", Some("work"));
+    let snapshot = profile_rest_request(&endpoint, None, None, "GET", &snapshot_path, None)
+        .expect("second snapshot");
+    let parsed = parse_restore_snapshot(&snapshot).expect("second valid snapshot");
+    let body = restore_session_patch_body(Some("work"), parsed, "restore-2");
+    let error = profile_rest_request(
+        &endpoint,
+        None,
+        None,
+        "PATCH",
+        &restore_session_patch_path("s2", Some("work")),
+        Some(&body),
+    )
+    .expect_err("409 must fail");
+    assert!(error.to_string().contains("409"), "{error}");
+    assert!(!error.to_string().contains("secret-token"));
+    assert!(!format!("{error:?}").contains("secret-token"));
+    server.join().expect("mock server");
+    assert_eq!(calls.load(Ordering::SeqCst), 5);
+}

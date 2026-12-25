@@ -52,6 +52,10 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Protocol helpers `archived_session_list_path`, `restore_session_snapshot_path`,
+  `restore_session_patch_path`, `parse_restore_snapshot` and `restore_session_patch_body` centralize
+  the profile-scoped REST archive/restore contract (shared by state), with unit and mock-HTTP tests
+  covering auth headers, revision/generation fences, 409 failures and token redaction.
 - Pinned session ordering: the session menu exposes **Move pin up** / **Move pin down** for
   pinned chats, persisting the per-profile pin order with edge/stale-id safety and headless UI
   coverage.

@@ -19,6 +19,7 @@ pub mod operations;
 pub mod registry;
 pub mod requests;
 pub mod server_requests;
+pub mod session_archive;
 pub mod timeline;
 
 pub use attach::{
@@ -116,7 +117,11 @@ pub use requests::{
     submit_prompt_params_with_attachments,
 };
 pub use server_requests::{
-    SUPPORTED_SERVER_REQUESTS, ServerRequestCard, is_supported_server_request,
+    SUPPORTED_SERVER_REQUESTS, ServerRequestCard, ServerRequestOption, is_supported_server_request,
     negotiated_server_requests, server_request_answer, server_request_negotiated,
+};
+pub use session_archive::{
+    RestoreSnapshot, archived_session_list_path, parse_restore_snapshot,
+    restore_session_patch_body, restore_session_patch_path, restore_session_snapshot_path,
 };
 pub use timeline::{Entry, EntryNotice, EntryRole, EntryStatus, Timeline, ToolGroup};

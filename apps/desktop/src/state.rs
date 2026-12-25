@@ -9304,15 +9304,11 @@ impl State {
         self.archived_sessions_loading_more = append;
         self.archived_sessions_error = None;
         let _ = rune::task::spawn("hermes archived session list", move || {
-            let mut path = format!(
-                "/api/sessions?limit={limit}&offset={offset}&min_messages=0&archived=only&order=recent&exclude_sources={}",
-                hermes_protocol::NON_CHAT_SESSION_SOURCES.join(",")
+            let path = hermes_protocol::archived_session_list_path(
+                limit,
+                offset,
+                Some(profile_for_ui.as_str()),
             );
-            if !profile_for_ui.trim().is_empty() && !profile_for_ui.eq_ignore_ascii_case("default")
-            {
-                path.push_str("&profile=");
-                path.push_str(&encode_path_segment(&profile_for_ui));
-            }
             let result = route
                 .ok_or_else(|| {
                     ProtocolError::Config("No live connection for this profile.".to_owned())
@@ -16212,44 +16208,15 @@ fn restore_archived_session_rest(
     profile_home: Option<&str>,
     session_id: &str,
 ) -> Result<(), ProtocolError> {
-    let encoded = encode_path_segment(session_id.trim());
-    let mut query = String::new();
-    if !profile.trim().is_empty() && !profile.eq_ignore_ascii_case("default") {
-        query.push_str("?profile=");
-        query.push_str(&encode_path_segment(profile.trim()));
-    }
-    let snapshot_path = format!("/api/sessions/{encoded}/mutation-snapshot{query}");
+    let profile_query = (!profile.trim().is_empty() && !profile.eq_ignore_ascii_case("default"))
+        .then_some(profile.trim());
+    let snapshot_path = hermes_protocol::restore_session_snapshot_path(session_id, profile_query);
     let snapshot = route.profile_rest(profile_home, "GET", &snapshot_path, None)?;
-    if snapshot.get("exists").and_then(Value::as_bool) == Some(false) {
-        return Err(ProtocolError::Rejected(
-            "That conversation is no longer available on the gateway.".to_owned(),
-        ));
-    }
-    let revision = snapshot
-        .get("runtime_revision")
-        .and_then(Value::as_i64)
-        .ok_or_else(|| {
-            ProtocolError::Transport(
-                "The gateway did not report a session revision for restore.".to_owned(),
-            )
-        })?;
-    let mut body = json!({
-        "archived": false,
-        "request_id": fresh_id("restore"),
-        "expected_revision": revision,
-    });
-    if let Some(generation) = snapshot.get("runtime_generation").and_then(Value::as_i64) {
-        body["expected_generation"] = json!(generation);
-    }
-    if !profile.trim().is_empty() && !profile.eq_ignore_ascii_case("default") {
-        body["profile"] = json!(profile.trim());
-    }
-    route.profile_rest(
-        profile_home,
-        "PATCH",
-        &format!("/api/sessions/{encoded}{query}"),
-        Some(&body),
-    )?;
+    let snapshot = hermes_protocol::parse_restore_snapshot(&snapshot)?;
+    let body =
+        hermes_protocol::restore_session_patch_body(profile_query, snapshot, &fresh_id("restore"));
+    let patch_path = hermes_protocol::restore_session_patch_path(session_id, profile_query);
+    route.profile_rest(profile_home, "PATCH", &patch_path, Some(&body))?;
     Ok(())
 }
 
