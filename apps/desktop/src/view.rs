@@ -8105,6 +8105,7 @@ fn server_request_card(
         .radius(8.0)
         .fill(p.panel_alt)
         .border(1.0, p.border_soft)
+        .disabled(state.server_request_submitting)
         .on_edit(|s: &mut State| &mut s.server_request_draft),
     );
     let submit_label = card.submit_label.clone();
@@ -8126,6 +8127,7 @@ fn server_request_card(
                     .fill(p.accent)
                     .border(1.0, p.accent)
                     .hover_fill(p.accent)
+                    .disabled(state.server_request_submitting)
                     .on_press(|s: &mut State| s.submit_server_request())
                     .child(text(submit_label).font(SMALL_STRONG).color(p.accent_text)),
             )
@@ -8141,6 +8143,7 @@ fn server_request_card(
                     .fill(p.panel_alt)
                     .border(1.0, p.border)
                     .hover_fill(p.hover)
+                    .disabled(state.server_request_submitting)
                     .on_press(|s: &mut State| s.skip_server_request())
                     .child(text(cancel_label).font(SMALL_STRONG).color(p.text)),
             ),

@@ -1146,3 +1146,45 @@ async fn supported_extension_server_requests_route_to_ui_and_answer() {
     server.await.unwrap();
     connection.join();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn respond_after_socket_close_returns_disconnected() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        send_text(
+            &mut ws,
+            json!({
+                "jsonrpc": "2.0",
+                "method": "event",
+                "params": {"type": "gateway.ready", "payload": {}}
+            }),
+        )
+        .await;
+        let caps = read_json(&mut ws).await;
+        assert_eq!(caps["method"], "client.capabilities");
+        send_text(
+            &mut ws,
+            json!({"jsonrpc": "2.0", "id": caps["id"], "result": {"server_requests": []}}),
+        )
+        .await;
+        drop(ws);
+    });
+
+    let target = resolve_remote(&format!("ws://{addr}"), None).unwrap();
+    let mut connection = GatewayClient::connect(target, ClientIdentity::default()).unwrap();
+    let notices = connection.take_notices().unwrap();
+    let closed = next_matching(&notices, |notice| matches!(notice, Notice::Closed { .. }));
+    assert!(matches!(closed, Notice::Closed { .. }));
+    let result = connection
+        .client
+        .respond(json!("req-1"), json!({"value": "x"}));
+    assert!(
+        matches!(result, Err(ProtocolError::Disconnected(_))),
+        "responding on a closed socket must fail with Disconnected, got {result:?}"
+    );
+    server.await.unwrap();
+    connection.join();
+}

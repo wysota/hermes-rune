@@ -42,17 +42,18 @@ use hermes_protocol::{
     ConfigSetReceipt, ConnectionRegistry, ContextBreakdownResult, DEFAULT_LOGIN_TIMEOUT,
     DetachedHold, Endpoint, Entry, FileAttachResult, GatewayClient, GatewayEvent,
     LocalGatewayAccess, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
-    ModelOptionsResult, ModelProvider, Notice, OperationalModule, ProfileModelPin, ProfileRow,
-    ProfilesConfigureResult, ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult,
-    ProfilesListResult, ProfilesSetAssetResult, PromptHistoryListResult, PromptReceiptResult,
-    PromptRecheckDetachedHoldResult, PromptSubmitResult, ProtocolError, RemoteAuthInfo,
-    RollbackCheckpoint, RollbackDiffResult, RollbackListResult, RollbackRestoreResult,
-    RollbackSessionDiffResult, ServerRequestCard, SessionAccountUsage, SessionActiveItem,
-    SessionActiveListResult, SessionCompressResult, SessionControlReadResult, SessionControlResult,
-    SessionControlSnapshot, SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult,
-    SessionExportResult, SessionInfoLite, SessionInfoResult, SessionListResult,
-    SessionMessagesResult, SessionResumeResult, SessionRow, SessionSearchHit, SessionSearchResult,
-    SessionStats, SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry, SlashExecResult,
+    ModelOptionsResult, ModelProvider, Notice, OpenRequestEntry, OperationalModule,
+    ProfileModelPin, ProfileRow, ProfilesConfigureResult, ProfilesCreateResult,
+    ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
+    PromptHistoryListResult, PromptReceiptResult, PromptRecheckDetachedHoldResult,
+    PromptSubmitResult, ProtocolError, RemoteAuthInfo, RollbackCheckpoint, RollbackDiffResult,
+    RollbackListResult, RollbackRestoreResult, RollbackSessionDiffResult, ServerRequestCard,
+    SessionAccountUsage, SessionActiveItem, SessionActiveListResult, SessionCompressResult,
+    SessionControlReadResult, SessionControlResult, SessionControlSnapshot,
+    SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult, SessionExportResult,
+    SessionInfoLite, SessionInfoResult, SessionListResult, SessionMessagesResult,
+    SessionResumeResult, SessionRow, SessionSearchHit, SessionSearchResult, SessionStats,
+    SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry, SlashExecResult,
     SubagentInterruptResult, SubagentListResult, SubagentSteerResult, SubagentTailResult, Timeline,
     ToolsetEntry, base64_data_url, decode_data_url, encode_base64, encode_path_segment,
     flatten_project_sessions, import_hermes_session_with_headers, is_supported_server_request,
@@ -215,12 +216,25 @@ pub struct PendingServerRequest {
     pub id: Value,
     pub method: String,
     pub card: ServerRequestCard,
+    /// Session the gateway scoped this request to, when the params name one.
+    pub session_id: Option<String>,
 }
 
 impl PendingServerRequest {
     pub fn new(id: Value, method: String, params: &Value) -> Self {
         let card = ServerRequestCard::from_params(&method, params);
-        Self { id, method, card }
+        let session_id = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|session| !session.is_empty())
+            .map(str::to_owned);
+        Self {
+            id,
+            method,
+            card,
+            session_id,
+        }
     }
 }
 
@@ -1021,6 +1035,8 @@ pub struct State {
     /// Generic server→client request card (non-approval families).
     pub pending_server_request: Option<PendingServerRequest>,
     queued_server_requests: VecDeque<PendingServerRequest>,
+    /// True while the open server-request answer is being written to the socket.
+    pub server_request_submitting: bool,
     /// Text typed into the open generic server-request card.
     pub server_request_draft: TextEdit,
     /// Server-owned pending admissions for the active session, in owner FIFO order.
@@ -1432,6 +1448,7 @@ impl State {
             approval_command_draft: None,
             pending_server_request: None,
             queued_server_requests: VecDeque::new(),
+            server_request_submitting: false,
             server_request_draft: TextEdit::new(""),
             queued_admissions: Vec::new(),
             queue_held: false,
@@ -6147,7 +6164,7 @@ impl State {
         self.loading_initial_chat = false;
         self.loading_more_sessions = false;
         self.pending_approval = None;
-        self.clear_clarify_prompts();
+        self.clear_clarify_prompts_keep_requests();
         self.reset_queue_state();
         self.close_completions();
         self.active_sessions.clear();
@@ -6416,7 +6433,7 @@ impl State {
                 s.loading_initial_chat = s.selected.is_none() && !s.auto_selected;
                 s.loading_more_sessions = false;
                 s.pending_approval = None;
-                s.clear_clarify_prompts();
+                s.clear_clarify_prompts_keep_requests();
                 s.timeline.finalize_streaming();
                 let should_resume = s.pending_resume && s.selected.is_some();
                 s.pending_resume = false;
@@ -6545,7 +6562,7 @@ impl State {
         self.loading_initial_chat = false;
         self.loading_more_sessions = false;
         self.pending_approval = None;
-        self.clear_clarify_prompts();
+        self.clear_clarify_prompts_keep_requests();
         self.reset_queue_state();
         self.buffering_events = false;
         self.buffered_events.clear();
@@ -7816,7 +7833,7 @@ impl State {
         self.runtime_session = None;
         self.execution_generation = None;
         self.pending_approval = None;
-        self.clear_clarify_prompts();
+        self.clear_clarify_prompts_keep_requests();
         self.busy = false;
         self.can_stop = false;
         self.error = None;
@@ -7861,6 +7878,7 @@ impl State {
     }
 
     fn apply_resumed_session(&mut self, snapshot: SessionResumeResult, requested: &str) {
+        let open_requests = snapshot.open_requests.clone();
         let snapshot_session_key = snapshot.session_key.clone();
         let snapshot_subscription = snapshot.subscription_id.clone();
         let snapshot_pending = snapshot.pending.clone();
@@ -7956,7 +7974,8 @@ impl State {
         self.busy = running;
         self.can_stop = running && self.execution_generation.is_some();
         self.pending_approval = None;
-        self.clear_clarify_prompts();
+        self.clear_clarify_prompts_keep_requests();
+        self.server_request_submitting = false;
         self.reset_queue_state();
         self.reset_session_insights();
         let refresh_rollbacks_after_resume =
@@ -7996,6 +8015,7 @@ impl State {
             self.handle_event_inner(event);
             self.sync_media();
         }
+        self.restore_open_server_requests(open_requests);
         self.request_session_info(&session_id);
         self.replay_events_since(session_id, last_sequence, replay_epoch);
     }
@@ -12075,65 +12095,93 @@ impl State {
     }
 
     fn answer_server_request(&mut self, cancelled: bool) {
-        let Some(pending) = self.pending_server_request.take() else {
+        if self.server_request_submitting {
+            return;
+        }
+        let Some(pending) = self.pending_server_request.as_ref() else {
             return;
         };
-        let answer =
-            server_request_answer(&pending.method, &self.server_request_draft.text, cancelled);
+        let method = pending.method.clone();
+        let id = pending.id.clone();
+        let answer = server_request_answer(&method, &self.server_request_draft.text, cancelled);
         if self.demo {
+            self.pending_server_request = None;
             self.advance_server_request_queue();
             self.note = Some(format!(
                 "Demo: {} server request `{}` (nothing was sent).",
                 if cancelled { "skipped" } else { "answered" },
-                pending.method
+                method
             ));
             return;
         }
         let Some(client) = self.client.clone() else {
-            self.pending_server_request = Some(pending);
+            self.note =
+                Some("Not connected; the server request card and draft are preserved.".to_owned());
             return;
         };
         let Some(handle) = self.handle.clone() else {
-            self.pending_server_request = Some(pending);
             return;
         };
         let connection_generation = self.connect_gen;
-        let method = pending.method.clone();
-        let id = pending.id.clone();
+        self.server_request_submitting = true;
+        let method_for_ui = method.clone();
+        let id_for_ui = id.clone();
         let spawned = rune::task::spawn("hermes server request response", move || {
             let result = client.respond(id, answer);
             handle.update(move |s, tx| {
                 if s.connect_gen != connection_generation {
                     return;
                 }
-                match result {
-                    Ok(()) => {
-                        s.note = None;
-                        s.error = None;
-                    }
-                    Err(error) => {
-                        s.error = Some(format!(
-                            "Server request `{method}` answer was not delivered: {}",
-                            friendly_error(&error)
-                        ));
-                    }
-                }
+                s.finish_server_request_answer(&id_for_ui, &method_for_ui, result);
                 tx.instant();
             });
         });
-        if spawned.is_ok() {
-            self.advance_server_request_queue();
-        } else {
-            self.pending_server_request = Some(pending);
+        if spawned.is_err() {
+            self.server_request_submitting = false;
+            self.note = Some(
+                "Could not start the server-request response task; the card and draft are preserved."
+                    .to_owned(),
+            );
+        }
+    }
+
+    fn finish_server_request_answer(
+        &mut self,
+        id: &Value,
+        method: &str,
+        result: Result<(), ProtocolError>,
+    ) {
+        self.server_request_submitting = false;
+        match result {
+            Ok(()) => {
+                self.note = None;
+                self.error = None;
+                if self
+                    .pending_server_request
+                    .as_ref()
+                    .is_some_and(|pending| &pending.id == id)
+                {
+                    self.pending_server_request = None;
+                    self.advance_server_request_queue();
+                }
+            }
+            Err(error) => {
+                // Keep the card and exact draft (including secure mode) so the retry sends the
+                // same answer; only the error is surfaced.
+                self.note = Some(
+                    "Server request answer was not delivered — the card and draft are preserved; retry."
+                        .to_owned(),
+                );
+                self.error = Some(format!(
+                    "Server request `{method}` answer was not delivered: {}",
+                    friendly_error(&error)
+                ));
+            }
         }
     }
 
     fn advance_server_request_queue(&mut self) {
         if let Some(next) = self.queued_server_requests.pop_front() {
-            if let Some(pending) = self.pending_server_request.take() {
-                self.queued_server_requests.push_front(pending);
-                return;
-            }
             self.server_request_draft = if next.card.secret {
                 TextEdit::new("").secure()
             } else {
@@ -12141,8 +12189,153 @@ impl State {
             };
             self.pending_server_request = Some(next);
         } else {
+            self.pending_server_request = None;
             self.server_request_draft = TextEdit::new("");
         }
+    }
+
+    /// Route one supported server request into the open card or the queue, keeping order and
+    /// replacing any existing entry with the same request id. Requests scoped to a different
+    /// session than the active one are never shown or queued.
+    fn enqueue_server_request(&mut self, pending: PendingServerRequest) {
+        let active = self.runtime_session.clone();
+        if pending.session_id.is_some() && pending.session_id != active {
+            return;
+        }
+        if let Some(active) = active.as_deref() {
+            self.queued_server_requests.retain(|queued| {
+                queued.session_id.is_none() || queued.session_id.as_deref() == Some(active)
+            });
+            if self.pending_server_request.as_ref().is_some_and(|open| {
+                open.session_id
+                    .as_deref()
+                    .is_some_and(|session| session != active)
+            }) {
+                self.pending_server_request = None;
+                self.server_request_draft = TextEdit::new("");
+            }
+        }
+        if let Some(open) = self.pending_server_request.as_mut()
+            && open.id == pending.id
+        {
+            if self.server_request_submitting {
+                self.note = Some("Ignored a duplicate of the in-flight server request.".to_owned());
+                return;
+            }
+            let secret_changed = open.card.secret != pending.card.secret;
+            *open = pending;
+            if secret_changed {
+                self.server_request_draft = if open.card.secret {
+                    TextEdit::new("").secure()
+                } else {
+                    TextEdit::new("")
+                };
+            }
+            self.note = Some("Replaced a duplicate open server request.".to_owned());
+            return;
+        }
+        if let Some(index) = self
+            .queued_server_requests
+            .iter()
+            .position(|queued| queued.id == pending.id)
+        {
+            self.queued_server_requests[index] = pending;
+            self.note = Some("Replaced a duplicate queued server request.".to_owned());
+            return;
+        }
+        if self.pending_server_request.is_some()
+            || self.pending_approval.is_some()
+            || self.pending_clarify.is_some()
+        {
+            self.queued_server_requests.push_back(pending);
+            self.note = Some("Queued a server request behind the open card.".to_owned());
+        } else {
+            self.server_request_draft = if pending.card.secret {
+                TextEdit::new("").secure()
+            } else {
+                TextEdit::new("")
+            };
+            self.pending_server_request = Some(pending);
+            self.note = None;
+        }
+    }
+
+    /// Reconcile server-request cards with the unanswered `open_requests` from a resumed
+    /// snapshot. Snapshot order is authoritative; duplicates and requests for other sessions
+    /// are dropped, and the open draft survives when the same card stays first.
+    fn restore_open_server_requests(&mut self, requests: Vec<OpenRequestEntry>) {
+        let previous_pending = self.pending_server_request.take();
+        let previous_id = previous_pending.as_ref().map(|pending| pending.id.clone());
+        let previous_secret = previous_pending.as_ref().map(|pending| pending.card.secret);
+        let previous_draft = std::mem::replace(&mut self.server_request_draft, TextEdit::new(""));
+        let mut previous: Vec<PendingServerRequest> = previous_pending
+            .into_iter()
+            .chain(self.queued_server_requests.drain(..))
+            .collect();
+        let mut restored: Vec<PendingServerRequest> = Vec::new();
+        let mut seen: Vec<String> = Vec::new();
+        for entry in requests {
+            let id = entry.id.trim().to_owned();
+            let method = entry.method.trim().to_owned();
+            if id.is_empty()
+                || method.is_empty()
+                || matches!(method.as_str(), "approval" | "clarify")
+                || !is_supported_server_request(&method)
+            {
+                continue;
+            }
+            let key = id.clone();
+            if seen.contains(&key) {
+                continue;
+            }
+            let scoped_to = entry
+                .params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|session| !session.is_empty());
+            if let Some(session) = scoped_to
+                && self.runtime_session.as_deref() != Some(session)
+            {
+                self.decline_server_request(
+                    Value::String(id),
+                    "server request is not for the active session",
+                );
+                self.note = Some(
+                    "Declined a re-delivered server request for a session that is not active."
+                        .to_owned(),
+                );
+                continue;
+            }
+            seen.push(key);
+            let existing = previous
+                .iter()
+                .position(|pending| pending.id == Value::String(id.clone()))
+                .map(|index| previous.remove(index));
+            let pending = match existing {
+                Some(existing) if existing.method == method => existing,
+                _ => PendingServerRequest::new(Value::String(id), method, &entry.params),
+            };
+            restored.push(pending);
+        }
+        self.server_request_submitting = false;
+        if restored.is_empty() {
+            self.pending_server_request = None;
+            self.server_request_draft = TextEdit::new("");
+            return;
+        }
+        let first = restored.remove(0);
+        let keep_draft =
+            previous_id.as_ref() == Some(&first.id) && previous_secret == Some(first.card.secret);
+        self.server_request_draft = if keep_draft {
+            previous_draft
+        } else if first.card.secret {
+            TextEdit::new("").secure()
+        } else {
+            TextEdit::new("")
+        };
+        self.pending_server_request = Some(first);
+        self.queued_server_requests = restored.into();
     }
 
     pub fn respond_approval(&mut self, choice: &str) {
@@ -12601,23 +12794,7 @@ impl State {
                                 .to_owned(),
                         );
                     } else {
-                        let pending = PendingServerRequest::new(id, method, &params);
-                        if self.pending_server_request.is_some()
-                            || self.pending_approval.is_some()
-                            || self.pending_clarify.is_some()
-                        {
-                            self.queued_server_requests.push_back(pending);
-                            self.note =
-                                Some("Queued a server request behind the open card.".to_owned());
-                        } else {
-                            self.server_request_draft = if pending.card.secret {
-                                TextEdit::new("").secure()
-                            } else {
-                                TextEdit::new("")
-                            };
-                            self.pending_server_request = Some(pending);
-                            self.note = None;
-                        }
+                        self.enqueue_server_request(PendingServerRequest::new(id, method, &params));
                     }
                 } else {
                     self.decline_server_request(id, "unsupported server request");
@@ -12642,7 +12819,8 @@ impl State {
                     self.pending_resume = true;
                 }
                 self.pending_approval = None;
-                self.clear_clarify_prompts();
+                self.clear_clarify_prompts_keep_requests();
+                self.server_request_submitting = false;
                 self.timeline.finalize_streaming();
                 let message = format!("Connection lost: {}", clip(&reason, 160));
                 self.fail_connect_attempt(true, message);
@@ -13179,13 +13357,22 @@ impl State {
     }
 
     fn clear_clarify_prompts(&mut self) {
+        self.clear_clarify_prompts_keep_requests();
+        self.pending_server_request = None;
+        self.queued_server_requests.clear();
+        self.server_request_submitting = false;
+        self.server_request_draft = TextEdit::new("");
+    }
+
+    /// Clear clarify cards only, preserving server-request cards and drafts across a reconnect.
+    fn clear_clarify_prompts_keep_requests(&mut self) {
         self.pending_clarify = None;
         self.pending_clarifies.clear();
         self.clarify_drafts.clear();
         self.settled_clarify_ids.clear();
-        self.pending_server_request = None;
-        self.queued_server_requests.clear();
-        self.server_request_draft = TextEdit::new("");
+        // A reconnect changes the socket; an in-flight answer from the old one is moot, while
+        // the card and draft stay available for retry on the new connection.
+        self.server_request_submitting = false;
     }
 
     fn restore_failed_clarify(&mut self, mut pending: PendingClarify, message: String) {
@@ -19973,6 +20160,176 @@ mod tests {
         assert!(state.queued_server_requests.is_empty());
         state.skip_server_request();
         assert!(state.pending_server_request.is_none());
+    }
+
+    #[test]
+    fn server_request_queue_dedupes_ids_and_isolates_sessions() {
+        let mut state = State::demo_scene("empty");
+        state.runtime_session = Some("rt-1".to_owned());
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("s1"),
+            method: "secret".to_owned(),
+            params: json!({"session_id":"rt-1","env_var":"A","prompt":"First"}),
+        });
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("s2"),
+            method: "connection".to_owned(),
+            params: json!({"session_id":"rt-1","message":"Second"}),
+        });
+        assert_eq!(
+            state.pending_server_request.as_ref().map(|p| p.id.clone()),
+            Some(json!("s1"))
+        );
+        assert_eq!(state.queued_server_requests.len(), 1);
+
+        // A duplicate id replaces the existing entry instead of adding a second card.
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("s1"),
+            method: "secret".to_owned(),
+            params: json!({"session_id":"rt-1","env_var":"A","prompt":"Updated"}),
+        });
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("s2"),
+            method: "connection".to_owned(),
+            params: json!({"session_id":"rt-1","message":"Updated second"}),
+        });
+        assert_eq!(state.queued_server_requests.len(), 1);
+        let open = state.pending_server_request.as_ref().expect("open card");
+        assert_eq!(open.card.prompt, "Updated");
+        assert!(
+            state.queued_server_requests[0]
+                .card
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("Updated second"))
+        );
+
+        // Requests from another active session never inherit the old session's cards.
+        state.runtime_session = Some("rt-2".to_owned());
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("s1"),
+            method: "secret".to_owned(),
+            params: json!({"session_id":"rt-1","env_var":"A","prompt":"Wrong session"}),
+        });
+        assert!(state.note.as_deref().unwrap_or("").contains("not active"));
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("s3"),
+            method: "connection".to_owned(),
+            params: json!({"session_id":"rt-2","message":"For rt-2"}),
+        });
+        let open = state.pending_server_request.as_ref().expect("rt-2 card");
+        assert_eq!(open.id, json!("s3"));
+        assert_eq!(open.session_id.as_deref(), Some("rt-2"));
+        assert!(state.queued_server_requests.is_empty());
+    }
+
+    #[test]
+    fn reconnect_restores_open_requests_without_duplicates_or_wrong_session() {
+        let mut state = State::demo_scene("empty");
+        state.runtime_session = Some("rt-1".to_owned());
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("s1"),
+            method: "secret".to_owned(),
+            params: json!({"session_id":"rt-1","env_var":"A","prompt":"First"}),
+        });
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("s2"),
+            method: "connection".to_owned(),
+            params: json!({"session_id":"rt-1","message":"Second"}),
+        });
+        state.server_request_draft = TextEdit::new("secret-draft").secure();
+        let snapshot = SessionResumeResult {
+            session_id: "rt-1".to_owned(),
+            open_requests: vec![
+                OpenRequestEntry {
+                    id: "s1".to_owned(),
+                    method: "secret".to_owned(),
+                    params: json!({"session_id":"rt-1","env_var":"A","prompt":"First"}),
+                },
+                OpenRequestEntry {
+                    id: "s2".to_owned(),
+                    method: "connection".to_owned(),
+                    params: json!({"session_id":"rt-1","message":"Second"}),
+                },
+                OpenRequestEntry {
+                    id: "s2".to_owned(),
+                    method: "connection".to_owned(),
+                    params: json!({"session_id":"rt-1","message":"Duplicate"}),
+                },
+                OpenRequestEntry {
+                    id: "other-session".to_owned(),
+                    method: "connection".to_owned(),
+                    params: json!({"session_id":"rt-9","message":"Wrong"}),
+                },
+                OpenRequestEntry {
+                    id: "unknown".to_owned(),
+                    method: "not.a.request".to_owned(),
+                    params: json!({"session_id":"rt-1"}),
+                },
+            ],
+            ..SessionResumeResult::default()
+        };
+        state.apply_resumed_session(snapshot, "stored-1");
+        assert_eq!(state.runtime_session.as_deref(), Some("rt-1"));
+        let open = state
+            .pending_server_request
+            .as_ref()
+            .expect("restored open card");
+        assert_eq!(open.id, json!("s1"));
+        assert_eq!(state.server_request_draft.text, "secret-draft");
+        assert!(state.server_request_draft.is_secure());
+        assert_eq!(state.queued_server_requests.len(), 1);
+        assert_eq!(state.queued_server_requests[0].id, json!("s2"));
+        assert!(
+            state.queued_server_requests[0]
+                .card
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.contains("Second"))
+        );
+        assert!(!state.server_request_submitting);
+
+        // The failed card/draft survives a socket error and a retry sends the same answer.
+        state.server_request_submitting = true;
+        state.finish_server_request_answer(
+            &json!("s1"),
+            "secret",
+            Err(ProtocolError::Disconnected("socket closed".to_owned())),
+        );
+        let open = state
+            .pending_server_request
+            .as_ref()
+            .expect("card restored");
+        assert_eq!(open.id, json!("s1"));
+        assert_eq!(state.server_request_draft.text, "secret-draft");
+        assert!(state.server_request_draft.is_secure());
+        assert!(!state.server_request_submitting);
+        assert!(
+            state
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("not delivered")
+        );
+        let debug = format!("{:?}", state.server_request_draft);
+        assert!(
+            !debug.contains("secret-draft"),
+            "secure draft leaked in Debug: {debug}"
+        );
+        assert_eq!(
+            server_request_answer(&open.method, &state.server_request_draft.text, false),
+            json!({"value":"secret-draft"})
+        );
+
+        // Success clears the draft and opens the next queued card with a fresh draft.
+        state.finish_server_request_answer(&json!("s1"), "secret", Ok(()));
+        assert_eq!(
+            state.pending_server_request.as_ref().map(|p| p.id.clone()),
+            Some(json!("s2"))
+        );
+        assert_eq!(state.server_request_draft.text, "");
+        assert!(!state.server_request_draft.is_secure());
+        assert!(state.queued_server_requests.is_empty());
     }
 
     #[test]

@@ -59,8 +59,11 @@ GitHub and shown inside the app are extracted from the matching version section.
   headers, expose the user code/verification URL, poll with RFC 8628 `authorization_pending` /
   `slow_down` backoff, map terminal errors clearly, and build in-memory OAuth sessions without
   persisting or logging secrets.
-- Multiple server→client requests now queue behind the open card and advance in order after
-  answer/skip.
+- Multiple server→client requests now queue per session behind the open card and advance in
+  order after answer/skip; duplicate request ids replace existing entries. Reconnect snapshots
+  reconcile `open_requests` without duplicates or cross-session prompts, and a failed send keeps
+  the card with its exact (secure-masked) draft so retry sends the same answer, clearing the
+  draft only after success.
 - Generic server→client request cards beyond approvals: secret, sudo, vault, setup, plugin,
   connection and theme requests open a card with details and a value field, answer over the
   originating socket with method-specific result shapes, and safely refuse unknown methods with

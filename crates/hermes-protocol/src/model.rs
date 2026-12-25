@@ -928,6 +928,17 @@ pub struct SessionInfoLite {
     pub last_sequence: Option<i64>,
 }
 
+/// One unanswered server→client request re-delivered in a resume snapshot.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OpenRequestEntry {
+    #[serde(default, deserialize_with = "string_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct SessionResumeResult {
     #[serde(default, deserialize_with = "string_default")]
@@ -965,6 +976,9 @@ pub struct SessionResumeResult {
     pub subscription_id: Option<String>,
     #[serde(default)]
     pub info: Option<SessionInfoLite>,
+    /// Unanswered server→client requests to re-deliver to card handlers after reconnect.
+    #[serde(default)]
+    pub open_requests: Vec<OpenRequestEntry>,
 }
 
 /// One hit returned by `session.search` (or the gateway session-search REST endpoint).
