@@ -9,6 +9,12 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ## [Unreleased]
 
+### Fixed
+
+- Client-owned slash commands (`/help`, `/undo`, `/retry`, `/branch`, `/compact`, `/rename`,
+  `/archive`, `/delete`) run locally before `slash.exec` again, matching v0.1.1 and the gateway's
+  desktop-owned command parity instead of relying on a method-not-found fallback.
+
 ### Added
 
 - Generic server→client request cards beyond approvals: secret, sudo, vault, setup, plugin,
