@@ -8332,3 +8332,73 @@ fn settings_card_text_keeps_an_inset_from_card_edges() {
         violations.join("\n")
     );
 }
+
+#[test]
+fn right_sidebar_scenes_keep_chat_and_composer_clear_of_the_sidebar() {
+    fn info(rt: &Runtime<State>, key: &str) -> Option<rune::ElementInfo> {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+    }
+    fn rect(rt: &Runtime<State>, key: &str) -> [f32; 4] {
+        info(rt, key)
+            .unwrap_or_else(|| panic!("missing element `{key}`"))
+            .rect
+    }
+
+    for scene in ["files", "file-preview"] {
+        for size in [(1240.0_f32, 800.0_f32), (1024.0, 720.0)] {
+            let rt = runtime_with_size(State::demo_scene(scene), true, size);
+            let sidebar_left = rect(&rt, "right-sidebar-shell")[0];
+            let shell = rect(&rt, "composer-shell");
+            let shell_right = shell[0] + shell[2];
+            let context = format!("{scene} at {size:?}");
+
+            let transcript = rect(&rt, "transcript-column");
+            assert!(
+                transcript[0] + transcript[2] <= sidebar_left + 1.0,
+                "{context}: transcript runs under the right sidebar: {transcript:?} sidebar_left={sidebar_left}"
+            );
+            assert!(
+                shell_right <= sidebar_left + 1.0,
+                "{context}: composer runs under the right sidebar: shell={shell:?}"
+            );
+
+            // Every control in the composer footer must stay inside the composer frame.
+            for key in [
+                "attach-file",
+                "attach-screenshot",
+                "model-pill",
+                "options-pill",
+                "send",
+            ] {
+                let Some(element) = info(&rt, key) else {
+                    continue;
+                };
+                let [x, _, w, _] = element.rect;
+                assert!(
+                    x >= shell[0] - 1.0 && x + w <= shell_right + 1.0,
+                    "{context}: `{key}` is outside the composer frame: rect={:?} shell={shell:?}",
+                    element.rect
+                );
+            }
+
+            // The keyboard hint may wrap, but must not be clipped at the sidebar edge.
+            let hint = rt
+                .elements()
+                .into_iter()
+                .find(|element| {
+                    element
+                        .text
+                        .as_deref()
+                        .is_some_and(|text| text.starts_with("Enter = send"))
+                })
+                .unwrap_or_else(|| panic!("{context}: keyboard hint is missing"));
+            assert!(
+                hint.rect[0] + hint.rect[2] <= shell_right + 1.0,
+                "{context}: keyboard hint is clipped by the composer frame: {:?}",
+                hint.rect
+            );
+        }
+    }
+}

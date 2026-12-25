@@ -18117,6 +18117,8 @@ fn composer(state: &State, p: &Palette) -> El {
             row()
                 .key("composer-controls")
                 .w_full()
+                .min_w(0.0)
+                .flex_wrap()
                 .items_center()
                 .gap(8.0)
                 .px(2.0)
