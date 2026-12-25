@@ -8,6 +8,7 @@
 //! spike. Only non-secret selection fields and a readable plain token are consumed; any
 //! `safeStorage` token envelope is left alone.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
@@ -24,6 +25,8 @@ pub enum HermesLaunchTarget {
         /// Only a plaintext token envelope is readable without Electron's OS-keychain crypto.
         token: Option<String>,
         label: Option<String>,
+        /// Validated extra request headers (plain values only; encrypted envelopes are skipped).
+        headers: BTreeMap<String, String>,
     },
     /// A selected connection kind this client cannot dial yet (cloud, SSH, ...).
     Unsupported {
@@ -58,6 +61,8 @@ struct RegistryConnection {
     auth_mode: Option<String>,
     #[serde(default)]
     token: Option<Value>,
+    #[serde(default)]
+    headers: Option<Value>,
 }
 
 /// Default location of the Hermes Desktop connection registry.
@@ -116,10 +121,17 @@ fn launch_target_from_registry(registry: &Registry) -> Option<HermesLaunchTarget
 
     match entry.kind.as_str() {
         "local" => Some(HermesLaunchTarget::Local),
-        "remote" => {
-            let url = entry.url.as_deref()?.trim();
+        "remote" | "cloud" => {
+            let url = entry.url.as_deref().map(str::trim).unwrap_or("");
             if url.is_empty() || crate::auth::http_base(url).is_err() {
-                return None;
+                return if entry.kind == "cloud" {
+                    Some(HermesLaunchTarget::Unsupported {
+                        kind: entry.kind.clone(),
+                        label: entry.label.clone(),
+                    })
+                } else {
+                    None
+                };
             }
             let token = if entry.auth_mode.as_deref() == Some("token") {
                 plain_token(entry.token.as_ref())
@@ -130,6 +142,7 @@ fn launch_target_from_registry(registry: &Registry) -> Option<HermesLaunchTarget
                 url: url.to_owned(),
                 token,
                 label: entry.label.clone(),
+                headers: plain_headers(entry.headers.as_ref()),
             })
         }
         other => Some(HermesLaunchTarget::Unsupported {
@@ -153,6 +166,39 @@ fn plain_token(token: Option<&Value>) -> Option<String> {
         }
         _ => None,
     }
+}
+
+/// Read plain header values from the registry (`{"Name": "value"}` or `{encoding:"plain", value}`).
+/// Encrypted `safeStorage` entries are skipped; invalid/forbidden names are dropped by the
+/// shared header validator.
+fn plain_headers(headers: Option<&Value>) -> BTreeMap<String, String> {
+    let Some(object) = headers.and_then(Value::as_object) else {
+        return BTreeMap::new();
+    };
+    let mut normalized = BTreeMap::new();
+    for (name, value) in object {
+        let value = match value {
+            Value::String(value) => Some(value.as_str()),
+            Value::Object(map) => {
+                let encoding = map.get("encoding").and_then(Value::as_str);
+                if encoding.is_some_and(|encoding| encoding != "plain") {
+                    None
+                } else {
+                    map.get("value").and_then(Value::as_str)
+                }
+            }
+            _ => None,
+        };
+        let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
+            continue;
+        };
+        if let Ok(valid) =
+            crate::attach::normalize_remote_headers([(name.clone(), value.to_owned())])
+        {
+            normalized.extend(valid);
+        }
+    }
+    normalized
 }
 
 fn non_empty(value: &str) -> Option<String> {
@@ -202,6 +248,7 @@ mod tests {
                 url: "https://lab.example/hermes/".to_owned(),
                 token: None,
                 label: Some("lab.example:9120".to_owned()),
+                headers: BTreeMap::new(),
             }
         );
         let _ = std::fs::remove_file(path);
@@ -265,6 +312,46 @@ mod tests {
             launch_target_from_registry(&encrypted),
             Some(HermesLaunchTarget::Remote { token: None, .. })
         ));
+    }
+
+    #[test]
+    fn cloud_connection_with_url_and_plain_headers_resolves_as_remote() {
+        let registry: Registry = serde_json::from_str(
+            r#"{
+              "primary": "cloud-1",
+              "connections": [{
+                "id": "cloud-1", "kind": "cloud", "label": "Work Cloud",
+                "url": "https://cloud.example/hermes", "authMode": "oauth",
+                "headers": {
+                  "CF-Access-Client-Id": "cf-id",
+                  "CF-Access-Client-Secret": {"encoding": "plain", "value": "cf-secret"},
+                  "Encrypted": {"encoding": "safeStorage", "value": "ciphertext"},
+                  "Bad Name": "ignored"
+                }
+              }]
+            }"#,
+        )
+        .unwrap();
+        let target = launch_target_from_registry(&registry).expect("cloud target");
+        match target {
+            HermesLaunchTarget::Remote { url, headers, .. } => {
+                assert_eq!(url, "https://cloud.example/hermes");
+                assert_eq!(
+                    headers.get("CF-Access-Client-Id").map(String::as_str),
+                    Some("cf-id")
+                );
+                assert_eq!(
+                    headers.get("CF-Access-Client-Secret").map(String::as_str),
+                    Some("cf-secret")
+                );
+                assert_eq!(
+                    headers.len(),
+                    2,
+                    "encrypted and invalid headers are skipped"
+                );
+            }
+            other => panic!("expected remote cloud target, got {other:?}"),
+        }
     }
 
     #[test]

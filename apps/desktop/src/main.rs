@@ -22,9 +22,10 @@ mod ui_tests;
 mod updater;
 mod view;
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use hermes_protocol::{Endpoint, HermesLaunchTarget};
+use hermes_protocol::{Endpoint, HermesLaunchTarget, normalize_remote_headers};
 use rune::{App, AppSpec, Key, KeyEvent, Tx};
 
 use crate::state::{Phase, State};
@@ -33,6 +34,8 @@ use crate::state::{Phase, State};
 struct Cli {
     url: Option<String>,
     token: Option<String>,
+    headers: BTreeMap<String, String>,
+    header_args: Vec<(String, String)>,
     hermes_bin: Option<PathBuf>,
     demo: bool,
     /// Force the local `hermes gateway attach` path even when Hermes Desktop selects a remote.
@@ -46,6 +49,7 @@ impl Cli {
             Some(url) => Endpoint::Remote {
                 url: url.clone(),
                 token: self.token.clone(),
+                headers: self.headers.clone(),
             },
             None => Endpoint::LocalAttach {
                 hermes_bin: self.hermes_bin.clone(),
@@ -85,6 +89,15 @@ fn parse_cli() -> Result<Cli, String> {
                 let value = std::env::var(&name)
                     .map_err(|_| format!("environment variable {name} is not set"))?;
                 cli.token = Some(value);
+            }
+            "--header" => {
+                let raw = args.next().ok_or("--header needs `Name: value`")?;
+                let (name, value) = raw
+                    .split_once(':')
+                    .or_else(|| raw.split_once('='))
+                    .ok_or("--header expects `Name: value`")?;
+                cli.header_args
+                    .push((name.trim().to_owned(), value.trim().to_owned()));
             }
             "--hermes-bin" => {
                 cli.hermes_bin = Some(PathBuf::from(
@@ -129,11 +142,17 @@ fn parse_cli() -> Result<Cli, String> {
     // selects the local device, fall through to the local `hermes gateway attach` path.
     if cli.url.is_none() && !cli.local && !cli.demo {
         match hermes_protocol::load_hermes_launch_target() {
-            Some(HermesLaunchTarget::Remote { url, token, .. }) => {
+            Some(HermesLaunchTarget::Remote {
+                url,
+                token,
+                headers,
+                ..
+            }) => {
                 cli.url = Some(url);
                 if cli.token.is_none() {
                     cli.token = token;
                 }
+                cli.headers = headers;
             }
             Some(HermesLaunchTarget::Local) | None => {}
             Some(HermesLaunchTarget::Unsupported { kind, label }) => {
@@ -153,13 +172,29 @@ fn parse_cli() -> Result<Cli, String> {
                 .to_owned(),
         );
     }
+    if !cli.header_args.is_empty() && cli.url.is_none() {
+        return Err("--header requires a remote gateway URL.".to_owned());
+    }
+    for (name, value) in cli.header_args.drain(..) {
+        if let Some(existing) = cli
+            .headers
+            .keys()
+            .find(|key| key.eq_ignore_ascii_case(&name))
+            .cloned()
+        {
+            cli.headers.remove(&existing);
+        }
+        cli.headers.insert(name, value);
+    }
+    cli.headers = normalize_remote_headers(cli.headers)
+        .map_err(|error| format!("invalid --header: {error}"))?;
     Ok(cli)
 }
 
 fn print_help() {
     println!(
         "hermes-rune {version} — native Rune spike for Hermes Agent\n\n\
-         USAGE:\n  hermes-rune [--demo | [--url URL [--token TOKEN | --token-env VAR] | --local]] [--hermes-bin PATH] [--theme dark|light|system]\n\n\
+         USAGE:\n  hermes-rune [--demo | [--url URL [--token TOKEN | --token-env VAR] [--header 'Name: value']... | --local]] [--hermes-bin PATH] [--theme dark|light|system]\n\n\
          CONNECTION:\n  With no destination flag, the client follows Hermes Desktop's saved selection in\n  $HERMES_HOME/gateway-connections.json (normally ~/.hermes): the remote gateway named by\n  that registry is used directly, and a local selection falls back to running\n  `hermes gateway attach --json` against the local gateway. --url overrides the registry;\n  --local forces the local attach path. It never installs or starts the Hermes runtime.\n\n\
          REMOTE:\n  --url URL alone probes the gateway first: open gateways connect directly, a readable\n  Hermes Desktop cookie session is reused when present, and otherwise a username/password\n  gateway shows a sign-in card. Pass --token / --token-env only for a remote configured\n  with a deployment session token.\n\n\
          ENVIRONMENT:\n  HERMES_RUNE_URL, HERMES_RUNE_TOKEN, HERMES_BIN, HERMES_HOME\n\n\

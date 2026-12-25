@@ -1562,6 +1562,32 @@ fn signin_submit_without_runtime_reports_a_preview_error() {
 }
 
 #[test]
+fn signin_oauth_scene_renders_waiting_state_and_cancel() {
+    let mut state = State::demo_scene("signin-oauth");
+    {
+        let form = state.sign_in.as_mut().expect("sign-in form");
+        form.oauth_url = Some("https://auth.example.test/authorize?state=abc".to_owned());
+        form.submitting = true;
+    }
+    let mut rt = runtime(state, true);
+    for key in [
+        "signin-card",
+        "signin-oauth",
+        "signin-oauth-waiting",
+        "signin-oauth-cancel",
+        "signin-oauth-url",
+    ] {
+        assert!(rt.find(key).is_some(), "missing oauth control `{key}`");
+    }
+    assert!(rt.find("signin-username").is_none());
+    assert!(rt.find("signin-password").is_none());
+    click(&mut rt, "signin-oauth-cancel");
+    let form = rt.state.sign_in.as_ref().expect("form stays open");
+    assert!(form.oauth_url.is_none());
+    assert!(!form.submitting);
+}
+
+#[test]
 fn settings_panel_is_full_size_and_exposes_appearance_connection_and_privacy_controls() {
     let mut rt = runtime(State::demo_scene("demo"), true);
     assert!(rt.find("settings-button").is_some());
@@ -4222,4 +4248,61 @@ fn right_sidebar_keeps_minimum_width_and_saved_width_in_narrow_windows() {
         "right sidebar must fit available space: {shell:?}"
     );
     assert_eq!(rt.state.right_sidebar_width(), 450.0);
+}
+
+#[test]
+fn reauth_scene_shows_expired_session_notice_and_sign_in_form() {
+    let rt = runtime(State::demo_scene("reauth"), true);
+    assert!(rt.find("signin-card").is_some());
+    assert!(rt.find("signin-reauth").is_some());
+    assert!(rt.find("signin-username").is_some());
+    assert!(rt.find("signin-password").is_some());
+    assert!(rt.find("signin-submit").is_some());
+}
+
+#[test]
+fn settings_connection_masks_header_values_in_ui_and_accessibility_tree() {
+    use std::collections::BTreeMap;
+    let mut headers = BTreeMap::new();
+    headers.insert("CF-Access-Client-Id".to_owned(), "cf-id-value".to_owned());
+    headers.insert(
+        "CF-Access-Client-Secret".to_owned(),
+        "cf-secret-value".to_owned(),
+    );
+    let mut state = State::new(
+        Endpoint::Remote {
+            url: "https://gw.example".to_owned(),
+            token: None,
+            headers,
+        },
+        None,
+    );
+    state.toggle_settings();
+    state.set_settings_section(crate::state::SettingsSection::Connection);
+    let rt = runtime(state, true);
+    assert!(rt.find("settings-headers").is_some());
+    for element in rt.elements() {
+        for content in [
+            element.text.as_deref(),
+            element.label.as_deref(),
+            element.accessible_name.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            assert!(
+                !content.contains("cf-secret-value") && !content.contains("cf-id-value"),
+                "header value leaked into UI/accessibility: {content}"
+            );
+        }
+    }
+}
+
+#[test]
+fn settings_connection_exposes_request_header_editor() {
+    let mut state = State::demo_scene("settings");
+    state.set_settings_section(crate::state::SettingsSection::Connection);
+    let rt = runtime(state, true);
+    assert!(rt.find("settings-headers").is_some());
+    assert!(rt.find("settings-apply-headers").is_some());
 }

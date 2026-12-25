@@ -17,7 +17,7 @@ use tokio::sync::mpsc::{UnboundedSender, unbounded_channel};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::http::HeaderValue;
+use tokio_tungstenite::tungstenite::http::{HeaderName, HeaderValue};
 
 use crate::attach::GatewayTarget;
 use crate::error::ProtocolError;
@@ -746,6 +746,21 @@ async fn establish(
         request
             .headers_mut()
             .insert("Sec-WebSocket-Protocol", value);
+    }
+    for (name, value) in &target.headers {
+        if name.eq_ignore_ascii_case("sec-websocket-protocol") {
+            continue;
+        }
+        let header_name = HeaderName::from_bytes(name.as_bytes()).map_err(|error| {
+            ProtocolError::Config(format!("invalid request header `{name}`: {error}"))
+        })?;
+        let mut header_value = HeaderValue::from_str(value).map_err(|error| {
+            ProtocolError::Config(format!(
+                "invalid value for request header `{name}`: {error}"
+            ))
+        })?;
+        header_value.set_sensitive(true);
+        request.headers_mut().insert(header_name, header_value);
     }
     let connect_deadline = tokio::time::Instant::now() + CONNECT_DEADLINE;
     let (socket, _response) =

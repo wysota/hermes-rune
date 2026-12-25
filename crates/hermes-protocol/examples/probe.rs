@@ -44,7 +44,11 @@ fn main() {
         }
     }
     let endpoint = match url {
-        Some(url) => Endpoint::Remote { url, token },
+        Some(url) => Endpoint::Remote {
+            url,
+            token,
+            headers: Default::default(),
+        },
         None => Endpoint::LocalAttach { hermes_bin: None },
     };
     let target = resolve_target(&endpoint).unwrap_or_else(|error| {

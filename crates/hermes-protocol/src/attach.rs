@@ -1,6 +1,7 @@
 //! Resolve how to dial a Hermes gateway: either attach to the local host gateway through
 //! `hermes gateway attach --json`, or dial an explicitly configured remote gateway.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
@@ -17,8 +18,13 @@ use crate::model::AttachInfo;
 pub enum Endpoint {
     /// Run `[hermes_bin] gateway attach --json` (default binary: `$HERMES_BIN`, then `hermes`).
     LocalAttach { hermes_bin: Option<PathBuf> },
-    /// Dial an explicit HTTP(S) or WS(S) gateway URL. A token is added as `?token=` over WS(S).
-    Remote { url: String, token: Option<String> },
+    /// Dial an explicit HTTP(S) or WS(S) gateway URL. A token is added as `?token=` over WS(S);
+    /// validated custom headers (Cloudflare Access, deployment proxy) ride HTTP and WS requests.
+    Remote {
+        url: String,
+        token: Option<String>,
+        headers: BTreeMap<String, String>,
+    },
     /// A password-authenticated remote gateway. Holds only the cookie-issuing HTTP session, not
     /// the password; each connect mints a fresh one-use WebSocket ticket.
     RemoteSignIn { session: Arc<RemoteSession> },
@@ -31,10 +37,15 @@ impl std::fmt::Debug for Endpoint {
                 .debug_struct("LocalAttach")
                 .field("hermes_bin", hermes_bin)
                 .finish(),
-            Self::Remote { url, token } => f
+            Self::Remote {
+                url,
+                token,
+                headers,
+            } => f
                 .debug_struct("Remote")
                 .field("url", &redact_url(url))
                 .field("token", &token.as_ref().map(|_| "<redacted>"))
+                .field("headers", &format_args!("<{} headers>", headers.len()))
                 .finish(),
             Self::RemoteSignIn { session } => f
                 .debug_struct("RemoteSignIn")
@@ -62,6 +73,82 @@ pub struct GatewayTarget {
     /// Same-user local gateway metadata used to mint one-request native HTTP grants. Never holds
     /// a ticket or token itself.
     pub local_http: Option<LocalGatewayAccess>,
+    /// Validated extra request headers (Cloudflare Access, deployment proxies). Values may be
+    /// secrets; `Debug` must only ever report the count.
+    pub headers: BTreeMap<String, String>,
+}
+
+const FORBIDDEN_REMOTE_HEADER_NAMES: &[&str] = &[
+    "host",
+    "content-length",
+    "connection",
+    "upgrade",
+    "transfer-encoding",
+    "te",
+    "trailer",
+    "proxy-authorization",
+    "proxy-connection",
+    "sec-websocket-key",
+    "sec-websocket-version",
+    "sec-websocket-protocol",
+    "sec-websocket-extensions",
+];
+
+fn valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+fn sanitize_header_value(name: &str, value: &str) -> Result<String, ProtocolError> {
+    if let Some((index, _)) = value
+        .bytes()
+        .enumerate()
+        .find(|(_, byte)| *byte == b'\r' || *byte == b'\n' || *byte < 0x20 || *byte == 0x7f)
+    {
+        return Err(ProtocolError::Config(format!(
+            "request header `{name}` value contains control characters at byte {index}"
+        )));
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(ProtocolError::Config(
+            "request header value is empty".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validate and normalize extra connection headers. Rejects CR/LF/control characters, empty
+/// values, malformed names and hop-by-hop/WebSocket handshake headers the transport owns.
+pub fn normalize_remote_headers(
+    headers: impl IntoIterator<Item = (String, String)>,
+) -> Result<BTreeMap<String, String>, ProtocolError> {
+    let mut normalized = BTreeMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for (raw_name, raw_value) in headers {
+        let name = raw_name.trim().to_owned();
+        if !valid_header_name(&name) {
+            return Err(ProtocolError::Config(format!(
+                "request header has an invalid name: {:?}",
+                name
+            )));
+        }
+        let lower = name.to_ascii_lowercase();
+        if FORBIDDEN_REMOTE_HEADER_NAMES.contains(&lower.as_str()) {
+            return Err(ProtocolError::Config(format!(
+                "request header `{name}` is managed by the transport and cannot be overridden"
+            )));
+        }
+        if !seen.insert(lower) {
+            return Err(ProtocolError::Config(format!(
+                "duplicate request header `{name}`"
+            )));
+        }
+        normalized.insert(name.clone(), sanitize_header_value(&name, &raw_value)?);
+    }
+    Ok(normalized)
 }
 
 /// Non-secret identity of a locally attached gateway endpoint. Used to mint a single-use
@@ -85,6 +172,7 @@ impl std::fmt::Debug for GatewayTarget {
             )
             .field("display_host", &self.display_host)
             .field("protocol", &self.protocol)
+            .field("headers", &format_args!("<{} headers>", self.headers.len()))
             .finish()
     }
 }
@@ -199,8 +287,14 @@ fn valid_header_value(value: &str) -> bool {
     !value.is_empty() && value.bytes().all(|b| b.is_ascii_graphic() && b != b',')
 }
 
-/// Turn an explicit HTTP(S)/WS(S) URL and optional token into a concrete dial target.
-pub fn resolve_remote(url: &str, token: Option<&str>) -> Result<GatewayTarget, ProtocolError> {
+/// Turn an explicit HTTP(S)/WS(S) URL, optional token and validated custom headers into a
+/// concrete dial target.
+pub fn resolve_remote_with_headers(
+    url: &str,
+    token: Option<&str>,
+    headers: impl IntoIterator<Item = (String, String)>,
+) -> Result<GatewayTarget, ProtocolError> {
+    let headers = normalize_remote_headers(headers)?;
     let raw = url.trim();
     if raw.is_empty() {
         return Err(ProtocolError::Config("gateway URL is empty".to_owned()));
@@ -262,7 +356,13 @@ pub fn resolve_remote(url: &str, token: Option<&str>) -> Result<GatewayTarget, P
         origin: Some(origin),
         protocol: None,
         local_http: None,
+        headers,
     })
+}
+
+/// Turn an explicit HTTP(S)/WS(S) URL and optional token into a concrete dial target.
+pub fn resolve_remote(url: &str, token: Option<&str>) -> Result<GatewayTarget, ProtocolError> {
+    resolve_remote_with_headers(url, token, std::iter::empty())
 }
 
 /// Resolve the configured endpoint into a concrete target, minting a fresh local ticket when
@@ -312,9 +412,20 @@ pub fn resolve_target(endpoint: &Endpoint) -> Result<GatewayTarget, ProtocolErro
                 origin,
                 protocol: info.protocol,
                 local_http,
+                headers: BTreeMap::new(),
             })
         }
-        Endpoint::Remote { url, token } => resolve_remote(url, token.as_deref()),
+        Endpoint::Remote {
+            url,
+            token,
+            headers,
+        } => resolve_remote_with_headers(
+            url,
+            token.as_deref(),
+            headers
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        ),
         Endpoint::RemoteSignIn { session } => session.gateway_target(),
     }
 }
@@ -356,6 +467,7 @@ mod tests {
         let endpoint = Endpoint::Remote {
             url: "https://hermes.example/hermes?token=from-url".to_owned(),
             token: Some("super-secret".to_owned()),
+            headers: BTreeMap::new(),
         };
         let printed = format!("{endpoint:?}");
         assert!(!printed.contains("super-secret"));
@@ -380,5 +492,60 @@ mod tests {
         let json = r#"{"url":"ws://127.0.0.1:1/api/ws","state":"ready","protocols":["hermes-gateway-v1"]}"#;
         let info: AttachInfo = serde_json::from_str(json).unwrap();
         assert!(validate_attach(info).is_ok());
+    }
+
+    #[test]
+    fn remote_headers_validate_sanitize_and_redact_values() {
+        let target = resolve_remote_with_headers(
+            "https://hermes.example/hermes",
+            None,
+            [
+                ("CF-Access-Client-Id".to_owned(), " client-id ".to_owned()),
+                (
+                    "CF-Access-Client-Secret".to_owned(),
+                    "client-secret".to_owned(),
+                ),
+            ],
+        )
+        .expect("headers accepted");
+        assert_eq!(
+            target
+                .headers
+                .get("CF-Access-Client-Id")
+                .map(String::as_str),
+            Some("client-id")
+        );
+        assert_eq!(target.headers.len(), 2);
+        let debug = format!("{target:?}");
+        assert!(debug.contains("<2 headers>"));
+        assert!(!debug.contains("client-secret"));
+        assert!(!debug.contains("client-id"));
+
+        let error = normalize_remote_headers([(
+            "X-Bad".to_owned(),
+            "super-secret-value\r\nInjected: yes".to_owned(),
+        )])
+        .expect_err("CRLF rejected");
+        let message = error.to_string();
+        assert!(message.contains("control characters"));
+        assert!(message.contains("X-Bad"));
+        assert!(message.contains("byte"));
+        assert!(!message.contains("super-secret-value"));
+        assert!(!message.contains("Injected"));
+        let error = normalize_remote_headers([("Host".to_owned(), "evil".to_owned())])
+            .expect_err("host override rejected");
+        assert!(error.to_string().contains("managed by the transport"));
+        let error = normalize_remote_headers([("Sec-WebSocket-Key".to_owned(), "x".to_owned())])
+            .expect_err("websocket header rejected");
+        assert!(error.to_string().contains("managed by the transport"));
+        let error = normalize_remote_headers([
+            ("X-Test".to_owned(), "one".to_owned()),
+            ("x-test".to_owned(), "two".to_owned()),
+        ])
+        .expect_err("duplicate rejected");
+        assert!(error.to_string().contains("duplicate"));
+        let error = normalize_remote_headers([("X-Bad Name".to_owned(), "value".to_owned())])
+            .expect_err("bad name rejected");
+        assert!(error.to_string().contains("invalid name"));
     }
 }

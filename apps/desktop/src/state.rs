@@ -3,7 +3,7 @@
 //! Every blocking RPC runs on a `rune::task::spawn` worker and lands back through
 //! `AppHandle::update`. State is only mutated on the UI thread.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,17 +28,19 @@ use hermes_protocol::requests::{
 use hermes_protocol::{
     ApprovalRequest, AttachedImageResult, AuthProvider, ClarifyPrompt, ClarifyQuestion,
     ClientIdentity, ConfigFieldSchema, ConfigSchemaResponse, ConfigSetReceipt, Connection,
-    Endpoint, Entry, FileAttachResult, GatewayClient, GatewayEvent, LocalGatewayAccess,
-    McpServerEntry, ModelCapabilities, ModelMutationReceipt, ModelOptionsResult, ModelProvider,
-    Notice, ProfileModelPin, ProfileRow, ProfilesConfigureResult, ProfilesCreateResult,
-    ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
-    PromptSubmitResult, ProtocolError, SessionCompressResult, SessionCorrectionResult,
-    SessionCreateResult, SessionEventsSinceResult, SessionInfoLite, SessionListResult,
-    SessionMessagesResult, SessionResumeResult, SessionRow, SkillEntry, Timeline, ToolsetEntry,
-    base64_data_url, decode_data_url, encode_base64, encode_path_segment, flatten_project_sessions,
-    import_hermes_session, list_local_gateway_sessions, list_remote_sessions_for_profile,
-    probe_remote_auth, profile_rest_request, read_gateway_media_for, resolve_target,
-    sign_in_remote_with_provider,
+    DEFAULT_LOGIN_TIMEOUT, Endpoint, Entry, FileAttachResult, GatewayClient, GatewayEvent,
+    LocalGatewayAccess, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
+    ModelOptionsResult, ModelProvider, Notice, ProfileModelPin, ProfileRow,
+    ProfilesConfigureResult, ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult,
+    ProfilesListResult, ProfilesSetAssetResult, PromptSubmitResult, ProtocolError, RemoteAuthInfo,
+    SessionCompressResult, SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult,
+    SessionInfoLite, SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow,
+    SkillEntry, Timeline, ToolsetEntry, base64_data_url, decode_data_url, encode_base64,
+    encode_path_segment, flatten_project_sessions, import_hermes_session_with_headers,
+    list_local_gateway_sessions, list_remote_sessions_for_profile_with_headers,
+    normalize_remote_headers, oauth_session_from_tokens_with_headers, open_browser,
+    probe_remote_auth_with_headers, profile_rest_request, read_gateway_media_for, resolve_target,
+    sign_in_remote_with_provider_with_headers, start_native_login,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -48,6 +50,10 @@ use crate::preferences::ToolActionPreview;
 
 /// How long a newly arrived live action stays visibly previewed after its group is collapsed.
 pub const TOOL_ACTION_PREVIEW_SECS: f64 = 4.0;
+
+/// Placeholder shown instead of connection header values in Settings; unchanged masked lines
+/// keep their in-memory value on Apply.
+const HEADER_VALUE_MASK: &str = "••••";
 
 /// Browser-style UI zoom ladder for Ctrl+= / Ctrl++ / Ctrl+- / Ctrl+0.
 pub const ZOOM_LEVELS: [f32; 17] = [
@@ -366,16 +372,27 @@ pub fn effort_short_label(level: &str) -> &'static str {
     }
 }
 
-/// UI-only fields for the remote password sign-in card. Password input uses a secure `TextEdit`
-/// and the entered string is moved into one background sign-in call, never persisted or logged.
+/// UI-only fields for the remote sign-in card. Password input uses a secure `TextEdit` and the
+/// entered string is moved into one background sign-in call, never persisted or logged. OAuth
+/// sign-in keeps only the authorize URL and a cancellation flag in memory.
 pub struct SignInState {
     pub url: String,
     pub display_host: String,
     pub providers: Vec<AuthProvider>,
     pub provider: String,
+    pub auth_flows: Vec<String>,
     pub username: TextEdit,
     pub password: TextEdit,
+    /// Validated gateway connection headers (Cloudflare Access, deployment proxy) carried from
+    /// the remote endpoint so sign-in, token refresh and ticket minting use the same headers.
+    pub headers: BTreeMap<String, String>,
     pub submitting: bool,
+    pub oauth_url: Option<String>,
+    pub oauth_cancel: Option<Arc<AtomicBool>>,
+    /// True when this card is asking to re-authenticate an expired remote session rather than
+    /// starting a fresh connection.
+    pub reauth: bool,
+    pub reauth_message: Option<String>,
     pub error: Option<String>,
 }
 
@@ -385,29 +402,77 @@ impl SignInState {
         display_host: String,
         providers: Vec<AuthProvider>,
         provider: String,
+        auth_flows: Vec<String>,
     ) -> Self {
         Self {
             url,
             display_host,
             providers,
             provider,
+            auth_flows,
             username: TextEdit::new(""),
             password: TextEdit::new("").secure(),
+            headers: BTreeMap::new(),
             submitting: false,
+            oauth_url: None,
+            oauth_cancel: None,
+            reauth: false,
+            reauth_message: None,
             error: None,
         }
     }
 
-    pub fn provider_label(&self) -> &str {
+    pub fn provider(&self) -> Option<&AuthProvider> {
         self.providers
             .iter()
             .find(|provider| provider.name == self.provider)
+            .or_else(|| self.providers.first())
+    }
+
+    pub fn provider_label(&self) -> &str {
+        self.provider()
             .map(AuthProvider::label)
             .unwrap_or(&self.provider)
     }
 
+    pub fn oauth_provider(&self) -> Option<&AuthProvider> {
+        self.providers
+            .iter()
+            .find(|provider| provider.uses_oauth())
+            .or_else(|| self.providers.first())
+    }
+
+    pub fn can_password(&self) -> bool {
+        self.provider()
+            .is_some_and(|provider| provider.supports_password)
+    }
+
+    pub fn uses_oauth(&self) -> bool {
+        self.provider()
+            .is_some_and(|provider| provider.uses_oauth())
+    }
+
+    pub fn oauth_provider_label(&self) -> &str {
+        self.oauth_provider()
+            .map(AuthProvider::label)
+            .unwrap_or("browser sign-in")
+    }
+
+    pub fn oauth_waiting(&self) -> bool {
+        self.oauth_url.is_some()
+    }
+
+    pub fn supports_native_oauth(&self) -> bool {
+        self.auth_flows
+            .iter()
+            .any(|flow| flow.trim().to_ascii_lowercase() == "native_pkce")
+    }
+
     pub fn ready_to_submit(&self) -> bool {
-        !self.submitting && !self.username.text.trim().is_empty() && !self.password.text.is_empty()
+        self.can_password()
+            && !self.submitting
+            && !self.username.text.trim().is_empty()
+            && !self.password.text.is_empty()
     }
 }
 
@@ -523,6 +588,9 @@ pub struct State {
     pub settings_open: bool,
     pub settings_section: SettingsSection,
     pub settings_search: TextEdit,
+    /// Connection request headers are edited in memory only; values are never persisted.
+    pub connection_headers_draft: TextEdit,
+    pub connection_headers_error: Option<String>,
     pub settings_model_open: bool,
     pub settings_model_search: TextEdit,
     /// Local gateway HTTP origin when `gateway attach` reported one (for REST session listing).
@@ -786,6 +854,8 @@ impl State {
             settings_open: false,
             settings_section: SettingsSection::default(),
             settings_search: TextEdit::new(""),
+            connection_headers_draft: TextEdit::new(""),
+            connection_headers_error: None,
             settings_model_open: false,
             settings_model_search: TextEdit::new(""),
             api_origin: None,
@@ -1231,6 +1301,7 @@ impl State {
             self.agents_open = false;
             self.settings_section = SettingsSection::default();
             self.settings_search = TextEdit::new("");
+            self.sync_connection_headers_draft();
             self.settings_model_open = false;
             self.settings_model_search = TextEdit::new("");
         } else {
@@ -1251,6 +1322,108 @@ impl State {
         self.settings_section = section;
         self.settings_model_open = false;
         self.settings_model_search = TextEdit::new("");
+        if section == SettingsSection::Connection {
+            self.sync_connection_headers_draft();
+        }
+    }
+
+    fn endpoint_headers(&self) -> BTreeMap<String, String> {
+        match &self.endpoint {
+            Endpoint::Remote { headers, .. } => headers.clone(),
+            Endpoint::RemoteSignIn { session } => session.custom_headers(),
+            Endpoint::LocalAttach { .. } => BTreeMap::new(),
+        }
+    }
+
+    fn sync_connection_headers_draft(&mut self) {
+        let mut text = String::new();
+        for name in self.endpoint_headers().keys() {
+            text.push_str(&format!("{name}: {HEADER_VALUE_MASK}\n"));
+        }
+        self.connection_headers_draft = TextEdit::new(text);
+        self.connection_headers_error = None;
+    }
+
+    pub fn connection_headers_draft_mut(&mut self) -> &mut TextEdit {
+        &mut self.connection_headers_draft
+    }
+
+    /// Parse `Name: value` lines from Settings → Connection, validate them, attach them to the
+    /// active remote endpoint (memory only) and reconnect so both REST and the WS upgrade use
+    /// them. Secrets typed here are never written to preferences.
+    pub fn apply_connection_headers(&mut self) {
+        let draft = self.connection_headers_draft.text.clone();
+        let existing_headers = self.endpoint_headers();
+        let mut raw = Vec::new();
+        for (index, raw_line) in draft.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let Some((name, value)) = line.split_once(':') else {
+                self.connection_headers_error =
+                    Some(format!("Expected `Name: value` on line {}.", index + 1));
+                return;
+            };
+            let name = name.trim().to_owned();
+            let value = value.trim();
+            let value = if value == HEADER_VALUE_MASK {
+                match existing_headers
+                    .iter()
+                    .find(|(header, _)| header.eq_ignore_ascii_case(&name))
+                {
+                    Some((_, stored)) => stored.clone(),
+                    None => {
+                        self.connection_headers_error = Some(format!(
+                            "Request header `{name}` has no stored value to keep."
+                        ));
+                        return;
+                    }
+                }
+            } else {
+                value.to_owned()
+            };
+            raw.push((name, value));
+        }
+        let headers = match normalize_remote_headers(raw) {
+            Ok(headers) => headers,
+            Err(error) => {
+                self.connection_headers_error = Some(friendly_error(&error));
+                return;
+            }
+        };
+        match &self.endpoint {
+            Endpoint::Remote { .. } => {
+                if let Endpoint::Remote {
+                    headers: stored, ..
+                } = &mut self.endpoint
+                {
+                    *stored = headers.clone();
+                }
+            }
+            Endpoint::RemoteSignIn { session } => {
+                if let Err(error) = session.set_headers(headers.clone()) {
+                    self.connection_headers_error = Some(friendly_error(&error));
+                    return;
+                }
+            }
+            Endpoint::LocalAttach { .. } => {
+                self.connection_headers_error =
+                    Some("Custom request headers apply to remote gateways only.".to_owned());
+                return;
+            }
+        }
+        self.sync_connection_headers_draft();
+        if self.selected.is_some() {
+            self.pending_resume = true;
+        }
+        self.error = None;
+        self.note = Some(format!(
+            "Applied {} request header{} in memory; reconnecting…",
+            headers.len(),
+            if headers.len() == 1 { "" } else { "s" }
+        ));
+        self.start_connect();
     }
 
     pub fn toggle_settings_model_picker(&mut self) {
@@ -5070,6 +5243,11 @@ impl State {
         if !is_auto {
             self.reconnect_attempt = 0;
         }
+        if let Some(sign_in) = self.sign_in.as_ref()
+            && let Some(cancel) = &sign_in.oauth_cancel
+        {
+            cancel.store(true, Ordering::Release);
+        }
         self.connect_gen += 1;
         let generation = self.connect_gen;
         self.replay_gap_refreshes = 0;
@@ -5109,24 +5287,39 @@ impl State {
         let probe_url = match &endpoint {
             // No static token and no signed-in session: check the remote's auth gate before
             // dialling. Open gateways fall straight through to the normal WebSocket connect.
-            Endpoint::Remote { url, token: None } => Some(url.clone()),
+            Endpoint::Remote {
+                url,
+                token: None,
+                headers,
+            } => Some((url.clone(), headers.clone())),
             _ => None,
         };
         let fallback_remote = match &endpoint {
             Endpoint::RemoteSignIn { session } => Some(session.base_url().to_owned()),
             _ => None,
         };
+        let auth_headers = match &endpoint {
+            Endpoint::Remote { headers, .. } => headers.clone(),
+            Endpoint::RemoteSignIn { session } => session.custom_headers(),
+            Endpoint::LocalAttach { .. } => BTreeMap::new(),
+        };
         let may_reset_signin = matches!(&endpoint, Endpoint::RemoteSignIn { .. });
         let task = rune::task::spawn("hermes gateway connect", move || {
             let mut imported_session: Option<Arc<hermes_protocol::RemoteSession>> = None;
             let mut imported_target: Option<hermes_protocol::GatewayTarget> = None;
-            if let Some(url) = probe_url {
-                match probe_remote_auth(&url) {
+            if let Some((url, headers)) = probe_url {
+                match probe_remote_auth_with_headers(
+                    &url,
+                    headers.iter().map(|(k, v)| (k.clone(), v.clone())),
+                ) {
                     Ok(info) if info.auth_required => {
                         // Reuse an existing Hermes Desktop sign-in for this host when its cookie
                         // database has a readable Hermes session. If those cookies are stale (for
                         // example after a gateway restart), fall through to the sign-in card.
-                        if let Some(session) = import_hermes_session(&url) {
+                        if let Some(session) = import_hermes_session_with_headers(
+                            &url,
+                            headers.iter().map(|(k, v)| (k.clone(), v.clone())),
+                        ) {
                             let session = Arc::new(session);
                             if let Ok(target) = session.gateway_target() {
                                 imported_session = Some(session);
@@ -5134,10 +5327,15 @@ impl State {
                             }
                         }
                         if imported_target.is_none() {
-                            if let Some(provider) = info.password_provider() {
+                            if let Some(provider) =
+                                info.password_provider().or_else(|| info.oauth_provider())
+                            {
                                 let provider_name = provider.name.clone();
                                 let providers = info.providers.clone();
                                 let host = info.display_host.clone();
+                                let auth_flows = info.auth_flows.clone();
+                                let oauth_only = info.password_provider().is_none();
+                                let sign_in_headers = auth_headers.clone();
                                 handle.update(move |s, tx| {
                                     if s.connect_gen != generation {
                                         return;
@@ -5148,8 +5346,21 @@ impl State {
                                     s.note = None;
                                     s.auto_reconnect = false;
                                     s.reconnect_attempt = 0;
-                                    s.sign_in =
-                                        Some(SignInState::new(url, host, providers, provider_name));
+                                    let mut sign_in = SignInState::new(
+                                        url,
+                                        host,
+                                        providers,
+                                        provider_name,
+                                        auth_flows,
+                                    );
+                                    sign_in.headers = sign_in_headers;
+                                    s.sign_in = Some(sign_in);
+                                    // Keep a clear error for truly unsupported browser-only gateways.
+                                    if oauth_only && s.sign_in.as_ref().is_some_and(|f| !f.supports_native_oauth()) {
+                                        s.error = Some(
+                                            "This gateway requires browser sign-in, but it does not advertise native app sign-in.".to_owned(),
+                                        );
+                                    }
                                     tx.instant();
                                 });
                             } else {
@@ -5211,28 +5422,50 @@ impl State {
                 Err(error) => {
                     let reset_signin = may_reset_signin && matches!(error, ProtocolError::Auth(_));
                     let message = friendly_error(&error);
+                    let reauth = if reset_signin {
+                        fallback_remote.as_deref().and_then(|url| {
+                            probe_remote_auth_with_headers(
+                                url,
+                                auth_headers.iter().map(|(k, v)| (k.clone(), v.clone())),
+                            )
+                            .ok()
+                            .map(|info| (url.to_owned(), info))
+                        })
+                    } else {
+                        None
+                    };
+                    let fallback_url = fallback_remote.clone();
+                    let fallback_headers = auth_headers.clone();
                     handle.update(move |s, tx| {
                         if s.connect_gen != generation {
                             return;
                         }
                         if reset_signin {
-                            if let Some(url) = fallback_remote {
-                                s.endpoint = Endpoint::Remote { url, token: None };
+                            if let Some((url, info)) = reauth {
+                                s.enter_reauth_required(url, info, message.clone());
+                            } else {
+                                if let Some(url) = fallback_url {
+                                    s.endpoint = Endpoint::Remote {
+                                        url,
+                                        token: None,
+                                        headers: fallback_headers,
+                                    };
+                                }
+                                s.client = None;
+                                s.host = "Not connected".to_owned();
+                                s.phase = Phase::Disconnected;
+                                s.error = Some(format!(
+                                    "{message} The remote sign-in is no longer valid; press Retry to sign in again."
+                                ));
+                                s.note = None;
+                                s.busy = false;
+                                s.can_stop = false;
+                                s.loading_history = false;
+                                s.loading_more_sessions = false;
+                                s.auto_reconnect = false;
+                                s.reconnect_attempt = 0;
+                                s.timeline.finalize_streaming();
                             }
-                            s.client = None;
-                            s.host = "Not connected".to_owned();
-                            s.phase = Phase::Disconnected;
-                            s.error = Some(format!(
-                                "{message} The remote sign-in is no longer valid; press Retry to sign in again."
-                            ));
-                            s.note = None;
-                            s.busy = false;
-                            s.can_stop = false;
-                            s.loading_history = false;
-                            s.loading_more_sessions = false;
-                            s.auto_reconnect = false;
-                            s.reconnect_attempt = 0;
-                            s.timeline.finalize_streaming();
                         } else {
                             s.fail_connect_attempt(is_auto, message);
                         }
@@ -5336,6 +5569,57 @@ impl State {
         if let Err(error) = task {
             self.fail_connect_attempt(is_auto, format!("Could not start connection task: {error}"));
         }
+    }
+
+    /// An authenticated remote session was rejected (expired/rotated credentials). Keep the
+    /// selected conversation and its transcript, show the sign-in card in re-auth mode, and mark
+    /// the session for a fresh reattach after the user signs in again.
+    fn enter_reauth_required(&mut self, url: String, info: RemoteAuthInfo, message: String) {
+        let Some(provider) = info
+            .password_provider()
+            .or_else(|| info.oauth_provider())
+            .cloned()
+        else {
+            self.client = None;
+            self.host = "Not connected".to_owned();
+            self.phase = Phase::Disconnected;
+            self.error = Some(format!(
+                "{message} The remote sign-in is no longer valid; press Retry to sign in again."
+            ));
+            self.note = None;
+            self.busy = false;
+            self.can_stop = false;
+            self.loading_history = false;
+            self.loading_more_sessions = false;
+            self.auto_reconnect = false;
+            self.reconnect_attempt = 0;
+            self.timeline.finalize_streaming();
+            return;
+        };
+        self.client = None;
+        self.host = info.display_host.clone();
+        self.phase = Phase::SignInRequired;
+        self.error = None;
+        self.note = None;
+        self.auto_reconnect = false;
+        self.reconnect_attempt = 0;
+        self.busy = false;
+        self.can_stop = false;
+        self.loading_history = false;
+        self.loading_more_sessions = false;
+        self.timeline.finalize_streaming();
+        self.pending_resume = self.selected.is_some();
+        let mut sign_in = SignInState::new(
+            url,
+            info.display_host,
+            info.providers,
+            provider.name,
+            info.auth_flows,
+        );
+        sign_in.reauth = true;
+        sign_in.reauth_message = Some(message);
+        sign_in.headers = self.endpoint_headers();
+        self.sign_in = Some(sign_in);
     }
 
     /// A failed initial or automatic connect attempt. Automatic reconnect attempts are retried
@@ -6006,30 +6290,43 @@ impl State {
         };
         let url = sign_in.url.clone();
         let provider = sign_in.provider.clone();
+        let reauth = sign_in.reauth;
         let username = sign_in.username.text.trim().to_owned();
         let password = sign_in.password.text.clone();
+        let headers = sign_in.headers.clone();
         if let Some(sign_in) = self.sign_in.as_mut() {
             sign_in.submitting = true;
             sign_in.error = None;
+            sign_in.oauth_url = None;
+            sign_in.oauth_cancel = None;
         }
         self.error = None;
         self.note = Some("Signing in…".to_owned());
         let generation = self.connect_gen;
         let _ = rune::task::spawn("hermes remote sign in", move || {
-            let outcome = sign_in_remote_with_provider(&url, &provider, &username, &password)
-                .and_then(|session| {
-                    let session = Arc::new(session);
-                    // Mint once now so an accepted password with an unusable ticket/session is
-                    // reported on the sign-in card instead of as a generic connect failure.
-                    let _ = session.gateway_target()?;
-                    Ok(session)
-                });
+            let outcome = sign_in_remote_with_provider_with_headers(
+                &url,
+                &provider,
+                &username,
+                &password,
+                headers.iter().map(|(k, v)| (k.clone(), v.clone())),
+            )
+            .and_then(|session| {
+                let session = Arc::new(session);
+                // Mint once now so an accepted password with an unusable ticket/session is
+                // reported on the sign-in card instead of as a generic connect failure.
+                let _ = session.gateway_target()?;
+                Ok(session)
+            });
             handle.update(move |s, tx| {
                 if s.connect_gen != generation {
                     return;
                 }
                 match outcome {
                     Ok(session) => {
+                        if reauth {
+                            s.pending_resume = s.selected.is_some();
+                        }
                         s.endpoint = Endpoint::RemoteSignIn { session };
                         s.sign_in = None;
                         s.note = None;
@@ -6047,6 +6344,202 @@ impl State {
                 tx.instant();
             });
         });
+    }
+
+    /// Start native browser OAuth sign-in (PKCE loopback). The browser URL is shown in the card
+    /// while we wait for the loopback callback; cancellation is cooperative via an AtomicBool.
+    pub fn begin_oauth_sign_in(&mut self) {
+        let Some(sign_in) = self.sign_in.as_ref() else {
+            return;
+        };
+        if sign_in.submitting {
+            return;
+        }
+        if !sign_in.supports_native_oauth() {
+            if let Some(sign_in) = self.sign_in.as_mut() {
+                sign_in.error =
+                    Some("This gateway does not advertise native browser sign-in.".to_owned());
+            }
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            if let Some(sign_in) = self.sign_in.as_mut() {
+                sign_in.error =
+                    Some("Sign-in needs the running app; this is a static preview.".to_owned());
+            }
+            return;
+        };
+        let url = sign_in.url.clone();
+        let reauth = sign_in.reauth;
+        let headers = sign_in.headers.clone();
+        let provider = if sign_in.uses_oauth() {
+            Some(sign_in.provider.clone())
+        } else {
+            sign_in.oauth_provider().map(|p| p.name.clone())
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_for_worker = cancel.clone();
+        if let Some(sign_in) = self.sign_in.as_mut() {
+            sign_in.submitting = true;
+            sign_in.error = None;
+            sign_in.oauth_url = None;
+            sign_in.oauth_cancel = Some(cancel);
+        }
+        self.error = None;
+        self.note = Some("Opening browser for sign-in…".to_owned());
+        let generation = self.connect_gen;
+        let _ = rune::task::spawn("hermes remote oauth sign in", move || {
+            let pending = match start_native_login(&url, provider.as_deref()) {
+                Ok(pending) => pending,
+                Err(error) => {
+                    let cancel_for_ui = cancel_for_worker.clone();
+                    handle.update(move |s, tx| {
+                        if !oauth_attempt_current(s, generation, &cancel_for_ui) {
+                            return;
+                        }
+                        s.note = None;
+                        if let Some(sign_in) = s.sign_in.as_mut() {
+                            sign_in.submitting = false;
+                            sign_in.oauth_url = None;
+                            sign_in.oauth_cancel = None;
+                            sign_in.error = Some(friendly_error(&error));
+                        }
+                        tx.instant();
+                    });
+                    return;
+                }
+            };
+
+            let authorize_url = pending.authorize_url.clone();
+            let authorize_for_ui = authorize_url.clone();
+            let cancel_for_ui = cancel_for_worker.clone();
+            handle.update(move |s, tx| {
+                if !oauth_attempt_current(s, generation, &cancel_for_ui) {
+                    return;
+                }
+                if let Some(sign_in) = s.sign_in.as_mut() {
+                    sign_in.oauth_url = Some(authorize_for_ui);
+                }
+                s.note = Some("Complete sign-in in your browser…".to_owned());
+                tx.instant();
+            });
+
+            let open_error = open_browser(&authorize_url).err();
+            if let Some(error) = open_error {
+                let message = format!(
+                    "Could not open a browser automatically ({}). Use the sign-in link below.",
+                    friendly_error(&error)
+                );
+                let cancel_for_ui = cancel_for_worker.clone();
+                handle.update(move |s, tx| {
+                    if !oauth_attempt_current(s, generation, &cancel_for_ui) {
+                        return;
+                    }
+                    s.note = Some(message);
+                    tx.instant();
+                });
+            }
+
+            enum OAuthOutcome {
+                Ok(Arc<hermes_protocol::RemoteSession>),
+                Cancelled,
+                Loopback(LoopbackError),
+                Protocol(ProtocolError),
+            }
+
+            let outcome = match pending.wait_for_code(DEFAULT_LOGIN_TIMEOUT, &cancel_for_worker) {
+                Ok(callback) => match callback
+                    .exchange_with_headers(headers.iter().map(|(k, v)| (k.clone(), v.clone())))
+                {
+                    Ok(tokens) => match oauth_session_from_tokens_with_headers(
+                        &url,
+                        tokens,
+                        headers.iter().map(|(k, v)| (k.clone(), v.clone())),
+                    ) {
+                        Ok(session) => {
+                            let session = Arc::new(session);
+                            match session.gateway_target() {
+                                Ok(_) => OAuthOutcome::Ok(session),
+                                Err(error) => OAuthOutcome::Protocol(error),
+                            }
+                        }
+                        Err(error) => OAuthOutcome::Protocol(error),
+                    },
+                    Err(error) => OAuthOutcome::Protocol(error),
+                },
+                Err(LoopbackError::Cancelled(_)) => OAuthOutcome::Cancelled,
+                Err(error) => OAuthOutcome::Loopback(error),
+            };
+
+            let cancel_for_ui = cancel_for_worker.clone();
+            handle.update(move |s, tx| {
+                if !oauth_attempt_current(s, generation, &cancel_for_ui) {
+                    return;
+                }
+                match outcome {
+                    OAuthOutcome::Ok(session) => {
+                        if reauth {
+                            s.pending_resume = s.selected.is_some();
+                        }
+                        s.endpoint = Endpoint::RemoteSignIn { session };
+                        s.sign_in = None;
+                        s.note = None;
+                        s.error = None;
+                        s.start_connect();
+                    }
+                    OAuthOutcome::Cancelled => {
+                        s.note = Some("Sign-in cancelled.".to_owned());
+                        if let Some(sign_in) = s.sign_in.as_mut() {
+                            sign_in.submitting = false;
+                            sign_in.oauth_url = None;
+                            sign_in.oauth_cancel = None;
+                            sign_in.error = None;
+                        }
+                    }
+                    OAuthOutcome::Loopback(error) => {
+                        s.note = None;
+                        if let Some(sign_in) = s.sign_in.as_mut() {
+                            sign_in.submitting = false;
+                            sign_in.oauth_url = None;
+                            sign_in.oauth_cancel = None;
+                            sign_in.error = Some(friendly_error(&ProtocolError::from(error)));
+                        }
+                    }
+                    OAuthOutcome::Protocol(error) => {
+                        let cancelled = cancel_for_ui.load(Ordering::Acquire);
+                        s.note = if cancelled {
+                            Some("Sign-in cancelled.".to_owned())
+                        } else {
+                            None
+                        };
+                        if let Some(sign_in) = s.sign_in.as_mut() {
+                            sign_in.submitting = false;
+                            sign_in.oauth_url = None;
+                            sign_in.oauth_cancel = None;
+                            sign_in.error = if cancelled {
+                                None
+                            } else {
+                                Some(friendly_error(&error))
+                            };
+                        }
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn cancel_oauth_sign_in(&mut self) {
+        if let Some(sign_in) = self.sign_in.as_mut() {
+            if let Some(cancel) = &sign_in.oauth_cancel {
+                cancel.store(true, Ordering::Release);
+            }
+            sign_in.oauth_cancel = None;
+            sign_in.submitting = false;
+            sign_in.oauth_url = None;
+            sign_in.error = None;
+        }
+        self.note = Some("Sign-in cancelled.".to_owned());
     }
 
     fn refresh_sessions(&mut self) {
@@ -6140,9 +6633,14 @@ impl State {
                     // Local attach without control-socket metadata falls back to the project tree.
                     let rest = match &endpoint {
                         Endpoint::LocalAttach { .. } => None,
-                        Endpoint::Remote { url, token } => Some(list_remote_sessions_for_profile(
+                        Endpoint::Remote {
+                            url,
+                            token,
+                            headers,
+                        } => Some(list_remote_sessions_for_profile_with_headers(
                             url,
                             token.as_deref(),
+                            headers.iter().map(|(k, v)| (k.clone(), v.clone())),
                             limit,
                             offset,
                             rest_profile,
@@ -8636,9 +9134,58 @@ impl State {
                         name: "basic".to_owned(),
                         display_name: "Username & Password".to_owned(),
                         supports_password: true,
+                        supports_oauth: false,
+                        login_url: None,
+                        description: String::new(),
                     }],
                     "basic".to_owned(),
+                    Vec::new(),
                 ));
+            }
+            "signin-oauth" => {
+                state.title = "Sign in".to_owned();
+                state.sessions = Vec::new();
+                state.phase = Phase::SignInRequired;
+                state.host = "hermes.example.test".to_owned();
+                state.sign_in = Some(SignInState::new(
+                    "https://hermes.example.test".to_owned(),
+                    "hermes.example.test".to_owned(),
+                    vec![AuthProvider {
+                        name: "nous".to_owned(),
+                        display_name: "Nous Portal".to_owned(),
+                        supports_password: false,
+                        supports_oauth: true,
+                        login_url: None,
+                        description: "Sign in with your Nous account.".to_owned(),
+                    }],
+                    "nous".to_owned(),
+                    vec!["native_pkce".to_owned()],
+                ));
+            }
+            "reauth" => {
+                state.title = "Session expired".to_owned();
+                state.selected = Some("demo-rust".to_owned());
+                state.timeline = demo_timeline();
+                state.phase = Phase::SignInRequired;
+                state.host = "hermes.example.test".to_owned();
+                let mut sign_in = SignInState::new(
+                    "https://hermes.example.test".to_owned(),
+                    "hermes.example.test".to_owned(),
+                    vec![AuthProvider {
+                        name: "basic".to_owned(),
+                        display_name: "Username & Password".to_owned(),
+                        supports_password: true,
+                        supports_oauth: false,
+                        login_url: None,
+                        description: String::new(),
+                    }],
+                    "basic".to_owned(),
+                    Vec::new(),
+                );
+                sign_in.reauth = true;
+                sign_in.reauth_message =
+                    Some("Your remote session expired. Sign in again to continue.".to_owned());
+                state.sign_in = Some(sign_in);
             }
             "disconnected" => {
                 state.selected = Some("demo-rust".to_owned());
@@ -8837,6 +9384,15 @@ impl State {
     }
 }
 
+fn oauth_attempt_current(state: &State, generation: u64, cancel: &Arc<AtomicBool>) -> bool {
+    state.connect_gen == generation
+        && !cancel.load(Ordering::Acquire)
+        && state
+            .sign_in
+            .as_ref()
+            .and_then(|sign_in| sign_in.oauth_cancel.as_ref())
+            .is_some_and(|current| Arc::ptr_eq(current, cancel))
+}
 fn pending_clarify_locks(
     answers: &[(String, Option<String>)],
     locked_qids: &HashSet<String>,
@@ -10720,6 +11276,8 @@ mod tests {
         let form = state.sign_in.as_ref().expect("form present");
         assert_eq!(form.provider, "basic");
         assert!(!form.ready_to_submit());
+        assert!(form.can_password());
+        assert!(!form.uses_oauth());
 
         state.begin_sign_in();
         let form = state.sign_in.as_ref().expect("form stays open");
@@ -10729,6 +11287,287 @@ mod tests {
                 .unwrap_or("")
                 .contains("both username and password")
         );
+    }
+
+    #[test]
+    fn reauth_required_keeps_the_selected_chat_and_transcript_for_resume() {
+        let mut state = State::new(Endpoint::default(), None);
+        state.phase = Phase::Ready;
+        state.selected = Some("stored-1".to_owned());
+        state.runtime_session = Some("rt-1".to_owned());
+        state.timeline.add_user_message("Hello before expiry", None);
+        state.busy = true;
+        state.can_stop = true;
+        let entries_before = state.timeline.entries().len();
+        let info = RemoteAuthInfo {
+            base_url: "https://gw.example".to_owned(),
+            display_host: "gw.example".to_owned(),
+            auth_required: true,
+            auth_flows: vec!["native_pkce".to_owned()],
+            providers: vec![AuthProvider {
+                name: "nous".to_owned(),
+                display_name: "Nous Portal".to_owned(),
+                supports_password: false,
+                supports_oauth: true,
+                login_url: None,
+                description: String::new(),
+            }],
+        };
+        state.enter_reauth_required(
+            "https://gw.example".to_owned(),
+            info,
+            "OAuth token refresh refused".to_owned(),
+        );
+        assert_eq!(state.phase, Phase::SignInRequired);
+        let form = state.sign_in.as_ref().expect("reauth card opens");
+        assert!(form.reauth);
+        assert!(form.uses_oauth());
+        assert_eq!(
+            form.reauth_message.as_deref(),
+            Some("OAuth token refresh refused")
+        );
+        assert_eq!(state.selected.as_deref(), Some("stored-1"));
+        assert!(
+            state.pending_resume,
+            "selected session must reattach after reauth"
+        );
+        assert!(!state.busy && !state.can_stop);
+        assert_eq!(state.timeline.entries().len(), entries_before);
+        assert_eq!(state.timeline.entries()[0].text, "Hello before expiry");
+        assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn reauth_without_any_interactive_provider_falls_back_to_disconnected() {
+        let mut state = State::new(Endpoint::default(), None);
+        state.phase = Phase::Ready;
+        state.selected = Some("stored-1".to_owned());
+        let info = RemoteAuthInfo {
+            base_url: "https://gw.example".to_owned(),
+            display_host: "gw.example".to_owned(),
+            auth_required: true,
+            auth_flows: Vec::new(),
+            providers: Vec::new(),
+        };
+        state.enter_reauth_required(
+            "https://gw.example".to_owned(),
+            info,
+            "sign-in expired".to_owned(),
+        );
+        assert_eq!(state.phase, Phase::Disconnected);
+        assert!(state.sign_in.is_none());
+        assert!(
+            state
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("no longer valid")
+        );
+    }
+
+    #[test]
+    fn connection_headers_apply_in_memory_to_remote_and_reject_invalid_lines() {
+        let mut state = State::new(
+            Endpoint::Remote {
+                url: "https://gw.example".to_owned(),
+                token: Some("token".to_owned()),
+                headers: BTreeMap::new(),
+            },
+            None,
+        );
+        state.connection_headers_draft =
+            TextEdit::new("CF-Access-Client-Id: cf-id\nCF-Access-Client-Secret: cf-secret");
+        state.apply_connection_headers();
+        assert!(
+            state.connection_headers_error.is_none(),
+            "unexpected error: {:?}",
+            state.connection_headers_error
+        );
+        match &state.endpoint {
+            Endpoint::Remote { headers, .. } => {
+                assert_eq!(
+                    headers.get("CF-Access-Client-Id").map(String::as_str),
+                    Some("cf-id")
+                );
+                assert_eq!(
+                    headers.get("CF-Access-Client-Secret").map(String::as_str),
+                    Some("cf-secret")
+                );
+            }
+            other => panic!("unexpected endpoint: {other:?}"),
+        }
+        assert!(state.note.as_deref().unwrap_or("").contains("Applied 2"));
+        assert!(!state.connection_headers_draft.text.contains("cf-secret"));
+        assert!(state.connection_headers_draft.text.contains("••••"));
+
+        state.connection_headers_draft = TextEdit::new("Bad Header: value");
+        state.apply_connection_headers();
+        assert!(
+            state
+                .connection_headers_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("invalid name")
+        );
+        match &state.endpoint {
+            Endpoint::Remote { headers, .. } => {
+                assert_eq!(
+                    headers.len(),
+                    2,
+                    "invalid edit must not replace stored headers"
+                );
+            }
+            _ => unreachable!(),
+        }
+
+        // A malformed line must not echo values into the error message.
+        let secret = "super-secret-token-value";
+        state.connection_headers_draft =
+            TextEdit::new("CF-Access-Client-Id: super\tsecret".to_owned());
+        state.apply_connection_headers();
+        let error = state
+            .connection_headers_error
+            .as_deref()
+            .expect("control character rejected");
+        assert!(error.contains("CF-Access-Client-Id"));
+        assert!(
+            !error.contains("super") && !error.contains("secret"),
+            "error leaked header value: {error}"
+        );
+        state.connection_headers_error = None;
+        state.connection_headers_draft = TextEdit::new(format!("{secret}-without-colon"));
+        state.apply_connection_headers();
+        let error = state
+            .connection_headers_error
+            .as_deref()
+            .expect("missing colon rejected");
+        assert!(
+            !error.contains(secret),
+            "error leaked header value: {error}"
+        );
+
+        let mut local = State::new(Endpoint::LocalAttach { hermes_bin: None }, None);
+        local.connection_headers_draft = TextEdit::new("X-Test: 1");
+        local.apply_connection_headers();
+        assert!(
+            local
+                .connection_headers_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("remote gateways only")
+        );
+    }
+
+    #[test]
+    fn connection_headers_draft_syncs_from_the_endpoint_and_redacts_in_debug() {
+        let mut headers = BTreeMap::new();
+        headers.insert("CF-Access-Client-Id".to_owned(), "cf-id".to_owned());
+        headers.insert("CF-Access-Client-Secret".to_owned(), "cf-secret".to_owned());
+        let endpoint = Endpoint::Remote {
+            url: "https://gw.example".to_owned(),
+            token: None,
+            headers,
+        };
+        let debug = format!("{endpoint:?}");
+        assert!(debug.contains("<2 headers>"));
+        assert!(!debug.contains("cf-secret"));
+        let mut state = State::new(endpoint, None);
+        state.set_settings_section(SettingsSection::Connection);
+        assert!(state.connection_headers_draft.text.contains("••••"));
+        assert!(!state.connection_headers_draft.text.contains("cf-secret"));
+        assert!(!state.connection_headers_draft.text.contains("cf-id"));
+        assert_eq!(state.endpoint_headers().len(), 2);
+
+        // Keep one masked line and rewrite the other.
+        state.connection_headers_draft =
+            TextEdit::new("CF-Access-Client-Id: ••••\nCF-Access-Client-Secret: rotated-secret");
+        state.apply_connection_headers();
+        assert!(
+            state.connection_headers_error.is_none(),
+            "unexpected error: {:?}",
+            state.connection_headers_error
+        );
+        match &state.endpoint {
+            Endpoint::Remote { headers, .. } => {
+                assert_eq!(
+                    headers.get("CF-Access-Client-Id").map(String::as_str),
+                    Some("cf-id"),
+                    "unchanged masked line keeps its stored value"
+                );
+                assert_eq!(
+                    headers.get("CF-Access-Client-Secret").map(String::as_str),
+                    Some("rotated-secret")
+                );
+            }
+            other => panic!("unexpected endpoint: {other:?}"),
+        }
+        assert!(
+            !state
+                .connection_headers_draft
+                .text
+                .contains("rotated-secret")
+        );
+        assert!(!state.connection_headers_draft.text.contains("cf-id"));
+        assert!(state.connection_headers_draft.text.contains("••••"));
+    }
+
+    #[test]
+    fn signin_oauth_scene_exposes_oauth_provider_and_preview_error() {
+        let mut state = State::demo_scene("signin-oauth");
+        assert_eq!(state.phase, Phase::SignInRequired);
+        let form = state.sign_in.as_ref().expect("form present");
+        assert!(form.uses_oauth());
+        assert!(!form.can_password());
+        assert!(form.supports_native_oauth());
+        assert_eq!(form.oauth_provider_label(), "Nous Portal");
+
+        state.begin_oauth_sign_in();
+        let form = state.sign_in.as_ref().expect("form stays open");
+        assert!(
+            form.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("static preview"),
+            "unexpected error: {:?}",
+            form.error
+        );
+    }
+
+    #[test]
+    fn oauth_attempt_current_requires_same_uncancelled_handle_and_generation() {
+        let mut state = State::demo_scene("signin-oauth");
+        let first = Arc::new(AtomicBool::new(false));
+        let second = Arc::new(AtomicBool::new(false));
+        state.sign_in.as_mut().unwrap().oauth_cancel = Some(first.clone());
+        let generation = state.connect_gen;
+        assert!(oauth_attempt_current(&state, generation, &first));
+        assert!(!oauth_attempt_current(&state, generation, &second));
+        assert!(!oauth_attempt_current(&state, generation + 1, &first));
+        first.store(true, Ordering::Release);
+        assert!(!oauth_attempt_current(&state, generation, &first));
+        first.store(false, Ordering::Release);
+        state.sign_in.as_mut().unwrap().oauth_cancel = Some(second.clone());
+        assert!(!oauth_attempt_current(&state, generation, &first));
+        assert!(oauth_attempt_current(&state, generation, &second));
+    }
+
+    #[test]
+    fn cancel_oauth_sign_in_sets_cancelled_note() {
+        let mut state = State::demo_scene("signin-oauth");
+        let flag = Arc::new(AtomicBool::new(false));
+        {
+            let form = state.sign_in.as_mut().expect("form present");
+            form.submitting = true;
+            form.oauth_url = Some("https://example.test/auth".to_owned());
+            form.oauth_cancel = Some(flag.clone());
+        }
+        state.cancel_oauth_sign_in();
+        let form = state.sign_in.as_ref().expect("form present");
+        assert!(flag.load(Ordering::Acquire));
+        assert!(!form.submitting);
+        assert!(form.oauth_url.is_none());
+        assert!(form.oauth_cancel.is_none());
+        assert_eq!(state.note.as_deref(), Some("Sign-in cancelled."));
     }
 
     #[test]

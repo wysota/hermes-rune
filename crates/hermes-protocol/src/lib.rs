@@ -14,20 +14,25 @@ pub mod hermes_config;
 pub mod markers;
 pub mod model;
 mod notice;
+pub mod oauth;
 pub mod requests;
 pub mod timeline;
 
 pub use attach::{
-    Endpoint, GatewayTarget, LocalGatewayAccess, attach_local, redact_url, resolve_remote,
-    resolve_target,
+    Endpoint, GatewayTarget, LocalGatewayAccess, attach_local, normalize_remote_headers,
+    redact_url, resolve_remote, resolve_remote_with_headers, resolve_target,
 };
 pub use auth::{
-    AuthProvider, RemoteAuthInfo, RemoteSession, base64_data_url, decode_data_url, encode_base64,
-    encode_path_segment, fetch_external_media, http_base, import_hermes_session,
-    import_session_from_cookie_db, list_local_gateway_sessions, list_remote_sessions,
-    list_remote_sessions_for_profile, mint_local_native_ticket, probe_remote_auth,
+    AuthProvider, CredentialKind, OAuthTokens, RemoteAuthInfo, RemoteSession, base64_data_url,
+    decode_data_url, encode_base64, encode_path_segment, fetch_external_media, http_base,
+    import_hermes_session, import_hermes_session_with_headers, import_session_from_cookie_db,
+    import_session_from_cookie_db_with_headers, list_local_gateway_sessions,
+    list_remote_sessions, list_remote_sessions_for_profile,
+    list_remote_sessions_for_profile_with_headers, mint_local_native_ticket,
+    oauth_session_from_tokens, oauth_session_from_tokens_with_headers, probe_remote_auth,
+    probe_remote_auth_with_headers,
     profile_rest_request, read_gateway_media, read_gateway_media_for, sign_in_remote,
-    sign_in_remote_with_provider,
+    sign_in_remote_with_provider, sign_in_remote_with_provider_with_headers,
 };
 pub use client::{
     Connection, DEFAULT_REQUEST_TIMEOUT, GatewayClient, Notice, WS_CLOSE_GATEWAY_LOST,
@@ -49,6 +54,14 @@ pub use model::{
     SessionInfoLite, SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow,
     SkillEntry, ToolsetEntry, TranscriptMessage, UiMetaConflict, count_tree_sessions,
     flatten_project_sessions,
+};
+pub use oauth::{
+    DEFAULT_LOGIN_TIMEOUT, LoopbackError, NATIVE_FLOW_ID, NativeAuthorizeParams,
+    NativeLoginCallback, PendingNativeLogin, PkcePair, build_native_authorize_url,
+    exchange_native_code, exchange_native_code_with_headers, generate_pkce_pair, generate_state,
+    native_refresh_url, native_token_url, open_browser, parse_loopback_callback,
+    parse_token_response, refresh_native_tokens, refresh_native_tokens_with_headers,
+    start_native_login,
 };
 pub use requests::{
     approval_respond_params, archive_mutate_params, branch_mutate_params, clarify_lock_params,

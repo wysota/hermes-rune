@@ -14,11 +14,14 @@ use hermes_protocol::{
     ClientIdentity, GatewayClient, Notice, ProfilesConfigureResult, ProfilesCreateResult,
     ProfilesDescribeResult, ProfilesSetAssetResult, ProtocolError, SessionEventsSinceResult,
     SessionResumeResult, SessionRow, flatten_project_sessions, resolve_remote,
+    resolve_remote_with_headers,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio_tungstenite::accept_async;
+use tokio_tungstenite::accept_hdr_async;
 use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::handshake::server::{Request, Response};
 use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 
@@ -989,6 +992,55 @@ async fn relay_close_code_survives_in_the_closed_notice() {
         }
         _ => unreachable!(),
     }
+    server.await.unwrap();
+    connection.join();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn custom_headers_reach_the_websocket_upgrade_request() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_hdr_async(stream, |request: &Request, response: Response| {
+            assert_eq!(
+                request
+                    .headers()
+                    .get("cf-access-client-id")
+                    .and_then(|value| value.to_str().ok()),
+                Some("cf-id")
+            );
+            assert_eq!(
+                request
+                    .headers()
+                    .get("x-proxy-token")
+                    .and_then(|value| value.to_str().ok()),
+                Some("proxy-secret")
+            );
+            Ok(response)
+        })
+        .await
+        .unwrap();
+        mock_handshake(&mut ws).await;
+        let _ = ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "done".into(),
+            }))
+            .await;
+    });
+    let target = resolve_remote_with_headers(
+        &format!("ws://{addr}"),
+        None,
+        [
+            ("CF-Access-Client-Id".to_owned(), "cf-id".to_owned()),
+            ("X-Proxy-Token".to_owned(), "proxy-secret".to_owned()),
+        ],
+    )
+    .expect("target with headers");
+    let mut connection = GatewayClient::connect(target, ClientIdentity::default()).unwrap();
+    let notices = connection.take_notices().unwrap();
+    let _closed = next_matching(&notices, |notice| matches!(notice, Notice::Closed { .. }));
     server.await.unwrap();
     connection.join();
 }

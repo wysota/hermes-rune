@@ -23,6 +23,7 @@ futures-util = "0.3"
 url = "2.5"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "cookies", "json", "rustls-tls-webpki-roots"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
+ring = "0.17"
 
 # Match Rune's own build profiles: lean debuginfo and optimised test dependencies keep Rune's
 # large test binary fast to link without turning every debug build into an -O2 build.

@@ -13,35 +13,43 @@
 //! process only and transparently signs in again on a 401/403 before retrying a ticket mint or a
 //! session-list request. Credentials are never logged, displayed, or written to disk.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::cookie::Jar;
+use reqwest::header::{AUTHORIZATION, HeaderValue};
 use rusqlite::{Connection, OpenFlags, params};
 use serde::Deserialize;
 use serde_json::json;
 use url::Url;
 
-use crate::attach::{Endpoint, GatewayTarget, LocalGatewayAccess};
+use crate::attach::{Endpoint, GatewayTarget, LocalGatewayAccess, normalize_remote_headers};
 use crate::error::ProtocolError;
 use crate::model::{NON_CHAT_SESSION_SOURCES, PaginatedSessions};
+use crate::oauth::refresh_native_tokens;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 /// Upper bound for one media file fetched into memory for inline rendering.
 pub const MAX_MEDIA_BYTES: usize = 24 * 1024 * 1024;
 
-#[derive(Debug, Clone, Deserialize)]
+/// One interactive sign-in method advertised by a gateway's `/api/auth/providers` endpoint (or
+/// a provider name in `/api/status` `auth_providers`). `supports_password` selects the classic
+/// username/password card; `supports_oauth` (or any non-password provider) selects the browser
+/// OAuth flow. Both flags are parsed leniently from snake_case or camelCase fields.
+#[derive(Debug, Clone, Default)]
 pub struct AuthProvider {
-    #[serde(default)]
     pub name: String,
-    #[serde(default)]
     pub display_name: String,
-    #[serde(default)]
     pub supports_password: bool,
+    pub supports_oauth: bool,
+    /// Optional gateway-provided login page/authorization URL, when advertised.
+    pub login_url: Option<String>,
+    pub description: String,
 }
 
 impl AuthProvider {
@@ -52,6 +60,80 @@ impl AuthProvider {
             &self.display_name
         }
     }
+
+    /// True when this provider needs the browser OAuth flow rather than a password card.
+    pub fn uses_oauth(&self) -> bool {
+        self.supports_oauth || !self.supports_password
+    }
+
+    fn from_value(value: &serde_json::Value) -> Option<Self> {
+        let text = |keys: &[&str]| -> Option<String> {
+            keys.iter().find_map(|key| {
+                value
+                    .get(*key)
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|text| !text.is_empty())
+                    .map(str::to_owned)
+            })
+        };
+        let boolean = |keys: &[&str]| -> Option<bool> {
+            keys.iter()
+                .find_map(|key| value.get(*key).and_then(serde_json::Value::as_bool))
+        };
+        if let Some(name) = value.as_str() {
+            let name = name.trim();
+            if name.is_empty() {
+                return None;
+            }
+            let supports_password = name.eq_ignore_ascii_case("basic");
+            return Some(Self {
+                name: name.to_owned(),
+                display_name: String::new(),
+                supports_password,
+                supports_oauth: !supports_password,
+                login_url: None,
+                description: String::new(),
+            });
+        }
+        let object = value.as_object()?;
+        let _ = object;
+        let name = text(&["name", "id", "provider"])?;
+        let supports_password = boolean(&[
+            "supports_password",
+            "supportsPassword",
+            "password",
+            "password_login",
+        ])
+        .unwrap_or_else(|| name.eq_ignore_ascii_case("basic"));
+        let supports_oauth = boolean(&[
+            "supports_oauth",
+            "supportsOAuth",
+            "oauth",
+            "oauth_login",
+            "browser_sign_in",
+        ])
+        .unwrap_or(!supports_password);
+        Some(Self {
+            name,
+            display_name: text(&["display_name", "displayName", "label"]).unwrap_or_default(),
+            supports_password,
+            supports_oauth,
+            login_url: text(&["login_url", "loginUrl", "authorize_url", "url"]),
+            description: text(&["description", "detail"]).unwrap_or_default(),
+        })
+    }
+}
+
+impl<'de> Deserialize<'de> for AuthProvider {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        AuthProvider::from_value(&value)
+            .ok_or_else(|| serde::de::Error::custom("auth provider must name a provider"))
+    }
 }
 
 /// Result of probing a remote gateway before attempting to dial its WebSocket.
@@ -61,6 +143,8 @@ pub struct RemoteAuthInfo {
     pub base_url: String,
     pub display_host: String,
     pub auth_required: bool,
+    /// Capability flows advertised by `/api/status` (for example `native_pkce`).
+    pub auth_flows: Vec<String>,
     pub providers: Vec<AuthProvider>,
 }
 
@@ -74,6 +158,28 @@ impl RemoteAuthInfo {
                     .iter()
                     .find(|provider| provider.supports_password)
             })
+    }
+
+    /// True when the gateway advertises the RFC 8252 native browser flow (`native_pkce` in
+    /// `/api/status` `auth_flows`).
+    pub fn supports_native_oauth(&self) -> bool {
+        self.auth_flows
+            .iter()
+            .any(|flow| flow.trim().eq_ignore_ascii_case("native_pkce"))
+    }
+
+    /// The provider that should drive the browser OAuth flow, if any.
+    pub fn oauth_provider(&self) -> Option<&AuthProvider> {
+        self.providers
+            .iter()
+            .find(|provider| provider.uses_oauth() && !provider.name.trim().is_empty())
+    }
+
+    /// True when at least one browser/OAuth or password sign-in method is advertised.
+    pub fn supports_interactive_sign_in(&self) -> bool {
+        self.providers
+            .iter()
+            .any(|provider| provider.supports_password || provider.uses_oauth())
     }
 
     pub fn provider_names(&self) -> String {
@@ -94,12 +200,22 @@ impl RemoteAuthInfo {
 struct StatusBody {
     #[serde(default)]
     auth_required: bool,
+    #[serde(default)]
+    auth_flows: Vec<String>,
 }
 
 #[derive(Deserialize)]
 struct ProvidersBody {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_providers")]
     providers: Vec<AuthProvider>,
+}
+
+fn deserialize_providers<'de, D>(deserializer: D) -> Result<Vec<AuthProvider>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let values = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(values.iter().filter_map(AuthProvider::from_value).collect())
 }
 
 #[derive(Deserialize)]
@@ -127,22 +243,87 @@ impl fmt::Debug for StoredLogin {
     }
 }
 
-/// A signed-in remote gateway: cookie-jar HTTP client plus in-memory login for transparent
+/// Which kind of credential a [`RemoteSession`] keeps in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialKind {
+    Password,
+    OAuth,
+    ImportedCookies,
+}
+
+/// Tokens returned by the gateway's RFC 8252 `/auth/native/token` and `/auth/native/refresh`
+/// endpoints. Kept only in process memory; `Debug` redacts the secrets.
+#[derive(Clone, Default)]
+pub struct OAuthTokens {
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_at: f64,
+    pub provider: String,
+    pub user_id: String,
+    pub login_id: String,
+}
+
+impl fmt::Debug for OAuthTokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthTokens")
+            .field("provider", &self.provider)
+            .field("expires_at", &self.expires_at)
+            .field("access_token", &"<redacted>")
+            .field("refresh_token", &"<redacted>")
+            .field("user_id", &self.user_id)
+            .field("login_id", &self.login_id)
+            .finish()
+    }
+}
+
+/// The single in-memory credential model behind every remote session.
+#[derive(Clone)]
+enum SessionCredentials {
+    Password(StoredLogin),
+    OAuth(OAuthTokens),
+    ImportedCookies,
+}
+
+impl fmt::Debug for SessionCredentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Password(login) => f.debug_tuple("Password").field(login).finish(),
+            Self::OAuth(tokens) => f.debug_tuple("OAuth").field(tokens).finish(),
+            Self::ImportedCookies => f.write_str("ImportedCookies"),
+        }
+    }
+}
+
+/// A signed-in remote gateway: cookie-jar HTTP client plus in-memory credentials for transparent
 /// re-authentication. Every dial mints a fresh one-use WebSocket ticket.
 pub struct RemoteSession {
     base_url: String,
     display_host: String,
+    jar: Arc<Jar>,
     client: Mutex<reqwest::blocking::Client>,
-    login: Option<StoredLogin>,
+    credentials: Mutex<SessionCredentials>,
+    headers: Mutex<BTreeMap<String, String>>,
+    /// Serializes OAuth token refreshes so concurrent workers never replay one rotating
+    /// refresh token (or race each other while swapping the bearer header).
+    refresh_lock: Mutex<()>,
 }
 
 impl fmt::Debug for RemoteSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let credentials = self
+            .credentials
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let headers = self
+            .headers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         f.debug_struct("RemoteSession")
             .field("base_url", &self.base_url)
             .field("display_host", &self.display_host)
             .field("client", &"<cookie session>")
-            .field("login", &self.login)
+            .field("headers", &format_args!("<{} headers>", headers.len()))
+            .field("credentials", &*credentials)
             .finish()
     }
 }
@@ -152,6 +333,17 @@ impl fmt::Debug for RemoteSession {
 enum HttpFailure {
     Auth,
     Other(ProtocolError),
+}
+
+fn oauth_tokens_expiring(tokens: &OAuthTokens) -> bool {
+    if tokens.expires_at <= 0.0 {
+        return false;
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs_f64())
+        .unwrap_or(0.0);
+    now >= tokens.expires_at - 60.0
 }
 
 impl RemoteSession {
@@ -164,11 +356,53 @@ impl RemoteSession {
         &self.display_host
     }
 
+    fn headers_snapshot(&self) -> BTreeMap<String, String> {
+        self.headers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn custom_headers(&self) -> BTreeMap<String, String> {
+        self.headers_snapshot()
+    }
+
+    pub fn credential_kind(&self) -> CredentialKind {
+        match &*self
+            .credentials
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        {
+            SessionCredentials::Password(_) => CredentialKind::Password,
+            SessionCredentials::OAuth(_) => CredentialKind::OAuth,
+            SessionCredentials::ImportedCookies => CredentialKind::ImportedCookies,
+        }
+    }
+
+    fn can_retry_auth(&self) -> bool {
+        self.credential_kind() != CredentialKind::ImportedCookies
+    }
+
     fn current_client(&self) -> reqwest::blocking::Client {
         self.client
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
+    }
+
+    fn current_client_and_access_token(&self) -> (reqwest::blocking::Client, Option<String>) {
+        let client = self.current_client();
+        let access_token = {
+            let guard = self
+                .credentials
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*guard {
+                SessionCredentials::OAuth(tokens) => Some(tokens.access_token.clone()),
+                _ => None,
+            }
+        };
+        (client, access_token)
     }
 
     fn install_client(&self, client: reqwest::blocking::Client) {
@@ -178,15 +412,59 @@ impl RemoteSession {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = client;
     }
 
-    /// Sign in again with the in-memory login and replace the cookie jar. Returns `Auth` only when
-    /// the gateway actually rejects the credentials; transport/5xx failures stay retryable.
-    fn reauthenticate(&self) -> Result<(), ProtocolError> {
-        let Some(login) = &self.login else {
+    /// Sign in again with the in-memory credentials and replace the HTTP client. Password
+    /// sessions replay the in-memory login; OAuth sessions rotate their refresh token once.
+    /// `rejected_access_token` is the bearer the failing request was actually sent with; when
+    /// another worker already rotated it we reuse the new token instead of refreshing again.
+    /// Returns `Auth` only when the gateway actually rejects the credentials; transport/5xx
+    /// failures stay retryable.
+    fn reauthenticate(&self, rejected_access_token: Option<&str>) -> Result<(), ProtocolError> {
+        let (login, oauth) = {
+            let guard = self
+                .credentials
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*guard {
+                SessionCredentials::Password(login) => (Some(login.clone()), false),
+                SessionCredentials::OAuth(_) => (None, true),
+                SessionCredentials::ImportedCookies => {
+                    return Err(ProtocolError::Auth(
+                        "Remote sign-in expired or was rejected. Sign in again.".to_owned(),
+                    ));
+                }
+            }
+        };
+        if oauth {
+            let rejected = match rejected_access_token {
+                Some(token) => token.to_owned(),
+                None => {
+                    let guard = self
+                        .credentials
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    match &*guard {
+                        SessionCredentials::OAuth(tokens) => tokens.access_token.clone(),
+                        _ => String::new(),
+                    }
+                }
+            };
+            return self.refresh_oauth_tokens(&rejected, true);
+        }
+        let Some(login) = login else {
             return Err(ProtocolError::Auth(
                 "Remote sign-in expired or was rejected. Sign in again.".to_owned(),
             ));
         };
-        let client = http_client()?;
+        let headers = self.headers_snapshot();
+        let client = http_client_with_jar_auth_headers(
+            Some(self.jar.clone()),
+            None,
+            if headers.is_empty() {
+                None
+            } else {
+                Some(&headers)
+            },
+        )?;
         password_login_with_client(
             &client,
             &self.base_url,
@@ -196,6 +474,161 @@ impl RemoteSession {
             &login.password,
         )?;
         self.install_client(client);
+        Ok(())
+    }
+
+    /// Refresh an OAuth session's tokens at `/auth/native/refresh`, swap the bearer header on the
+    /// HTTP client and keep the rest of the in-memory credential model intact. A failed refresh
+    /// is an `Auth` refusal; the gateway is never asked with the rejected token again.
+    /// `observed_access_token` is the token the caller saw before waiting for the refresh lock;
+    /// `rejected` is true for a 401/403 retry (always refresh when that token is still current),
+    /// false for proactive near-expiry refreshes (skip if another worker already made it fresh).
+    fn refresh_oauth_tokens(
+        &self,
+        observed_access_token: &str,
+        rejected: bool,
+    ) -> Result<(), ProtocolError> {
+        let _refresh_guard = self
+            .refresh_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let old = {
+            let guard = self
+                .credentials
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*guard {
+                SessionCredentials::OAuth(tokens) => tokens.clone(),
+                _ => {
+                    return Err(ProtocolError::Auth(
+                        "This session has no OAuth credentials to refresh.".to_owned(),
+                    ));
+                }
+            }
+        };
+        if old.access_token != observed_access_token {
+            return Ok(());
+        }
+        if !rejected && !oauth_tokens_expiring(&old) {
+            return Ok(());
+        }
+        let headers = self.headers_snapshot();
+        let refreshed = refresh_native_tokens(
+            &self.base_url,
+            &old.refresh_token,
+            headers.iter().map(|(k, v)| (k.clone(), v.clone())),
+        )?;
+        let merged = OAuthTokens {
+            access_token: refreshed.access_token,
+            refresh_token: if refreshed.refresh_token.is_empty() {
+                old.refresh_token
+            } else {
+                refreshed.refresh_token
+            },
+            expires_at: if refreshed.expires_at > 0.0 {
+                refreshed.expires_at
+            } else {
+                old.expires_at
+            },
+            provider: if refreshed.provider.is_empty() {
+                old.provider
+            } else {
+                refreshed.provider
+            },
+            user_id: if refreshed.user_id.is_empty() {
+                old.user_id
+            } else {
+                refreshed.user_id
+            },
+            login_id: if refreshed.login_id.is_empty() {
+                old.login_id
+            } else {
+                refreshed.login_id
+            },
+        };
+        let client = http_client_with_jar_auth_headers(
+            Some(self.jar.clone()),
+            Some(&merged.access_token),
+            if headers.is_empty() {
+                None
+            } else {
+                Some(&headers)
+            },
+        )?;
+        {
+            let mut guard = self
+                .credentials
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *guard = SessionCredentials::OAuth(merged);
+        }
+        self.install_client(client);
+        Ok(())
+    }
+
+    /// Attach validated custom request headers (Cloudflare Access, deployment proxy) to every
+    /// HTTP call and ticket mint, rebuilding the blocking client with the same cookies/bearer.
+    pub fn with_headers(
+        self,
+        headers: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<Self, ProtocolError> {
+        self.set_headers(headers)?;
+        Ok(self)
+    }
+
+    /// Replace custom request headers at runtime (Settings → Connection), rebuilding the HTTP
+    /// client with the same cookies/bearer. Header values stay in memory and are redacted in
+    /// `Debug`.
+    pub fn set_headers(
+        &self,
+        headers: impl IntoIterator<Item = (String, String)>,
+    ) -> Result<(), ProtocolError> {
+        let headers = normalize_remote_headers(headers)?;
+        let bearer = {
+            let guard = self
+                .credentials
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*guard {
+                SessionCredentials::OAuth(tokens) => Some(tokens.access_token.clone()),
+                _ => None,
+            }
+        };
+        let client = http_client_with_jar_auth_headers(
+            Some(self.jar.clone()),
+            bearer.as_deref(),
+            if headers.is_empty() {
+                None
+            } else {
+                Some(&headers)
+            },
+        )?;
+        *self
+            .headers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = headers;
+        self.install_client(client);
+        Ok(())
+    }
+
+    /// Proactively rotate an OAuth access token that is at or near its advertised expiry (60 s
+    /// skew, mirroring the Desktop client). Unknown expiry waits for a 401 to rotate before use.
+    fn prepare_auth(&self) -> Result<(), ProtocolError> {
+        let expiring = {
+            let guard = self
+                .credentials
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            match &*guard {
+                SessionCredentials::OAuth(tokens) if oauth_tokens_expiring(tokens) => {
+                    Some(tokens.access_token.clone())
+                }
+                _ => None,
+            }
+        };
+        if let Some(observed) = expiring {
+            self.refresh_oauth_tokens(&observed, false)?;
+        }
         Ok(())
     }
 
@@ -217,12 +650,13 @@ impl RemoteSession {
         offset: usize,
         profile: Option<&str>,
     ) -> Result<PaginatedSessions, ProtocolError> {
+        self.prepare_auth()?;
         for attempt in 0..2 {
-            let client = self.current_client();
+            let (client, rejected_access_token) = self.current_client_and_access_token();
             match list_sessions_with(&client, &self.base_url, None, limit, offset, profile) {
                 Ok(page) => return Ok(page),
-                Err(HttpFailure::Auth) if attempt == 0 && self.login.is_some() => {
-                    self.reauthenticate()?;
+                Err(HttpFailure::Auth) if attempt == 0 && self.can_retry_auth() => {
+                    self.reauthenticate(rejected_access_token.as_deref())?;
                 }
                 Err(HttpFailure::Auth) => return Err(auth_expired()),
                 Err(HttpFailure::Other(error)) => return Err(error),
@@ -239,8 +673,9 @@ impl RemoteSession {
         path: &str,
         body: Option<&serde_json::Value>,
     ) -> Result<serde_json::Value, ProtocolError> {
+        self.prepare_auth()?;
         for attempt in 0..2 {
-            let client = self.current_client();
+            let (client, rejected_access_token) = self.current_client_and_access_token();
             match rest_json_with(
                 &client,
                 &self.base_url,
@@ -251,8 +686,8 @@ impl RemoteSession {
                 RestAuth::None,
             ) {
                 Ok(value) => return Ok(value),
-                Err(HttpFailure::Auth) if attempt == 0 && self.login.is_some() => {
-                    self.reauthenticate()?;
+                Err(HttpFailure::Auth) if attempt == 0 && self.can_retry_auth() => {
+                    self.reauthenticate(rejected_access_token.as_deref())?;
                 }
                 Err(HttpFailure::Auth) => return Err(auth_expired()),
                 Err(HttpFailure::Other(error)) => return Err(error),
@@ -269,8 +704,9 @@ impl RemoteSession {
         session_id: Option<&str>,
         profile: Option<&str>,
     ) -> Result<Vec<u8>, ProtocolError> {
+        self.prepare_auth()?;
         for attempt in 0..2 {
-            let client = self.current_client();
+            let (client, rejected_access_token) = self.current_client_and_access_token();
             match read_data_url_with(
                 &client,
                 &self.base_url,
@@ -281,8 +717,8 @@ impl RemoteSession {
                 None,
             ) {
                 Ok(bytes) => return Ok(bytes),
-                Err(HttpFailure::Auth) if attempt == 0 && self.login.is_some() => {
-                    self.reauthenticate()?;
+                Err(HttpFailure::Auth) if attempt == 0 && self.can_retry_auth() => {
+                    self.reauthenticate(rejected_access_token.as_deref())?;
                 }
                 Err(HttpFailure::Auth) => return Err(auth_expired()),
                 Err(HttpFailure::Other(error)) => return Err(error),
@@ -295,12 +731,13 @@ impl RemoteSession {
     /// If the cookie was invalidated (typically by a gateway restart), signs in again with the
     /// retained in-memory login and mints a new ticket without asking the user.
     pub fn gateway_target(&self) -> Result<GatewayTarget, ProtocolError> {
+        self.prepare_auth()?;
         for attempt in 0..2 {
-            let client = self.current_client();
+            let (client, rejected_access_token) = self.current_client_and_access_token();
             match request_ticket(&client, &self.base_url, &self.display_host) {
                 Ok(ticket) => return self.target_from_ticket(&ticket),
-                Err(HttpFailure::Auth) if attempt == 0 && self.login.is_some() => {
-                    self.reauthenticate()?;
+                Err(HttpFailure::Auth) if attempt == 0 && self.can_retry_auth() => {
+                    self.reauthenticate(rejected_access_token.as_deref())?;
                 }
                 Err(HttpFailure::Auth) => return Err(auth_expired()),
                 Err(HttpFailure::Other(error)) => return Err(error),
@@ -338,6 +775,7 @@ impl RemoteSession {
             origin: Some(self.base_url.clone()),
             protocol: None,
             local_http: None,
+            headers: self.headers_snapshot(),
         })
     }
 }
@@ -446,6 +884,21 @@ fn http_client() -> Result<reqwest::blocking::Client, ProtocolError> {
 }
 
 fn http_client_with_jar(jar: Option<Arc<Jar>>) -> Result<reqwest::blocking::Client, ProtocolError> {
+    http_client_with_jar_and_auth(jar, None)
+}
+
+fn http_client_with_jar_and_auth(
+    jar: Option<Arc<Jar>>,
+    bearer: Option<&str>,
+) -> Result<reqwest::blocking::Client, ProtocolError> {
+    http_client_with_jar_auth_headers(jar, bearer, None)
+}
+
+fn http_client_with_jar_auth_headers(
+    jar: Option<Arc<Jar>>,
+    bearer: Option<&str>,
+    extra_headers: Option<&BTreeMap<String, String>>,
+) -> Result<reqwest::blocking::Client, ProtocolError> {
     let mut builder = reqwest::blocking::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(HTTP_TIMEOUT)
@@ -456,9 +909,72 @@ fn http_client_with_jar(jar: Option<Arc<Jar>>) -> Result<reqwest::blocking::Clie
     } else {
         builder = builder.cookie_store(true);
     }
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    if let Some(token) = bearer.map(str::trim).filter(|token| !token.is_empty()) {
+        let mut value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+            ProtocolError::Auth("OAuth access token is not a valid HTTP header value.".to_owned())
+        })?;
+        value.set_sensitive(true);
+        default_headers.insert(AUTHORIZATION, value);
+    }
+    if let Some(headers) = extra_headers {
+        for (name, value) in headers {
+            if bearer.is_some() && name.eq_ignore_ascii_case("authorization") {
+                return Err(ProtocolError::Config(
+                    "Authorization header is managed by the OAuth session and cannot be overridden"
+                        .to_owned(),
+                ));
+            }
+            let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| ProtocolError::Config(format!("invalid request header `{name}`")))?;
+            let mut header_value = HeaderValue::from_str(value).map_err(|_| {
+                ProtocolError::Config(format!("invalid value for request header `{name}`"))
+            })?;
+            header_value.set_sensitive(true);
+            default_headers.insert(header_name, header_value);
+        }
+    }
+    if !default_headers.is_empty() {
+        builder = builder.default_headers(default_headers);
+    }
     builder.build().map_err(|error| {
         ProtocolError::Transport(format!("Could not initialize the HTTP client: {error}"))
     })
+}
+
+/// Build a remote session authenticated with RFC 8252 native OAuth tokens. The access token is
+/// installed as a sensitive Authorization default header and never written to disk.
+pub fn oauth_session_from_tokens(
+    url: &str,
+    tokens: OAuthTokens,
+) -> Result<RemoteSession, ProtocolError> {
+    if tokens.access_token.trim().is_empty() {
+        return Err(ProtocolError::Auth(
+            "OAuth session is missing an access token.".to_owned(),
+        ));
+    }
+    let (_parsed, base_url, display_host) = http_base(url)?;
+    let jar = Arc::new(Jar::default());
+    let client = http_client_with_jar_and_auth(Some(jar.clone()), Some(&tokens.access_token))?;
+    Ok(RemoteSession {
+        base_url,
+        display_host,
+        jar,
+        client: Mutex::new(client),
+        credentials: Mutex::new(SessionCredentials::OAuth(tokens)),
+        headers: Mutex::new(BTreeMap::new()),
+        refresh_lock: Mutex::new(()),
+    })
+}
+
+/// Build a native OAuth session and attach validated connection headers to every request
+/// (token refresh, REST, ticket mint and the WebSocket dial target).
+pub fn oauth_session_from_tokens_with_headers(
+    url: &str,
+    tokens: OAuthTokens,
+    headers: impl IntoIterator<Item = (String, String)>,
+) -> Result<RemoteSession, ProtocolError> {
+    oauth_session_from_tokens(url, tokens)?.with_headers(headers)
 }
 
 /// Read one page of sessions from a remote using a deployment token (or no credential for an
@@ -481,8 +997,36 @@ pub fn list_remote_sessions_for_profile(
     offset: usize,
     profile: Option<&str>,
 ) -> Result<PaginatedSessions, ProtocolError> {
+    list_remote_sessions_for_profile_with_headers(
+        url,
+        token,
+        std::iter::empty::<(String, String)>(),
+        limit,
+        offset,
+        profile,
+    )
+}
+
+/// Token/open remote session list with validated custom connection headers.
+pub fn list_remote_sessions_for_profile_with_headers(
+    url: &str,
+    token: Option<&str>,
+    headers: impl IntoIterator<Item = (String, String)>,
+    limit: usize,
+    offset: usize,
+    profile: Option<&str>,
+) -> Result<PaginatedSessions, ProtocolError> {
+    let headers = normalize_remote_headers(headers)?;
     let (_parsed, base_url, _host) = http_base(url)?;
-    let client = http_client()?;
+    let client = http_client_with_jar_auth_headers(
+        None,
+        None,
+        if headers.is_empty() {
+            None
+        } else {
+            Some(&headers)
+        },
+    )?;
     list_sessions_with(&client, &base_url, token, limit, offset, profile).map_err(|failure| {
         match failure {
             HttpFailure::Auth => ProtocolError::Auth(
@@ -979,9 +1523,23 @@ pub fn profile_rest_request(
     };
     match endpoint {
         Endpoint::RemoteSignIn { session } => session.profile_rest(method, path, body),
-        Endpoint::Remote { url, token } => {
+        Endpoint::Remote {
+            url,
+            token,
+            headers,
+        } => {
             let (_parsed, base_url, display_host) = http_base(url)?;
-            let client = http_client()?;
+            let headers =
+                normalize_remote_headers(headers.iter().map(|(k, v)| (k.clone(), v.clone())))?;
+            let client = http_client_with_jar_auth_headers(
+                None,
+                None,
+                if headers.is_empty() {
+                    None
+                } else {
+                    Some(&headers)
+                },
+            )?;
             let auth = match token.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
                 Some(token) => RestAuth::Token(token),
                 None => RestAuth::None,
@@ -1041,8 +1599,26 @@ pub fn encode_path_segment(value: &str) -> String {
 /// Ask a remote gateway whether it requires auth and which interactive providers it offers.
 /// Read-only: sends no credentials.
 pub fn probe_remote_auth(url: &str) -> Result<RemoteAuthInfo, ProtocolError> {
+    probe_remote_auth_with_headers(url, std::iter::empty::<(String, String)>())
+}
+
+/// Like [`probe_remote_auth`], sending validated custom headers (for example Cloudflare Access
+/// gates that answer every unauthenticated request with 403).
+pub fn probe_remote_auth_with_headers(
+    url: &str,
+    headers: impl IntoIterator<Item = (String, String)>,
+) -> Result<RemoteAuthInfo, ProtocolError> {
+    let headers = normalize_remote_headers(headers)?;
     let (_parsed, base_url, display_host) = http_base(url)?;
-    let client = http_client()?;
+    let client = http_client_with_jar_auth_headers(
+        None,
+        None,
+        if headers.is_empty() {
+            None
+        } else {
+            Some(&headers)
+        },
+    )?;
 
     let status_url = format!("{base_url}/api/status");
     let response = client
@@ -1082,6 +1658,7 @@ pub fn probe_remote_auth(url: &str) -> Result<RemoteAuthInfo, ProtocolError> {
             base_url,
             display_host,
             auth_required: false,
+            auth_flows: status.auth_flows,
             providers: Vec::new(),
         });
     }
@@ -1121,6 +1698,7 @@ pub fn probe_remote_auth(url: &str) -> Result<RemoteAuthInfo, ProtocolError> {
         base_url,
         display_host,
         auth_required: true,
+        auth_flows: status.auth_flows,
         providers: body.providers,
     })
 }
@@ -1154,13 +1732,41 @@ pub fn sign_in_remote_with_provider(
     username: &str,
     password: &str,
 ) -> Result<RemoteSession, ProtocolError> {
+    sign_in_remote_with_provider_with_headers(
+        url,
+        provider,
+        username,
+        password,
+        std::iter::empty::<(String, String)>(),
+    )
+}
+
+/// Password sign-in sending validated gateway connection headers on the login request and every
+/// later request (including transparent re-authentication and ticket minting).
+pub fn sign_in_remote_with_provider_with_headers(
+    url: &str,
+    provider: &str,
+    username: &str,
+    password: &str,
+    headers: impl IntoIterator<Item = (String, String)>,
+) -> Result<RemoteSession, ProtocolError> {
     if username.trim().is_empty() || password.is_empty() {
         return Err(ProtocolError::Auth(
             "Enter both username and password.".to_owned(),
         ));
     }
+    let headers = normalize_remote_headers(headers)?;
     let (_parsed, base_url, display_host) = http_base(url)?;
-    let client = http_client()?;
+    let jar = Arc::new(Jar::default());
+    let client = http_client_with_jar_auth_headers(
+        Some(jar.clone()),
+        None,
+        if headers.is_empty() {
+            None
+        } else {
+            Some(&headers)
+        },
+    )?;
     password_login_with_client(
         &client,
         &base_url,
@@ -1173,12 +1779,15 @@ pub fn sign_in_remote_with_provider(
     Ok(RemoteSession {
         base_url,
         display_host,
+        jar,
         client: Mutex::new(client),
-        login: Some(StoredLogin {
+        credentials: Mutex::new(SessionCredentials::Password(StoredLogin {
             provider: provider.to_owned(),
             username: username.trim().to_owned(),
             password: password.to_owned(),
-        }),
+        })),
+        headers: Mutex::new(headers),
+        refresh_lock: Mutex::new(()),
     })
 }
 
@@ -1195,6 +1804,16 @@ pub fn sign_in_remote_with_provider(
 /// and fresh tickets but, if the gateway invalidates the session by restarting, it returns to the
 /// sign-in card rather than re-authenticating silently.
 pub fn import_hermes_session(url: &str) -> Option<RemoteSession> {
+    import_hermes_session_with_headers(url, std::iter::empty::<(String, String)>())
+}
+
+/// Like [`import_hermes_session`], attaching validated gateway connection headers to the
+/// imported session so ticket minting and REST calls pass header-gated proxies.
+pub fn import_hermes_session_with_headers(
+    url: &str,
+    headers: impl IntoIterator<Item = (String, String)>,
+) -> Option<RemoteSession> {
+    let headers = normalize_remote_headers(headers).ok()?;
     let (parsed, base_url, display_host) = http_base(url).ok()?;
     let host = parsed.host_str()?.to_owned();
     for candidate in hermes_cookie_db_candidates() {
@@ -1204,6 +1823,7 @@ pub fn import_hermes_session(url: &str) -> Option<RemoteSession> {
             &base_url,
             &display_host,
             &host,
+            &headers,
         ) {
             return Some(session);
         }
@@ -1214,9 +1834,20 @@ pub fn import_hermes_session(url: &str) -> Option<RemoteSession> {
 /// Import an existing Hermes Desktop session from an explicit Chromium cookie DB path. Used by
 /// tests and by `HERMES_RUNE_HERMES_COOKIE_DB` overrides.
 pub fn import_session_from_cookie_db(db_path: &Path, url: &str) -> Option<RemoteSession> {
+    import_session_from_cookie_db_with_headers(db_path, url, std::iter::empty::<(String, String)>())
+}
+
+/// Import a Hermes Desktop session from an explicit cookie DB and attach validated connection
+/// headers to it.
+pub fn import_session_from_cookie_db_with_headers(
+    db_path: &Path,
+    url: &str,
+    headers: impl IntoIterator<Item = (String, String)>,
+) -> Option<RemoteSession> {
+    let headers = normalize_remote_headers(headers).ok()?;
     let (parsed, base_url, display_host) = http_base(url).ok()?;
     let host = parsed.host_str()?.to_owned();
-    import_session_from_cookie_db_parts(db_path, &parsed, &base_url, &display_host, &host)
+    import_session_from_cookie_db_parts(db_path, &parsed, &base_url, &display_host, &host, &headers)
 }
 
 fn import_session_from_cookie_db_parts(
@@ -1225,6 +1856,7 @@ fn import_session_from_cookie_db_parts(
     base_url: &str,
     display_host: &str,
     host: &str,
+    headers: &BTreeMap<String, String>,
 ) -> Option<RemoteSession> {
     if !db_path.is_file() {
         return None;
@@ -1277,12 +1909,24 @@ fn import_session_from_cookie_db_parts(
         }
         jar.add_cookie_str(&format!("{name}={value}; Path=/"), parsed_url);
     }
-    let client = http_client_with_jar(Some(jar)).ok()?;
+    let client = http_client_with_jar_auth_headers(
+        Some(jar.clone()),
+        None,
+        if headers.is_empty() {
+            None
+        } else {
+            Some(headers)
+        },
+    )
+    .ok()?;
     Some(RemoteSession {
         base_url: base_url.to_owned(),
         display_host: display_host.to_owned(),
+        jar,
         client: Mutex::new(client),
-        login: None,
+        credentials: Mutex::new(SessionCredentials::ImportedCookies),
+        headers: Mutex::new(headers.clone()),
+        refresh_lock: Mutex::new(()),
     })
 }
 
@@ -1402,9 +2046,23 @@ pub fn read_gateway_media_for(
     match endpoint {
         Endpoint::LocalAttach { .. } => read_local_media_file(path),
         Endpoint::RemoteSignIn { session } => session.read_media_file(path, session_id, profile),
-        Endpoint::Remote { url, token } => {
+        Endpoint::Remote {
+            url,
+            token,
+            headers,
+        } => {
             let (_parsed, base_url, display_host) = http_base(url)?;
-            let client = http_client()?;
+            let headers =
+                normalize_remote_headers(headers.iter().map(|(k, v)| (k.clone(), v.clone())))?;
+            let client = http_client_with_jar_auth_headers(
+                None,
+                None,
+                if headers.is_empty() {
+                    None
+                } else {
+                    Some(&headers)
+                },
+            )?;
             read_data_url_with(
                 &client,
                 &base_url,
@@ -1882,5 +2540,123 @@ mod tests {
         assert!(error.to_string().contains("http"));
         let error = fetch_external_media("not a url").expect_err("invalid URL refused");
         assert!(error.to_string().contains("Invalid image URL"));
+    }
+
+    #[test]
+    fn auth_providers_accept_string_and_oauth_objects_with_camel_or_snake_fields() {
+        let body: ProvidersBody = serde_json::from_str(
+            r#"{"providers":[
+                "basic",
+                "nous",
+                {"name":"oidc","displayName":"Company SSO","supportsPassword":false,"supportsOAuth":true,"loginUrl":"https://gateway/auth/native/authorize","description":"SSO"},
+                {"name":"custom","supports_password":true},
+                "",
+                {"display_name":"No name"}
+            ]}"#,
+        )
+        .expect("providers parse leniently");
+        assert_eq!(
+            body.providers.len(),
+            4,
+            "blank/malformed entries are skipped"
+        );
+        let basic = &body.providers[0];
+        assert_eq!(basic.name, "basic");
+        assert!(basic.supports_password);
+        assert!(!basic.uses_oauth());
+        let nous = &body.providers[1];
+        assert_eq!(nous.name, "nous");
+        assert!(!nous.supports_password);
+        assert!(nous.uses_oauth());
+        let oidc = &body.providers[2];
+        assert_eq!(oidc.label(), "Company SSO");
+        assert!(oidc.supports_oauth);
+        assert!(oidc.uses_oauth());
+        assert_eq!(
+            oidc.login_url.as_deref(),
+            Some("https://gateway/auth/native/authorize")
+        );
+        let custom = &body.providers[3];
+        assert!(custom.supports_password);
+        assert!(
+            !custom.supports_oauth,
+            "explicit password provider is not OAuth"
+        );
+    }
+
+    #[test]
+    fn remote_auth_info_exposes_native_oauth_flow_and_provider_choice() {
+        let info = RemoteAuthInfo {
+            base_url: "https://gateway.example/hermes".to_owned(),
+            display_host: "gateway.example".to_owned(),
+            auth_required: true,
+            auth_flows: vec!["native_pkce".to_owned()],
+            providers: vec![
+                AuthProvider {
+                    name: "nous".to_owned(),
+                    display_name: "Nous Portal".to_owned(),
+                    supports_password: false,
+                    supports_oauth: true,
+                    login_url: None,
+                    description: String::new(),
+                },
+                AuthProvider {
+                    name: "basic".to_owned(),
+                    display_name: "Password".to_owned(),
+                    supports_password: true,
+                    supports_oauth: false,
+                    login_url: None,
+                    description: String::new(),
+                },
+            ],
+        };
+        assert!(info.supports_native_oauth());
+        assert!(info.supports_interactive_sign_in());
+        assert_eq!(info.oauth_provider().map(|p| p.name.as_str()), Some("nous"));
+        assert_eq!(
+            info.password_provider().map(|p| p.name.as_str()),
+            Some("basic")
+        );
+        assert_eq!(info.provider_names(), "Nous Portal, Password");
+
+        let plain = RemoteAuthInfo {
+            auth_flows: vec!["password".to_owned()],
+            providers: Vec::new(),
+            ..info
+        };
+        assert!(!plain.supports_native_oauth());
+        assert!(!plain.supports_interactive_sign_in());
+    }
+
+    #[test]
+    fn credential_debug_output_redacts_tokens_and_passwords() {
+        let login = SessionCredentials::Password(StoredLogin {
+            provider: "basic".to_owned(),
+            username: "alice".to_owned(),
+            password: "hunter2-secret".to_owned(),
+        });
+        let debug = format!("{login:?}");
+        assert!(debug.contains("Password"));
+        assert!(debug.contains("alice"));
+        assert!(!debug.contains("hunter2-secret"));
+
+        let tokens = OAuthTokens {
+            access_token: "access-secret".to_owned(),
+            refresh_token: "refresh-secret".to_owned(),
+            expires_at: 1234.5,
+            provider: "nous".to_owned(),
+            user_id: "user-1".to_owned(),
+            login_id: "login-1".to_owned(),
+        };
+        let oauth = SessionCredentials::OAuth(tokens.clone());
+        let debug = format!("{oauth:?}");
+        assert!(debug.contains("OAuth"));
+        assert!(debug.contains("nous"));
+        assert!(!debug.contains("access-secret"));
+        assert!(!debug.contains("refresh-secret"));
+        let debug = format!("{tokens:?}");
+        assert!(!debug.contains("access-secret"));
+        assert!(!debug.contains("refresh-secret"));
+        assert!(debug.contains("1234.5"));
     }
 }

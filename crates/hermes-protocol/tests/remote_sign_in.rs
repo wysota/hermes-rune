@@ -388,7 +388,11 @@ fn imported_hermes_desktop_cookies_are_sent_to_the_gateway() {
     let debug = format!("{session:?}");
     assert!(!debug.contains("imported-access"));
     assert!(!debug.contains("imported-refresh"));
-    assert!(debug.contains("login: None"));
+    assert!(debug.contains("ImportedCookies"));
+    assert_eq!(
+        session.credential_kind(),
+        hermes_protocol::CredentialKind::ImportedCookies
+    );
 
     server.join().expect("mock server");
     let _ = std::fs::remove_file(&db_path);
@@ -797,6 +801,7 @@ fn profile_rest_request_sends_token_and_json_bodies() {
     let endpoint = hermes_protocol::Endpoint::Remote {
         url: base.clone(),
         token: Some("static-token".to_owned()),
+        headers: Default::default(),
     };
     let renamed = hermes_protocol::profile_rest_request(
         &endpoint,
@@ -874,6 +879,72 @@ fn profile_rest_request_renews_an_expired_cookie_session() {
 }
 
 #[test]
+fn probe_reports_oauth_only_gateway_and_native_flow() {
+    let (base, requests, server) = spawn_mock(2, |request| {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("GET", "/api/status") => MockResponse::json(
+                200,
+                r#"{"auth_required":true,"auth_flows":["native_pkce"]}"#,
+            ),
+            ("GET", "/api/auth/providers") => MockResponse::json(
+                200,
+                r#"{"providers":[
+                    {"name":"basic","display_name":"Password","supports_password":true},
+                    {"name":"nous","display_name":"Nous Portal","supports_password":false,"supports_oauth":true,"login_url":"https://gateway/auth/native/authorize"}
+                ]}"#,
+            ),
+            other => MockResponse::json(500, &format!("unexpected route {other:?}")),
+        }
+    });
+    let info = probe_remote_auth(&base).expect("probe succeeds");
+    assert!(info.auth_required);
+    assert_eq!(info.auth_flows, ["native_pkce"]);
+    assert!(info.supports_native_oauth());
+    assert!(info.supports_interactive_sign_in());
+    assert_eq!(
+        info.oauth_provider().map(|provider| provider.name.as_str()),
+        Some("nous")
+    );
+    assert_eq!(
+        info.oauth_provider().map(|provider| provider.label()),
+        Some("Nous Portal")
+    );
+    assert_eq!(
+        info.oauth_provider()
+            .and_then(|provider| provider.login_url.as_deref()),
+        Some("https://gateway/auth/native/authorize")
+    );
+    assert_eq!(
+        info.password_provider()
+            .map(|provider| provider.name.as_str()),
+        Some("basic")
+    );
+    server.join().expect("mock server");
+    assert_eq!(requests.lock().expect("lock").len(), 2);
+}
+
+#[test]
+fn password_session_reports_its_credential_kind_and_redacts_debug() {
+    let (base, _requests, server) = spawn_mock(1, |request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/auth/password-login");
+        MockResponse::json(200, r#"{"ok":true}"#)
+            .cookie("hermes_session_at=session-secret; Path=/; HttpOnly")
+    });
+    let session = sign_in_remote_with_provider(&base, "basic", "alice", "super-secret-password")
+        .expect("password sign-in");
+    assert_eq!(
+        session.credential_kind(),
+        hermes_protocol::CredentialKind::Password
+    );
+    let debug = format!("{session:?}");
+    assert!(debug.contains("Password"));
+    assert!(!debug.contains("super-secret-password"));
+    assert!(!debug.contains("session-secret"));
+    server.join().expect("mock server");
+}
+
+#[test]
 fn profile_config_rest_reads_and_writes_scoped_partial_documents() {
     let (base, requests, server) = spawn_mock(2, |request| {
         assert_eq!(
@@ -908,6 +979,7 @@ fn profile_config_rest_reads_and_writes_scoped_partial_documents() {
     let endpoint = hermes_protocol::Endpoint::Remote {
         url: base.clone(),
         token: Some("static-token".to_owned()),
+        headers: Default::default(),
     };
     let config = hermes_protocol::profile_rest_request(
         &endpoint,
@@ -937,4 +1009,153 @@ fn profile_config_rest_reads_and_writes_scoped_partial_documents() {
     assert_eq!(saved["ok"], true);
     server.join().expect("mock server");
     assert_eq!(requests.lock().expect("lock").len(), 2);
+}
+
+
+#[test]
+fn header_protected_password_login_renews_expired_cookie_and_mints_ticket() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let login_calls = Arc::new(AtomicUsize::new(0));
+    let ticket_calls = Arc::new(AtomicUsize::new(0));
+    let lc = login_calls.clone();
+    let tc = ticket_calls.clone();
+    let (base, requests, server) = spawn_mock(5, move |request| {
+        assert_eq!(
+            request
+                .headers
+                .get("cf-access-client-id")
+                .map(String::as_str),
+            Some("cf-id"),
+            "missing connection header on {} {}",
+            request.method,
+            request.path
+        );
+        assert_eq!(
+            request
+                .headers
+                .get("cf-access-client-secret")
+                .map(String::as_str),
+            Some("cf-secret"),
+            "missing connection secret on {} {}",
+            request.method,
+            request.path
+        );
+        match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/hermes/auth/password-login") => {
+                let n = lc.fetch_add(1, Ordering::SeqCst);
+                MockResponse::json(200, r#"{"ok":true}"#).cookie(&format!(
+                    "hermes_session_at=protected-session-{n}; Path=/; HttpOnly; SameSite=Lax"
+                ))
+            }
+            ("POST", "/hermes/api/auth/ws-ticket") => {
+                let n = tc.fetch_add(1, Ordering::SeqCst);
+                let cookie = request.headers.get("cookie").cloned().unwrap_or_default();
+                match n {
+                    0 => {
+                        assert!(cookie.contains("protected-session-0"));
+                        // Force transparent re-authentication through the retained login.
+                        MockResponse::json(401, r#"{"detail":"expired"}"#)
+                    }
+                    _ => {
+                        assert!(cookie.contains("protected-session-1"));
+                        MockResponse::json(200, r#"{"ticket":"protected-ticket","ttl_seconds":30}"#)
+                    }
+                }
+            }
+            ("GET", path) if path.starts_with("/hermes/api/sessions?") => {
+                let cookie = request.headers.get("cookie").cloned().unwrap_or_default();
+                assert!(cookie.contains("protected-session-1"));
+                MockResponse::json(200, r#"{"sessions":[],"total":0,"limit":40,"offset":0}"#)
+            }
+            other => MockResponse::json(500, &format!("unexpected route {other:?}")),
+        }
+    });
+
+    let session = hermes_protocol::sign_in_remote_with_provider_with_headers(
+        &format!("{base}/hermes"),
+        "basic",
+        "alice",
+        "correct horse",
+        [
+            ("CF-Access-Client-Id".to_owned(), "cf-id".to_owned()),
+            ("CF-Access-Client-Secret".to_owned(), "cf-secret".to_owned()),
+        ],
+    )
+    .expect("password login sends connection headers");
+    let target = session
+        .gateway_target()
+        .expect("reauth and ticket mint send connection headers");
+    assert!(target.url.ends_with("ticket=protected-ticket"));
+    let page = session.list_sessions(40, 0).expect("REST sends headers");
+    assert_eq!(page.total, 0);
+    assert_eq!(login_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(ticket_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(requests.lock().expect("lock").len(), 5);
+    server.join().expect("mock server");
+}
+
+#[test]
+fn header_protected_imported_cookies_mint_ticket_and_list_sessions() {
+    let db_path = std::env::temp_dir().join(format!(
+        "hermes-rune-cookie-header-import-{}-{}.sqlite",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    {
+        let conn = rusqlite::Connection::open(&db_path).expect("create cookie db");
+        conn.execute_batch(
+            "CREATE TABLE cookies (host_key TEXT, name TEXT, value TEXT);
+             INSERT INTO cookies VALUES ('127.0.0.1', 'hermes_session_at', 'imported-access');
+             INSERT INTO cookies VALUES ('127.0.0.1', 'hermes_session_rt', 'imported-refresh');",
+        )
+        .expect("seed cookie db");
+    }
+
+    let (base, requests, server) = spawn_mock(2, |request| {
+        assert_eq!(
+            request
+                .headers
+                .get("cf-access-client-id")
+                .map(String::as_str),
+            Some("cf-id"),
+            "missing connection header on {} {}",
+            request.method,
+            request.path
+        );
+        let cookie = request.headers.get("cookie").cloned().unwrap_or_default();
+        assert!(
+            cookie.contains("hermes_session_at=imported-access"),
+            "cookie={cookie}"
+        );
+        match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/hermes/api/auth/ws-ticket") => MockResponse::json(
+                200,
+                r#"{"ticket":"ticket-import-protected","ttl_seconds":30}"#,
+            ),
+            ("GET", path) if path.starts_with("/hermes/api/sessions?") => {
+                MockResponse::json(200, r#"{"sessions":[],"total":0,"limit":40,"offset":0}"#)
+            }
+            other => MockResponse::json(500, &format!("unexpected route {other:?}")),
+        }
+    });
+
+    let session = hermes_protocol::import_session_from_cookie_db_with_headers(
+        Path::new(&db_path),
+        &format!("{base}/hermes"),
+        [
+            ("CF-Access-Client-Id".to_owned(), "cf-id".to_owned()),
+            ("CF-Access-Client-Secret".to_owned(), "cf-secret".to_owned()),
+        ],
+    )
+    .expect("imported cookies with headers");
+    let target = session.gateway_target().expect("ticket sends headers");
+    assert!(target.url.ends_with("ticket=ticket-import-protected"));
+    session.list_sessions(40, 0).expect("REST sends headers");
+    assert_eq!(requests.lock().expect("lock").len(), 2);
+    server.join().expect("mock server");
+    let _ = std::fs::remove_file(&db_path);
 }
