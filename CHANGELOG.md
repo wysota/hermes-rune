@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Release sections use the heading form `## [X.Y.Z] - YYYY-MM-DD`; release notes published on
 GitHub and shown inside the app are extracted from the matching version section.
 
-## [Unreleased]
+## [0.2.0-beta.1] - 2026-12-25
 
 ### Added
 
