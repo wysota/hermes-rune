@@ -4874,11 +4874,10 @@ impl State {
                 return;
             }
         };
-        if metadata.len() > MAX_ATTACHMENT_BYTES as u64 {
-            self.note = Some(format!(
-                "{name} is too large (limit {} MB).",
-                MAX_ATTACHMENT_BYTES / (1024 * 1024)
-            ));
+        if let Err(error) =
+            crate::media::AttachmentPolicy::default().validate(&name, metadata.len() as usize, None)
+        {
+            self.note = Some(format!("{name}: {error}"));
             return;
         }
         let kind = if crate::media::is_image_path(&name) {
@@ -4992,11 +4991,10 @@ impl State {
         if bytes.is_empty() {
             return;
         }
-        if bytes.len() > MAX_ATTACHMENT_BYTES {
-            self.note = Some(format!(
-                "{name} is too large (limit {} MB).",
-                MAX_ATTACHMENT_BYTES / (1024 * 1024)
-            ));
+        if let Err(error) =
+            crate::media::AttachmentPolicy::default().validate(&name, bytes.len(), None)
+        {
+            self.note = Some(format!("{name}: {error}"));
             return;
         }
         let kind = if crate::media::is_image_path(&name)

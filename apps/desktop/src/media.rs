@@ -34,6 +34,96 @@ pub enum MediaKind {
     File,
 }
 
+/// Maximum size for one in-memory composer attachment before it is rejected locally.
+pub const MAX_ATTACHMENT_BYTES: usize = 100 * 1024 * 1024;
+
+/// Local attachment policy checked before upload: size limit, optional extension allowlist and
+/// profile scope ACL. Defaults are permissive for ordinary files but reject empty/path-traversal
+/// names and oversized payloads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttachmentPolicy {
+    pub max_bytes: usize,
+    pub allowed_extensions: Option<Vec<String>>,
+    pub profile: Option<String>,
+}
+
+impl Default for AttachmentPolicy {
+    fn default() -> Self {
+        Self {
+            max_bytes: MAX_ATTACHMENT_BYTES,
+            allowed_extensions: None,
+            profile: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AttachmentPolicyError {
+    EmptyName,
+    PathTraversal,
+    TooLarge { bytes: usize, max: usize },
+    ExtensionNotAllowed(String),
+    WrongProfile(String),
+}
+
+impl std::fmt::Display for AttachmentPolicyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::EmptyName => write!(f, "attachment name is empty"),
+            Self::PathTraversal => write!(f, "attachment name may not contain path components"),
+            Self::TooLarge { bytes, max } => {
+                write!(f, "attachment is too large ({bytes} bytes; max {max})")
+            }
+            Self::ExtensionNotAllowed(ext) => {
+                write!(f, "attachment extension `.{ext}` is not allowed by policy")
+            }
+            Self::WrongProfile(profile) => {
+                write!(
+                    f,
+                    "attachment belongs to profile `{profile}` and cannot be used here"
+                )
+            }
+        }
+    }
+}
+
+impl AttachmentPolicy {
+    pub fn validate(
+        &self,
+        name: &str,
+        bytes: usize,
+        profile: Option<&str>,
+    ) -> Result<(), AttachmentPolicyError> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err(AttachmentPolicyError::EmptyName);
+        }
+        if name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+            return Err(AttachmentPolicyError::PathTraversal);
+        }
+        if bytes > self.max_bytes {
+            return Err(AttachmentPolicyError::TooLarge {
+                bytes,
+                max: self.max_bytes,
+            });
+        }
+        if let Some(expected) = self.profile.as_deref()
+            && profile.is_some_and(|actual| !actual.eq_ignore_ascii_case(expected))
+        {
+            return Err(AttachmentPolicyError::WrongProfile(
+                profile.unwrap_or_default().to_owned(),
+            ));
+        }
+        if let Some(allowed) = &self.allowed_extensions {
+            let ext = extension(name).unwrap_or_default();
+            if !allowed.iter().any(|item| item.eq_ignore_ascii_case(&ext)) {
+                return Err(AttachmentPolicyError::ExtensionNotAllowed(ext));
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn extension(path: &str) -> Option<String> {
     let without_query = path.split(['?', '#']).next().unwrap_or(path);
     let name = without_query
@@ -531,5 +621,37 @@ mod tests {
         assert!(!is_audio_path("/tmp/notes.txt"));
         assert_eq!(display_name("/tmp/demo clip.png"), "demo clip.png");
         assert_eq!(normalize_source("file:///tmp/a.png"), "/tmp/a.png");
+    }
+
+    #[test]
+    fn attachment_policy_enforces_size_extension_and_profile_acl() {
+        let mut policy = AttachmentPolicy {
+            max_bytes: 10,
+            allowed_extensions: Some(vec!["png".to_owned(), "pdf".to_owned()]),
+            profile: Some("work".to_owned()),
+        };
+        assert_eq!(policy.validate("report.pdf", 10, Some("work")), Ok(()));
+        assert_eq!(
+            policy.validate("", 1, Some("work")),
+            Err(AttachmentPolicyError::EmptyName)
+        );
+        assert_eq!(
+            policy.validate("../secret.png", 1, Some("work")),
+            Err(AttachmentPolicyError::PathTraversal)
+        );
+        assert!(matches!(
+            policy.validate("big.png", 11, Some("work")),
+            Err(AttachmentPolicyError::TooLarge { .. })
+        ));
+        assert_eq!(
+            policy.validate("run.sh", 1, Some("work")),
+            Err(AttachmentPolicyError::ExtensionNotAllowed("sh".to_owned()))
+        );
+        assert_eq!(
+            policy.validate("report.pdf", 1, Some("personal")),
+            Err(AttachmentPolicyError::WrongProfile("personal".to_owned()))
+        );
+        policy.allowed_extensions = None;
+        assert_eq!(policy.validate("run.sh", 1, None), Ok(()));
     }
 }

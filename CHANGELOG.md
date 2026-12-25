@@ -28,6 +28,8 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Local attachment policy foundation (`AttachmentPolicy`) for size limits, extension allowlists
+  and profile-scoped ACL checks before upload.
 - Connection registry lifecycle status (`Ready`/`Closed`), shared notice-driven status updates and
   profile-preserving per-entry `reconnect`.
 - Extended Settings sections for notification sound, compact keybindings, interface language,
