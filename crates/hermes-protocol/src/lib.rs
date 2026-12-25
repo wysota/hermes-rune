@@ -15,6 +15,7 @@ pub mod markers;
 pub mod model;
 mod notice;
 pub mod oauth;
+pub mod operations;
 pub mod registry;
 pub mod requests;
 pub mod server_requests;
@@ -78,6 +79,10 @@ pub use oauth::{
     parse_loopback_callback, parse_token_response, poll_device_token, refresh_native_tokens,
     refresh_native_tokens_with_headers, request_device_code, resolve_native_authorize_url,
     start_native_login, wait_for_device_token,
+};
+pub use operations::{
+    OperationalModule, operational_module, operational_modules, request_operation,
+    request_operation_with_timeout, validate_operation_method,
 };
 pub use registry::{ConnectionInfo, ConnectionRegistry, RoutedNotice};
 pub use requests::{
