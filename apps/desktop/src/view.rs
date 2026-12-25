@@ -3107,6 +3107,258 @@ fn image_context_menu_popup(state: &State, p: &Palette) -> El {
     popup
 }
 
+fn sidebar_groups_section(state: &State, p: &Palette) -> El {
+    let Some(route) = state.active_group_capabilities_route() else {
+        return col().key("sidebar-groups");
+    };
+    let status = state.group_capabilities_status();
+    let mut section = col()
+        .key("sidebar-groups")
+        .w_full()
+        .gap(4.0)
+        .px(10.0)
+        .pt(8.0)
+        .pb(4.0);
+    let mut header = row()
+        .key("sidebar-groups-header")
+        .w_full()
+        .px(8.0)
+        .items_center()
+        .gap(6.0)
+        .child(
+            text("GROUP CHATS")
+                .grow(1.0)
+                .font(TextStyle::new(10.5, 700.0).lh(14.0))
+                .color(p.text_faint),
+        );
+    if !matches!(status, crate::state::GroupCapabilitiesStatus::Checking) {
+        let refresh_rooms = matches!(status, crate::state::GroupCapabilitiesStatus::Ready(_));
+        header = header.child(
+            mini_action_button("sidebar-groups-refresh", "Refresh", p).on_press(
+                move |s: &mut State| {
+                    if refresh_rooms {
+                        s.refresh_group_rooms();
+                    } else {
+                        s.refresh_group_capabilities();
+                    }
+                },
+            ),
+        );
+    }
+    section = section.child(header);
+    match status {
+        crate::state::GroupCapabilitiesStatus::Checking => {
+            section = section.child(
+                text("Checking group chat support…".to_owned())
+                    .key("sidebar-groups-checking")
+                    .role("status")
+                    .w_full()
+                    .wrap()
+                    .px(8.0)
+                    .py(5.0)
+                    .font(SMALL)
+                    .color(p.text_muted),
+            );
+        }
+        crate::state::GroupCapabilitiesStatus::Unavailable(failure) => {
+            section = section.child(
+                col()
+                    .key("sidebar-groups-unavailable")
+                    .w_full()
+                    .gap(5.0)
+                    .px(8.0)
+                    .py(5.0)
+                    .child(
+                        text(failure.message().to_owned())
+                            .key("sidebar-groups-error")
+                            .role("alert")
+                            .w_full()
+                            .wrap()
+                            .font(SMALL)
+                            .color(p.danger),
+                    )
+                    .child(
+                        mini_action_button("sidebar-groups-retry", "Retry", p)
+                            .on_press(|s: &mut State| s.refresh_group_capabilities()),
+                    ),
+            );
+        }
+        crate::state::GroupCapabilitiesStatus::Ready(_) => {
+            let room_state = state.active_group_rooms_state().unwrap_or_default();
+            let new_row = row()
+                .key("sidebar-groups-new")
+                .role("button")
+                .label("New group chat")
+                .focusable(true)
+                .press_on_return()
+                .w_full()
+                .items_center()
+                .gap(7.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(Color::TRANSPARENT)
+                .border(1.0, Color::TRANSPARENT)
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .on_press(|s: &mut State| s.request_new_group_chat())
+                .child(text("+".to_owned()).font(SMALL_STRONG).color(p.accent))
+                .child(text("New group chat".to_owned()).font(SMALL).color(p.text));
+            section = section.child(new_row);
+            if let Some(error) = &room_state.error {
+                section = section.child(
+                    col()
+                        .key("sidebar-groups-error-banner")
+                        .w_full()
+                        .gap(4.0)
+                        .px(8.0)
+                        .py(4.0)
+                        .child(
+                            text(error.clone())
+                                .key("sidebar-groups-error")
+                                .role("alert")
+                                .w_full()
+                                .wrap()
+                                .font(SMALL)
+                                .color(p.danger),
+                        )
+                        .child(
+                            mini_action_button("sidebar-groups-retry", "Retry", p)
+                                .on_press(|s: &mut State| s.refresh_group_rooms()),
+                        ),
+                );
+            }
+            if room_state.loading && room_state.rooms.is_empty() {
+                section = section.child(
+                    text("Loading group chats…".to_owned())
+                        .key("sidebar-groups-loading")
+                        .role("status")
+                        .w_full()
+                        .wrap()
+                        .px(8.0)
+                        .py(6.0)
+                        .font(SMALL)
+                        .color(p.text_muted),
+                );
+            } else if room_state.rooms.is_empty() && room_state.loaded && room_state.error.is_none()
+            {
+                section = section.child(
+                    text("No group chats yet.".to_owned())
+                        .key("sidebar-groups-empty")
+                        .w_full()
+                        .wrap()
+                        .px(8.0)
+                        .py(6.0)
+                        .font(SMALL)
+                        .color(p.text_faint),
+                );
+            } else if room_state.rooms.is_empty() && room_state.error.is_none() {
+                section = section.child(
+                    text("Loading group chats…".to_owned())
+                        .key("sidebar-groups-loading")
+                        .role("status")
+                        .w_full()
+                        .wrap()
+                        .px(8.0)
+                        .py(6.0)
+                        .font(SMALL)
+                        .color(p.text_muted),
+                );
+            }
+            for (index, room) in room_state.rooms.iter().enumerate() {
+                let name = if room.name.trim().is_empty() {
+                    room.room_id.clone()
+                } else {
+                    room.name.clone()
+                };
+                let selected = state.is_group_room_selected(&route, &room.room_id);
+                let count = room.members.len();
+                let initial = name
+                    .chars()
+                    .next()
+                    .and_then(|ch| ch.to_uppercase().next())
+                    .unwrap_or('G')
+                    .to_string();
+                let room_id = room.room_id.clone();
+                let room_row = row()
+                    .key(format!("group-room-{index}"))
+                    .role("button")
+                    .label(format!("Open group chat {name}"))
+                    .checked(selected)
+                    .focusable(true)
+                    .press_on_return()
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .gap(8.0)
+                    .px(8.0)
+                    .py(6.0)
+                    .radius(8.0)
+                    .fill(if selected {
+                        p.selected
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .border(
+                        1.0,
+                        if selected {
+                            p.border
+                        } else {
+                            Color::TRANSPARENT
+                        },
+                    )
+                    .hover_fill(p.hover)
+                    .press_fill(p.selected)
+                    .on_press(move |s: &mut State| s.open_group_room(&room_id))
+                    .child(
+                        el().size(26.0, 26.0)
+                            .radius(7.0)
+                            .fill(p.panel_alt)
+                            .border(1.0, p.border_soft)
+                            .center()
+                            .child(text(initial).font(SMALL_STRONG).color(p.text_muted)),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text(name.clone())
+                                    .w_full()
+                                    .truncate()
+                                    .font(if selected { SMALL_STRONG } else { SMALL })
+                                    .color(p.text),
+                            )
+                            .child(
+                                text(format!(
+                                    "{count} member{}",
+                                    if count == 1 { "" } else { "s" }
+                                ))
+                                .font(SMALL_REGULAR)
+                                .color(p.text_faint),
+                            ),
+                    );
+                section = section.child(room_row);
+            }
+            if room_state.loading && !room_state.rooms.is_empty() {
+                section = section.child(
+                    text("Refreshing group chats…".to_owned())
+                        .key("sidebar-groups-refreshing")
+                        .role("status")
+                        .w_full()
+                        .wrap()
+                        .px(8.0)
+                        .py(4.0)
+                        .font(SMALL)
+                        .color(p.text_faint),
+                );
+            }
+        }
+    }
+    section
+}
+
 fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
     let header = row()
         .key("sidebar-header")
@@ -3430,6 +3682,9 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
         }
     }
     sidebar = sidebar.child(search_section);
+    if !state.session_archive_view && state.active_group_capabilities_route().is_some() {
+        sidebar = sidebar.child(sidebar_groups_section(state, p));
+    }
     let mut section_header = row()
         .w_full()
         .px(18.0)
@@ -11185,6 +11440,62 @@ fn groups_panel(state: &State, p: &Palette) -> El {
                 .font(SMALL)
                 .color(p.text_muted),
         );
+    if let Some(selection) = state.selected_group_room.clone() {
+        let room = state.selected_group_room_room();
+        let name = room
+            .as_ref()
+            .map(|room| room.name.clone())
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| selection.room_id.clone());
+        let detail = room.as_ref().map_or_else(
+            || "Room workspace and transcript will appear here in a later task.".to_owned(),
+            |room| {
+                let count = room.members.len();
+                format!(
+                    "{count} member{} · room workspace and transcript will appear here in a later task.",
+                    if count == 1 { "" } else { "s" }
+                )
+            },
+        );
+        body = body.child(
+            col()
+                .key("group-room-selection")
+                .w_full()
+                .gap(5.0)
+                .px(14.0)
+                .py(12.0)
+                .radius(10.0)
+                .fill(p.panel_alt)
+                .border(1.0, p.border)
+                .child(
+                    text(format!("Open group chat: {name}"))
+                        .key("group-room-selection-title")
+                        .w_full()
+                        .wrap()
+                        .font(H3)
+                        .color(p.text),
+                )
+                .child(
+                    text(format!(
+                        "{} · {} · {}",
+                        selection.profile, selection.connection_id, selection.room_id
+                    ))
+                    .key("group-room-selection-binding")
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.text_muted),
+                )
+                .child(
+                    text(detail)
+                        .key("group-room-selection-placeholder")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text_faint),
+                ),
+        );
+    }
     match &status {
         crate::state::GroupCapabilitiesStatus::Checking => {
             body = body.child(

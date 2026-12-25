@@ -377,6 +377,15 @@ fn main() {
             ("groups-capabilities", |s| {
                 *s = State::demo_scene("groups-capabilities")
             }),
+            ("groups-sidebar", |s| {
+                *s = State::demo_scene("groups-sidebar")
+            }),
+            ("groups-sidebar-empty", |s| {
+                *s = State::demo_scene("groups-sidebar-empty")
+            }),
+            ("groups-sidebar-error", |s| {
+                *s = State::demo_scene("groups-sidebar-error")
+            }),
         ],
         on_key: Some(on_key),
         ..AppSpec::new(

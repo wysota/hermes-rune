@@ -906,6 +906,31 @@ pub fn assess_group_capabilities(value: &Value) -> GroupCapabilitiesAssessment {
     }
 }
 
+/// Why a `groups.list` page sequence cannot be continued.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupListPaginationError {
+    /// `next_offset` was equal to or lower than the offset just read (or negative), so continuing
+    /// would loop or re-read the same page forever.
+    NonAdvancing,
+}
+
+/// Validate the `next_offset` continuation of a `groups.list` page. `None` ends the list; a
+/// positive advance past `current_offset` is accepted; equal/backwards/negative cursors are
+/// rejected instead of looping.
+pub fn validate_group_list_next_offset(
+    current_offset: i64,
+    next_offset: Option<i64>,
+) -> Result<Option<i64>, GroupListPaginationError> {
+    if current_offset < 0 {
+        return Err(GroupListPaginationError::NonAdvancing);
+    }
+    match next_offset {
+        None => Ok(None),
+        Some(next) if next > current_offset && next >= 0 => Ok(Some(next)),
+        Some(_) => Err(GroupListPaginationError::NonAdvancing),
+    }
+}
+
 // ── Response DTOs ─────────────────────────────────────────────────────────────────────────────
 
 fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -2676,5 +2701,58 @@ mod tests {
         );
         assert_eq!(invalid.methods, GroupMethods::Unknown);
         assert_eq!(invalid.seatable_profiles, None);
+    }
+
+    #[test]
+    fn groups_list_builder_and_next_offset_validation_guard_pagination() {
+        let first = groups_list_params("team", Some(100), Some(0), false);
+        assert_eq!(first, json!({"profile": "team", "limit": 100, "offset": 0}));
+        assert!(!first.as_object().unwrap().contains_key("include_disbanded"));
+        let with_disbanded = groups_list_params("team", Some(50), Some(100), true);
+        assert_eq!(
+            with_disbanded,
+            json!({
+                "profile": "team",
+                "limit": 50,
+                "offset": 100,
+                "include_disbanded": true
+            })
+        );
+        assert_eq!(
+            groups_list_params("team", None, None, false),
+            json!({"profile": "team"})
+        );
+
+        let page: GroupListPage = serde_json::from_value(json!({
+            "rooms": [{
+                "room_id": "r1", "name": "One", "members": [],
+                "authority_gateway_id": "gw", "authority_epoch": 1,
+                "revision": 1, "updated_at": 1.0
+            }],
+            "next_offset": 100
+        }))
+        .unwrap();
+        assert_eq!(page.rooms.len(), 1);
+        assert_eq!(page.next_offset, Some(100));
+        assert!(validate_group_list_next_offset(0, page.next_offset).unwrap() == Some(100));
+        assert_eq!(validate_group_list_next_offset(100, None), Ok(None));
+        for bad in [Some(0), Some(-1), Some(99)] {
+            assert_eq!(
+                validate_group_list_next_offset(100, bad),
+                Err(GroupListPaginationError::NonAdvancing),
+                "bad cursor {bad:?}"
+            );
+        }
+        assert_eq!(
+            validate_group_list_next_offset(-1, Some(5)),
+            Err(GroupListPaginationError::NonAdvancing)
+        );
+        // A non-numeric next_offset fails DTO decoding rather than being coerced into an offset.
+        assert!(
+            serde_json::from_value::<GroupListPage>(json!({
+                "rooms": [], "next_offset": "next"
+            }))
+            .is_err()
+        );
     }
 }

@@ -59,6 +59,22 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Gateway group chat room list and sidebar section: the left sidebar now shows **Group chats**
+  beside sessions for the active route, with **New group chat** placeholder entry point, room rows
+  (initial avatar, name, member count), and explicit loading, empty, error + Retry states. The list
+  loads every `groups.list` page (`limit`/`offset`/`next_offset`, `include_disbanded: false`),
+  rejects equal/backwards/non-numeric continuation cursors with a safe “next page” error instead
+  of looping, keeps the last good list beside a safe error when refresh fails (no raw transport
+  text), and isolates state per `(connection, profile, socket generation)`, dropping late replies
+  from old profiles/sockets. It refreshes on connection/profile changes, routed/deduplicated
+  `groups.changed` notifications, own actions and a visible backstop timer; confirmed matching
+  disband tombstones remove a room and clear its selection while mere list disappearance does not.
+  Clicking a room binds its exact `(connection, profile, room id)` identity in the full-panel
+  placeholder and keeps that binding across background profile switches. Includes protocol
+  pagination validation tests, mock-gateway multi-page state tests, merge/route/tombstone/backstop
+  tests, headless sidebar/selection/state tests and `groups-sidebar`, `groups-sidebar-empty` and
+  `groups-sidebar-error` demo scenes; room creation and workspace transcript/post sync remain
+  later tasks.
 - Gateway group chat capability classification and availability gate: pure protocol classifier
   (`classify_group_capabilities`, `assess_group_capabilities`, method gate and cautious
   `seatable_profiles` reader) distinguishes canonical gateway/standalone, legacy Desktop-driven

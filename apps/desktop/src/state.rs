@@ -42,8 +42,9 @@ use hermes_protocol::{
     CompletionItem, CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse,
     ConfigSetReceipt, ConnectionRegistry, ConnectionRoute, ContextBreakdownResult,
     DEFAULT_LOGIN_TIMEOUT, DetachedHold, Endpoint, Entry, FileAttachResult, GROUPS_CAPABILITIES,
-    GatewayClient, GatewayEvent, GroupCapabilitiesAssessment, GroupExecutionMode, GroupMethods,
-    GroupUnavailableReason, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
+    GROUPS_LIST, GatewayClient, GatewayEvent, GroupCapabilitiesAssessment, GroupExecutionMode,
+    GroupListPage, GroupMethods, GroupRoom, GroupTombstone, GroupUnavailableReason,
+    GroupsChangedRouter, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
     ModelOptionsResult, ModelProvider, Notice, OpenRequestEntry, OperationAction,
     OperationalModule, PaginatedSessions, ProfileModelPin, ProfileRow, ProfilesConfigureResult,
     ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult,
@@ -59,7 +60,7 @@ use hermes_protocol::{
     SlashExecResult, SubagentInterruptResult, SubagentListResult, SubagentSteerResult,
     SubagentTailResult, SupervisionPolicy, Timeline, ToolsetEntry, assess_group_capabilities,
     base64_data_url, classify_group_capabilities_protocol_error, decode_data_url, encode_base64,
-    encode_path_segment, flatten_project_sessions, groups_capabilities_params,
+    encode_path_segment, flatten_project_sessions, groups_capabilities_params, groups_list_params,
     import_hermes_session_with_headers, is_supported_server_request, normalize_remote_headers,
     oauth_session_from_tokens_with_headers, probe_remote_auth_with_headers, read_gateway_media_for,
     request_operation, resolve_target, sign_in_remote_with_provider_with_headers,
@@ -82,6 +83,14 @@ pub const TOOL_ACTION_PREVIEW_SECS: f64 = 4.0;
 /// Failed `groups.capabilities` reads are retried at this interval while the group panel is open
 /// and the socket stays open.
 const GROUP_CAPABILITIES_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// Backstop refresh for the room list while the group sidebar/panel stays visible and connected.
+const GROUP_ROOMS_BACKSTOP_DELAY: Duration = Duration::from_secs(10);
+const GROUP_ROOMS_PAGE_LIMIT: i64 = 100;
+const GROUP_ROOMS_ERROR_GENERIC: &str = "Could not load group chats from the gateway.";
+const GROUP_ROOMS_ERROR_NEXT_PAGE: &str = "Could not load the next page of group chats.";
+const GROUP_ROOMS_ERROR_UNREADABLE: &str =
+    "The gateway returned a group chat list this client could not read.";
+const GROUP_ROOMS_ERROR_UNSUPPORTED: &str = "This gateway does not support group chats.";
 
 /// Placeholder shown instead of connection header values in Settings; unchanged masked lines
 /// keep their in-memory value on Apply.
@@ -1654,6 +1663,41 @@ impl GroupCapabilitiesStatus {
     }
 }
 
+/// Identity of one open group room: `(connection, profile, room id)`. A room on another
+/// connection/profile is a different binding even when it has the same display name or room id
+/// substring; switching the foreground profile never retargets an already-open binding.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GroupRoomBinding {
+    pub connection_id: String,
+    pub profile: String,
+    pub room_id: String,
+}
+
+impl GroupRoomBinding {
+    pub fn from_route(route: &GroupCapabilitiesRoute, room_id: impl Into<String>) -> Self {
+        Self {
+            connection_id: route.connection_id.clone(),
+            profile: route.profile.clone(),
+            room_id: room_id.into(),
+        }
+    }
+
+    pub fn matches_route(&self, route: &GroupCapabilitiesRoute) -> bool {
+        self.connection_id == route.connection_id && self.profile == route.profile
+    }
+}
+
+/// Per-route `groups.list` state. `rooms` always holds the last good full list so a failed refresh
+/// keeps it visible alongside a safe error message; `loaded` distinguishes "loaded empty" from
+/// "still loading / never loaded".
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GroupRoomListState {
+    pub rooms: Vec<GroupRoom>,
+    pub loading: bool,
+    pub loaded: bool,
+    pub error: Option<String>,
+}
+
 pub struct State {
     pub endpoint: Endpoint,
     pub demo: bool,
@@ -2046,6 +2090,13 @@ pub struct State {
     pub groups_open: bool,
     group_capabilities: HashMap<GroupCapabilitiesRoute, GroupCapabilitiesStatus>,
     group_capabilities_seq: u64,
+    /// Per-route room list (last good list + loading/error), confirmed disband tombstones,
+    /// notification dedupe router and the bound open room selection.
+    group_rooms: HashMap<GroupCapabilitiesRoute, GroupRoomListState>,
+    group_rooms_seq: u64,
+    group_room_tombstones: HashSet<GroupRoomBinding>,
+    group_changed_router: GroupsChangedRouter,
+    pub selected_group_room: Option<GroupRoomBinding>,
     /// Source path and matched-motion id of the image open in the full-window preview overlay.
     pub image_viewer: Option<ImageViewer>,
     pub diagram_viewer: Option<DiagramViewer>,
@@ -3012,6 +3063,11 @@ impl State {
             groups_open: false,
             group_capabilities: HashMap::new(),
             group_capabilities_seq: 0,
+            group_rooms: HashMap::new(),
+            group_rooms_seq: 0,
+            group_room_tombstones: HashSet::new(),
+            group_changed_router: GroupsChangedRouter::new(),
+            selected_group_room: None,
             image_viewer: None,
             diagram_viewer: None,
             last_event_seq: None,
@@ -3717,7 +3773,7 @@ impl State {
         }
         self.switch_profile_state_inner(name);
         self.schedule_deferred_profile_resume();
-        if self.groups_open {
+        if self.group_chat_view_visible() {
             self.refresh_group_capabilities();
         }
     }
@@ -3787,7 +3843,7 @@ impl State {
             .and_then(|key| self.connections.info(key))
             .map(|info| info.instance);
         self.persist_preferences();
-        if self.groups_open {
+        if self.group_chat_view_visible() {
             self.refresh_group_capabilities();
         }
         if self.demo {
@@ -4009,7 +4065,10 @@ impl State {
             self.close_screenshot_menu();
             if self.groups_open {
                 self.groups_open = false;
-                self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
+                if !self.group_chat_view_visible() {
+                    self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
+                    self.group_rooms_seq = self.group_rooms_seq.wrapping_add(1);
+                }
             }
             self.agents_open = false;
             self.settings_section = SettingsSection::default();
@@ -4803,6 +4862,14 @@ impl State {
     pub fn toggle_left_sidebar(&mut self) {
         self.left_sidebar_open = !self.left_sidebar_open;
         self.image_context_menu = None;
+        if self.left_sidebar_open
+            && self.phase == Phase::Ready
+            && !self.demo
+            && let Some(route) = self.active_group_capabilities_route()
+            && !self.group_capabilities.contains_key(&route)
+        {
+            self.refresh_group_capabilities();
+        }
     }
 
     pub fn right_sidebar_open(&self) -> bool {
@@ -6718,7 +6785,10 @@ impl State {
         self.close_screenshot_menu();
         if self.groups_open {
             self.groups_open = false;
-            self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
+            if !self.group_chat_view_visible() {
+                self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
+                self.group_rooms_seq = self.group_rooms_seq.wrapping_add(1);
+            }
         }
         self.rename_open = false;
         self.confirm_delete = None;
@@ -9667,6 +9737,10 @@ impl State {
         self.group_capabilities_status().seatable_profiles()
     }
 
+    fn group_chat_view_visible(&self) -> bool {
+        self.groups_open || (self.left_sidebar_open && !self.settings_open && !self.agents_open)
+    }
+
     pub fn open_groups_panel(&mut self) {
         self.groups_open = true;
         self.settings_open = false;
@@ -9678,11 +9752,20 @@ impl State {
         self.close_screenshot_menu();
         self.close_completions();
         self.refresh_group_capabilities();
+        if matches!(
+            self.group_capabilities_status(),
+            GroupCapabilitiesStatus::Ready(_)
+        ) {
+            self.refresh_group_rooms();
+        }
     }
 
     pub fn close_groups_panel(&mut self) {
         self.groups_open = false;
-        self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
+        if !self.group_chat_view_visible() {
+            self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
+            self.group_rooms_seq = self.group_rooms_seq.wrapping_add(1);
+        }
     }
 
     /// Start a fresh `groups.capabilities` read for the active route. Late replies from an older
@@ -9804,8 +9887,16 @@ impl State {
         }
         let status = Self::group_capabilities_status_from_result(result);
         let retryable = matches!(status, GroupCapabilitiesStatus::Unavailable(_));
+        let ready = matches!(status, GroupCapabilitiesStatus::Ready(_));
         self.group_capabilities.insert(route.clone(), status);
-        if retryable && self.groups_open && self.phase == Phase::Ready {
+        if ready {
+            if self.group_chat_view_visible() {
+                self.refresh_group_rooms();
+            }
+        } else {
+            self.group_rooms_seq = self.group_rooms_seq.wrapping_add(1);
+        }
+        if retryable && self.group_chat_view_visible() && self.phase == Phase::Ready {
             self.schedule_group_capabilities_retry(
                 route.clone(),
                 seq,
@@ -9828,7 +9919,7 @@ impl State {
         let _ = rune::task::spawn_after("hermes groups.capabilities retry", delay, move || {
             handle.update(move |s, tx| {
                 if s.group_capabilities_seq != seq
-                    || !s.groups_open
+                    || !s.group_chat_view_visible()
                     || s.phase != Phase::Ready
                     || s.active_group_capabilities_route().as_ref() != Some(&retry_route)
                 {
@@ -9848,7 +9939,10 @@ impl State {
         let profile = self.profile.clone();
         self.group_capabilities
             .retain(|route, _| !(route.connection_id == connection_id && route.profile == profile));
+        self.group_rooms
+            .retain(|route, _| !(route.connection_id == connection_id && route.profile == profile));
         self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
+        self.group_rooms_seq = self.group_rooms_seq.wrapping_add(1);
     }
 
     #[cfg(test)]
@@ -9858,6 +9952,284 @@ impl State {
     ) {
         if let Some(route) = self.active_group_capabilities_route() {
             self.group_capabilities.insert(route, status);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_group_rooms_state_for_test(&mut self, state: GroupRoomListState) {
+        if let Some(route) = self.active_group_capabilities_route() {
+            self.group_rooms.insert(route, state);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn group_rooms_for_route(
+        &self,
+        route: &GroupCapabilitiesRoute,
+    ) -> Option<&GroupRoomListState> {
+        self.group_rooms.get(route)
+    }
+
+    /// Room list for the active route once its capabilities are Ready. Missing list state means
+    /// the first refresh is still pending (reported as loading).
+    pub fn active_group_rooms_state(&self) -> Option<GroupRoomListState> {
+        let route = self.active_group_capabilities_route()?;
+        if !matches!(
+            self.group_capabilities.get(&route),
+            Some(GroupCapabilitiesStatus::Ready(_))
+        ) {
+            return None;
+        }
+        Some(
+            self.group_rooms
+                .get(&route)
+                .cloned()
+                .unwrap_or(GroupRoomListState {
+                    loading: true,
+                    ..GroupRoomListState::default()
+                }),
+        )
+    }
+
+    pub fn selected_group_room_room(&self) -> Option<GroupRoom> {
+        let binding = self.selected_group_room.as_ref()?;
+        for (route, state) in &self.group_rooms {
+            if !binding.matches_route(route) {
+                continue;
+            }
+            if let Some(room) = state
+                .rooms
+                .iter()
+                .find(|room| room.room_id == binding.room_id)
+            {
+                return Some(room.clone());
+            }
+        }
+        None
+    }
+
+    pub fn is_group_room_selected(&self, route: &GroupCapabilitiesRoute, room_id: &str) -> bool {
+        self.selected_group_room
+            .as_ref()
+            .is_some_and(|binding| binding.matches_route(route) && binding.room_id == room_id)
+    }
+
+    /// Bind and open one room as a placeholder workspace. The binding stores the exact
+    /// `(connection, profile, room id)` identity; changing the active profile does not retarget
+    /// it, and switching back preserves it.
+    pub fn open_group_room(&mut self, room_id: &str) {
+        let Some(route) = self.active_group_capabilities_route() else {
+            return;
+        };
+        let exists = self
+            .group_rooms
+            .get(&route)
+            .is_some_and(|state| state.rooms.iter().any(|room| room.room_id == room_id));
+        if !exists {
+            return;
+        }
+        self.selected_group_room = Some(GroupRoomBinding::from_route(&route, room_id));
+        self.groups_open = true;
+        self.settings_open = false;
+        self.agents_open = false;
+        self.profile_picker_open = false;
+        self.model_picker_open = false;
+        self.model_options_open = false;
+        self.session_menu_open = false;
+        self.close_screenshot_menu();
+        self.close_completions();
+    }
+
+    /// Entry point for the sidebar's "New group chat" row. Creation lands in a later task, so
+    /// this only records a clear placeholder note.
+    pub fn request_new_group_chat(&mut self) {
+        self.note = Some("Creating group chats is not available yet.".to_owned());
+    }
+
+    /// Confirm a disband from a matching tombstone. Only a matching tombstone removes the room
+    /// from cached lists and clears its selection; mere absence from a list refresh never does.
+    #[allow(dead_code)]
+    pub fn confirm_group_room_disbanded(
+        &mut self,
+        binding: &GroupRoomBinding,
+        tombstone: &GroupTombstone,
+    ) -> bool {
+        if tombstone.room_id != binding.room_id || !tombstone.disbanded_at.is_finite() {
+            return false;
+        }
+        self.group_room_tombstones.insert(binding.clone());
+        for (route, state) in &mut self.group_rooms {
+            if binding.matches_route(route) {
+                state.rooms.retain(|room| room.room_id != binding.room_id);
+            }
+        }
+        if self.selected_group_room.as_ref() == Some(binding) {
+            self.selected_group_room = None;
+        }
+        true
+    }
+
+    /// Refresh the full `groups.list` page chain for the active route. On failure the last good
+    /// rooms remain visible alongside a safe error message. Late replies from another
+    /// profile/socket/request are ignored.
+    pub fn refresh_group_rooms(&mut self) {
+        self.group_rooms_seq = self.group_rooms_seq.wrapping_add(1);
+        let seq = self.group_rooms_seq;
+        let Some(route) = self.active_group_capabilities_route() else {
+            return;
+        };
+        if !matches!(
+            self.group_capabilities.get(&route),
+            Some(GroupCapabilitiesStatus::Ready(_))
+        ) {
+            return;
+        }
+        if self.demo {
+            let entry = self.group_rooms.entry(route).or_default();
+            if entry.error.is_some() {
+                entry.error = None;
+                entry.loading = false;
+                entry.loaded = true;
+            } else if !entry.loaded {
+                entry.loading = false;
+                entry.loaded = true;
+            }
+            return;
+        }
+        let entry = self.group_rooms.entry(route.clone()).or_default();
+        entry.loading = true;
+        entry.error = None;
+        let Some(client) = self.client.clone() else {
+            entry.loading = false;
+            entry.error = Some("Not connected to a gateway.".to_owned());
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            entry.loading = false;
+            entry.error = Some(GROUP_ROOMS_ERROR_GENERIC.to_owned());
+            return;
+        };
+        let request_route = route.clone();
+        let profile = route.profile.clone();
+        let spawned = rune::task::spawn("hermes groups.list", move || {
+            let result = fetch_group_rooms(&client, &profile);
+            handle.update(move |s, tx| {
+                if s.apply_group_rooms_result(&request_route, seq, result) {
+                    tx.instant();
+                }
+            });
+        });
+        if spawned.is_err() {
+            let entry = self.group_rooms.entry(route).or_default();
+            entry.loading = false;
+            entry.error = Some(GROUP_ROOMS_ERROR_GENERIC.to_owned());
+        }
+    }
+
+    pub(crate) fn apply_group_rooms_result(
+        &mut self,
+        route: &GroupCapabilitiesRoute,
+        seq: u64,
+        result: Result<Vec<GroupRoom>, String>,
+    ) -> bool {
+        if self.group_rooms_seq != seq {
+            return false;
+        }
+        if self.active_group_capabilities_route().as_ref() != Some(route) {
+            return false;
+        }
+        if !matches!(
+            self.group_capabilities.get(route),
+            Some(GroupCapabilitiesStatus::Ready(_))
+        ) {
+            return false;
+        }
+        let entry = self.group_rooms.entry(route.clone()).or_default();
+        entry.loading = false;
+        match result {
+            Ok(rooms) => {
+                let mut seen = HashSet::new();
+                let filtered = rooms
+                    .into_iter()
+                    .filter(|room| {
+                        if room.room_id.trim().is_empty() {
+                            return false;
+                        }
+                        let binding = GroupRoomBinding::from_route(route, room.room_id.clone());
+                        if self.group_room_tombstones.contains(&binding) {
+                            return false;
+                        }
+                        seen.insert(room.room_id.clone())
+                    })
+                    .collect();
+                entry.rooms = filtered;
+                entry.loaded = true;
+                entry.error = None;
+            }
+            Err(message) => {
+                // Keep the last good list and its loaded flag; show the safe error alongside it.
+                entry.error = Some(message);
+            }
+        }
+        if self.group_chat_view_visible() && self.phase == Phase::Ready {
+            self.schedule_group_rooms_backstop(route.clone(), seq, GROUP_ROOMS_BACKSTOP_DELAY);
+        }
+        true
+    }
+
+    fn schedule_group_rooms_backstop(
+        &mut self,
+        route: GroupCapabilitiesRoute,
+        seq: u64,
+        delay: Duration,
+    ) {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let backstop_route = route.clone();
+        let _ = rune::task::spawn_after("hermes groups.list backstop", delay, move || {
+            handle.update(move |s, tx| {
+                if s.group_rooms_seq != seq
+                    || !s.group_chat_view_visible()
+                    || s.phase != Phase::Ready
+                    || s.active_group_capabilities_route().as_ref() != Some(&backstop_route)
+                    || !matches!(
+                        s.group_capabilities.get(&backstop_route),
+                        Some(GroupCapabilitiesStatus::Ready(_))
+                    )
+                {
+                    return;
+                }
+                s.refresh_group_rooms();
+                tx.instant();
+            });
+        });
+    }
+
+    pub(crate) fn handle_groups_changed_event(&mut self, payload: &Value) {
+        let Some(route) = self.active_group_capabilities_route() else {
+            return;
+        };
+        let notify_route =
+            hermes_protocol::GroupRoute::new(route.connection_id.clone(), route.profile.clone());
+        let Ok(change) = hermes_protocol::GroupsChanged::from_value(payload) else {
+            return;
+        };
+        if self
+            .group_changed_router
+            .route_change(notify_route, change)
+            .is_none()
+        {
+            return;
+        }
+        if self.suppress_side_effects {
+            return;
+        }
+        if matches!(
+            self.group_capabilities.get(&route),
+            Some(GroupCapabilitiesStatus::Ready(_))
+        ) {
+            self.refresh_group_rooms();
         }
     }
 
@@ -11736,7 +12108,7 @@ impl State {
                 if should_resume {
                     s.resume_active_session();
                 }
-                if s.groups_open {
+                if s.group_chat_view_visible() {
                     s.refresh_group_capabilities();
                 }
                 tx.instant();
@@ -19765,6 +20137,9 @@ impl State {
                     }
                 }
             }
+            "groups.changed" => {
+                self.handle_groups_changed_event(&event.payload);
+            }
             "sessions.changed" | "projects.changed" => {
                 if !self.busy {
                     self.refresh_sessions();
@@ -20537,6 +20912,15 @@ impl State {
             demo_group_route.clone(),
             GroupCapabilitiesStatus::Ready(State::demo_group_capabilities_assessment()),
         );
+        state.group_rooms.insert(
+            demo_group_route.clone(),
+            GroupRoomListState {
+                rooms: demo_group_rooms(),
+                loading: false,
+                loaded: true,
+                error: None,
+            },
+        );
         if matches!(
             name,
             "groups-capabilities"
@@ -20559,7 +20943,36 @@ impl State {
                 }
                 _ => GroupCapabilitiesStatus::Ready(State::demo_group_capabilities_assessment()),
             };
-            state.group_capabilities.insert(demo_group_route, status);
+            state
+                .group_capabilities
+                .insert(demo_group_route.clone(), status);
+        }
+        if name == "groups-sidebar" {
+            state.title = "Group chats sidebar demo".to_owned();
+        }
+        if name == "groups-sidebar-empty" {
+            state.title = "Empty group chats sidebar demo".to_owned();
+            state.group_rooms.insert(
+                demo_group_route.clone(),
+                GroupRoomListState {
+                    rooms: Vec::new(),
+                    loading: false,
+                    loaded: true,
+                    error: None,
+                },
+            );
+        }
+        if name == "groups-sidebar-error" {
+            state.title = "Group chats error demo".to_owned();
+            state.group_rooms.insert(
+                demo_group_route,
+                GroupRoomListState {
+                    rooms: demo_group_rooms(),
+                    loading: false,
+                    loaded: true,
+                    error: Some(GROUP_ROOMS_ERROR_GENERIC.to_owned()),
+                },
+            );
         }
         state
     }
@@ -22084,6 +22497,81 @@ fn demo_model_providers() -> Vec<ModelProvider> {
                 }
                 Some(caps)
             },
+        },
+    ]
+}
+
+fn group_rooms_load_error(error: &ProtocolError) -> String {
+    match hermes_protocol::decode_group_error(error) {
+        hermes_protocol::GroupError::MethodUnavailable => GROUP_ROOMS_ERROR_UNSUPPORTED.to_owned(),
+        hermes_protocol::GroupError::Refused {
+            reason:
+                Some(
+                    hermes_protocol::GroupRefusalReason::PermissionDenied
+                    | hermes_protocol::GroupRefusalReason::ProfileMismatch,
+                ),
+            ..
+        } => "The gateway refused to list group chats for this active profile.".to_owned(),
+        _ => GROUP_ROOMS_ERROR_GENERIC.to_owned(),
+    }
+}
+
+fn fetch_group_rooms(client: &GatewayClient, profile: &str) -> Result<Vec<GroupRoom>, String> {
+    let mut offset = 0i64;
+    let mut rooms = Vec::new();
+    loop {
+        let value = client
+            .request(
+                GROUPS_LIST,
+                groups_list_params(profile, Some(GROUP_ROOMS_PAGE_LIMIT), Some(offset), false),
+            )
+            .map_err(|error| group_rooms_load_error(&error))?;
+        let page: GroupListPage =
+            serde_json::from_value(value).map_err(|_| GROUP_ROOMS_ERROR_UNREADABLE.to_owned())?;
+        rooms.extend(page.rooms);
+        match hermes_protocol::validate_group_list_next_offset(offset, page.next_offset) {
+            Ok(None) => return Ok(rooms),
+            Ok(Some(next)) => offset = next,
+            Err(_) => return Err(GROUP_ROOMS_ERROR_NEXT_PAGE.to_owned()),
+        }
+    }
+}
+
+pub fn demo_group_rooms() -> Vec<GroupRoom> {
+    let now = unix_now();
+    let member = |id: &str, name: &str| hermes_protocol::GroupRoomMember {
+        member_id: id.to_owned(),
+        profile: "default".to_owned(),
+        handle: id.to_owned(),
+        display_name: name.to_owned(),
+        target: Some(json!({"kind": "local", "profile": "default"})),
+    };
+    vec![
+        GroupRoom {
+            room_id: "demo-release".to_owned(),
+            name: "Release room".to_owned(),
+            members: vec![
+                member("hermes", "Hermes"),
+                member("reviewer", "Reviewer"),
+                member("scribe", "Scribe"),
+            ],
+            authority_gateway_id: "install:demo".to_owned(),
+            authority_epoch: 1,
+            revision: 3,
+            updated_at: now - 120.0,
+            disbanded_at: None,
+            latest_seq: Some(12),
+        },
+        GroupRoom {
+            room_id: "demo-research".to_owned(),
+            name: "Research sync".to_owned(),
+            members: vec![member("hermes", "Hermes"), member("scout", "Scout")],
+            authority_gateway_id: "install:demo".to_owned(),
+            authority_epoch: 1,
+            revision: 1,
+            updated_at: now - 480.0,
+            disbanded_at: None,
+            latest_seq: Some(4),
         },
     ]
 }
@@ -32545,9 +33033,14 @@ mod tests {
             Some(vec!["team".to_owned(), "ops".to_owned()])
         );
 
-        // Closing the panel / disconnecting invalidates in-flight work and shows no connection.
+        // Closing the full panel while the sidebar still shows the group section keeps the
+        // request alive; hiding both the panel and sidebar invalidates in-flight work.
         state.close_groups_panel();
         assert!(!state.groups_open);
+        assert!(state.group_chat_view_visible());
+        state.left_sidebar_open = false;
+        state.close_groups_panel();
+        assert!(!state.group_chat_view_visible());
         assert!(!state.apply_group_capabilities_result(
             &new_route,
             current_seq,
@@ -32837,6 +33330,7 @@ mod tests {
         );
         rt.state
             .schedule_group_capabilities_retry(route, seq, Duration::from_millis(25));
+        rt.state.left_sidebar_open = false;
         rt.state.close_groups_panel();
         let closed_seq = rt.state.group_capabilities_seq;
         let quiet_until = std::time::Instant::now() + Duration::from_millis(80);
@@ -32852,6 +33346,418 @@ mod tests {
             rt.state.group_capabilities_status(),
             GroupCapabilitiesStatus::Unavailable(GroupCapabilitiesFailure::Unreachable)
         );
+        drop(rt);
+        drop(handle);
+    }
+
+    fn group_room_json(id: &str, name: &str) -> serde_json::Value {
+        json!({
+            "room_id": id,
+            "name": name,
+            "members": [
+                {"member_id": "host", "profile": "team", "handle": "host", "display_name": "Host", "target": {"kind": "local", "profile": "team"}}
+            ],
+            "authority_gateway_id": "install:test",
+            "authority_epoch": 1,
+            "revision": 2,
+            "updated_at": 100.0,
+            "disbanded_at": null,
+            "latest_seq": 3
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn group_room_list_fetches_all_pages_through_mock_gateway() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        async fn next_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        ) -> Value {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                    .await
+                    .expect("mock gateway timed out")
+                    .expect("mock socket ended")
+                    .expect("socket error");
+                if let Message::Text(text) = message {
+                    return serde_json::from_str(text.as_str()).unwrap();
+                }
+            }
+        }
+        async fn send_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            value: Value,
+        ) {
+            ws.send(Message::Text(value.to_string().into()))
+                .await
+                .unwrap();
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            send_json(
+                &mut ws,
+                json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}}),
+            )
+            .await;
+            let caps = next_json(&mut ws).await;
+            assert_eq!(caps["method"], "client.capabilities");
+            send_json(
+                &mut ws,
+                json!({"jsonrpc":"2.0","id":caps["id"],"result":{"server_requests":[]}}),
+            )
+            .await;
+            for (offset, next, ids) in [
+                (0, Some(2), vec![("r1", "One"), ("r2", "Two")]),
+                (2, Some(4), vec![("r3", "Three"), ("r4", "Four")]),
+                (4, None, vec![("r5", "Five")]),
+            ] {
+                let request = next_json(&mut ws).await;
+                assert_eq!(request["method"], "groups.list");
+                assert_eq!(request["params"]["profile"], "team");
+                assert_eq!(request["params"]["limit"], 100);
+                assert_eq!(request["params"]["offset"], offset);
+                assert!(request["params"].get("include_disbanded").is_none());
+                let rooms: Vec<Value> = ids
+                    .into_iter()
+                    .map(|(id, name)| group_room_json(id, name))
+                    .collect();
+                let mut result = json!({"rooms": rooms});
+                result["next_offset"] = next.map_or(Value::Null, |next| json!(next));
+                send_json(
+                    &mut ws,
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
+                )
+                .await;
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+        });
+
+        let rooms = tokio::task::spawn_blocking(move || {
+            let target = hermes_protocol::resolve_remote(&format!("ws://{addr}"), None).unwrap();
+            let connection = GatewayClient::connect(target, ClientIdentity::default()).unwrap();
+            let result = fetch_group_rooms(&connection.client, "team");
+            drop(connection);
+            result
+        })
+        .await
+        .expect("blocking fetch task")
+        .expect("all pages load");
+        assert_eq!(
+            rooms
+                .iter()
+                .map(|room| room.room_id.as_str())
+                .collect::<Vec<_>>(),
+            ["r1", "r2", "r3", "r4", "r5"]
+        );
+        server.await.expect("mock gateway");
+    }
+
+    #[test]
+    fn group_room_list_merges_errors_isolates_routes_and_requires_confirmed_tombstone() {
+        let mut state = live_group_capabilities_state();
+        let route = state.active_group_capabilities_route().unwrap();
+        let ready = assess_group_capabilities(&gateway_group_capabilities_value());
+        state
+            .group_capabilities
+            .insert(route.clone(), GroupCapabilitiesStatus::Ready(ready));
+
+        // Full list result: loaded, no error.
+        state.group_rooms_seq = 1;
+        let one: GroupRoom = serde_json::from_value(group_room_json("r1", "One")).unwrap();
+        let two: GroupRoom = serde_json::from_value(group_room_json("r2", "Two")).unwrap();
+        assert!(state.apply_group_rooms_result(&route, 1, Ok(vec![one.clone(), two.clone()])));
+        let list = state.active_group_rooms_state().expect("ready list");
+        assert!(list.loaded && !list.loading && list.error.is_none());
+        assert_eq!(list.rooms.len(), 2);
+
+        // A failed refresh keeps the last good list and shows a safe error; late/stale error and
+        // success from another sequence/route are ignored.
+        state.group_rooms_seq = 2;
+        assert!(state.apply_group_rooms_result(
+            &route,
+            2,
+            Err(GROUP_ROOMS_ERROR_NEXT_PAGE.to_owned())
+        ));
+        let list = state.active_group_rooms_state().unwrap();
+        assert_eq!(list.rooms.len(), 2);
+        assert_eq!(list.error.as_deref(), Some(GROUP_ROOMS_ERROR_NEXT_PAGE));
+        state.group_rooms.entry(route.clone()).or_default().loading = true;
+        assert!(!state.apply_group_rooms_result(&route, 1, Ok(Vec::new())));
+        assert_eq!(state.active_group_rooms_state().unwrap().rooms.len(), 2);
+
+        // Non-advancing pagination is rejected by the shared protocol validator rather than
+        // looping; the worker maps it to the explicit next-page error.
+        for bad in [Some(0), Some(-1), Some(2)] {
+            assert!(
+                hermes_protocol::validate_group_list_next_offset(2, bad).is_err(),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            hermes_protocol::validate_group_list_next_offset(2, Some(5)),
+            Ok(Some(5))
+        );
+        assert_eq!(
+            hermes_protocol::validate_group_list_next_offset(2, None),
+            Ok(None)
+        );
+
+        // Selection binding is exact (connection, profile, room). Profile switch leaves the open
+        // binding untouched and never mixes the two profiles' room lists.
+        state.open_group_room("r1");
+        let binding = state.selected_group_room.clone().expect("selection");
+        assert_eq!(binding.connection_id, "conn-team");
+        assert_eq!(binding.profile, "team");
+        assert_eq!(binding.room_id, "r1");
+        assert!(state.is_group_room_selected(&route, "r1"));
+        state.switch_profile_state_inner("other");
+        let other_route = state.active_group_capabilities_route().unwrap();
+        assert_eq!(state.selected_group_room.as_ref(), Some(&binding));
+        assert!(!state.is_group_room_selected(&other_route, "r1"));
+        assert!(state.active_group_rooms_state().is_none());
+        state.profile = "team".to_owned();
+        state.connection_key = Some("conn-team".to_owned());
+        state.connection_instance = Some(7);
+        assert!(
+            state.is_group_room_selected(&state.active_group_capabilities_route().unwrap(), "r1")
+        );
+        assert_eq!(state.selected_group_room_room().unwrap().name, "One");
+
+        // A mere disappearance from a refresh does not end a room or clear the selection...
+        state.group_rooms_seq = 3;
+        state.group_capabilities.insert(
+            route.clone(),
+            GroupCapabilitiesStatus::Ready(assess_group_capabilities(
+                &gateway_group_capabilities_value(),
+            )),
+        );
+        assert!(state.apply_group_rooms_result(&route, 3, Ok(vec![two.clone()])));
+        assert_eq!(state.selected_group_room.as_ref(), Some(&binding));
+        assert_eq!(state.active_group_rooms_state().unwrap().rooms.len(), 1);
+
+        // ...only a matching finite tombstone removes the room, clears selection, and filters a
+        // stale list refresh that still contains it.
+        let mut tombstone: GroupTombstone = serde_json::from_value(json!({
+            "room_id": "r1", "disbanded_at": 5.0, "idempotent": false
+        }))
+        .unwrap();
+        let wrong_room = GroupRoomBinding {
+            room_id: "other".to_owned(),
+            ..binding.clone()
+        };
+        assert!(!state.confirm_group_room_disbanded(&wrong_room, &tombstone));
+        tombstone.disbanded_at = f64::NAN;
+        assert!(!state.confirm_group_room_disbanded(&binding, &tombstone));
+        tombstone.disbanded_at = 5.0;
+        assert!(state.confirm_group_room_disbanded(&binding, &tombstone));
+        assert!(state.selected_group_room.is_none());
+        assert!(
+            state
+                .active_group_rooms_state()
+                .unwrap()
+                .rooms
+                .iter()
+                .all(|room| room.room_id != "r1")
+        );
+        state.group_rooms_seq = 4;
+        state.group_capabilities.insert(
+            route.clone(),
+            GroupCapabilitiesStatus::Ready(assess_group_capabilities(
+                &gateway_group_capabilities_value(),
+            )),
+        );
+        assert!(state.apply_group_rooms_result(&route, 4, Ok(vec![one.clone(), two.clone()])));
+        assert!(
+            state
+                .active_group_rooms_state()
+                .unwrap()
+                .rooms
+                .iter()
+                .all(|room| room.room_id != "r1")
+        );
+
+        // Socket generation changes invalidate the in-flight reply and never overwrite a new route.
+        state.connection_instance = Some(8);
+        let new_route = state.active_group_capabilities_route().unwrap();
+        state.group_capabilities.insert(
+            new_route.clone(),
+            GroupCapabilitiesStatus::Ready(assess_group_capabilities(
+                &gateway_group_capabilities_value(),
+            )),
+        );
+        state.group_rooms_seq = 5;
+        assert!(state.apply_group_rooms_result(&new_route, 5, Ok(vec![two.clone()])));
+        assert!(!state.apply_group_rooms_result(&route, 5, Ok(vec![one.clone()])));
+        assert_eq!(
+            state.active_group_rooms_state().unwrap().rooms[0].room_id,
+            "r2"
+        );
+    }
+
+    #[test]
+    fn group_rooms_demo_selection_and_groups_changed_dedupe() {
+        let mut state = State::demo_scene("groups-sidebar");
+        let rooms = state.active_group_rooms_state().unwrap().rooms;
+        assert_eq!(rooms.len(), 2);
+        assert_eq!(rooms[0].name, "Release room");
+
+        // Clicking a room binds exactly default/demo/demo-release and opens the placeholder.
+        state.open_group_room("demo-release");
+        let binding = state.selected_group_room.clone().unwrap();
+        assert_eq!(binding.connection_id, "demo");
+        assert_eq!(binding.profile, "default");
+        assert_eq!(binding.room_id, "demo-release");
+        assert!(state.groups_open);
+        assert_eq!(
+            state.selected_group_room_room().unwrap().name,
+            "Release room"
+        );
+
+        // Switching profile in the background does not retarget the binding; switching back
+        // preserves the selection and its room.
+        state.select_profile("research");
+        assert_eq!(state.selected_group_room.as_ref(), Some(&binding));
+        assert_ne!(
+            state.active_group_capabilities_route().unwrap().profile,
+            "default"
+        );
+        assert!(!state.is_group_room_selected(
+            &state.active_group_capabilities_route().unwrap(),
+            "demo-release"
+        ));
+        state.select_profile("default");
+        let back_route = state.active_group_capabilities_route().unwrap();
+        assert_eq!(back_route.profile, "default");
+        assert!(state.is_group_room_selected(&back_route, "demo-release"));
+        assert_eq!(
+            state.selected_group_room_room().unwrap().name,
+            "Release room"
+        );
+
+        // New group chat row is a clear placeholder entry point (creation is a later task).
+        state.request_new_group_chat();
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Creating group chats")
+        );
+
+        // groups.changed routes per route and deduplicates broadcast_id; malformed payloads and
+        // duplicates don't trigger another list refresh.
+        let before = state.group_rooms_seq;
+        state.handle_groups_changed_event(&json!({
+            "room_ids": ["demo-release"], "broadcast_id": "epoch:1"
+        }));
+        assert!(state.group_rooms_seq > before);
+        let after_first = state.group_rooms_seq;
+        state.handle_groups_changed_event(&json!({
+            "room_ids": ["demo-release"], "broadcast_id": "epoch:1"
+        }));
+        assert_eq!(
+            state.group_rooms_seq, after_first,
+            "duplicate broadcast refreshed"
+        );
+        state.handle_groups_changed_event(&json!({"broadcast_id": "epoch:2"}));
+        assert!(state.group_rooms_seq > after_first);
+        let after_second = state.group_rooms_seq;
+        state.handle_groups_changed_event(&json!({"room_ids": 7}));
+        assert_eq!(state.group_rooms_seq, after_second);
+
+        // Demo empty/error fixtures and Retry behavior.
+        let empty = State::demo_scene("groups-sidebar-empty");
+        assert!(empty.active_group_rooms_state().unwrap().rooms.is_empty());
+        let mut error = State::demo_scene("groups-sidebar-error");
+        let error_state = error.active_group_rooms_state().unwrap();
+        assert_eq!(error_state.rooms.len(), 2);
+        assert!(error_state.error.is_some());
+        error.refresh_group_rooms();
+        let retried = error.active_group_rooms_state().unwrap();
+        assert!(retried.error.is_none());
+        assert_eq!(retried.rooms.len(), 2);
+
+        // Demo route rooms are isolated per profile; research starts without the default list.
+        let mut other = State::demo_scene("groups-sidebar");
+        other.select_profile("research");
+        let other_route = other.active_group_capabilities_route().unwrap();
+        assert_eq!(other_route.profile, "research");
+        assert!(other.active_group_rooms_state().is_none_or(|state| {
+            state
+                .rooms
+                .iter()
+                .all(|room| room.room_id != "demo-release")
+        }));
+    }
+
+    #[test]
+    fn group_room_list_backstop_refreshes_only_while_visible_and_current() {
+        assert_eq!(GROUP_ROOMS_BACKSTOP_DELAY, Duration::from_secs(10));
+        let mut state = live_group_capabilities_state();
+        state.phase = Phase::Ready;
+        state.group_capabilities.insert(
+            state.active_group_capabilities_route().unwrap(),
+            GroupCapabilitiesStatus::Ready(assess_group_capabilities(
+                &gateway_group_capabilities_value(),
+            )),
+        );
+        let (mut rt, _handle) = state_headless_runtime(state);
+        rt.frame(0.0);
+        let route = rt.state.active_group_capabilities_route().unwrap();
+        let seq = rt.state.group_rooms_seq + 1;
+        rt.state.group_rooms_seq = seq;
+        rt.state
+            .schedule_group_rooms_backstop(route.clone(), seq, Duration::from_millis(25));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            rt.frame(1.0 / 60.0);
+            if rt.state.group_rooms_seq != seq {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "group room list backstop did not run"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The backstop invoked refresh_group_rooms; without a client that settles with the safe
+        // not-connected error rather than raw transport text.
+        assert_eq!(
+            rt.state
+                .active_group_rooms_state()
+                .and_then(|state| state.error),
+            Some("Not connected to a gateway.".to_owned())
+        );
+
+        // Closing both the panel and sidebar cancels the scheduled backstop.
+        let mut state = live_group_capabilities_state();
+        state.group_capabilities.insert(
+            state.active_group_capabilities_route().unwrap(),
+            GroupCapabilitiesStatus::Ready(assess_group_capabilities(
+                &gateway_group_capabilities_value(),
+            )),
+        );
+        let (mut rt, handle) = state_headless_runtime(state);
+        rt.frame(0.0);
+        let route = rt.state.active_group_capabilities_route().unwrap();
+        let seq = rt.state.group_rooms_seq;
+        rt.state
+            .schedule_group_rooms_backstop(route, seq, Duration::from_millis(25));
+        rt.state.left_sidebar_open = false;
+        rt.state.groups_open = false;
+        let quiet_until = std::time::Instant::now() + Duration::from_millis(80);
+        while std::time::Instant::now() < quiet_until {
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rt.state.group_rooms_seq, seq);
         drop(rt);
         drop(handle);
     }

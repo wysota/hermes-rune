@@ -7815,3 +7815,160 @@ fn groups_capabilities_ready_panel_gates_methods_and_shows_seatable_profiles() {
     assert!(rt.find("groups-panel").is_some());
     assert!(rt.find("groups-capabilities-ready").is_some());
 }
+
+#[test]
+fn group_room_list_sidebar_renders_rooms_empty_error_loading_and_selection() {
+    use crate::state::{GroupCapabilitiesFailure, GroupCapabilitiesStatus, GroupRoomListState};
+
+    // Populated list with member counts, New group chat entry point and clickable room rows.
+    let mut rt = runtime(State::demo_scene("groups-sidebar"), true);
+    for key in [
+        "sidebar-groups",
+        "sidebar-groups-header",
+        "sidebar-groups-refresh",
+        "sidebar-groups-new",
+        "group-room-0",
+        "group-room-1",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("GROUP CHATS"), "{rendered}");
+    assert!(rendered.contains("New group chat"), "{rendered}");
+    assert!(rendered.contains("Release room"), "{rendered}");
+    assert!(rendered.contains("3 members"), "{rendered}");
+    assert!(rendered.contains("Research sync"), "{rendered}");
+    assert!(rendered.contains("2 members"), "{rendered}");
+    assert!(rt.find("sidebar-groups-empty").is_none());
+    assert!(rt.find("sidebar-groups-error").is_none());
+
+    // New group chat is an explicit placeholder entry point (creation is a later task).
+    click(&mut rt, "sidebar-groups-new");
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("Creating group chats is not available yet")
+    );
+
+    // Clicking a room binds its exact identity and opens the workspace placeholder; returning
+    // keeps the selected binding and row highlight.
+    click(&mut rt, "group-room-0");
+    assert!(rt.find("groups-panel").is_some());
+    assert!(rt.find("group-room-selection").is_some());
+    assert!(rt.find("group-room-selection-title").is_some());
+    assert!(rt.find("group-room-selection-binding").is_some());
+    let selection = rt.state.selected_group_room.clone().expect("selected room");
+    assert_eq!(selection.connection_id, "demo");
+    assert_eq!(selection.profile, "default");
+    assert_eq!(selection.room_id, "demo-release");
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Open group chat: Release room"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("default · demo · demo-release"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("room workspace and transcript will appear here"),
+        "{rendered}"
+    );
+    click(&mut rt, "groups-back-to-app");
+    assert!(rt.find("groups-panel").is_none());
+    assert_eq!(rt.state.selected_group_room, Some(selection));
+    assert!(rt.find("group-room-0").is_some());
+
+    // Empty state is explicit (no rows, no error).
+    let empty = runtime(State::demo_scene("groups-sidebar-empty"), true);
+    assert!(empty.find("sidebar-groups-empty").is_some());
+    assert!(empty.find("sidebar-groups-new").is_some());
+    assert!(empty.find("group-room-0").is_none());
+    assert!(empty.find("sidebar-groups-error").is_none());
+    assert!(empty.find("sidebar-groups-loading").is_none());
+
+    // Initial/loading state shows the loading row, not the empty state.
+    let mut loading = State::demo_scene("groups-sidebar-empty");
+    loading.seed_group_rooms_state_for_test(GroupRoomListState {
+        rooms: Vec::new(),
+        loading: true,
+        loaded: false,
+        error: None,
+    });
+    let loading = runtime(loading, true);
+    assert!(loading.find("sidebar-groups-loading").is_some());
+    assert!(loading.find("sidebar-groups-empty").is_none());
+    assert!(loading.find("sidebar-groups-error").is_none());
+
+    // Error keeps the last good list, shows a safe message + Retry; Retry clears the error.
+    let mut rt = runtime(State::demo_scene("groups-sidebar-error"), true);
+    assert!(rt.find("sidebar-groups-error").is_some());
+    assert!(rt.find("sidebar-groups-retry").is_some());
+    assert!(rt.find("group-room-0").is_some());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Could not load group chats from the gateway."),
+        "{rendered}"
+    );
+    click(&mut rt, "sidebar-groups-retry");
+    assert!(rt.find("sidebar-groups-error").is_none());
+    assert!(rt.find("group-room-0").is_some());
+    assert!(rt.find("sidebar-groups-refresh").is_some());
+
+    // Light theme renders the same group section.
+    let light = runtime(State::demo_scene("groups-sidebar"), false);
+    assert!(light.find("sidebar-groups").is_some());
+    assert!(light.find("group-room-0").is_some());
+
+    // Capability checking/unavailable states in the sidebar suppress room actions and offer Retry.
+    let mut checking = State::demo_scene("groups-sidebar");
+    checking.groups_open = false;
+    checking.seed_group_capabilities_status_for_test(GroupCapabilitiesStatus::Checking);
+    let checking = runtime(checking, true);
+    assert!(checking.find("sidebar-groups-checking").is_some());
+    assert!(checking.find("sidebar-groups-new").is_none());
+    assert!(checking.find("group-room-0").is_none());
+
+    let mut unavailable = State::demo_scene("groups-sidebar");
+    unavailable.groups_open = false;
+    unavailable.seed_group_capabilities_status_for_test(GroupCapabilitiesStatus::Unavailable(
+        GroupCapabilitiesFailure::DriverUnavailable,
+    ));
+    let mut rt = runtime(unavailable, true);
+    assert!(rt.find("sidebar-groups-error").is_some());
+    assert!(rt.find("sidebar-groups-retry").is_some());
+    assert!(rt.find("sidebar-groups-new").is_none());
+    assert!(rt.find("group-room-0").is_none());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("group chat driver is not running or is outdated"),
+        "{rendered}"
+    );
+    click(&mut rt, "sidebar-groups-retry");
+    // Demo Retry on an unavailable capability moves through checking without offering actions.
+    assert!(rt.find("sidebar-groups-checking").is_some());
+    assert!(rt.find("sidebar-groups-new").is_none());
+    assert!(rt.find("group-room-0").is_none());
+}
