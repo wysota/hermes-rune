@@ -172,6 +172,88 @@ impl AttachmentPolicy {
     }
 }
 
+/// Maximum accepted artifact source string length before any fetch/load attempt.
+pub const MAX_ARTIFACT_SOURCE_BYTES: usize = 2_048;
+/// Maximum accepted embedded `data:` image URL length for session artifacts.
+pub const MAX_ARTIFACT_DATA_URL_BYTES: usize = 8 * 1024 * 1024;
+
+/// Safe validation failure for one session artifact source. Messages are static and never echo
+/// the rejected source/path/content.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArtifactSourceError {
+    Empty,
+    TooLong,
+    DataTooLarge,
+    UnsupportedScheme,
+    UnsupportedDataType,
+    Unsafe(String),
+}
+
+impl std::fmt::Display for ArtifactSourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Empty => f.write_str("Artifact source is empty."),
+            Self::TooLong => f.write_str("Artifact source path is too long."),
+            Self::DataTooLarge => f.write_str("Embedded artifact image data is too large."),
+            Self::UnsupportedScheme => {
+                f.write_str("Artifact source scheme is not supported for preview or download.")
+            }
+            Self::UnsupportedDataType => {
+                f.write_str("Embedded artifact type is not a supported safe image.")
+            }
+            Self::Unsafe(reason) => write!(f, "Unsafe artifact source: {reason}"),
+        }
+    }
+}
+
+impl std::error::Error for ArtifactSourceError {}
+
+/// Validate and normalize a session artifact source before preview or download. Accepts local
+/// paths, `http(s)` URLs, `attachment:` preview keys and embedded PNG/JPEG/GIF/WebP `data:` images;
+/// rejects unknown schemes, `..` traversal/control characters (via [`AttachmentPolicy`]), empty or
+/// oversized sources and unsafe embedded types. Embedded SVG/HTML/other data is never accepted.
+pub fn validate_artifact_source(source: &str) -> Result<String, ArtifactSourceError> {
+    let trimmed = source.trim();
+    if trimmed.is_empty() {
+        return Err(ArtifactSourceError::Empty);
+    }
+    let normalized = normalize_source(trimmed);
+    if normalized.is_empty() {
+        return Err(ArtifactSourceError::Empty);
+    }
+    let lower = normalized.to_ascii_lowercase();
+    if let Some(data_tail) = lower.strip_prefix("data:") {
+        if normalized.len() > MAX_ARTIFACT_DATA_URL_BYTES {
+            return Err(ArtifactSourceError::DataTooLarge);
+        }
+        let mime = data_tail.split([',', ';']).next().unwrap_or_default();
+        let allowed = matches!(
+            mime,
+            "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp"
+        );
+        if !allowed {
+            return Err(ArtifactSourceError::UnsupportedDataType);
+        }
+    } else if trimmed.len() > MAX_ARTIFACT_SOURCE_BYTES {
+        return Err(ArtifactSourceError::TooLong);
+    } else if let Some(colon) = lower.find(':') {
+        let scheme = &lower[..colon];
+        if colon > 0
+            && scheme
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.'))
+            && scheme.len() > 1
+            && !matches!(scheme, "http" | "https" | "attachment")
+        {
+            return Err(ArtifactSourceError::UnsupportedScheme);
+        }
+    }
+    AttachmentPolicy::default()
+        .validate_media_source(&normalized)
+        .map_err(|error| ArtifactSourceError::Unsafe(error.to_string()))?;
+    Ok(normalized)
+}
+
 pub fn extension(path: &str) -> Option<String> {
     let without_query = path.split(['?', '#']).next().unwrap_or(path);
     let name = without_query
@@ -925,6 +1007,69 @@ mod tests {
         assert!(matches!(
             policy.validate_media_source(""),
             Err(AttachmentPolicyError::UnsafeSource(_))
+        ));
+    }
+
+    #[test]
+    fn artifact_source_policy_rejects_unsafe_schemes_traversal_and_limits() {
+        for safe in [
+            "/tmp/chart.png",
+            "https://example.test/report.pdf",
+            "attachment:7",
+            "data:image/png;base64,iVBORw0KGgo=",
+            "file:///tmp/cat.webp",
+        ] {
+            assert!(validate_artifact_source(safe).is_ok(), "safe source {safe}");
+        }
+        assert_eq!(
+            validate_artifact_source("file:///tmp/cat.webp").unwrap(),
+            "/tmp/cat.webp"
+        );
+        assert_eq!(
+            validate_artifact_source("   "),
+            Err(ArtifactSourceError::Empty)
+        );
+        assert_eq!(
+            validate_artifact_source(&"a".repeat(MAX_ARTIFACT_SOURCE_BYTES + 1)),
+            Err(ArtifactSourceError::TooLong)
+        );
+        assert_eq!(
+            validate_artifact_source(&format!(
+                "data:image/png;base64,{}",
+                "A".repeat(MAX_ARTIFACT_DATA_URL_BYTES)
+            )),
+            Err(ArtifactSourceError::DataTooLarge)
+        );
+        for unsafe_source in [
+            "javascript:alert(1)",
+            "vbscript:msgbox(1)",
+            "blob:https://example/123",
+            "ftp://example.test/file.png",
+            "ssh://host/path",
+            "data:text/html;base64,AAAA",
+            "data:image/svg+xml;base64,AAAA",
+            "data:application/pdf;base64,AAAA",
+            "/tmp/../secret.png",
+            "/tmp/line\nbreak.png",
+        ] {
+            let error = validate_artifact_source(unsafe_source).unwrap_err();
+            let message = error.to_string();
+            assert!(!message.is_empty());
+            assert!(!message.contains("alert"));
+            assert!(!message.contains("secret.png"));
+            assert!(!message.contains("\n"));
+        }
+        assert!(matches!(
+            validate_artifact_source("data:image/svg+xml;base64,AAAA"),
+            Err(ArtifactSourceError::UnsupportedDataType)
+        ));
+        assert!(matches!(
+            validate_artifact_source("javascript:alert(1)"),
+            Err(ArtifactSourceError::UnsupportedScheme)
+        ));
+        assert!(matches!(
+            validate_artifact_source("/tmp/../secret.png"),
+            Err(ArtifactSourceError::Unsafe(_))
         ));
     }
 }

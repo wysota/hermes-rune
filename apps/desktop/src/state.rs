@@ -1066,6 +1066,10 @@ pub enum RightSidebarTab {
         id: u64,
         name: String,
     },
+    /// Session artifact gallery (images/files produced by the selected session).
+    Artifacts {
+        id: u64,
+    },
 }
 
 /// App-level context menu opened on a chat image, anchored to the image element.
@@ -1783,6 +1787,51 @@ impl GroupCreatePlanSignature {
             seatable_profiles: assessment.seatable_profiles.clone(),
         }
     }
+}
+
+pub const MAX_SESSION_ARTIFACTS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactKind {
+    Image,
+    File,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArtifactOrigin {
+    Assistant,
+    Tool,
+    Attachment,
+}
+
+impl ArtifactOrigin {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Assistant => "Assistant",
+            Self::Tool => "Tool",
+            Self::Attachment => "Attachment",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArtifactStatus {
+    ImageReady,
+    ImageLoading,
+    ImageError(String),
+    File,
+    Rejected(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionArtifact {
+    pub id: usize,
+    pub name: String,
+    pub source: String,
+    pub kind: ArtifactKind,
+    pub origin: ArtifactOrigin,
+    pub binary: bool,
+    pub status: ArtifactStatus,
 }
 
 pub struct State {
@@ -5574,6 +5623,7 @@ impl State {
                     | RightSidebarTab::Diagram { .. }
                     | RightSidebarTab::Files { .. }
                     | RightSidebarTab::FilePreview { .. }
+                    | RightSidebarTab::Artifacts { .. }
             )
         {
             return false;
@@ -5597,6 +5647,253 @@ impl State {
         self.right_sidebar_active = self.right_sidebar_active.min(last);
         self.image_context_menu = None;
         true
+    }
+
+    /// Open (or focus) the session artifact gallery tab and make sure image previews are synced.
+    pub fn open_artifacts_tab(&mut self) {
+        if let Some(index) = self
+            .right_sidebar_tabs
+            .iter()
+            .position(|tab| matches!(tab, RightSidebarTab::Artifacts { .. }))
+        {
+            self.right_sidebar_open = true;
+            self.right_sidebar_active = index;
+            self.sync_media();
+            return;
+        }
+        let id = self.next_right_sidebar_tab_id;
+        self.next_right_sidebar_tab_id = self.next_right_sidebar_tab_id.wrapping_add(1);
+        self.right_sidebar_tabs
+            .push(RightSidebarTab::Artifacts { id });
+        self.right_sidebar_active = self.right_sidebar_tabs.len() - 1;
+        self.right_sidebar_open = true;
+        self.image_context_menu = None;
+        self.sync_media();
+    }
+
+    /// Refresh artifact image previews from the selected session's current transcript.
+    pub fn refresh_session_artifacts(&mut self) {
+        self.sync_media();
+    }
+
+    /// Derived gallery of images, files and attachments produced by the currently selected
+    /// session. Unsafe sources are retained as rejected placeholders with static reasons (their
+    /// raw source is never stored); duplicate sources are collapsed in transcript order.
+    pub fn session_artifacts(&self) -> Vec<SessionArtifact> {
+        struct Candidate {
+            source: String,
+            name: Option<String>,
+            origin: ArtifactOrigin,
+        }
+        let mut candidates: Vec<Candidate> = Vec::new();
+        let mut push = |source: String, name: Option<String>, origin: ArtifactOrigin| {
+            let source = source.trim().to_owned();
+            if !source.is_empty() {
+                candidates.push(Candidate {
+                    source,
+                    name,
+                    origin,
+                });
+            }
+        };
+        for entry in self.timeline.entries() {
+            match entry.role {
+                hermes_protocol::EntryRole::Assistant => {
+                    for block in crate::markdown::parse_blocks(&entry.text) {
+                        match block {
+                            crate::markdown::Block::Media { path }
+                            | crate::markdown::Block::Image { url: path, .. }
+                            | crate::markdown::Block::Preview { target: path, .. } => {
+                                push(path, None, ArtifactOrigin::Assistant);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                hermes_protocol::EntryRole::Tool => {
+                    if let Some(source) = crate::tool_content::image_source(entry) {
+                        push(source, None, ArtifactOrigin::Tool);
+                    }
+                    for block in crate::markdown::parse_blocks(&entry.text) {
+                        if let crate::markdown::Block::Media { path } = block {
+                            push(path, None, ArtifactOrigin::Tool);
+                        }
+                    }
+                }
+                hermes_protocol::EntryRole::User => {
+                    for (index, label) in entry.attachments.iter().enumerate() {
+                        let preview = entry
+                            .attachment_previews
+                            .get(index)
+                            .map(String::as_str)
+                            .map(str::trim)
+                            .filter(|preview| !preview.is_empty());
+                        if let Some(preview) = preview {
+                            push(
+                                preview.to_owned(),
+                                Some(label.clone()),
+                                ArtifactOrigin::Attachment,
+                            );
+                        } else if !label.trim().is_empty() {
+                            push(
+                                label.clone(),
+                                Some(label.clone()),
+                                ArtifactOrigin::Attachment,
+                            );
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut artifacts = Vec::new();
+        let mut seen = HashSet::new();
+        for candidate in candidates {
+            if artifacts.len() >= MAX_SESSION_ARTIFACTS {
+                break;
+            }
+            let dedupe_key = candidate.source.trim().to_owned();
+            if !seen.insert(dedupe_key) {
+                continue;
+            }
+            let id = artifacts.len();
+            match crate::media::validate_artifact_source(&candidate.source) {
+                Ok(normalized) => {
+                    let name = candidate
+                        .name
+                        .as_deref()
+                        .map(sanitize_artifact_name)
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or_else(|| {
+                            sanitize_artifact_name(&crate::media::display_name(&normalized))
+                        });
+                    let name = if name.is_empty() {
+                        "Artifact".to_owned()
+                    } else {
+                        name
+                    };
+                    if (candidate.origin == ArtifactOrigin::Attachment
+                        && candidate.source.starts_with("attachment:"))
+                        || artifact_is_preview_image(&normalized)
+                    {
+                        let status = if normalized.starts_with("data:") {
+                            match hermes_protocol::decode_data_url(&normalized) {
+                                Ok(bytes) if crate::media::is_supported_image_bytes(&bytes) => {
+                                    self.artifact_image_status(&normalized)
+                                }
+                                _ => ArtifactStatus::Rejected(
+                                    "Embedded image data is damaged or unsupported.".to_owned(),
+                                ),
+                            }
+                        } else if normalized.starts_with("attachment:") {
+                            match self.artifact_image_status(&normalized) {
+                                ArtifactStatus::ImageLoading => ArtifactStatus::ImageError(
+                                    "Artifact preview is no longer available.".to_owned(),
+                                ),
+                                other => other,
+                            }
+                        } else {
+                            self.artifact_image_status(&normalized)
+                        };
+                        artifacts.push(SessionArtifact {
+                            id,
+                            name,
+                            source: normalized,
+                            kind: ArtifactKind::Image,
+                            origin: candidate.origin,
+                            binary: false,
+                            status,
+                        });
+                    } else {
+                        let binary = artifact_is_binary(&normalized);
+                        artifacts.push(SessionArtifact {
+                            id,
+                            name,
+                            source: normalized,
+                            kind: ArtifactKind::File,
+                            origin: candidate.origin,
+                            binary,
+                            status: ArtifactStatus::File,
+                        });
+                    }
+                }
+                Err(error) => {
+                    artifacts.push(SessionArtifact {
+                        id,
+                        name: "Unsupported artifact".to_owned(),
+                        source: String::new(),
+                        kind: ArtifactKind::File,
+                        origin: candidate.origin,
+                        binary: false,
+                        status: ArtifactStatus::Rejected(error.to_string()),
+                    });
+                }
+            }
+        }
+        artifacts
+    }
+
+    fn artifact_image_status(&self, source: &str) -> ArtifactStatus {
+        match self.media_entry_for_profile(&self.profile, source) {
+            Some(entry) if matches!(entry.status, crate::media::MediaStatus::Ready(_)) => {
+                ArtifactStatus::ImageReady
+            }
+            Some(entry) if matches!(entry.status, crate::media::MediaStatus::Failed(_)) => {
+                ArtifactStatus::ImageError("Could not load image artifact.".to_owned())
+            }
+            _ => ArtifactStatus::ImageLoading,
+        }
+    }
+
+    /// Retry one failed/missing image artifact preview by clearing its cache entry and resyncing.
+    pub fn retry_session_artifact(&mut self, index: usize) -> bool {
+        let Some(artifact) = self.session_artifacts().into_iter().find(|a| a.id == index) else {
+            return false;
+        };
+        if artifact.kind != ArtifactKind::Image
+            || artifact.source.is_empty()
+            || artifact.source.starts_with("attachment:")
+            || artifact.source.starts_with("data:")
+            || !matches!(artifact.status, ArtifactStatus::ImageError(_))
+        {
+            return false;
+        }
+        let profile = self.profile.clone();
+        let instance = self
+            .route_for_media_profile(&profile)
+            .map(|route| route.instance());
+        let key = crate::media::media_cache_key(&artifact.source, Some(&profile), instance);
+        self.media.remove(&key);
+        self.media.remove(&artifact.source);
+        self.sync_media();
+        true
+    }
+
+    /// Save one accepted artifact through the existing image save / media download path.
+    pub fn save_session_artifact(&mut self, index: usize, path: &std::path::Path) -> bool {
+        let Some(artifact) = self.session_artifacts().into_iter().find(|a| a.id == index) else {
+            return false;
+        };
+        match artifact.kind {
+            ArtifactKind::Image => {
+                if !matches!(artifact.status, ArtifactStatus::ImageReady) {
+                    return false;
+                }
+                if self.media_image_bytes(&artifact.source).is_some() {
+                    self.save_media_image(&artifact.source, path);
+                } else {
+                    self.download_media_asset(&artifact.source, path);
+                }
+                true
+            }
+            ArtifactKind::File => {
+                if matches!(artifact.status, ArtifactStatus::Rejected(_)) {
+                    return false;
+                }
+                self.download_media_asset(&artifact.source, path);
+                true
+            }
+        }
     }
 
     /// Add (or focus, when the same image is already open) an image tab in the right sidebar and
@@ -11194,6 +11491,11 @@ impl State {
     pub fn download_media_asset(&mut self, source: &str, path: &std::path::Path) {
         let source = source.trim().to_owned();
         let path = path.to_path_buf();
+        if let Err(error) = crate::media::AttachmentPolicy::default().validate_media_source(&source)
+        {
+            self.error = Some(format!("Could not download file: {error}"));
+            return;
+        }
         if source.starts_with("data:") {
             match decode_data_url(&source) {
                 Ok(bytes) => self.finish_media_download(Ok(bytes), &path),
@@ -11429,7 +11731,6 @@ impl State {
                 }
             }
         }
-        let source_policy = crate::media::AttachmentPolicy::default();
         for (path, session_id, profile) in paths {
             let instance = self
                 .route_for_media_profile(&profile)
@@ -11442,7 +11743,7 @@ impl State {
             {
                 continue;
             }
-            if let Err(error) = source_policy.validate_media_source(&path) {
+            if let Err(error) = crate::media::validate_artifact_source(&path) {
                 self.media.insert_failed(&cache_key, error.to_string());
                 continue;
             }
@@ -21402,7 +21703,7 @@ impl State {
                         .to_owned(),
                 );
             }
-            "media" => {
+            "media" | "artifacts" => {
                 state.selected = Some("demo-rust".to_owned());
                 state.runtime_session = Some("demo-runtime".to_owned());
                 state.title = "Media rendering".to_owned();
@@ -21411,6 +21712,9 @@ impl State {
                     "/home/wysota/.hermes/cache/scratch/cat.jpg",
                     include_bytes!("../../../fixtures/demo-cat.png"),
                 );
+                if name == "artifacts" {
+                    state.open_artifacts_tab();
+                }
                 state.draft = TextEdit::new("Show me another picture");
             }
             "light" => {
@@ -23224,6 +23528,90 @@ fn demo_model_providers() -> Vec<ModelProvider> {
             },
         },
     ]
+}
+
+fn sanitize_artifact_name(name: &str) -> String {
+    name.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(120)
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+fn artifact_is_preview_image(source: &str) -> bool {
+    let lower = source.to_ascii_lowercase();
+    if lower.starts_with("data:") {
+        return lower.starts_with("data:image/png")
+            || lower.starts_with("data:image/jpeg")
+            || lower.starts_with("data:image/jpg")
+            || lower.starts_with("data:image/gif")
+            || lower.starts_with("data:image/webp");
+    }
+    matches!(
+        crate::media::extension(source).as_deref(),
+        Some("png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "avif")
+    )
+}
+
+fn artifact_is_binary(source: &str) -> bool {
+    matches!(
+        crate::media::extension(source).as_deref(),
+        Some(
+            "pdf"
+                | "zip"
+                | "gz"
+                | "tgz"
+                | "tar"
+                | "bz2"
+                | "xz"
+                | "7z"
+                | "rar"
+                | "docx"
+                | "doc"
+                | "xlsx"
+                | "xls"
+                | "pptx"
+                | "ppt"
+                | "odt"
+                | "ods"
+                | "odp"
+                | "epub"
+                | "mp3"
+                | "wav"
+                | "ogg"
+                | "opus"
+                | "flac"
+                | "m4a"
+                | "aac"
+                | "aiff"
+                | "wma"
+                | "mp4"
+                | "webm"
+                | "mov"
+                | "mkv"
+                | "avi"
+                | "m4v"
+                | "exe"
+                | "bin"
+                | "dll"
+                | "so"
+                | "dylib"
+                | "wasm"
+                | "class"
+                | "jar"
+                | "apk"
+                | "ipa"
+                | "dmg"
+                | "iso"
+                | "ttf"
+                | "otf"
+                | "woff"
+                | "woff2"
+                | "svg"
+                | "svgz"
+        )
+    )
 }
 
 fn group_create_intent_key(
@@ -35392,5 +35780,160 @@ mod tests {
             state.group_create_plan_error()
         );
         assert_eq!(state.group_create_name.text, "Team sync");
+    }
+
+    #[test]
+    fn session_artifacts_collect_gallery_reject_unsafe_sources_and_save_safely() {
+        let fixture = include_bytes!("../../../fixtures/demo-cat.png");
+        let mut state = State::demo_scene("empty");
+        state.selected = Some("demo-session".to_owned());
+        state.timeline.add_user_message_with_attachments(
+            "See attached",
+            vec!["notes.txt".to_owned(), "cat.png".to_owned()],
+            vec![String::new(), "attachment:7".to_owned()],
+            Some(1.0),
+        );
+        state.media.preload_fixture("attachment:7", fixture);
+        state.media.preload_fixture("/tmp/chart.png", fixture);
+        state.media.preload_fixture("/tmp/tool.png", fixture);
+        state.timeline.apply_event(&GatewayEvent::new(
+            "message.complete",
+            Some("demo-runtime"),
+            json!({
+                "text": "Chart\nMEDIA:/tmp/chart.png\nReport\nMEDIA:/tmp/report.pdf\nBad scheme\nMEDIA:ftp://example.test/evil.png\nBad path\nMEDIA:/tmp/../secret.png"
+            }),
+        ));
+        state.timeline.apply_event(&GatewayEvent::new(
+            "tool.start",
+            Some("demo-runtime"),
+            json!({
+                "tool_id": "vision-1",
+                "name": "vision_analyze",
+                "args": {"image_url": "/tmp/tool.png", "question": "what?"}
+            }),
+        ));
+        state.timeline.apply_event(&GatewayEvent::new(
+            "tool.complete",
+            Some("demo-runtime"),
+            json!({
+                "tool_id": "vision-1",
+                "name": "vision_analyze",
+                "args": {"image_url": "/tmp/tool.png", "question": "what?"},
+                "result": {"success": true, "analysis": "A cat."},
+                "is_error": false
+            }),
+        ));
+        state.timeline.apply_event(&GatewayEvent::new(
+            "message.complete",
+            Some("demo-runtime"),
+            json!({"text": "Missing\nMEDIA:/tmp/missing.png"}),
+        ));
+        state
+            .media
+            .insert_failed("/tmp/missing.png", "network secret detail".to_owned());
+        // Sync attempts never auto-load a rejected scheme/traversal source; it is marked failed.
+        state.sync_media();
+        assert!(matches!(
+            state
+                .media_entry_for_profile("default", "ftp://example.test/evil.png")
+                .map(|entry| &entry.status),
+            Some(crate::media::MediaStatus::Failed(_))
+        ));
+        assert!(matches!(
+            state
+                .media_entry_for_profile("default", "/tmp/../secret.png")
+                .map(|entry| &entry.status),
+            Some(crate::media::MediaStatus::Failed(_))
+        ));
+
+        let artifacts = state.session_artifacts();
+        assert_eq!(artifacts.len(), 8, "{artifacts:?}");
+        assert_eq!(artifacts[0].name, "notes.txt");
+        assert_eq!(artifacts[0].kind, ArtifactKind::File);
+        assert_eq!(artifacts[0].origin, ArtifactOrigin::Attachment);
+        assert_eq!(artifacts[0].status, ArtifactStatus::File);
+        assert!(!artifacts[0].binary);
+        assert_eq!(artifacts[1].name, "cat.png");
+        assert_eq!(artifacts[1].kind, ArtifactKind::Image);
+        assert_eq!(artifacts[1].origin, ArtifactOrigin::Attachment);
+        assert_eq!(artifacts[1].status, ArtifactStatus::ImageReady);
+        assert_eq!(artifacts[2].name, "chart.png");
+        assert_eq!(artifacts[2].origin, ArtifactOrigin::Assistant);
+        assert_eq!(artifacts[2].status, ArtifactStatus::ImageReady);
+        assert_eq!(artifacts[3].name, "report.pdf");
+        assert_eq!(artifacts[3].kind, ArtifactKind::File);
+        assert!(artifacts[3].binary);
+        assert_eq!(artifacts[4].name, "Unsupported artifact");
+        assert_eq!(
+            artifacts[4].source, "",
+            "rejected source must not be retained"
+        );
+        assert!(matches!(artifacts[4].status, ArtifactStatus::Rejected(_)));
+        assert!(matches!(artifacts[5].status, ArtifactStatus::Rejected(_)));
+        assert_eq!(artifacts[6].name, "tool.png");
+        assert_eq!(artifacts[6].origin, ArtifactOrigin::Tool);
+        assert_eq!(artifacts[6].status, ArtifactStatus::ImageReady);
+        assert_eq!(artifacts[7].name, "missing.png");
+        assert_eq!(
+            artifacts[7].status,
+            ArtifactStatus::ImageError("Could not load image artifact.".to_owned())
+        );
+        let errors: Vec<String> = artifacts
+            .iter()
+            .filter_map(|a| match &a.status {
+                ArtifactStatus::Rejected(reason) => Some(reason.clone()),
+                _ => None,
+            })
+            .collect();
+        for error in &errors {
+            assert!(!error.contains("ftp://") && !error.contains("secret.png"));
+        }
+
+        // Rejected artifacts cannot be saved/downloaded; unsafe download paths are refused.
+        assert!(!state.save_session_artifact(4, &std::env::temp_dir().join("unused-artifact")));
+        let blocked_path =
+            std::env::temp_dir().join(format!("hermes-unsafe-artifact-{}.bin", std::process::id()));
+        state.download_media_asset("javascript:alert(1)/x.png", &blocked_path);
+        assert!(
+            state
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Could not download file")
+        );
+        assert!(!blocked_path.exists());
+
+        // A ready image artifact saves its original bytes through the existing save path.
+        let out =
+            std::env::temp_dir().join(format!("hermes-artifact-save-{}.png", std::process::id()));
+        assert!(state.save_session_artifact(2, &out));
+        assert_eq!(std::fs::read(&out).unwrap(), fixture);
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Image saved to")
+        );
+        let _ = std::fs::remove_file(&out);
+
+        // Retrying a failed/missing image clears the failed media entry and marks it loading
+        // again (the next sync attempt runs without a blocking UI wait).
+        assert!(state.retry_session_artifact(7));
+        let after = state.session_artifacts();
+        assert_eq!(after[7].status, ArtifactStatus::ImageLoading);
+        assert!(!state.retry_session_artifact(4));
+
+        // Opening the artifacts tab is idempotent and keeps the right sidebar open.
+        state.open_artifacts_tab();
+        assert_eq!(
+            state
+                .right_sidebar_tabs()
+                .iter()
+                .filter(|tab| matches!(tab, RightSidebarTab::Artifacts { .. }))
+                .count(),
+            1
+        );
+        assert!(state.right_sidebar_open());
     }
 }

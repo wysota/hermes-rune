@@ -358,6 +358,7 @@ fn main() {
             ("agent-mcp", |s| *s = State::demo_scene("agent-mcp")),
             ("attachments", |s| *s = State::demo_scene("attachments")),
             ("media", |s| *s = State::demo_scene("media")),
+            ("artifacts", |s| *s = State::demo_scene("artifacts")),
             ("streaming", |s| *s = State::demo_scene("streaming")),
             ("empty", |s| *s = State::demo_scene("empty")),
             ("connecting", |s| *s = State::demo_scene("connecting")),

@@ -70,6 +70,19 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Session artifact gallery in the right sidebar: a closable **Artifacts** tab (also opened from the
+  right-sidebar header **Artifacts** button, and shown by the `artifacts` demo scene) derives
+  the selected session's artifacts from assistant `MEDIA:`/Markdown image/preview blocks, tool
+  vision images and user attachments, exposing thumbnails, click-to-preview full images, Save via
+  the existing image-save/`download_media_asset` path, explicit empty/loading/error/Retry states
+  and an idempotent tab opener. New artifact source policy validates schemes/traversal/control
+  characters and source/data limits before preview or download: only local paths, HTTP(S),
+  `attachment:` previews and PNG/JPEG/GIF/WebP `data:` images are accepted; unsafe schemes,
+  traversal and oversized/damaged embedded data become static rejected placeholders without
+  showing/retaining the raw source, binary files are download-only, and image-sync now uses the
+  same strict validation so rejected resources are never auto-fetched. Includes media policy,
+  state extraction/save/retry tests, headless gallery/empty/error/save tests and render/tree
+  `target/artifacts.png` / `target/artifacts-tree.json` for `--scene artifacts`.
 - Gateway group chat creation dialog and idempotent create flow: **New group chat** now opens a
   modal with a searchable picker of 2–6 bots on the current connection (filtered by
   `seatable_profiles`, with a clear note that bots on other computers/peer support are coming),

@@ -8675,3 +8675,151 @@ fn settings_and_agent_navigation_use_distinct_icons_and_one_escape_hint() {
         "the old Escape hint wording must be gone"
     );
 }
+
+#[test]
+fn artifact_gallery_lists_previews_saves_files_and_rejects_bad_sources() {
+    let fixture = include_bytes!("../../../fixtures/demo-cat.png");
+    let mut rt = runtime(State::demo_scene("artifacts"), true);
+    assert!(rt.find("right-sidebar-artifacts").is_some());
+    assert!(rt.find("artifacts-title").is_some());
+    assert!(rt.find("artifacts-count").is_some());
+    assert!(rt.find("artifact-0").is_some());
+    assert!(rt.find("artifact-0-name").is_some());
+    assert!(rt.find("artifact-0-preview").is_some());
+    assert!(rt.find("artifact-0-save").is_some());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("cat.jpg"), "{rendered}");
+    assert!(rendered.contains("IMAGE · Assistant"), "{rendered}");
+    assert!(
+        rendered.contains("1 artifact from this session"),
+        "{rendered}"
+    );
+
+    // Save the ready image artifact through the existing save path.
+    let path = std::env::temp_dir().join(format!(
+        "hermes-rune-artifact-test-{}-{}.png",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    click(&mut rt, "artifact-0-save");
+    rt.resolve_file_dialog(Some(path.clone()))
+        .expect("resolve artifact save dialog");
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(std::fs::read(&path).expect("saved artifact"), fixture);
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("Image saved to")
+    );
+    let _ = std::fs::remove_file(&path);
+
+    // Clicking the thumbnail opens the full image preview overlay.
+    click(&mut rt, "artifact-0-preview");
+    assert!(rt.state.image_viewer.is_some());
+    rt.update(|s, tx| {
+        s.close_image_viewer();
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.image_viewer.is_none());
+
+    // Mixed artifacts: image, binary file, rejected unsafe source and missing/corrupt image.
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-session".to_owned());
+    state.media.preload_fixture("/tmp/chart.png", fixture);
+    state
+        .media
+        .insert_failed("/tmp/missing.png", "network secret detail".to_owned());
+    state.timeline.apply_event(&GatewayEvent::new(
+        "message.complete",
+        Some("demo-runtime"),
+        json!({
+            "text": "Chart\nMEDIA:/tmp/chart.png\nReport\nMEDIA:/tmp/report.pdf\nBad\nMEDIA:ftp://example.test/evil.png\nMissing\nMEDIA:/tmp/missing.png"
+        }),
+    ));
+    state.open_artifacts_tab();
+    let mut rt = runtime(state, true);
+    let artifacts = rt.state.session_artifacts();
+    assert_eq!(artifacts.len(), 4, "{artifacts:?}");
+    assert!(rt.find("right-sidebar-artifacts").is_some());
+    assert!(rt.find("artifact-0-preview").is_some());
+    assert!(rt.find("artifact-0-save").is_some());
+    assert!(rt.find("artifact-1-file").is_some());
+    assert!(rt.find("artifact-1-save").is_some());
+    assert!(rt.find("artifact-2-rejected").is_some());
+    assert!(rt.find("artifact-2-save").is_none());
+    assert!(rt.find("artifact-3-error").is_some());
+    assert!(rt.find("artifact-3-retry").is_some());
+    assert!(rt.find("artifact-3-save").is_none());
+    let text_for = |key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .and_then(|element| element.text)
+            .unwrap_or_default()
+    };
+    assert!(
+        text_for("artifact-1-file").contains("Binary artifact — preview disabled"),
+        "{}",
+        text_for("artifact-1-file")
+    );
+    let rejected_text = text_for("artifact-2-rejected");
+    let rejected_name = text_for("artifact-2-name");
+    assert!(
+        rejected_text.contains("Unsupported artifact"),
+        "{rejected_text}"
+    );
+    assert_eq!(rejected_name, "Unsupported artifact");
+    assert!(
+        !rejected_text.contains("ftp://"),
+        "unsafe source leaked: {rejected_text}"
+    );
+    assert!(!rejected_text.contains("evil.png"));
+    let error_text = text_for("artifact-3-error");
+    assert_eq!(error_text, "Could not load image artifact.");
+    assert!(!error_text.contains("network secret detail"));
+    assert!(!text_for("artifact-3-name").contains("secret"));
+
+    // Retrying a failed image clears the failed cache entry and shows loading again.
+    click(&mut rt, "artifact-3-retry");
+    assert!(rt.find("artifact-3-loading").is_some());
+    assert!(
+        matches!(
+            rt.state.session_artifacts()[3].status,
+            crate::state::ArtifactStatus::ImageLoading
+        ),
+        "{:?}",
+        rt.state.session_artifacts()[3].status
+    );
+
+    // Empty state and opening the tab from the right-sidebar header.
+    let mut state = State::demo_scene("empty");
+    state.open_artifacts_tab();
+    let empty = runtime(state, true);
+    assert!(empty.find("artifacts-empty").is_some());
+    assert!(empty.find("artifact-0").is_none());
+
+    let mut empty = State::demo_scene("empty");
+    empty.toggle_right_sidebar();
+    let mut rt = runtime(empty, true);
+    assert!(rt.find("right-sidebar-open-artifacts").is_some());
+    click(&mut rt, "right-sidebar-open-artifacts");
+    assert!(rt.find("right-sidebar-artifacts").is_some());
+    assert!(rt.find("artifacts-empty").is_some());
+
+    // Light theme renders the artifact panel.
+    let light = runtime(State::demo_scene("artifacts"), false);
+    assert!(light.find("right-sidebar-artifacts").is_some());
+    assert!(light.find("artifact-0-preview").is_some());
+}

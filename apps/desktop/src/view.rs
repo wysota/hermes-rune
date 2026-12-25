@@ -1135,6 +1135,28 @@ fn right_sidebar_shell(state: &State, p: &Palette, max_width: f32) -> El {
         )
         .child(
             row()
+                .key("right-sidebar-open-artifacts")
+                .role("button")
+                .label("Open session artifacts")
+                .focusable(true)
+                .press_on_return()
+                .items_center()
+                .gap(4.0)
+                .h(28.0)
+                .px(8.0)
+                .radius(7.0)
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .child(
+                    icon(&glyphs::FILE_IMAGE, 13.0)
+                        .color(p.text_muted)
+                        .a11y_hidden(),
+                )
+                .child(text("Artifacts").font(SMALL).color(p.text_muted))
+                .on_press(|s: &mut State| s.open_artifacts_tab()),
+        )
+        .child(
+            row()
                 .key("right-sidebar-close")
                 .role("button")
                 .label("Close right sidebar")
@@ -1173,6 +1195,9 @@ fn right_sidebar_shell(state: &State, p: &Palette, max_width: f32) -> El {
         Some(crate::state::RightSidebarTab::Files { .. }) => right_sidebar_files_view(state, p),
         Some(crate::state::RightSidebarTab::FilePreview { id, name }) => {
             right_sidebar_file_preview_view(state, *id, name, p)
+        }
+        Some(crate::state::RightSidebarTab::Artifacts { .. }) => {
+            right_sidebar_artifacts_view(state, effective_width, p)
         }
     };
 
@@ -1246,6 +1271,12 @@ fn right_sidebar_tab_chip(
             clip(name, 18),
             format!("File {name}"),
             &glyphs::FILE_CODE,
+            true,
+        ),
+        crate::state::RightSidebarTab::Artifacts { .. } => (
+            "Artifacts".to_owned(),
+            "Session artifacts".to_owned(),
+            &glyphs::FILE_IMAGE,
             true,
         ),
     };
@@ -3158,6 +3189,288 @@ fn control_confirm_card(action: &str, p: &Palette) -> El {
                 ),
         )
         .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.cancel_session_control_action())
+}
+
+fn right_sidebar_artifacts_view(state: &State, sidebar_width: f32, p: &Palette) -> El {
+    let artifacts = state.session_artifacts();
+    let mut body = col()
+        .key("right-sidebar-artifacts")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .px(RIGHT_SIDEBAR_PADDING)
+        .pt(14.0)
+        .pb(24.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("Session artifacts".to_owned())
+                                .key("artifacts-title")
+                                .font(SMALL_STRONG)
+                                .color(p.text),
+                        )
+                        .child(
+                            text(format!(
+                                "{} artifact{} from this session",
+                                artifacts.len(),
+                                if artifacts.len() == 1 { "" } else { "s" }
+                            ))
+                            .key("artifacts-count")
+                            .font(SMALL)
+                            .color(p.text_muted),
+                        ),
+                )
+                .child(agent_action_button(
+                    "artifacts-refresh",
+                    "Refresh",
+                    true,
+                    p,
+                    |s| s.refresh_session_artifacts(),
+                )),
+        );
+    if artifacts.is_empty() {
+        return body.child(
+            col()
+                .key("artifacts-empty")
+                .w_full()
+                .gap(4.0)
+                .px(10.0)
+                .py(12.0)
+                .radius(10.0)
+                .fill(p.panel_alt)
+                .border(1.0, p.border_soft)
+                .child(
+                    text("No artifacts in this session yet.".to_owned())
+                        .font(SMALL_STRONG)
+                        .color(p.text_muted),
+                )
+                .child(
+                    text("Images, files and attachments produced by replies and tool results appear here.".to_owned())
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text_faint),
+                ),
+        );
+    }
+    let available_w =
+        (sidebar_width - SIDEBAR_HANDLE_WIDTH - 2.0 * RIGHT_SIDEBAR_PADDING - 24.0).max(120.0);
+    for artifact in artifacts {
+        let id = artifact.id;
+        let mut card = col()
+            .key(format!("artifact-{id}"))
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .px(10.0)
+            .py(10.0)
+            .radius(10.0)
+            .fill(p.panel_alt)
+            .border(1.0, p.border_soft);
+        let kind_badge = match artifact.kind {
+            crate::state::ArtifactKind::Image => "IMAGE",
+            crate::state::ArtifactKind::File if artifact.binary => "BINARY FILE",
+            crate::state::ArtifactKind::File => "FILE",
+        };
+        card = card.child(
+            row().w_full().items_start().gap(8.0).child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text(artifact.name.clone())
+                            .key(format!("artifact-{id}-name"))
+                            .w_full()
+                            .wrap()
+                            .font(SMALL_STRONG)
+                            .color(p.text),
+                    )
+                    .child(
+                        text(format!("{kind_badge} · {}", artifact.origin.label()))
+                            .key(format!("artifact-{id}-meta"))
+                            .w_full()
+                            .wrap()
+                            .font(CODE_LABEL)
+                            .color(p.text_faint),
+                    ),
+            ),
+        );
+        match &artifact.status {
+            crate::state::ArtifactStatus::ImageReady => {
+                let found = state.media_entry_for_profile(&state.profile, &artifact.source);
+                let image = match found.map(|entry| &entry.status) {
+                    Some(MediaStatus::Ready(image)) => Some(image),
+                    _ => None,
+                };
+                if let Some(image) = image {
+                    let dims = image
+                        .intrinsic_size()
+                        .or_else(|| image.size().map(|[w, h]| [w as f32, h as f32]));
+                    if let Some([width, height]) = dims.filter(|[w, h]| *w > 0.0 && *h > 0.0) {
+                        let mut display_w = available_w;
+                        let mut display_h = height * display_w / width;
+                        if display_h > 190.0 {
+                            display_h = 190.0;
+                            display_w = width * display_h / height;
+                        }
+                        let open_source = artifact.source.clone();
+                        let open_matched = format!("artifact-{id}-preview-zoom");
+                        card = card.child(
+                            col().w_full().items_center().child(
+                                el().key(format!("artifact-{id}-preview"))
+                                    .w(display_w)
+                                    .h(display_h)
+                                    .radius(8.0)
+                                    .clip_rounded(8.0)
+                                    .pixels_fit(image.pixels(), SurfaceFit::Fit)
+                                    .role("button")
+                                    .label(format!("Preview artifact {}", artifact.name))
+                                    .focusable(true)
+                                    .press_on_return()
+                                    .cursor(Cursor::Pointer)
+                                    .matched(open_matched.clone())
+                                    .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                                        s.open_image_viewer(
+                                            open_source.clone(),
+                                            open_matched.clone(),
+                                        );
+                                    }),
+                            ),
+                        );
+                    } else {
+                        card = card.child(
+                            text("Decoding image…".to_owned())
+                                .key(format!("artifact-{id}-loading"))
+                                .font(SMALL)
+                                .color(p.text_muted),
+                        );
+                    }
+                } else {
+                    card = card.child(
+                        text("Loading image preview…".to_owned())
+                            .key(format!("artifact-{id}-loading"))
+                            .font(SMALL)
+                            .color(p.text_muted),
+                    );
+                }
+            }
+            crate::state::ArtifactStatus::ImageLoading => {
+                card = card.child(
+                    text("Loading image preview…".to_owned())
+                        .key(format!("artifact-{id}-loading"))
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text_muted),
+                );
+            }
+            crate::state::ArtifactStatus::ImageError(message) => {
+                card = card.child(
+                    col()
+                        .w_full()
+                        .gap(5.0)
+                        .child(
+                            text(message.clone())
+                                .key(format!("artifact-{id}-error"))
+                                .role("alert")
+                                .w_full()
+                                .wrap()
+                                .font(SMALL)
+                                .color(p.danger),
+                        )
+                        .child(
+                            mini_action_button(&format!("artifact-{id}-retry"), "Retry", p)
+                                .on_press(move |s: &mut State| {
+                                    s.retry_session_artifact(id);
+                                }),
+                        ),
+                );
+            }
+            crate::state::ArtifactStatus::File => {
+                card = card.child(
+                    text(if artifact.binary {
+                        "Binary artifact — preview disabled; download only.".to_owned()
+                    } else {
+                        "File artifact — preview disabled; download only.".to_owned()
+                    })
+                    .key(format!("artifact-{id}-file"))
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.text_muted),
+                );
+            }
+            crate::state::ArtifactStatus::Rejected(reason) => {
+                card = card.child(
+                    text(format!("Unsupported artifact: {reason}"))
+                        .key(format!("artifact-{id}-rejected"))
+                        .role("alert")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.danger),
+                );
+            }
+        }
+        let can_save = matches!(
+            artifact.status,
+            crate::state::ArtifactStatus::ImageReady | crate::state::ArtifactStatus::File
+        );
+        if can_save {
+            let suggested = artifact.name.clone();
+            card = card.child(
+                row().w_full().justify_end().child(
+                    row()
+                        .key(format!("artifact-{id}-save"))
+                        .role("button")
+                        .label(format!("Save artifact {}", artifact.name))
+                        .focusable(true)
+                        .press_on_return()
+                        .items_center()
+                        .gap(5.0)
+                        .h(28.0)
+                        .px(9.0)
+                        .radius(7.0)
+                        .fill(p.panel)
+                        .border(1.0, p.border_soft)
+                        .hover_fill(p.hover)
+                        .press_fill(p.selected)
+                        .child(icon(&DOWNLOAD_ICON, 13.0).color(p.text_muted).a11y_hidden())
+                        .child(text("Save").font(SMALL_STRONG).color(p.text))
+                        .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                            let options = FileDialogOptions {
+                                title: "Save session artifact".into(),
+                                file_name: Some(suggested.clone()),
+                                confirm_label: Some("Save".into()),
+                                ..Default::default()
+                            };
+                            tx.save_file(options, move |s: &mut State, result, tx| match result {
+                                Ok(Some(path)) => {
+                                    s.save_session_artifact(id, &path);
+                                    tx.instant();
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    s.error = Some(format!("Save dialog unavailable: {error}"));
+                                    tx.instant();
+                                }
+                            });
+                        }),
+                ),
+            );
+        }
+        body = body.child(card);
+    }
+    body
 }
 
 fn right_sidebar_image_view(
