@@ -41,6 +41,11 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Sidebar archive manager: **Archived** toggles a separate archived-session view (active search
+  hidden, empty/loading/error states, refresh and load-more pagination through the profile's
+  gateway REST listing). **Restore** opens inline confirmation, then uses the fenced REST mutation
+  snapshot/PATCH flow to unarchive; failures keep the archived row and display a readable alert.
+  Demo fixtures support archive/restore round-trips, with state and headless UI tests.
 - Sidebar session pinning: the session `···` menu offers **Pin**/**Unpin**, pinned chats
   appear in a **PINNED** section above recents with a **Pinned** badge, and the ordered per-profile
   pin list persists in safe local preferences (ids only). Stale/removed ids are ignored and

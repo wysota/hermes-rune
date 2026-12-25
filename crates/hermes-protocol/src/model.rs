@@ -247,14 +247,24 @@ impl SessionRow {
         }
     }
 
+    /// Whether the row belongs to a conversation source the sidebar lists (not an internal
+    /// non-conversation source).
+    pub fn is_chat_source(&self) -> bool {
+        let source = self.source.trim();
+        !NON_CHAT_SESSION_SOURCES
+            .iter()
+            .any(|excluded| source.eq_ignore_ascii_case(excluded))
+    }
+
     /// Whether the sidebar recents list should show this row (not archived and not an internal
     /// non-conversation source).
     pub fn is_listed_session(&self) -> bool {
-        let source = self.source.trim();
-        !self.archived
-            && !NON_CHAT_SESSION_SOURCES
-                .iter()
-                .any(|excluded| source.eq_ignore_ascii_case(excluded))
+        !self.archived && self.is_chat_source()
+    }
+
+    /// Whether the sidebar archive view should show this row.
+    pub fn is_archived_session(&self) -> bool {
+        self.archived && self.is_chat_source()
     }
 }
 

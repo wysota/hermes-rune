@@ -6085,3 +6085,66 @@ fn session_pin_menu_moves_row_to_pinned_section_and_persists() {
             .contains_key("default")
     );
 }
+
+#[test]
+fn archive_view_renders_empty_loading_error_and_restores_session() {
+    // Empty state in archive view keeps active search hidden.
+    let mut empty_state = State::demo_scene("empty");
+    empty_state.archived_sessions.clear();
+    let mut rt = runtime(empty_state, true);
+    click(&mut rt, "session-archive-toggle");
+    assert!(rt.state.session_archive_view);
+    assert!(rt.find("archived-empty").is_some());
+    assert!(rt.find("archived-sessions-refresh").is_some());
+    assert!(rt.find("session-search").is_none());
+    assert!(rt.find("session-list").is_some());
+
+    let mut loading = State::demo_scene("empty");
+    loading.archived_sessions.clear();
+    loading.archived_sessions_loading = true;
+    loading.session_archive_view = true;
+    let loading_rt = runtime(loading, true);
+    assert!(loading_rt.find("archived-sessions-loading").is_some());
+
+    let mut errored = State::demo_scene("empty");
+    errored.archived_sessions.clear();
+    errored.session_archive_view = true;
+    errored.archived_sessions_error =
+        Some("Could not list archived sessions: gateway offline".to_owned());
+    let error_rt = runtime(errored, true);
+    assert!(error_rt.find("archived-sessions-error").is_some());
+    assert!(
+        error_rt
+            .find_by_role("alert", "Could not list archived sessions: gateway offline")
+            .is_ok()
+    );
+
+    // Restore requires confirmation, can be cancelled, then returns the row to chats.
+    let state = State::demo_scene("empty");
+    let mut rt = runtime(state, true);
+    click(&mut rt, "session-archive-toggle");
+    assert!(rt.find("archived-session-row-0").is_some());
+    click(&mut rt, "archived-session-restore-0");
+    assert!(rt.find("archived-restore-panel").is_some());
+    click(&mut rt, "archived-restore-cancel");
+    assert!(rt.find("archived-restore-panel").is_none());
+    assert!(
+        rt.state
+            .archived_sessions
+            .iter()
+            .any(|row| row.id == "demo-old")
+    );
+    click(&mut rt, "archived-session-restore-0");
+    click(&mut rt, "archived-restore-confirm");
+    assert!(
+        rt.state
+            .archived_sessions
+            .iter()
+            .all(|row| row.id != "demo-old")
+    );
+    assert!(rt.state.sessions.iter().any(|row| row.id == "demo-old"));
+    assert!(rt.find("archived-empty").is_some());
+    click(&mut rt, "session-archive-toggle");
+    assert!(!rt.state.session_archive_view);
+    assert_eq!(rt.state.visible_sessions()[0].id, "demo-old");
+}

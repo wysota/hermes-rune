@@ -2203,68 +2203,163 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
         .w_full(),
     );
 
-    let mut list = col().key("session-list").w_full().gap(3.0).px(10.0).py(4.0);
-    let visible = state.visible_sessions();
-    if visible.is_empty() {
-        let searching = !state.session_search.text.trim().is_empty();
-        list = list.child(
-            text(if searching {
-                "No sessions match this search."
-            } else if state.phase == Phase::Ready {
-                "No sessions yet. Start a new chat."
+    let archive_enabled = state.phase == Phase::Ready || state.demo;
+    let archive_toggle = row().w_full().px(12.0).pt(6.0).child(
+        button(
+            "session-archive-toggle",
+            if state.session_archive_view {
+                "Back to chats"
             } else {
-                "Sessions appear after Hermes connects."
-            })
-            .font(SMALL)
-            .color(p.text_faint)
-            .w_full()
-            .px(8.0)
-            .py(10.0)
-            .wrap(),
-        );
+                "Archived"
+            },
+            p,
+            ButtonKind::Secondary,
+            archive_enabled,
+            |s| s.toggle_session_archive_view(),
+        )
+        .w_full(),
+    );
+
+    let mut list = col().key("session-list").w_full().gap(3.0).px(10.0).py(4.0);
+    if state.session_archive_view {
+        if state.archived_sessions_loading && state.archived_sessions.is_empty() {
+            list = list.child(
+                row()
+                    .key("archived-sessions-loading")
+                    .w_full()
+                    .px(8.0)
+                    .py(10.0)
+                    .child(
+                        text("Loading archived sessions…")
+                            .font(SMALL)
+                            .color(p.text_faint),
+                    ),
+            );
+        }
+        if let Some(error) = &state.archived_sessions_error {
+            list = list.child(
+                row()
+                    .key("archived-sessions-error")
+                    .role("alert")
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .child(
+                        text(error.clone())
+                            .font(SMALL)
+                            .color(p.danger)
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        }
+        if state.archived_sessions.is_empty() {
+            if !state.archived_sessions_loading && state.archived_sessions_error.is_none() {
+                list = list.child(
+                    row().key("archived-empty").w_full().px(8.0).py(10.0).child(
+                        text("No archived sessions.")
+                            .font(SMALL)
+                            .color(p.text_faint),
+                    ),
+                );
+            }
+        } else {
+            for (index, session) in state.archived_sessions.iter().enumerate() {
+                list = list.child(archived_session_row(index, session, state, p));
+                if state.confirm_restore_session.as_deref() == Some(session.id.as_str()) {
+                    list = list.child(archived_restore_panel(p));
+                }
+            }
+        }
+        if state.archived_sessions_loading_more {
+            list = list.child(
+                row()
+                    .key("archived-sessions-loading-more")
+                    .w_full()
+                    .center()
+                    .py(9.0)
+                    .child(
+                        text("Loading more archived sessions…")
+                            .font(SMALL)
+                            .color(p.text_faint),
+                    ),
+            );
+        } else if state.can_load_more_archived() {
+            list = list.child(
+                button(
+                    "load-more-archived",
+                    "Load more archived",
+                    p,
+                    ButtonKind::Secondary,
+                    true,
+                    |s| s.load_more_archived_sessions(),
+                )
+                .w_full(),
+            );
+        }
     } else {
-        let mut delete_rendered = false;
-        let pinned_count = visible
-            .iter()
-            .filter(|session| state.is_session_pinned(&session.id))
-            .count();
-        for (index, session) in visible.iter().enumerate() {
-            if index == 0 && pinned_count > 0 {
-                list = list.child(sidebar_section_label("pinned-sessions-header", "PINNED", p));
+        let visible = state.visible_sessions();
+        if visible.is_empty() {
+            let searching = !state.session_search.text.trim().is_empty();
+            list = list.child(
+                text(if searching {
+                    "No sessions match this search."
+                } else if state.phase == Phase::Ready {
+                    "No sessions yet. Start a new chat."
+                } else {
+                    "Sessions appear after Hermes connects."
+                })
+                .font(SMALL)
+                .color(p.text_faint)
+                .w_full()
+                .px(8.0)
+                .py(10.0)
+                .wrap(),
+            );
+        } else {
+            let mut delete_rendered = false;
+            let pinned_count = visible
+                .iter()
+                .filter(|session| state.is_session_pinned(&session.id))
+                .count();
+            for (index, session) in visible.iter().enumerate() {
+                if index == 0 && pinned_count > 0 {
+                    list = list.child(sidebar_section_label("pinned-sessions-header", "PINNED", p));
+                }
+                if index == pinned_count && pinned_count > 0 && pinned_count < visible.len() {
+                    list = list.child(sidebar_section_label("sessions-recent-header", "RECENT", p));
+                }
+                list = list.child(session_row(index, session, state, p, dark));
+                if state.confirm_delete.as_deref() == Some(session.id.as_str()) {
+                    list = list.child(session_delete_panel(p));
+                    delete_rendered = true;
+                }
             }
-            if index == pinned_count && pinned_count > 0 && pinned_count < visible.len() {
-                list = list.child(sidebar_section_label("sessions-recent-header", "RECENT", p));
-            }
-            list = list.child(session_row(index, session, state, p, dark));
-            if state.confirm_delete.as_deref() == Some(session.id.as_str()) {
+            if !delete_rendered && state.confirm_delete.is_some() {
                 list = list.child(session_delete_panel(p));
-                delete_rendered = true;
             }
         }
-        if !delete_rendered && state.confirm_delete.is_some() {
-            list = list.child(session_delete_panel(p));
+        if state.loading_more_sessions {
+            list = list.child(
+                row().w_full().center().py(9.0).child(
+                    text("Loading more sessions…")
+                        .font(SMALL)
+                        .color(p.text_faint),
+                ),
+            );
+        } else if state.can_load_more() {
+            list = list.child(
+                button(
+                    "load-more-sessions",
+                    "Load more sessions",
+                    p,
+                    ButtonKind::Secondary,
+                    true,
+                    |s| s.load_more_sessions(),
+                )
+                .w_full(),
+            );
         }
-    }
-    if state.loading_more_sessions {
-        list = list.child(
-            row().w_full().center().py(9.0).child(
-                text("Loading more sessions…")
-                    .font(SMALL)
-                    .color(p.text_faint),
-            ),
-        );
-    } else if state.can_load_more() {
-        list = list.child(
-            button(
-                "load-more-sessions",
-                "Load more sessions",
-                p,
-                ButtonKind::Secondary,
-                true,
-                |s| s.load_more_sessions(),
-            )
-            .w_full(),
-        );
     }
     let list = col()
         .key("session-scroll")
@@ -2293,7 +2388,11 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
                 .child(profile_pill(state, p)),
         )
         .child(new_chat)
-        .child(
+        .child(archive_toggle);
+
+    let mut search_section = col().key("session-search-section").w_full();
+    if !state.session_archive_view {
+        search_section = search_section.child(
             row().w_full().px(12.0).pt(8.0).child(
                 text_input(&state.session_search, TextStyle::new(12.5, 400.0).lh(18.0))
                     .key("session-search")
@@ -2316,46 +2415,62 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
                     }),
             ),
         );
-    if state.session_search_loading {
-        sidebar = sidebar.child(
-            row()
-                .key("session-search-loading")
-                .w_full()
-                .px(18.0)
-                .pt(6.0)
-                .child(
-                    text("Searching all sessions…")
-                        .font(SMALL)
-                        .color(p.text_faint),
-                ),
-        );
+        if state.session_search_loading {
+            search_section = search_section.child(
+                row()
+                    .key("session-search-loading")
+                    .w_full()
+                    .px(18.0)
+                    .pt(6.0)
+                    .child(
+                        text("Searching all sessions…")
+                            .font(SMALL)
+                            .color(p.text_faint),
+                    ),
+            );
+        }
+        if let Some(error) = &state.session_search_error {
+            search_section = search_section.child(
+                row()
+                    .key("session-search-error")
+                    .w_full()
+                    .px(18.0)
+                    .pt(6.0)
+                    .child(
+                        text(error.clone())
+                            .font(SMALL)
+                            .color(p.danger)
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        }
     }
-    if let Some(error) = &state.session_search_error {
-        sidebar = sidebar.child(
-            row()
-                .key("session-search-error")
-                .w_full()
-                .px(18.0)
-                .pt(6.0)
-                .child(
-                    text(error.clone())
-                        .font(SMALL)
-                        .color(p.danger)
-                        .w_full()
-                        .wrap(),
-                ),
-        );
-    }
-    sidebar = sidebar
+    sidebar = sidebar.child(search_section);
+    let mut section_header = row()
+        .w_full()
+        .px(18.0)
+        .pt(12.0)
+        .pb(6.0)
+        .items_center()
+        .gap(6.0)
         .child(
-            row().w_full().px(18.0).pt(12.0).pb(6.0).child(
-                text("SESSIONS")
-                    .font(TextStyle::new(10.5, 700.0).lh(14.0))
-                    .color(p.text_faint),
-            ),
-        )
-        .child(list)
-        .child(footer);
+            text(if state.session_archive_view {
+                "ARCHIVED SESSIONS"
+            } else {
+                "SESSIONS"
+            })
+            .grow(1.0)
+            .font(TextStyle::new(10.5, 700.0).lh(14.0))
+            .color(p.text_faint),
+        );
+    if state.session_archive_view {
+        section_header = section_header.child(
+            mini_action_button("archived-sessions-refresh", "Refresh", p)
+                .on_press(|s: &mut State| s.refresh_archived_sessions()),
+        );
+    }
+    sidebar = sidebar.child(section_header).child(list).child(footer);
     sidebar
 }
 
@@ -2365,6 +2480,90 @@ fn sidebar_section_label(key: &str, label: &str, p: &Palette) -> El {
             .font(TextStyle::new(10.0, 700.0).lh(13.0))
             .color(p.text_faint),
     )
+}
+
+fn archived_session_row(index: usize, session: &SessionRow, state: &State, p: &Palette) -> El {
+    let title = session.display_title().to_owned();
+    let id = session.id.clone();
+    let restoring = state.restoring_archived.as_deref() == Some(session.id.as_str());
+    let mut meta = format!("Archived · {} messages", session.message_count);
+    if let Some(label) = crate::session_source::source_label(&session.source) {
+        meta = format!("{} · {}", label, meta);
+    }
+    let stamp = relative_time(session.recency());
+    if !stamp.is_empty() {
+        meta = format!("{} · {}", meta, stamp);
+    }
+    row()
+        .key(format!("archived-session-row-{index}"))
+        .w_full()
+        .items_center()
+        .gap(4.0)
+        .pl(10.0)
+        .pr(5.0)
+        .radius(9.0)
+        .fill(p.sidebar)
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .py(5.0)
+                .child(
+                    text(title)
+                        .w_full()
+                        .truncate()
+                        .font(BODY_STRONG)
+                        .color(p.text_muted),
+                )
+                .child(
+                    text(meta)
+                        .w_full()
+                        .truncate()
+                        .font(SMALL)
+                        .color(p.text_faint),
+                ),
+        )
+        .child(
+            mini_action_button(
+                &format!("archived-session-restore-{index}"),
+                if restoring { "Restoring…" } else { "Restore" },
+                p,
+            )
+            .on_press(move |s: &mut State| s.request_restore_archived(&id)),
+        )
+}
+
+fn archived_restore_panel(p: &Palette) -> El {
+    col()
+        .key("archived-restore-panel")
+        .w_full()
+        .gap(5.0)
+        .px(9.0)
+        .py(8.0)
+        .radius(9.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border)
+        .child(
+            text("Restore this session to your chats?")
+                .font(SMALL)
+                .color(p.text)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(5.0)
+                .child(
+                    mini_action_button("archived-restore-confirm", "Restore", p)
+                        .on_press(|s: &mut State| s.confirm_restore_archived()),
+                )
+                .child(
+                    mini_action_button("archived-restore-cancel", "Cancel", p)
+                        .on_press(|s: &mut State| s.cancel_restore_archived()),
+                ),
+        )
 }
 
 fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, dark: bool) -> El {

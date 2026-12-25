@@ -43,7 +43,7 @@ use hermes_protocol::{
     DEFAULT_LOGIN_TIMEOUT, DetachedHold, Endpoint, Entry, FileAttachResult, GatewayClient,
     GatewayEvent, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
     ModelOptionsResult, ModelProvider, Notice, OpenRequestEntry, OperationalModule,
-    ProfileModelPin, ProfileRow, ProfilesConfigureResult, ProfilesCreateResult,
+    PaginatedSessions, ProfileModelPin, ProfileRow, ProfilesConfigureResult, ProfilesCreateResult,
     ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
     PromptHistoryListResult, PromptReceiptResult, PromptRecheckDetachedHoldResult,
     PromptSubmitResult, ProtocolError, RemoteAuthInfo, RollbackCheckpoint, RollbackDiffResult,
@@ -976,6 +976,15 @@ struct ProfileWorkspace {
     sessions: Vec<SessionRow>,
     sessions_total: i64,
     loading_more_sessions: bool,
+    session_archive_view: bool,
+    archived_sessions: Vec<SessionRow>,
+    archived_sessions_total: i64,
+    archived_sessions_loading: bool,
+    archived_sessions_loading_more: bool,
+    archived_sessions_error: Option<String>,
+    archived_sessions_seq: u64,
+    confirm_restore_session: Option<String>,
+    restoring_archived: Option<String>,
     selected: Option<String>,
     runtime_session: Option<String>,
     execution_generation: Option<i64>,
@@ -1123,6 +1132,18 @@ pub struct State {
     pub sessions: Vec<SessionRow>,
     pub sessions_total: i64,
     pub loading_more_sessions: bool,
+    /// True when the sidebar shows the archived-session manager instead of active chats.
+    pub session_archive_view: bool,
+    pub archived_sessions: Vec<SessionRow>,
+    archived_sessions_total: i64,
+    pub archived_sessions_loading: bool,
+    pub archived_sessions_loading_more: bool,
+    pub archived_sessions_error: Option<String>,
+    archived_sessions_seq: u64,
+    /// Archived session awaiting explicit restore confirmation.
+    pub confirm_restore_session: Option<String>,
+    /// Archived session currently being restored on the gateway.
+    pub restoring_archived: Option<String>,
     pub selected: Option<String>,
     /// Runtime id the gateway uses in events; differs from the durable session id.
     pub runtime_session: Option<String>,
@@ -1645,6 +1666,15 @@ impl State {
             sessions: Vec::new(),
             sessions_total: 0,
             loading_more_sessions: false,
+            session_archive_view: false,
+            archived_sessions: Vec::new(),
+            archived_sessions_total: 0,
+            archived_sessions_loading: false,
+            archived_sessions_loading_more: false,
+            archived_sessions_error: None,
+            archived_sessions_seq: 0,
+            confirm_restore_session: None,
+            restoring_archived: None,
             selected: None,
             runtime_session: None,
             execution_generation: None,
@@ -1997,6 +2027,42 @@ impl State {
         std::mem::swap(
             &mut self.loading_more_sessions,
             &mut workspace.loading_more_sessions,
+        );
+        std::mem::swap(
+            &mut self.session_archive_view,
+            &mut workspace.session_archive_view,
+        );
+        std::mem::swap(
+            &mut self.archived_sessions,
+            &mut workspace.archived_sessions,
+        );
+        std::mem::swap(
+            &mut self.archived_sessions_total,
+            &mut workspace.archived_sessions_total,
+        );
+        std::mem::swap(
+            &mut self.archived_sessions_loading,
+            &mut workspace.archived_sessions_loading,
+        );
+        std::mem::swap(
+            &mut self.archived_sessions_loading_more,
+            &mut workspace.archived_sessions_loading_more,
+        );
+        std::mem::swap(
+            &mut self.archived_sessions_error,
+            &mut workspace.archived_sessions_error,
+        );
+        std::mem::swap(
+            &mut self.archived_sessions_seq,
+            &mut workspace.archived_sessions_seq,
+        );
+        std::mem::swap(
+            &mut self.confirm_restore_session,
+            &mut workspace.confirm_restore_session,
+        );
+        std::mem::swap(
+            &mut self.restoring_archived,
+            &mut workspace.restoring_archived,
         );
         std::mem::swap(&mut self.selected, &mut workspace.selected);
         std::mem::swap(&mut self.runtime_session, &mut workspace.runtime_session);
@@ -2384,6 +2450,15 @@ impl State {
         self.can_stop = false;
         self.loading_history = false;
         self.loading_more_sessions = false;
+        self.session_archive_view = false;
+        self.archived_sessions.clear();
+        self.archived_sessions_total = 0;
+        self.archived_sessions_loading = false;
+        self.archived_sessions_loading_more = false;
+        self.archived_sessions_error = None;
+        self.archived_sessions_seq = self.archived_sessions_seq.wrapping_add(1);
+        self.confirm_restore_session = None;
+        self.restoring_archived = None;
         self.model_providers.clear();
         self.model_catalog_loading = false;
         self.default_model = None;
@@ -9134,6 +9209,241 @@ impl State {
         self.request_sessions(40, offset, true);
     }
 
+    /// Toggle the sidebar between active chats and the archived-session manager.
+    pub fn toggle_session_archive_view(&mut self) {
+        if self.phase != Phase::Ready && !self.demo {
+            return;
+        }
+        self.session_archive_view = !self.session_archive_view;
+        self.session_menu_open = false;
+        self.confirm_delete = None;
+        self.confirm_restore_session = None;
+        self.error = None;
+        if self.session_archive_view {
+            self.archived_sessions_error = None;
+            if !self.demo {
+                self.refresh_archived_sessions();
+            }
+        }
+    }
+
+    /// Whether the archive list has a next page the user can load.
+    pub fn can_load_more_archived(&self) -> bool {
+        !self.demo
+            && self.phase == Phase::Ready
+            && !self.archived_sessions_loading
+            && !self.archived_sessions_loading_more
+            && (self.archived_sessions.len() as i64) < self.archived_sessions_total
+    }
+
+    pub fn refresh_archived_sessions(&mut self) {
+        if self.demo {
+            return;
+        }
+        self.request_archived_sessions(40, 0, false);
+    }
+
+    pub fn load_more_archived_sessions(&mut self) {
+        if !self.can_load_more_archived() {
+            return;
+        }
+        let offset = self.archived_sessions.len();
+        self.request_archived_sessions(40, offset, true);
+    }
+
+    fn request_archived_sessions(&mut self, limit: usize, offset: usize, append: bool) {
+        if self.demo {
+            return;
+        }
+        let profile = self.profile.clone();
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let route = self.route_for_profile(&profile);
+        let profile_home = self
+            .profiles
+            .iter()
+            .find(|row| row.name == profile)
+            .map(|row| row.path.trim().to_owned())
+            .filter(|path| !path.is_empty());
+        self.archived_sessions_seq = self.archived_sessions_seq.wrapping_add(1);
+        let seq = self.archived_sessions_seq;
+        let generation = self.connect_gen;
+        let profile_for_ui = profile.clone();
+        self.archived_sessions_loading = !append;
+        self.archived_sessions_loading_more = append;
+        self.archived_sessions_error = None;
+        let _ = rune::task::spawn("hermes archived session list", move || {
+            let mut path = format!(
+                "/api/sessions?limit={limit}&offset={offset}&min_messages=0&archived=only&order=recent&exclude_sources={}",
+                hermes_protocol::NON_CHAT_SESSION_SOURCES.join(",")
+            );
+            if !profile_for_ui.trim().is_empty() && !profile_for_ui.eq_ignore_ascii_case("default")
+            {
+                path.push_str("&profile=");
+                path.push_str(&encode_path_segment(&profile_for_ui));
+            }
+            let result = route
+                .ok_or_else(|| {
+                    ProtocolError::Config("No live connection for this profile.".to_owned())
+                })
+                .and_then(|route| route.profile_rest(profile_home.as_deref(), "GET", &path, None))
+                .and_then(|value| parse_value::<PaginatedSessions>(value, "session.list.archived"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.archived_sessions_seq != seq
+                    || s.profile != profile_for_ui
+                {
+                    return;
+                }
+                s.archived_sessions_loading = false;
+                s.archived_sessions_loading_more = false;
+                match result {
+                    Ok(page) => {
+                        let mut rows: Vec<SessionRow> = page
+                            .sessions
+                            .into_iter()
+                            .filter(SessionRow::is_archived_session)
+                            .collect();
+                        let total = page.total.max(rows.len() as i64);
+                        if append {
+                            for row in rows {
+                                if !s
+                                    .archived_sessions
+                                    .iter()
+                                    .any(|existing| existing.id == row.id)
+                                {
+                                    s.archived_sessions.push(row);
+                                }
+                            }
+                            s.archived_sessions_total = total.max(s.archived_sessions.len() as i64);
+                        } else {
+                            s.archived_sessions = std::mem::take(&mut rows);
+                            s.archived_sessions_total = total.max(s.archived_sessions.len() as i64);
+                        }
+                        s.archived_sessions_error = None;
+                    }
+                    Err(error) => {
+                        s.archived_sessions_error = Some(format!(
+                            "Could not list archived sessions: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    /// Ask for confirmation before restoring an archived session to the active chat list.
+    pub fn request_restore_archived(&mut self, id: &str) {
+        if self.restoring_archived.is_some() {
+            return;
+        }
+        let id = id.trim();
+        if id.is_empty() || !self.archived_sessions.iter().any(|row| row.id == id) {
+            self.archived_sessions_error =
+                Some("That archived session is no longer available.".to_owned());
+            return;
+        }
+        self.confirm_restore_session = Some(id.to_owned());
+        self.archived_sessions_error = None;
+        self.error = None;
+    }
+
+    pub fn cancel_restore_archived(&mut self) {
+        self.confirm_restore_session = None;
+    }
+
+    pub fn confirm_restore_archived(&mut self) {
+        let Some(id) = self.confirm_restore_session.take() else {
+            return;
+        };
+        if self.restoring_archived.is_some() {
+            return;
+        }
+        if !self.archived_sessions.iter().any(|row| row.id == id) {
+            self.archived_sessions_error =
+                Some("That archived session is no longer available.".to_owned());
+            return;
+        }
+        if self.demo {
+            self.apply_archived_restore_outcome(&id, Ok(()));
+            return;
+        }
+        let (Some(handle), Some(route), Some(_client)) = (
+            self.handle.clone(),
+            self.route_for_profile(&self.profile),
+            self.client_for_profile(&self.profile),
+        ) else {
+            self.apply_archived_restore_outcome(
+                &id,
+                Err(ProtocolError::Config(
+                    "No live connection for this profile.".to_owned(),
+                )),
+            );
+            return;
+        };
+        let profile = self.profile.clone();
+        let generation = self.connect_gen;
+        let profile_home = self
+            .profiles
+            .iter()
+            .find(|row| row.name == profile)
+            .map(|row| row.path.trim().to_owned())
+            .filter(|path| !path.is_empty());
+        self.restoring_archived = Some(id.clone());
+        self.archived_sessions_error = None;
+        let _ = rune::task::spawn("hermes restore archived session", move || {
+            let result =
+                restore_archived_session_rest(&route, &profile, profile_home.as_deref(), &id);
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation {
+                    return;
+                }
+                s.apply_archived_restore_outcome(&id, result);
+                tx.instant();
+            });
+        });
+    }
+
+    fn apply_archived_restore_outcome(&mut self, id: &str, result: Result<(), ProtocolError>) {
+        self.restoring_archived = None;
+        match result {
+            Ok(()) => {
+                let restored = self
+                    .archived_sessions
+                    .iter()
+                    .position(|row| row.id == id)
+                    .map(|index| {
+                        let mut row = self.archived_sessions.remove(index);
+                        row.archived = false;
+                        row
+                    });
+                self.archived_sessions_total = self.archived_sessions.len() as i64;
+                if let Some(row) = restored {
+                    if !self.sessions.iter().any(|existing| existing.id == row.id) {
+                        self.sessions.insert(0, row);
+                        self.sessions_total = self.sessions_total.max(self.sessions.len() as i64);
+                    }
+                    self.note = Some("Session restored to chats.".to_owned());
+                    self.archived_sessions_error = None;
+                    self.error = None;
+                } else {
+                    self.archived_sessions_error =
+                        Some("That archived session is no longer available.".to_owned());
+                }
+            }
+            Err(error) => {
+                // Keep the archived row and local state untouched; surface the gateway refusal.
+                self.archived_sessions_error = Some(format!(
+                    "Could not restore session: {}",
+                    friendly_error(&error)
+                ));
+            }
+        }
+    }
+
     fn request_sessions(&mut self, limit: usize, offset: usize, append: bool) {
         let profile = self.profile.clone();
         let Some(handle) = self.handle.clone() else {
@@ -9793,6 +10103,8 @@ impl State {
         self.pending_resume = false;
         self.reconnect_attempt = 0;
         self.auto_reconnect = false;
+        self.session_archive_view = false;
+        self.confirm_restore_session = None;
         self.loading_more_sessions = false;
         self.selected = None;
         self.runtime_session = None;
@@ -10194,6 +10506,13 @@ impl State {
         }
         if self.demo {
             if let Some(id) = self.selected.clone() {
+                if let Some(index) = self.sessions.iter().position(|row| row.id == id) {
+                    let mut row = self.sessions.remove(index);
+                    row.archived = true;
+                    self.archived_sessions.retain(|existing| existing.id != id);
+                    self.archived_sessions.insert(0, row);
+                    self.archived_sessions_total = self.archived_sessions.len() as i64;
+                }
                 self.sessions.retain(|row| row.id != id);
                 self.forget_pinned_session(&id);
                 self.clear_active_after_removal();
@@ -15021,6 +15340,7 @@ impl State {
         state.host = "demo fixtures".to_owned();
         state.auto_selected = true;
         state.sessions = demo_sessions();
+        state.archived_sessions = demo_archived_sessions();
         match name {
             "empty" => {
                 state.title = "New chat".to_owned();
@@ -15490,6 +15810,55 @@ fn fetch_session_messages(
     }
     let value = route.profile_rest(profile_home, "GET", &path, None)?;
     parse_value(value, "session.messages")
+}
+
+/// Restore an archived session through the gateway's fenced REST PATCH. Reads the mutation
+/// snapshot for the current revision, then patches only `archived: false` with a request id.
+fn restore_archived_session_rest(
+    route: &ConnectionRoute,
+    profile: &str,
+    profile_home: Option<&str>,
+    session_id: &str,
+) -> Result<(), ProtocolError> {
+    let encoded = encode_path_segment(session_id.trim());
+    let mut query = String::new();
+    if !profile.trim().is_empty() && !profile.eq_ignore_ascii_case("default") {
+        query.push_str("?profile=");
+        query.push_str(&encode_path_segment(profile.trim()));
+    }
+    let snapshot_path = format!("/api/sessions/{encoded}/mutation-snapshot{query}");
+    let snapshot = route.profile_rest(profile_home, "GET", &snapshot_path, None)?;
+    if snapshot.get("exists").and_then(Value::as_bool) == Some(false) {
+        return Err(ProtocolError::Rejected(
+            "That conversation is no longer available on the gateway.".to_owned(),
+        ));
+    }
+    let revision = snapshot
+        .get("runtime_revision")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| {
+            ProtocolError::Transport(
+                "The gateway did not report a session revision for restore.".to_owned(),
+            )
+        })?;
+    let mut body = json!({
+        "archived": false,
+        "request_id": fresh_id("restore"),
+        "expected_revision": revision,
+    });
+    if let Some(generation) = snapshot.get("runtime_generation").and_then(Value::as_i64) {
+        body["expected_generation"] = json!(generation);
+    }
+    if !profile.trim().is_empty() && !profile.eq_ignore_ascii_case("default") {
+        body["profile"] = json!(profile.trim());
+    }
+    route.profile_rest(
+        profile_home,
+        "PATCH",
+        &format!("/api/sessions/{encoded}{query}"),
+        Some(&body),
+    )?;
+    Ok(())
 }
 
 fn provider_label_for(providers: &[ModelProvider], slug: &str) -> String {
@@ -16749,6 +17118,21 @@ pub fn demo_sessions() -> Vec<SessionRow> {
             ..SessionRow::default()
         },
     ]
+}
+
+pub fn demo_archived_sessions() -> Vec<SessionRow> {
+    vec![SessionRow {
+        id: "demo-old".to_owned(),
+        title: "Old gateway endpoint audit".to_owned(),
+        preview: "Archived fixture available for restore".to_owned(),
+        source: "desktop".to_owned(),
+        model: "demo-model".to_owned(),
+        message_count: 5,
+        last_active: Some(unix_now() - 172_800.0),
+        started_at: unix_now() - 173_000.0,
+        archived: true,
+        ..SessionRow::default()
+    }]
 }
 
 fn demo_clarify() -> PendingClarify {
@@ -23291,5 +23675,100 @@ mod tests {
         local.confirm_delete_session();
         assert!(!local.is_session_pinned("s-b"));
         assert_eq!(ids(&local), ["s-a", "s-c"]);
+    }
+
+    #[test]
+    fn archive_view_separates_archived_sessions_and_restores_with_confirmation() {
+        let mut state = State::demo_scene("empty");
+        assert!(state.sessions.iter().all(|row| row.id != "demo-old"));
+        assert!(
+            state
+                .archived_sessions
+                .iter()
+                .any(|row| row.id == "demo-old")
+        );
+        assert!(!state.session_archive_view);
+        let active_ids = |s: &State| -> Vec<String> {
+            s.visible_sessions()
+                .into_iter()
+                .map(|row| row.id.clone())
+                .collect()
+        };
+        assert!(!active_ids(&state).iter().any(|id| id == "demo-old"));
+
+        state.toggle_session_archive_view();
+        assert!(state.session_archive_view);
+        assert!(state.archived_sessions.iter().all(|row| row.archived));
+        // Active search state never mixes with the archive list.
+        state.session_search = TextEdit::new("Archiving");
+        assert!(!active_ids(&state).iter().any(|id| id == "demo-old"));
+        state.session_search.clear();
+
+        state.request_restore_archived("missing-session");
+        assert!(state.confirm_restore_session.is_none());
+        assert!(
+            state
+                .archived_sessions_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("no longer available")
+        );
+        state.request_restore_archived("demo-old");
+        assert_eq!(state.confirm_restore_session.as_deref(), Some("demo-old"));
+        state.cancel_restore_archived();
+        assert!(state.confirm_restore_session.is_none());
+
+        // A gateway failure keeps the archived row and surfaces a readable error.
+        state.confirm_restore_session = Some("demo-old".to_owned());
+        state.apply_archived_restore_outcome(
+            "demo-old",
+            Err(ProtocolError::Rejected("gateway refused".to_owned())),
+        );
+        assert!(
+            state
+                .archived_sessions
+                .iter()
+                .any(|row| row.id == "demo-old")
+        );
+        assert!(state.sessions.iter().all(|row| row.id != "demo-old"));
+        assert!(
+            state
+                .archived_sessions_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("gateway refused")
+        );
+
+        // Confirmed restore moves the row back to active chats and leaves the archive view.
+        state.request_restore_archived("demo-old");
+        state.confirm_restore_archived();
+        assert!(
+            state
+                .archived_sessions
+                .iter()
+                .all(|row| row.id != "demo-old")
+        );
+        let restored = state
+            .sessions
+            .iter()
+            .find(|row| row.id == "demo-old")
+            .expect("restored row");
+        assert!(!restored.archived);
+        assert_eq!(state.note.as_deref(), Some("Session restored to chats."));
+        state.toggle_session_archive_view();
+        assert!(!state.session_archive_view);
+        assert_eq!(state.visible_sessions()[0].id, "demo-old");
+
+        // Archiving an active chat adds it to the archive list immediately.
+        state.selected = Some("demo-rust".to_owned());
+        state.archive_current();
+        assert!(
+            state
+                .archived_sessions
+                .iter()
+                .any(|row| row.id == "demo-rust")
+        );
+        assert!(state.sessions.iter().all(|row| row.id != "demo-rust"));
+        assert!(!state.session_archive_view);
     }
 }
