@@ -458,3 +458,315 @@ async fn routed_notices_tag_events_and_answer_through_the_originating_connection
     assert!(registry.remove("personal"));
     server_b.await.unwrap();
 }
+
+type RecordedHttpRequest = (String, String, String);
+type ProfileHttpMock = (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<RecordedHttpRequest>>>,
+    std::thread::JoinHandle<()>,
+);
+
+fn spawn_profile_http_mock(
+    marker: &'static str,
+    media_data_url: &'static str,
+    expected_requests: usize,
+) -> ProfileHttpMock {
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener as StdListener;
+    use std::sync::{Arc, Mutex};
+
+    let listener = StdListener::bind("127.0.0.1:0").expect("bind http mock");
+    let addr = listener.local_addr().expect("http mock addr");
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let recorded_for_thread = recorded.clone();
+    let handle = std::thread::spawn(move || {
+        for _ in 0..expected_requests {
+            let (mut stream, _) = listener.accept().expect("accept http");
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .expect("http timeout");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            reader.read_line(&mut line).expect("request line");
+            let mut parts = line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_owned();
+            let path = parts.next().unwrap_or("").to_owned();
+            let mut headers = Vec::new();
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).expect("header");
+                if header == "\r\n" || header.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':') {
+                    headers.push((name.trim().to_ascii_lowercase(), value.trim().to_owned()));
+                }
+            }
+            let length: usize = headers
+                .iter()
+                .find(|(name, _)| name == "content-length")
+                .and_then(|(_, value)| value.parse().ok())
+                .unwrap_or(0);
+            let mut body = vec![0u8; length];
+            if length > 0 {
+                reader.read_exact(&mut body).expect("read body");
+            }
+            let header_map = headers
+                .iter()
+                .map(|(name, value)| format!("{name}={value}"))
+                .collect::<Vec<_>>()
+                .join("&");
+            recorded_for_thread
+                .lock()
+                .expect("lock")
+                .push((method, path.clone(), header_map));
+
+            let payload = if path.starts_with("/api/sessions/search") {
+                json!({"results": [{"id": format!("{marker}-hit"), "title": marker}]})
+            } else if path.starts_with("/api/sessions?") {
+                json!({"sessions": [{"id": format!("{marker}-session"), "title": marker}], "total": 1, "limit": 40, "offset": 0})
+            } else if path.starts_with("/api/fs/read-data-url") {
+                json!({"data_url": media_data_url})
+            } else {
+                json!({"marker": marker, "path": path})
+            }
+            .to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream
+                .write_all(response.as_bytes())
+                .expect("write response");
+        }
+    });
+    (format!("http://{addr}"), recorded, handle)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn profile_routes_run_sessions_search_rest_and_media_per_key_without_mixing() {
+    use hermes_protocol::{Endpoint, OAuthTokens, oauth_session_from_tokens_with_headers};
+    use std::collections::BTreeMap;
+
+    let (http_a, requests_a, http_a_thread) =
+        spawn_profile_http_mock("work", "data:image/png;base64,AQID", 4);
+    let (http_b, requests_b, http_b_thread) =
+        spawn_profile_http_mock("personal", "data:image/png;base64,BAUG", 4);
+
+    async fn ws_gateway() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            handshake(&mut ws, json!({"server_requests": []})).await;
+            while read_json(&mut ws).await.is_some() {}
+        });
+        (format!("ws://{addr}"), task)
+    }
+    let (ws_a, ws_a_task) = ws_gateway().await;
+    let (ws_b, ws_b_task) = ws_gateway().await;
+
+    let requests_a_check = requests_a.clone();
+    let requests_b_check = requests_b.clone();
+    let blocking = tokio::task::spawn_blocking(move || {
+        let mut registry = ConnectionRegistry::new();
+        registry
+            .connect(
+                "work",
+                "work",
+                resolve_remote(&ws_a, None).unwrap(),
+                ClientIdentity::default(),
+            )
+            .unwrap();
+        registry
+            .connect(
+                "personal",
+                "personal",
+                resolve_remote(&ws_b, None).unwrap(),
+                ClientIdentity::default(),
+            )
+            .unwrap();
+
+        let session_a = oauth_session_from_tokens_with_headers(
+            &http_a,
+            OAuthTokens {
+                access_token: "access-secret-a".to_owned(),
+                refresh_token: "refresh-secret-a".to_owned(),
+                expires_at: 4_102_444_800.0,
+                provider: "nous".to_owned(),
+                user_id: "user-a".to_owned(),
+                login_id: "login-a".to_owned(),
+            },
+            [("X-Conn-Secret".to_owned(), "header-secret-a".to_owned())],
+        )
+        .unwrap();
+        assert!(registry.set_route(
+            "work",
+            Endpoint::RemoteSignIn {
+                session: std::sync::Arc::new(session_a),
+            },
+            None,
+        ));
+        let mut headers_b = BTreeMap::new();
+        headers_b.insert("X-Conn-Secret".to_owned(), "header-secret-b".to_owned());
+        assert!(registry.set_route(
+            "personal",
+            Endpoint::Remote {
+                url: http_b.clone(),
+                token: Some("token-secret-b".to_owned()),
+                headers: headers_b,
+            },
+            None,
+        ));
+        assert!(!registry.set_route(
+            "missing",
+            Endpoint::Remote {
+                url: http_b.clone(),
+                token: None,
+                headers: BTreeMap::new(),
+            },
+            None
+        ));
+
+        assert_eq!(
+            registry.info("work").unwrap().origin.as_deref(),
+            Some(http_a.as_str())
+        );
+        assert!(registry.info("work").unwrap().remote_session);
+        assert_eq!(
+            registry.info("personal").unwrap().origin.as_deref(),
+            Some(http_b.as_str())
+        );
+        assert!(!registry.info("personal").unwrap().remote_session);
+        assert!(registry.remote_session("work").is_some());
+        assert!(registry.remote_session("personal").is_none());
+
+        // Debug output never leaks tokens, headers or session credentials.
+        for text in [
+            format!("{:?}", registry.route("work").unwrap()),
+            format!("{:?}", registry.route("personal").unwrap()),
+            format!("{:?}", registry.info("work").unwrap()),
+            format!("{:?}", registry.info("personal").unwrap()),
+            format!("{:?}", registry.remote_session("work").unwrap()),
+        ] {
+            for secret in [
+                "access-secret-a",
+                "refresh-secret-a",
+                "header-secret-a",
+                "header-secret-b",
+                "token-secret-b",
+            ] {
+                assert!(!text.contains(secret), "Debug leaked {secret}: {text}");
+            }
+        }
+
+        // REST, session list, search and media all route by key to the right mock origin.
+        let config_a = registry
+            .profile_rest("work", None, "GET", "/api/config?profile=work", None)
+            .unwrap();
+        assert_eq!(config_a["marker"], "work");
+        let config_b = registry
+            .profile_rest(
+                "personal",
+                Some("/home/u/.hermes"),
+                "GET",
+                "/api/config?profile=personal",
+                None,
+            )
+            .unwrap();
+        assert_eq!(config_b["marker"], "personal");
+
+        let list_a = registry
+            .list_sessions_for_profile("work", None, 40, 0, Some("work"))
+            .unwrap();
+        assert_eq!(list_a.sessions[0].id, "work-session");
+        let list_b = registry
+            .list_sessions_for_profile("personal", Some("/home/u/.hermes"), 40, 0, Some("personal"))
+            .unwrap();
+        assert_eq!(list_b.sessions[0].id, "personal-session");
+
+        let search_a = registry
+            .search_sessions_for_profile("work", None, "deploy", 20, Some("work"))
+            .unwrap();
+        assert_eq!(search_a.results[0].id, "work-hit");
+        let search_b = registry
+            .search_sessions_for_profile(
+                "personal",
+                Some("/home/u/.hermes"),
+                "deploy",
+                20,
+                Some("personal"),
+            )
+            .unwrap();
+        assert_eq!(search_b.results[0].id, "personal-hit");
+
+        let media_a = registry
+            .read_media("work", "/tmp/a.png", Some("work-session"), Some("work"))
+            .unwrap();
+        assert_eq!(media_a, vec![1, 2, 3]);
+        let media_b = registry
+            .read_media(
+                "personal",
+                "/tmp/b.png",
+                Some("personal-session"),
+                Some("personal"),
+            )
+            .unwrap();
+        assert_eq!(media_b, vec![4, 5, 6]);
+
+        assert!(
+            registry
+                .profile_rest("missing", None, "GET", "/api/config", None)
+                .is_err()
+        );
+
+        let recorded_a = requests_a_check.lock().expect("lock").clone();
+        let recorded_b = requests_b_check.lock().expect("lock").clone();
+        assert_eq!(recorded_a.len(), 4);
+        assert_eq!(recorded_b.len(), 4);
+        assert!(
+            recorded_a
+                .iter()
+                .all(|(_, path, _)| !path.contains("personal"))
+        );
+        assert!(recorded_b.iter().all(|(_, path, _)| !path.contains("work")));
+        assert!(
+            recorded_a
+                .iter()
+                .all(|(_, _, headers)| headers.contains("header-secret-a")
+                    && headers.contains("access-secret-a")
+                    && !headers.contains("header-secret-b")
+                    && !headers.contains("token-secret-b"))
+        );
+        assert!(
+            recorded_b
+                .iter()
+                .all(|(_, _, headers)| headers.contains("header-secret-b")
+                    && headers.contains("token-secret-b")
+                    && !headers.contains("header-secret-a")
+                    && !headers.contains("access-secret-a"))
+        );
+
+        let saved = registry.endpoint_for("work").expect("route endpoint");
+        assert!(matches!(saved, Endpoint::RemoteSignIn { .. }));
+        assert!(registry.remove("work"));
+        assert!(
+            matches!(
+                registry.endpoint_for("work"),
+                Some(Endpoint::RemoteSignIn { .. })
+            ),
+            "disconnect must retain the route/session reference for reconnect"
+        );
+        assert!(registry.remove("personal"));
+        // Drop the registry (and its in-memory remote session) off the async runtime.
+        drop(registry);
+    });
+    blocking.await.unwrap();
+
+    ws_a_task.await.unwrap();
+    ws_b_task.await.unwrap();
+    http_a_thread.join().unwrap();
+    http_b_thread.join().unwrap();
+}

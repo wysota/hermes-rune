@@ -12008,7 +12008,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
         SettingsSection::Connection => {
             let local_api = if state.demo {
                 "Demo fixtures".to_owned()
-            } else if state.api_origin.is_some() {
+            } else if state.api_origin().is_some() {
                 "REST session list available".to_owned()
             } else {
                 "Preview list fallback".to_owned()

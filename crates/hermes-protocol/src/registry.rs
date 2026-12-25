@@ -5,6 +5,7 @@
 //! profile state or socket lifetime. Dropping or removing one entry closes only that connection.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread::JoinHandle;
@@ -12,9 +13,14 @@ use std::time::Duration;
 
 use serde_json::Value;
 
+use crate::attach::{Endpoint, LocalGatewayAccess};
+use crate::auth::{
+    RemoteSession, list_local_gateway_sessions, list_remote_sessions_for_profile_with_headers,
+    profile_rest_request, read_gateway_media_for, search_gateway_sessions,
+};
 use crate::client::{Connection, GatewayClient, Notice};
 use crate::error::ProtocolError;
-use crate::model::{CapabilitiesResult, ClientIdentity};
+use crate::model::{CapabilitiesResult, ClientIdentity, PaginatedSessions, SessionSearchResult};
 
 /// Metadata for one live connection in a [`ConnectionRegistry`]. Contains no credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +48,221 @@ pub struct ConnectionInfo {
     pub instance: u64,
 }
 
+/// Routing context for one profile connection: the safe origin, loopback local HTTP metadata,
+/// an optional in-memory `RemoteSession` reference (never serialized; redacted in `Debug`) and
+/// the endpoint used for REST/media calls. Callers obtain it by profile key from the registry and
+/// never fall back to another profile's active endpoint.
+#[derive(Clone)]
+pub struct ConnectionRoute {
+    key: String,
+    instance: u64,
+    endpoint: Endpoint,
+    local_http: Option<LocalGatewayAccess>,
+}
+
+impl fmt::Debug for ConnectionRoute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionRoute")
+            .field("key", &self.key)
+            .field("instance", &self.instance)
+            .field("origin", &self.origin())
+            .field(
+                "local_http",
+                &self.local_http.as_ref().map(|a| &a.api_origin),
+            )
+            .field(
+                "remote_session",
+                &self.remote_session().map(|s| s.credential_kind()),
+            )
+            .finish()
+    }
+}
+
+impl ConnectionRoute {
+    /// Profile key that owns this route.
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
+    /// Socket registration instance this route belongs to.
+    pub fn instance(&self) -> u64 {
+        self.instance
+    }
+
+    /// Safe HTTP(S) origin for REST calls (never contains tokens, headers or credentials).
+    pub fn origin(&self) -> Option<String> {
+        match &self.endpoint {
+            Endpoint::RemoteSignIn { session } => safe_origin(session.base_url()),
+            Endpoint::Remote { url, .. } => safe_origin(url),
+            Endpoint::LocalAttach { .. } => self
+                .local_http
+                .as_ref()
+                .and_then(|access| safe_origin(&access.api_origin)),
+        }
+    }
+
+    /// Loopback local-gateway HTTP metadata stored for this entry, if any (no secrets).
+    pub fn local_http(&self) -> Option<&LocalGatewayAccess> {
+        self.local_http.as_ref()
+    }
+
+    /// True when this entry has loopback local-gateway HTTP metadata.
+    pub fn has_local_http(&self) -> bool {
+        self.local_http.is_some()
+    }
+
+    /// True when the active transport is a local attach (REST uses loopback local HTTP).
+    pub fn is_local_attach(&self) -> bool {
+        matches!(self.endpoint, Endpoint::LocalAttach { .. })
+    }
+
+    /// True when local loopback REST may be used for this profile (a named profile needs a home).
+    pub fn local_rest_allowed(&self, profile: Option<&str>, profile_home: Option<&str>) -> bool {
+        self.local_http.is_some()
+            && (profile.is_none() || profile_home.is_some_and(|home| !home.trim().is_empty()))
+    }
+
+    /// Retained in-memory remote session reference (cookie/token owner), if this route uses one.
+    pub fn remote_session(&self) -> Option<Arc<RemoteSession>> {
+        match &self.endpoint {
+            Endpoint::RemoteSignIn { session } => Some(session.clone()),
+            _ => None,
+        }
+    }
+
+    /// Clone of the route endpoint (contains any in-memory token/session; never display).
+    pub fn endpoint(&self) -> &Endpoint {
+        &self.endpoint
+    }
+
+    /// Profile-scoped REST request through this entry's endpoint/local HTTP metadata.
+    pub fn profile_rest(
+        &self,
+        profile_home: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, ProtocolError> {
+        profile_rest_request(
+            &self.endpoint,
+            self.local_http.as_ref(),
+            profile_home,
+            method,
+            path,
+            body,
+        )
+    }
+
+    /// Authoritative REST session list for this entry (local loopback or remote REST).
+    pub fn list_sessions_for_profile(
+        &self,
+        profile_home: Option<&str>,
+        limit: usize,
+        offset: usize,
+        profile: Option<&str>,
+    ) -> Result<PaginatedSessions, ProtocolError> {
+        match &self.endpoint {
+            Endpoint::LocalAttach { .. } => {
+                if !self.local_rest_allowed(profile, profile_home) {
+                    return Err(ProtocolError::Config(
+                        "local gateway REST access needs a profile home for a named profile"
+                            .to_owned(),
+                    ));
+                }
+                let access = self.local_http.as_ref().ok_or_else(|| {
+                    ProtocolError::Config(
+                        "Local gateway HTTP access metadata is unavailable.".to_owned(),
+                    )
+                })?;
+                list_local_gateway_sessions(access, profile_home, limit, offset)
+            }
+            Endpoint::RemoteSignIn { session } => {
+                session.list_sessions_for_profile(limit, offset, profile)
+            }
+            Endpoint::Remote {
+                url,
+                token,
+                headers,
+            } => list_remote_sessions_for_profile_with_headers(
+                url,
+                token.as_deref(),
+                headers
+                    .iter()
+                    .map(|(name, value)| (name.clone(), value.clone())),
+                limit,
+                offset,
+                profile,
+            ),
+        }
+    }
+
+    /// Search through this entry's gateway REST endpoint (profile-scoped).
+    pub fn search_sessions_for_profile(
+        &self,
+        profile_home: Option<&str>,
+        query: &str,
+        limit: usize,
+        profile: Option<&str>,
+    ) -> Result<SessionSearchResult, ProtocolError> {
+        search_gateway_sessions(
+            &self.endpoint,
+            self.local_http.as_ref(),
+            profile_home,
+            query,
+            limit,
+            profile,
+        )
+    }
+
+    /// Read one media asset through this entry's endpoint (never mixed with another profile).
+    pub fn read_media(
+        &self,
+        path: &str,
+        session_id: Option<&str>,
+        profile: Option<&str>,
+    ) -> Result<Vec<u8>, ProtocolError> {
+        read_gateway_media_for(&self.endpoint, path, session_id, profile)
+    }
+}
+
+fn safe_origin(raw: &str) -> Option<String> {
+    let parsed = crate::auth::http_base(raw).ok()?.0;
+    let origin = parsed.origin().ascii_serialization();
+    if origin == "null" {
+        Some(parsed.as_str().trim_end_matches('/').to_owned())
+    } else {
+        Some(origin)
+    }
+}
+
+fn route_from_target(
+    key: String,
+    instance: u64,
+    target: &crate::attach::GatewayTarget,
+) -> ConnectionRoute {
+    let local_http = target.local_http.clone();
+    let endpoint = if local_http.is_some() {
+        Endpoint::LocalAttach { hermes_bin: None }
+    } else {
+        let url = target
+            .url
+            .strip_suffix("/api/ws")
+            .unwrap_or(&target.url)
+            .to_owned();
+        Endpoint::Remote {
+            url,
+            token: None,
+            headers: target.headers.clone(),
+        }
+    };
+    ConnectionRoute {
+        key,
+        instance,
+        endpoint,
+        local_http,
+    }
+}
+
 #[derive(Debug, Clone)]
 struct RouteIdentity {
     key: String,
@@ -51,6 +272,9 @@ struct RouteIdentity {
 
 struct RegistryEntry {
     info: ConnectionInfo,
+    /// Profile routing metadata (origin, local_http, session reference); never exposed in
+    /// `ConnectionInfo`/`Debug` with secrets.
+    route: ConnectionRoute,
     /// Cloneable request handle; `Sync` and safe to share across threads.
     client: GatewayClient,
     /// Owns the socket thread and its notice receiver; removing the entry drops and joins it.
@@ -83,6 +307,9 @@ pub struct RoutedNotice {
 /// the entry selected by key; closing one entry leaves all others connected.
 pub struct ConnectionRegistry {
     entries: HashMap<String, RegistryEntry>,
+    /// Routes kept across a socket drop/reconnect (for example a `RemoteSession` reference and
+    /// local HTTP metadata) keyed by profile; cleared when a new route is installed or on clear().
+    retained_routes: HashMap<String, ConnectionRoute>,
     notice_tx: Option<Sender<RoutedNotice>>,
     next_instance: u64,
 }
@@ -97,6 +324,7 @@ impl ConnectionRegistry {
     pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            retained_routes: HashMap::new(),
             notice_tx: None,
             next_instance: 1,
         }
@@ -157,6 +385,70 @@ impl ConnectionRegistry {
         true
     }
 
+    /// Store the profile routing metadata for a live connection entry. `origin`, local HTTP
+    /// availability and the session reference are updated atomically and never duplicated in UI
+    /// state.
+    pub fn set_route(
+        &mut self,
+        key: &str,
+        endpoint: Endpoint,
+        local_http: Option<LocalGatewayAccess>,
+    ) -> bool {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return false;
+        };
+        let route = ConnectionRoute {
+            key: entry.info.key.clone(),
+            instance: entry.info.instance,
+            endpoint,
+            local_http,
+        };
+        entry.info.origin = route.origin();
+        entry.info.local_http_available = route.has_local_http();
+        entry.info.remote_session = route.remote_session().is_some();
+        self.retained_routes.remove(key);
+        entry.route = route;
+        true
+    }
+
+    /// Keep an endpoint/session route for a profile whose next connection is being negotiated
+    /// (for example after interactive sign-in). Replaced once `set_route` stores the live route.
+    pub fn retain_endpoint(&mut self, key: &str, endpoint: Endpoint) {
+        self.retained_routes.insert(
+            key.to_owned(),
+            ConnectionRoute {
+                key: key.to_owned(),
+                instance: 0,
+                endpoint,
+                local_http: None,
+            },
+        );
+    }
+
+    /// Route for a live connection keyed by profile (cloned; safe to move into worker threads).
+    pub fn route(&self, key: &str) -> Option<ConnectionRoute> {
+        self.entries.get(key)?.route.clone().into()
+    }
+
+    /// Endpoint used to reconnect a profile: a freshly retained route (interactive sign-in)
+    /// takes precedence over the previous live entry; otherwise the live route is used.
+    pub fn endpoint_for(&self, key: &str) -> Option<Endpoint> {
+        if let Some(route) = self.retained_routes.get(key) {
+            return Some(route.endpoint.clone());
+        }
+        self.entries
+            .get(key)
+            .map(|entry| entry.route.endpoint.clone())
+    }
+
+    /// Retained in-memory remote session reference for one profile, if any.
+    pub fn remote_session(&self, key: &str) -> Option<Arc<RemoteSession>> {
+        if let Some(entry) = self.entries.get(key) {
+            return entry.route.remote_session();
+        }
+        self.retained_routes.get(key)?.remote_session()
+    }
+
     /// Safe REST origin for the selected profile connection, if known.
     pub fn rest_origin(&self, key: &str) -> Option<&str> {
         self.entries.get(key)?.info.origin.as_deref()
@@ -167,6 +459,62 @@ impl ConnectionRegistry {
         self.entries
             .get(key)
             .is_some_and(|entry| entry.info.local_http_available)
+    }
+
+    /// Profile-scoped REST request routed by connection key.
+    pub fn profile_rest(
+        &self,
+        key: &str,
+        profile_home: Option<&str>,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, ProtocolError> {
+        self.route_or_err(key)?
+            .profile_rest(profile_home, method, path, body)
+    }
+
+    /// Authoritative REST session list routed by connection key.
+    pub fn list_sessions_for_profile(
+        &self,
+        key: &str,
+        profile_home: Option<&str>,
+        limit: usize,
+        offset: usize,
+        profile: Option<&str>,
+    ) -> Result<PaginatedSessions, ProtocolError> {
+        self.route_or_err(key)?
+            .list_sessions_for_profile(profile_home, limit, offset, profile)
+    }
+
+    /// REST session search routed by connection key.
+    pub fn search_sessions_for_profile(
+        &self,
+        key: &str,
+        profile_home: Option<&str>,
+        query: &str,
+        limit: usize,
+        profile: Option<&str>,
+    ) -> Result<SessionSearchResult, ProtocolError> {
+        self.route_or_err(key)?
+            .search_sessions_for_profile(profile_home, query, limit, profile)
+    }
+
+    /// Media fetch routed by connection key.
+    pub fn read_media(
+        &self,
+        key: &str,
+        path: &str,
+        session_id: Option<&str>,
+        profile: Option<&str>,
+    ) -> Result<Vec<u8>, ProtocolError> {
+        self.route_or_err(key)?
+            .read_media(path, session_id, profile)
+    }
+
+    fn route_or_err(&self, key: &str) -> Result<ConnectionRoute, ProtocolError> {
+        self.route(key)
+            .ok_or_else(|| ProtocolError::Config(format!("unknown gateway connection `{key}`")))
     }
 
     /// Dial `target` into its own socket and register it under `key`. `profile` becomes that
@@ -240,10 +588,13 @@ impl ConnectionRegistry {
                 let _ = handle.join();
             }
         }
+        let route = route_from_target(key.clone(), instance, &connection.target);
+        self.retained_routes.remove(&key);
         self.entries.insert(
             key,
             RegistryEntry {
                 info: info.clone(),
+                route,
                 client,
                 owned: Mutex::new(connection),
                 identity,
@@ -398,6 +749,7 @@ impl ConnectionRegistry {
         let profile = normalize_profile(profile);
         entry.info.key = new_key.clone();
         entry.info.profile = profile.clone();
+        entry.route.key = new_key.clone();
         entry.client.set_profile(Some(profile.as_str()));
         {
             let mut identity = entry
@@ -407,15 +759,23 @@ impl ConnectionRegistry {
             identity.key = new_key.clone();
             identity.profile = profile;
         }
+        // A pending/sign-in route for either key must not override the live route installed by
+        // the rekey; the moved entry owns the current route.
+        self.retained_routes.remove(old_key);
+        self.retained_routes.remove(&new_key);
         self.entries.insert(new_key, entry);
         true
     }
 
-    /// Close and remove one connection. Other connections keep running.
+    /// Close and remove one connection. Other connections keep running. The entry's safe route
+    /// (including any in-memory `RemoteSession` reference) is retained for reconnect.
     pub fn remove(&mut self, key: &str) -> bool {
         let Some(entry) = self.entries.remove(key) else {
             return false;
         };
+        self.retained_routes
+            .entry(key.to_owned())
+            .or_insert(entry.route);
         drop(entry.owned);
         if let Some(handle) = entry.forwarder {
             let _ = handle.join();
@@ -425,6 +785,7 @@ impl ConnectionRegistry {
 
     /// Close every connection and empty the registry.
     pub fn clear(&mut self) {
+        self.retained_routes.clear();
         let entries: Vec<RegistryEntry> = self.entries.drain().map(|(_, entry)| entry).collect();
         for entry in entries {
             drop(entry.owned);

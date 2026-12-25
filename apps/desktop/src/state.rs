@@ -39,9 +39,9 @@ use hermes_protocol::{
     AdmissionStatus, ApprovalRequest, AttachedImageResult, AuthProvider, ClarifyPrompt,
     ClarifyQuestion, ClientIdentity, CloudAuthRegion, CommandsCatalogResult, CompleteSlashResult,
     CompletionItem, CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse,
-    ConfigSetReceipt, ConnectionRegistry, ContextBreakdownResult, DEFAULT_LOGIN_TIMEOUT,
-    DetachedHold, Endpoint, Entry, FileAttachResult, GatewayClient, GatewayEvent,
-    LocalGatewayAccess, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
+    ConfigSetReceipt, ConnectionRegistry, ConnectionRoute, ContextBreakdownResult,
+    DEFAULT_LOGIN_TIMEOUT, DetachedHold, Endpoint, Entry, FileAttachResult, GatewayClient,
+    GatewayEvent, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
     ModelOptionsResult, ModelProvider, Notice, OpenRequestEntry, OperationalModule,
     ProfileModelPin, ProfileRow, ProfilesConfigureResult, ProfilesCreateResult,
     ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
@@ -57,11 +57,9 @@ use hermes_protocol::{
     SubagentInterruptResult, SubagentListResult, SubagentSteerResult, SubagentTailResult, Timeline,
     ToolsetEntry, base64_data_url, decode_data_url, encode_base64, encode_path_segment,
     flatten_project_sessions, import_hermes_session_with_headers, is_supported_server_request,
-    list_local_gateway_sessions, list_remote_sessions_for_profile_with_headers,
     normalize_remote_headers, oauth_session_from_tokens_with_headers, open_browser,
-    probe_remote_auth_with_headers, profile_rest_request, read_gateway_media_for,
-    request_operation, resolve_target, search_gateway_sessions, server_request_answer,
-    sign_in_remote_with_provider_with_headers, start_native_login,
+    probe_remote_auth_with_headers, read_gateway_media_for, request_operation, resolve_target,
+    server_request_answer, sign_in_remote_with_provider_with_headers, start_native_login,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -1122,10 +1120,6 @@ pub struct State {
     pub connection_headers_error: Option<String>,
     pub settings_model_open: bool,
     pub settings_model_search: TextEdit,
-    /// Local gateway HTTP origin when `gateway attach` reported one (for REST session listing).
-    pub api_origin: Option<String>,
-    /// Loopback local gateway metadata for minting one-request native HTTP tickets.
-    pub local_http: Option<LocalGatewayAccess>,
     // ── agents / bot appearance ─────────────────────────────────────────────────────────────
     pub agents_open: bool,
     pub agent_search: TextEdit,
@@ -1511,8 +1505,6 @@ impl State {
             connection_headers_error: None,
             settings_model_open: false,
             settings_model_search: TextEdit::new(""),
-            api_origin: None,
-            local_http: None,
             agents_open: false,
             agent_search: TextEdit::new(""),
             agent_settings_profile: None,
@@ -2144,9 +2136,83 @@ impl State {
         }
     }
 
+    /// Active profile connection key, falling back to a live entry under the profile name.
+    fn active_connection_key(&self) -> Option<String> {
+        self.connection_key.clone().or_else(|| {
+            self.connections
+                .contains(&self.profile)
+                .then(|| self.profile.clone())
+        })
+    }
+
+    /// Route stored in the registry for the active connection (no parallel State copies).
+    fn active_route(&self) -> Option<ConnectionRoute> {
+        let key = self.active_connection_key()?;
+        self.connections.route(&key)
+    }
+
+    /// Route for a profile: its own live entry when present, otherwise the active gateway entry
+    /// (multi-profile gateways scope REST by `profile_home`/query). Never reads `State.endpoint`.
+    fn route_for_profile(&self, profile: &str) -> Option<ConnectionRoute> {
+        if let Some(route) = self.connections.route(profile) {
+            return Some(route);
+        }
+        self.active_route()
+    }
+
+    /// Media routes never borrow another profile's connection: use the item's own live entry or
+    /// the active entry only when the item belongs to the active profile.
+    fn route_for_media_profile(&self, profile: &str) -> Option<ConnectionRoute> {
+        if let Some(route) = self.connections.route(profile) {
+            return Some(route);
+        }
+        if profile == self.profile {
+            self.active_route()
+        } else {
+            None
+        }
+    }
+
+    /// Client for a profile: its own registry socket when present, else the active socket.
+    fn client_for_profile(&self, profile: &str) -> Option<GatewayClient> {
+        if let Some(client) = self.connections.client(profile) {
+            return Some(client);
+        }
+        if let Some(key) = self.active_connection_key()
+            && let Some(client) = self.connections.client(&key)
+        {
+            return Some(client);
+        }
+        if self.connections.is_empty() {
+            self.client.clone()
+        } else {
+            None
+        }
+    }
+
+    /// Safe REST origin of the active registry entry, if the gateway advertised one.
+    pub fn api_origin(&self) -> Option<&str> {
+        let key = self.active_connection_key()?;
+        self.connections.rest_origin(&key)
+    }
+
+    /// Endpoint describing the active connection: registry route first, then retained reconnect
+    /// route, then the configured `State.endpoint`.
+    fn active_endpoint(&self) -> Endpoint {
+        if let Some(route) = self.active_route() {
+            return route.endpoint().clone();
+        }
+        if let Some(key) = self.active_connection_key()
+            && let Some(endpoint) = self.connections.endpoint_for(&key)
+        {
+            return endpoint;
+        }
+        self.endpoint.clone()
+    }
+
     fn endpoint_headers(&self) -> BTreeMap<String, String> {
-        match &self.endpoint {
-            Endpoint::Remote { headers, .. } => headers.clone(),
+        match self.active_endpoint() {
+            Endpoint::Remote { headers, .. } => headers,
             Endpoint::RemoteSignIn { session } => session.custom_headers(),
             Endpoint::LocalAttach { .. } => BTreeMap::new(),
         }
@@ -2209,7 +2275,7 @@ impl State {
                 return;
             }
         };
-        match &self.endpoint {
+        match self.active_endpoint() {
             Endpoint::Remote { .. } => {
                 if let Endpoint::Remote {
                     headers: stored, ..
@@ -3604,8 +3670,7 @@ impl State {
         else {
             return;
         };
-        let endpoint = self.endpoint.clone();
-        let local_http = self.local_http.clone();
+        let route = self.route_for_profile(&name);
         self.agent_config_loading = true;
         self.agent_config_seq = self.agent_config_seq.wrapping_add(1);
         let seq = self.agent_config_seq;
@@ -3613,26 +3678,31 @@ impl State {
         let requested = name.clone();
         let _ = rune::task::spawn("hermes agent config load", move || {
             let query = encode_path_segment(&requested);
-            let result = profile_rest_request(
-                &endpoint,
-                local_http.as_ref(),
-                Some(&profile_home),
-                "GET",
-                &format!("/api/config?profile={query}"),
-                None,
-            )
-            .and_then(|config| {
-                let schema = profile_rest_request(
-                    &endpoint,
-                    local_http.as_ref(),
-                    Some(&profile_home),
-                    "GET",
-                    &format!("/api/config/schema?profile={query}"),
-                    None,
-                )?;
-                let schema = parse_value::<ConfigSchemaResponse>(schema, "/api/config/schema")?;
-                Ok((schema, config))
-            });
+            let result = route
+                .as_ref()
+                .ok_or_else(|| {
+                    ProtocolError::Config("No live connection for this profile.".to_owned())
+                })
+                .and_then(|route| {
+                    route
+                        .profile_rest(
+                            Some(&profile_home),
+                            "GET",
+                            &format!("/api/config?profile={query}"),
+                            None,
+                        )
+                        .and_then(|config| {
+                            let schema = route.profile_rest(
+                                Some(&profile_home),
+                                "GET",
+                                &format!("/api/config/schema?profile={query}"),
+                                None,
+                            )?;
+                            let schema =
+                                parse_value::<ConfigSchemaResponse>(schema, "/api/config/schema")?;
+                            Ok((schema, config))
+                        })
+                });
             handle.update(move |s, tx| {
                 if s.connect_gen != generation
                     || s.agent_config_seq != seq
@@ -3865,8 +3935,7 @@ impl State {
         else {
             return;
         };
-        let endpoint = self.endpoint.clone();
-        let local_http = self.local_http.clone();
+        let route = self.route_for_profile(&name);
         let partial = crate::agent_config::nested_partial(&updates);
         let body = json!({"config": partial});
         let path = format!("/api/config?profile={}", encode_path_segment(&name));
@@ -3876,14 +3945,14 @@ impl State {
         let generation = self.connect_gen;
         let request_name = name.clone();
         let _ = rune::task::spawn("hermes agent config save", move || {
-            let result = profile_rest_request(
-                &endpoint,
-                local_http.as_ref(),
-                Some(&profile_home),
-                "PUT",
-                &path,
-                Some(&body),
-            );
+            let result = route
+                .as_ref()
+                .ok_or_else(|| {
+                    ProtocolError::Config("No live connection for this profile.".to_owned())
+                })
+                .and_then(|route| {
+                    route.profile_rest(Some(&profile_home), "PUT", &path, Some(&body))
+                });
             handle.update(move |s, tx| {
                 if s.connect_gen != generation || s.agent_config_seq != seq {
                     return;
@@ -4515,8 +4584,7 @@ impl State {
             self.agent_error = Some("Not connected to a gateway.".to_owned());
             return;
         };
-        let endpoint = self.endpoint.clone();
-        let local_http = self.local_http.clone();
+        let route = self.route_for_profile(&old);
         let profile_home = row.path.clone();
         let path = format!("/api/profiles/{}", encode_path_segment(&old));
         let body = json!({"new_name": new_name});
@@ -4527,14 +4595,14 @@ impl State {
         let seq = self.agent_manage_seq;
         let generation = self.connect_gen;
         let _ = rune::task::spawn("hermes agent rename", move || {
-            let result = profile_rest_request(
-                &endpoint,
-                local_http.as_ref(),
-                Some(&profile_home),
-                "PATCH",
-                &path,
-                Some(&body),
-            );
+            let result = route
+                .as_ref()
+                .ok_or_else(|| {
+                    ProtocolError::Config("No live connection for this profile.".to_owned())
+                })
+                .and_then(|route| {
+                    route.profile_rest(Some(&profile_home), "PATCH", &path, Some(&body))
+                });
             handle.update(move |s, tx| {
                 if s.connect_gen != generation || s.agent_manage_seq != seq {
                     return;
@@ -4658,8 +4726,7 @@ impl State {
             self.agent_error = Some("Not connected to a gateway.".to_owned());
             return;
         };
-        let endpoint = self.endpoint.clone();
-        let local_http = self.local_http.clone();
+        let route = self.route_for_profile(&name);
         let profile_home = row.path.clone();
         let path = format!("/api/profiles/{}", encode_path_segment(&name));
         self.agent_manage_busy = true;
@@ -4668,14 +4735,12 @@ impl State {
         let generation = self.connect_gen;
         let deleted_name = name.clone();
         let _ = rune::task::spawn("hermes agent delete", move || {
-            let result = profile_rest_request(
-                &endpoint,
-                local_http.as_ref(),
-                Some(&profile_home),
-                "DELETE",
-                &path,
-                None,
-            );
+            let result = route
+                .as_ref()
+                .ok_or_else(|| {
+                    ProtocolError::Config("No live connection for this profile.".to_owned())
+                })
+                .and_then(|route| route.profile_rest(Some(&profile_home), "DELETE", &path, None));
             handle.update(move |s, tx| {
                 if s.connect_gen != generation || s.agent_manage_seq != seq {
                     return;
@@ -5251,18 +5316,33 @@ impl State {
             .selected
             .clone()
             .or_else(|| self.runtime_session.clone());
+        let profile = self.profile.clone();
+        let route = self.route_for_media_profile(&profile);
+        let demo_endpoint = self.demo.then(|| self.endpoint.clone());
         if let Some(handle) = self.handle.clone() {
-            let endpoint = self.endpoint.clone();
-            let profile = self.profile.clone();
             let source_for_fetch = source.clone();
+            let profile_for_task = profile.clone();
             let generation = self.connect_gen;
             let _ = rune::task::spawn("hermes media download", move || {
-                let result = read_gateway_media_for(
-                    &endpoint,
-                    &source_for_fetch,
-                    session_id.as_deref(),
-                    Some(&profile),
-                );
+                let result = match route {
+                    Some(route) => {
+                        route.read_media(&source_for_fetch, session_id.as_deref(), Some(&profile))
+                    }
+                    None => match demo_endpoint {
+                        Some(endpoint) => read_gateway_media_for(
+                            &endpoint,
+                            &source_for_fetch,
+                            session_id.as_deref(),
+                            Some(&profile_for_task),
+                        ),
+                        None if crate::media::is_external_url(&source_for_fetch) => {
+                            hermes_protocol::fetch_external_media(&source_for_fetch)
+                        }
+                        None => Err(ProtocolError::Config(
+                            "No live connection for this profile.".to_owned(),
+                        )),
+                    },
+                };
                 handle.update(move |s, tx| {
                     if s.connect_gen != generation {
                         return;
@@ -5273,12 +5353,23 @@ impl State {
             });
             return;
         }
-        let result = read_gateway_media_for(
-            &self.endpoint,
-            &source,
-            session_id.as_deref(),
-            Some(&self.profile),
-        );
+        let result = match route {
+            Some(route) => route.read_media(&source, session_id.as_deref(), Some(&profile)),
+            None => match demo_endpoint {
+                Some(endpoint) => read_gateway_media_for(
+                    &endpoint,
+                    &source,
+                    session_id.as_deref(),
+                    Some(&profile),
+                ),
+                None if crate::media::is_external_url(&source) => {
+                    hermes_protocol::fetch_external_media(&source)
+                }
+                None => Err(ProtocolError::Config(
+                    "No live connection for this profile.".to_owned(),
+                )),
+            },
+        };
         self.finish_media_download(result, &path);
     }
 
@@ -5451,15 +5542,27 @@ impl State {
             let Some(handle) = self.handle.clone() else {
                 continue;
             };
-            let endpoint = self.endpoint.clone();
+            let route = self.route_for_media_profile(&profile);
+            let demo_endpoint = self.demo.then(|| self.endpoint.clone());
             let source = path.clone();
             let _ = rune::task::spawn("hermes inline media", move || {
-                let result = read_gateway_media_for(
-                    &endpoint,
-                    &source,
-                    session_id.as_deref(),
-                    Some(&profile),
-                );
+                let result = match route {
+                    Some(route) => route.read_media(&source, session_id.as_deref(), Some(&profile)),
+                    None => match demo_endpoint {
+                        Some(endpoint) => read_gateway_media_for(
+                            &endpoint,
+                            &source,
+                            session_id.as_deref(),
+                            Some(&profile),
+                        ),
+                        None if crate::media::is_external_url(&source) => {
+                            hermes_protocol::fetch_external_media(&source)
+                        }
+                        None => Err(ProtocolError::Config(
+                            "No live connection for this profile.".to_owned(),
+                        )),
+                    },
+                };
                 handle.update(move |s, tx| {
                     match result {
                         Ok(bytes) => s.media.insert_ready(&source, bytes),
@@ -5552,8 +5655,6 @@ impl State {
         let Some(handle) = self.handle.clone() else {
             return;
         };
-        let endpoint = self.endpoint.clone();
-        let local_http = self.local_http.clone();
         let profile = self.profile.clone();
         let profile_home = self
             .profiles
@@ -5561,9 +5662,15 @@ impl State {
             .find(|row| row.name == profile)
             .map(|row| row.path.trim().to_owned())
             .filter(|path| !path.is_empty());
-        let local_storage = local_http
-            .clone()
-            .filter(|_| profile == "default" || profile_home.is_some());
+        let rest_profile = (profile != "default").then_some(profile.as_str());
+        let Some(route) = self.route_for_profile(&profile) else {
+            return;
+        };
+        if route.is_local_attach()
+            && !route.local_rest_allowed(rest_profile, profile_home.as_deref())
+        {
+            return;
+        }
         let generation = self.connect_gen;
         let history_seq = self.history_seq;
         let requested = session_id.to_owned();
@@ -5576,29 +5683,8 @@ impl State {
             path.push_str(&encode_path_segment(&profile));
         }
         let _ = rune::task::spawn("hermes transcript results", move || {
-            let result = if matches!(endpoint, Endpoint::LocalAttach { .. }) {
-                let Some(access) = local_storage.as_ref() else {
-                    return;
-                };
-                profile_rest_request(
-                    &endpoint,
-                    Some(access),
-                    profile_home.as_deref(),
-                    "GET",
-                    &path,
-                    None,
-                )
-            } else {
-                profile_rest_request(
-                    &endpoint,
-                    local_http.as_ref(),
-                    profile_home.as_deref(),
-                    "GET",
-                    &path,
-                    None,
-                )
-            };
-            let result = result
+            let result = route
+                .profile_rest(profile_home.as_deref(), "GET", &path, None)
                 .and_then(|value| parse_value::<SessionMessagesResult>(value, "session.messages"));
             handle.update(move |s, tx| {
                 if s.connect_gen != generation
@@ -5626,12 +5712,14 @@ impl State {
         let Some(requested) = self.selected.clone() else {
             return;
         };
-        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+        let profile = self.profile.clone();
+        let Some(handle) = self.handle.clone() else {
             return;
         };
-        let endpoint = self.endpoint.clone();
-        let local_http = self.local_http.clone();
-        let profile = self.profile.clone();
+        let Some(client) = self.client_for_profile(&profile) else {
+            return;
+        };
+        let route = self.route_for_profile(&profile);
         let profile_home = self
             .profiles
             .iter()
@@ -5643,13 +5731,14 @@ impl State {
         self.transcript_refresh_seq = self.transcript_refresh_seq.wrapping_add(1);
         let refresh_seq = self.transcript_refresh_seq;
         let _ = rune::task::spawn("hermes external transcript refresh", move || {
-            let messages = match fetch_session_messages(
-                &endpoint,
-                local_http.as_ref(),
-                &profile,
-                profile_home.as_deref(),
-                &requested,
-            ) {
+            let messages = match route
+                .as_ref()
+                .ok_or_else(|| {
+                    ProtocolError::Config("No live connection for this profile.".to_owned())
+                })
+                .and_then(|route| {
+                    fetch_session_messages(route, &profile, profile_home.as_deref(), &requested)
+                }) {
                 Ok(page) => page.messages,
                 Err(_) => client
                     .request("session.resume", reattach_session_params(&requested))
@@ -6147,12 +6236,20 @@ impl State {
         self.history_seq += 1;
         self.send_seq += 1;
         self.reset_transcript_render_window();
+        let retained_endpoint = self
+            .connection_key
+            .clone()
+            .or_else(|| {
+                self.connections
+                    .contains(&self.profile)
+                    .then(|| self.profile.clone())
+            })
+            .and_then(|key| self.connections.endpoint_for(&key))
+            .or_else(|| self.connections.endpoint_for(&self.profile));
         if let Some(key) = self.connection_key.take() {
             self.connections.remove(&key);
         }
         self.client = None;
-        self.api_origin = None;
-        self.local_http = None;
         self.phase = Phase::Connecting;
         self.host = "Connecting…".to_owned();
         self.error = None;
@@ -6187,7 +6284,9 @@ impl State {
         self.reset_session_policy_state();
         self.timeline.finalize_streaming();
 
-        let endpoint = self.endpoint.clone();
+        let endpoint = retained_endpoint
+            .or_else(|| self.connections.endpoint_for(&self.profile))
+            .unwrap_or_else(|| self.endpoint.clone());
         let probe_url = match &endpoint {
             // No static token and no signed-in session: check the remote's auth gate before
             // dialling. Open gateways fall straight through to the normal WebSocket connect.
@@ -6208,6 +6307,7 @@ impl State {
             Endpoint::LocalAttach { .. } => BTreeMap::new(),
         };
         let may_reset_signin = matches!(&endpoint, Endpoint::RemoteSignIn { .. });
+        let connect_endpoint = endpoint.clone();
         let task = rune::task::spawn("hermes gateway connect", move || {
             let mut imported_session: Option<Arc<hermes_protocol::RemoteSession>> = None;
             let mut imported_target: Option<hermes_protocol::GatewayTarget> = None;
@@ -6306,16 +6406,13 @@ impl State {
                 }
             }
 
-            let mut target_origin = None;
             let mut target_local_http = None;
             let connected = if let Some(target) = imported_target.take() {
-                target_origin = target.origin.clone();
                 target_local_http = target.local_http.clone();
                 GatewayClient::connect(target, ClientIdentity::default())
             } else {
                 match resolve_target(&endpoint) {
                     Ok(target) => {
-                        target_origin = target.origin.clone();
                         target_local_http = target.local_http.clone();
                         GatewayClient::connect(target, ClientIdentity::default())
                     }
@@ -6387,11 +6484,13 @@ impl State {
                 if s.connect_gen != generation {
                     return;
                 }
-                if let Some(session) = imported_session {
+                let route_endpoint = if let Some(session) = imported_session {
                     // Reconnects now use the imported cookie session (fresh tickets until the
                     // gateway invalidates it; there is no password to renew it with).
-                    s.endpoint = Endpoint::RemoteSignIn { session };
-                }
+                    Endpoint::RemoteSignIn { session }
+                } else {
+                    connect_endpoint
+                };
                 if let Err(error) = s.connections.register(
                     connection_profile.clone(),
                     connection_profile.clone(),
@@ -6409,10 +6508,10 @@ impl State {
                 } else {
                     connection_profile
                 };
-                s.connection_key = Some(connection_key);
+                s.connection_key = Some(connection_key.clone());
                 s.client = Some(client);
-                s.api_origin = target_origin;
-                s.local_http = target_local_http;
+                s.connections
+                    .set_route(&connection_key, route_endpoint, target_local_http);
                 s.phase = Phase::Ready;
                 s.host = host;
                 s.error = None;
@@ -7262,7 +7361,8 @@ impl State {
                         if reauth {
                             s.pending_resume = s.selected.is_some();
                         }
-                        s.endpoint = Endpoint::RemoteSignIn { session };
+                        s.connections
+                            .retain_endpoint(&s.profile, Endpoint::RemoteSignIn { session });
                         s.sign_in = None;
                         s.note = None;
                         s.error = None;
@@ -7387,7 +7487,8 @@ impl State {
                 }
                 match outcome {
                     Ok(session) => {
-                        s.endpoint = Endpoint::RemoteSignIn { session };
+                        s.connections
+                            .retain_endpoint(&s.profile, Endpoint::RemoteSignIn { session });
                         s.sign_in = None;
                         s.note = None;
                         s.error = None;
@@ -7561,7 +7662,8 @@ impl State {
                         if reauth {
                             s.pending_resume = s.selected.is_some();
                         }
-                        s.endpoint = Endpoint::RemoteSignIn { session };
+                        s.connections
+                            .retain_endpoint(&s.profile, Endpoint::RemoteSignIn { session });
                         s.sign_in = None;
                         s.note = None;
                         s.error = None;
@@ -7646,25 +7748,24 @@ impl State {
     }
 
     fn request_sessions(&mut self, limit: usize, offset: usize, append: bool) {
-        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+        let profile = self.profile.clone();
+        let Some(handle) = self.handle.clone() else {
             return;
         };
-        let endpoint = self.endpoint.clone();
-        let local_http = self.local_http.clone();
-        let profile = self.profile.clone();
+        let Some(client) = self.client_for_profile(&profile) else {
+            return;
+        };
+        let route = self.route_for_profile(&profile);
         let profile_home = self
             .profiles
             .iter()
             .find(|row| row.name == profile)
             .map(|row| row.path.trim().to_owned())
             .filter(|path| !path.is_empty());
-        // A local REST ticket is bound to a profile home: use the attached profile before the
-        // roster arrives, or a known served profile's path. Until a non-default home is known,
-        // fall through to profile-scoped `session.list`.
-        let local_http = local_http.filter(|_| profile == "default" || profile_home.is_some());
         self.sessions_seq += 1;
         let seq = self.sessions_seq;
         let generation = self.connect_gen;
+        let profile_for_ui = profile.clone();
         if append {
             self.loading_more_sessions = true;
         }
@@ -7684,16 +7785,21 @@ impl State {
                         (rows, Some(total))
                     })
             };
+            let local_route = route.as_ref().filter(|route| {
+                route.is_local_attach()
+                    && route.local_rest_allowed(rest_profile, profile_home.as_deref())
+            });
+            let remote_route = route.as_ref().filter(|route| !route.is_local_attach());
             let result: Result<(Vec<SessionRow>, Option<i64>), ProtocolError> =
-                if let Some(access) = local_http {
-                    // Same-user local REST: mint a one-request native ticket for this profile home.
+                if let Some(route) = local_route {
+                    // Same-user local REST through this profile's registered local HTTP metadata.
                     // Fall back to the profile-scoped WebSocket list or project-tree preview when
                     // the local control socket cannot issue one.
-                    match list_local_gateway_sessions(
-                        &access,
+                    match route.list_sessions_for_profile(
                         profile_home.as_deref(),
                         limit,
                         offset,
+                        rest_profile,
                     ) {
                         Ok(page) => Ok((page.sessions, Some(page.total))),
                         Err(error) if append => Err(error),
@@ -7708,28 +7814,17 @@ impl State {
                         }
                     }
                 } else {
-                    // Signed-in and token remotes use the authoritative REST list with `profile=`
-                    // for named profiles (same route Hermes Desktop's remote profile read uses);
-                    // this also avoids gateways whose profile-scoped WebSocket listing can lag.
-                    // Local attach without control-socket metadata falls back to the project tree.
-                    let rest = match &endpoint {
-                        Endpoint::LocalAttach { .. } => None,
-                        Endpoint::Remote {
-                            url,
-                            token,
-                            headers,
-                        } => Some(list_remote_sessions_for_profile_with_headers(
-                            url,
-                            token.as_deref(),
-                            headers.iter().map(|(k, v)| (k.clone(), v.clone())),
+                    // Signed-in and token remotes use the authoritative REST list routed through
+                    // the registry entry with `profile=` for named profiles. Local attach without
+                    // control-socket metadata falls back to the project tree.
+                    let rest = remote_route.map(|route| {
+                        route.list_sessions_for_profile(
+                            profile_home.as_deref(),
                             limit,
                             offset,
                             rest_profile,
-                        )),
-                        Endpoint::RemoteSignIn { session } => {
-                            Some(session.list_sessions_for_profile(limit, offset, rest_profile))
-                        }
-                    };
+                        )
+                    });
                     match rest {
                         Some(Ok(page)) => Ok((page.sessions, Some(page.total))),
                         Some(Err(error)) => {
@@ -7757,7 +7852,10 @@ impl State {
                     }
                 };
             handle.update(move |s, tx| {
-                if s.connect_gen != generation || s.sessions_seq != seq {
+                if s.connect_gen != generation
+                    || s.sessions_seq != seq
+                    || s.profile != profile_for_ui
+                {
                     return;
                 }
                 s.loading_more_sessions = false;
@@ -8435,45 +8533,52 @@ impl State {
             self.session_search_loading = false;
             return;
         }
-        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+        let profile = self.profile.clone();
+        let Some(handle) = self.handle.clone() else {
             self.session_search_loading = false;
             self.session_search_hits.clear();
             self.session_search_remote_query.clear();
             return;
         };
+        let Some(client) = self.client_for_profile(&profile) else {
+            self.session_search_loading = false;
+            self.session_search_hits.clear();
+            self.session_search_remote_query.clear();
+            return;
+        };
+        let route = self.route_for_profile(&profile);
         let generation = self.connect_gen;
-        let endpoint = self.endpoint.clone();
-        let profile = self.profile.clone();
+        let profile_for_ui = profile.clone();
         let profile_home = self
             .profiles
             .iter()
             .find(|row| row.name == profile)
             .map(|row| row.path.trim().to_owned())
             .filter(|path| !path.is_empty());
-        // Local REST tickets are bound to a profile home; for a named profile without one,
-        // skip local HTTP so the gateway cannot answer for the wrong profile.
-        let local_http = self
-            .local_http
-            .clone()
-            .filter(|_| profile == "default" || profile_home.is_some());
         let params = session_search_params(&query, 80);
         let _ = rune::task::spawn("hermes session search", move || {
             let rpc = client
                 .request("session.search", params)
                 .and_then(|value| parse_value::<SessionSearchResult>(value, "session.search"));
             let outcome = resolve_session_search(&rpc, || {
-                search_gateway_sessions(
-                    &endpoint,
-                    local_http.as_ref(),
-                    profile_home.as_deref(),
-                    &query,
-                    80,
-                    Some(&profile),
-                )
+                route
+                    .as_ref()
+                    .ok_or_else(|| {
+                        ProtocolError::Config("No live connection for this profile.".to_owned())
+                    })
+                    .and_then(|route| {
+                        route.search_sessions_for_profile(
+                            profile_home.as_deref(),
+                            &query,
+                            80,
+                            Some(&profile),
+                        )
+                    })
             });
             handle.update(move |s, tx| {
                 if s.connect_gen != generation
                     || s.session_search_seq != seq
+                    || s.profile != profile_for_ui
                     || s.session_search.text.trim() != query
                 {
                     return;
@@ -9228,7 +9333,13 @@ impl State {
             self.save_export_without_rpc(fallback, path);
             return;
         }
-        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+        let profile = self.profile.clone();
+        let key = self.active_connection_key();
+        let Some(client) = self.client_for_profile(&profile) else {
+            self.save_export_without_rpc(fallback, path);
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
             self.save_export_without_rpc(fallback, path);
             return;
         };
@@ -9245,7 +9356,12 @@ impl State {
             let result = resolve_session_export_result(result, fallback);
             let outcome = save_session_export_file(&path, result);
             handle.update(move |s, tx| {
-                if s.connect_gen != generation {
+                if s.connect_gen != generation
+                    || s.profile != profile
+                    || key
+                        .as_deref()
+                        .is_some_and(|key| s.active_connection_key().as_deref() != Some(key))
+                {
                     return;
                 }
                 s.apply_export_outcome(outcome, &path);
@@ -13866,8 +13982,7 @@ fn save_session_export_file(
 
 /// Fetch raw REST transcript rows (including user prompts and tool result bodies) for one session.
 fn fetch_session_messages(
-    endpoint: &Endpoint,
-    local_http: Option<&LocalGatewayAccess>,
+    route: &ConnectionRoute,
     profile: &str,
     profile_home: Option<&str>,
     session_id: &str,
@@ -13880,14 +13995,7 @@ fn fetch_session_messages(
         path.push_str("&profile=");
         path.push_str(&encode_path_segment(profile));
     }
-    let value = if matches!(endpoint, Endpoint::LocalAttach { .. }) {
-        let access = local_http.ok_or_else(|| {
-            ProtocolError::Config("local gateway REST access is unavailable".to_owned())
-        })?;
-        profile_rest_request(endpoint, Some(access), profile_home, "GET", &path, None)?
-    } else {
-        profile_rest_request(endpoint, local_http, profile_home, "GET", &path, None)?
-    };
+    let value = route.profile_rest(profile_home, "GET", &path, None)?;
     parse_value(value, "session.messages")
 }
 
@@ -20118,6 +20226,49 @@ mod tests {
             .unwrap();
         assert_eq!(from_a["connection"], "A");
         assert_eq!(from_b["connection"], "B");
+
+        // Registry metadata drives State: local HTTP/origin and session routes live in the
+        // registry entry, never in parallel State fields, and an unknown profile never borrows
+        // the active connection or `State.endpoint`.
+        assert!(state.connections.set_route(
+            "renamed",
+            Endpoint::LocalAttach { hermes_bin: None },
+            Some(hermes_protocol::LocalGatewayAccess {
+                api_origin: "http://127.0.0.1:8765".to_owned(),
+                profile_id: "/home/u/.hermes".to_owned(),
+                instance_id: "inst-state".to_owned(),
+                control_home: None,
+            }),
+        ));
+        assert_eq!(state.api_origin(), Some("http://127.0.0.1:8765"));
+        assert!(state.connections.has_local_http("renamed"));
+        let renamed_route = state.route_for_media_profile("renamed").unwrap();
+        assert_eq!(renamed_route.key(), "renamed");
+        assert!(renamed_route.has_local_http());
+        assert!(renamed_route.local_rest_allowed(None, None));
+
+        let active_endpoint = Endpoint::Remote {
+            url: "https://active.invalid".to_owned(),
+            token: Some("active-endpoint-secret".to_owned()),
+            headers: BTreeMap::new(),
+        };
+        state.endpoint = active_endpoint;
+        let personal_route = state.route_for_media_profile("personal").unwrap();
+        assert_eq!(personal_route.key(), "personal");
+        assert_ne!(personal_route.key(), "renamed");
+        assert!(
+            state.route_for_media_profile("inactive-missing").is_none(),
+            "inactive media must not fall back to the active route or State.endpoint"
+        );
+        assert_eq!(
+            state.route_for_profile("inactive-missing").unwrap().key(),
+            "renamed"
+        );
+        assert!(
+            !format!("{:?}", personal_route).contains("personal-secret")
+                && !format!("{:?}", state.connections.info("personal").unwrap())
+                    .contains("personal-secret")
+        );
 
         state.connections.clear();
         state.client = None;

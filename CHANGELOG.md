@@ -45,9 +45,11 @@ GitHub and shown inside the app are extracted from the matching version section.
 - Markdown transcript support for GFM task-list checkboxes, indented nested lists, footnote
   definition blocks, literal-safe HTML text and `mermaid` fences as source-code blocks (no
   diagram renderer yet).
-- Connection registry entries now expose credential-free profile metadata (REST origin, local
-  HTTP availability and remote-session reference) and helpers for profile-scoped REST/media
-  routing without storing or logging secrets.
+- Connection registry entries now store credential-free profile metadata (REST origin, local
+  HTTP access and an in-memory remote-session reference redacted in `Debug`) and route session
+  lists, search, export, profile REST and media reads by profile key without mixing responses or
+  using the active `State.endpoint` for inactive profiles; State no longer duplicates
+  `api_origin`/`local_http` fields. Tests cover two independent REST mocks and secret redaction.
 - Operations view in Settings with tabs for cron, usage/billing, logs, capabilities, messaging,
   webhooks, inbox and starmap; namespace-guarded RPC routing through the existing authenticated
   transport, loading/empty/error states, redacted credential-like fields, headless UI tests and
