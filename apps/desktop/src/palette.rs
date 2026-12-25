@@ -1,0 +1,298 @@
+//! Command palette model: categories, items, safe command effects and deterministic fuzzy scoring.
+//!
+//! Items contain only non-secret metadata (titles, descriptions, keywords, shortcut hints and safe
+//! static/dynamic ids). Recent-action ids persisted to preferences are restricted to static command
+//! ids, never session ids, profile names, connection URLs or credentials.
+
+use crate::state::SettingsSection;
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum PaletteCategory {
+    Recent,
+    Chat,
+    Navigation,
+    Settings,
+    View,
+    Connection,
+    Sessions,
+    Projects,
+    Profiles,
+    Connections,
+}
+
+impl PaletteCategory {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Recent => "recent",
+            Self::Chat => "chat",
+            Self::Navigation => "navigation",
+            Self::Settings => "settings",
+            Self::View => "view",
+            Self::Connection => "connection",
+            Self::Sessions => "sessions",
+            Self::Projects => "projects",
+            Self::Profiles => "profiles",
+            Self::Connections => "connections",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Recent => "Recent",
+            Self::Chat => "Chat",
+            Self::Navigation => "Navigation",
+            Self::Settings => "Settings",
+            Self::View => "View",
+            Self::Connection => "Connection",
+            Self::Sessions => "Sessions",
+            Self::Projects => "Projects",
+            Self::Profiles => "Profiles",
+            Self::Connections => "Connections",
+        }
+    }
+
+    pub fn sort_order(self) -> u8 {
+        match self {
+            Self::Recent => 0,
+            Self::Chat => 1,
+            Self::Navigation => 2,
+            Self::Settings => 3,
+            Self::View => 4,
+            Self::Connection => 5,
+            Self::Sessions => 6,
+            Self::Projects => 7,
+            Self::Profiles => 8,
+            Self::Connections => 9,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteCommand {
+    NewChat,
+    ToggleLeftSidebar,
+    ToggleRightSidebar,
+    TranscriptSearch,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
+    ReconnectGateway,
+    ToggleTheme,
+    OpenSettings(SettingsSection),
+    OpenSession(String),
+    RenameSelectedSession,
+    BranchSelectedSession,
+    ArchiveSelectedSession,
+    ExportSelectedSession,
+    CopySelectedSessionId,
+    DeleteSelectedSession,
+    OpenProject(String),
+    SwitchProfile(String),
+    SwitchConnection(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PaletteItem {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub category: PaletteCategory,
+    pub keywords: Vec<String>,
+    pub shortcut: Option<String>,
+    pub enabled: bool,
+    pub disabled_reason: Option<String>,
+    pub destructive: bool,
+    pub command: PaletteCommand,
+}
+
+impl PaletteItem {
+    pub fn enabled(
+        id: &str,
+        title: &str,
+        category: PaletteCategory,
+        command: PaletteCommand,
+    ) -> Self {
+        Self {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            description: String::new(),
+            category,
+            keywords: Vec::new(),
+            shortcut: None,
+            enabled: true,
+            disabled_reason: None,
+            destructive: false,
+            command,
+        }
+    }
+
+    pub fn description(mut self, description: impl Into<String>) -> Self {
+        self.description = description.into();
+        self
+    }
+
+    pub fn keywords<I, S>(mut self, keywords: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.keywords = keywords.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn shortcut(mut self, shortcut: Option<String>) -> Self {
+        self.shortcut = shortcut;
+        self
+    }
+
+    #[allow(dead_code)]
+    pub fn destructive(mut self) -> Self {
+        self.destructive = true;
+        self
+    }
+
+    pub fn disabled(mut self, reason: impl Into<String>) -> Self {
+        self.enabled = false;
+        self.disabled_reason = Some(reason.into());
+        self
+    }
+
+    pub fn into_disabled_if(self, condition: bool, reason: impl Into<String>) -> Self {
+        if condition {
+            self.disabled(reason)
+        } else {
+            self
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaletteEffect {
+    None,
+    CopyText(String),
+    ExportSelectedSession,
+    Focus(String),
+}
+
+/// Lowercase text and strip Polish diacritics for stable ASCII-friendly matching.
+pub fn normalize_search_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut pending_space = false;
+    for character in raw.chars() {
+        let folded = match character.to_lowercase().next().unwrap_or(character) {
+            'ą' => 'a',
+            'ć' => 'c',
+            'ę' => 'e',
+            'ł' => 'l',
+            'ń' => 'n',
+            'ó' => 'o',
+            'ś' => 's',
+            'ź' | 'ż' => 'z',
+            other => other,
+        };
+        if folded.is_whitespace() {
+            pending_space = !out.is_empty();
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(folded);
+    }
+    out
+}
+
+fn token_score(token: &str, title: &str, description: &str, keywords: &[String]) -> Option<i32> {
+    if title == token {
+        return Some(1200);
+    }
+    if title.starts_with(token) {
+        return Some(1000 - title.len().min(100) as i32);
+    }
+    if let Some(index) = title.find(token) {
+        if index == 0 || title[..index].ends_with(' ') {
+            return Some(800 - index.min(100) as i32);
+        }
+        return Some(650 - index.min(100) as i32);
+    }
+    for keyword in keywords {
+        if keyword == token {
+            return Some(600);
+        }
+        if keyword.starts_with(token) {
+            return Some(520 - keyword.len().min(100) as i32);
+        }
+        if keyword.contains(token) {
+            return Some(420);
+        }
+    }
+    if description.contains(token) {
+        return Some(260);
+    }
+    // Ordered subsequence fallback for typo-ish compact queries ("ncht" → "New chat").
+    let mut chars = token.chars().peekable();
+    for candidate in title.chars() {
+        if chars.peek() == Some(&candidate) {
+            chars.next();
+            if chars.peek().is_none() {
+                return Some(120);
+            }
+        }
+    }
+    None
+}
+
+/// Deterministic fuzzy score: all query tokens must match title/description/keywords; higher is
+/// better. Returns `None` for a non-match. Empty query matches everything with score 0.
+pub fn fuzzy_score(query: &str, item: &PaletteItem) -> Option<i32> {
+    let query = normalize_search_text(query);
+    if query.is_empty() {
+        return Some(0);
+    }
+    let title = normalize_search_text(&item.title);
+    let description = normalize_search_text(&item.description);
+    let keywords: Vec<String> = item
+        .keywords
+        .iter()
+        .map(|keyword| normalize_search_text(keyword))
+        .filter(|keyword| !keyword.is_empty())
+        .collect();
+    let mut total = 0;
+    for token in query.split(' ').filter(|token| !token.is_empty()) {
+        total += token_score(token, &title, &description, &keywords)?;
+    }
+    if title.contains(&query) {
+        total += 180;
+    }
+    Some(total)
+}
+
+pub fn sort_palette_items(items: &mut [PaletteItem], scores: &[(String, i32)]) {
+    let score_of = |id: &str| {
+        scores
+            .iter()
+            .find(|(candidate, _)| candidate == id)
+            .map(|(_, score)| *score)
+            .unwrap_or(0)
+    };
+    items.sort_by(|left, right| {
+        score_of(&right.id)
+            .cmp(&score_of(&left.id))
+            .then_with(|| left.enabled.cmp(&right.enabled).reverse())
+            .then_with(|| left.category.sort_order().cmp(&right.category.sort_order()))
+            .then_with(|| {
+                normalize_search_text(&left.title).cmp(&normalize_search_text(&right.title))
+            })
+            .then_with(|| left.id.cmp(&right.id))
+    });
+}
+
+/// Static-only recent ids are safe to persist: no session/profile/connection identifiers.
+#[allow(dead_code)]
+pub fn is_recent_safe_id(id: &str) -> bool {
+    id.starts_with("cmd.") || id.starts_with("settings.")
+}

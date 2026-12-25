@@ -68,6 +68,9 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::keybindings::KeybindingAction;
+use crate::palette::{
+    PaletteCategory, PaletteCommand, PaletteEffect, PaletteItem, fuzzy_score, sort_palette_items,
+};
 use crate::preferences::{ChatWidth, ToolActionPreview};
 
 /// How long a newly arrived live action stays visibly previewed after its group is collapsed.
@@ -1412,6 +1415,11 @@ pub struct State {
     pub keybinding_draft: TextEdit,
     pub keybinding_error: Option<String>,
     pub keybinding_status: Option<String>,
+    pub command_palette_open: bool,
+    pub command_palette_query: TextEdit,
+    pub command_palette_selected: usize,
+    pub command_palette_focus_return: String,
+    pub command_palette_status: Option<String>,
     pub backup_path_draft: TextEdit,
     pub backup_passphrase_draft: TextEdit,
     pub backup_new_passphrase_draft: TextEdit,
@@ -1919,6 +1927,11 @@ impl State {
             keybinding_draft: TextEdit::new(""),
             keybinding_error: None,
             keybinding_status: None,
+            command_palette_open: false,
+            command_palette_query: TextEdit::new(""),
+            command_palette_selected: 0,
+            command_palette_focus_return: "composer".to_owned(),
+            command_palette_status: None,
             backup_path_draft: TextEdit::new(default_backup_path()),
             backup_passphrase_draft: TextEdit::new("").secure(),
             backup_new_passphrase_draft: TextEdit::new("").secure(),
@@ -3810,6 +3823,189 @@ impl State {
         self.keybinding_error = None;
         self.keybinding_status = Some("All shortcuts reset to defaults.".to_owned());
         self.persist_preferences();
+    }
+
+    /// The command palette never steals focus from a decision modal (approval, clarify, or the
+    /// connection dialog) that must be answered first.
+    pub fn can_open_command_palette(&self) -> bool {
+        self.pending_approval.is_none()
+            && self.pending_clarify.is_none()
+            && !self.connection_dialog_open
+    }
+
+    pub fn open_command_palette(&mut self) -> bool {
+        if self.command_palette_open {
+            return true;
+        }
+        if !self.can_open_command_palette() {
+            return false;
+        }
+        self.command_palette_focus_return = if self.settings_open {
+            "settings-search".to_owned()
+        } else if self.transcript_search_open {
+            "transcript-search-input".to_owned()
+        } else {
+            "composer".to_owned()
+        };
+        self.command_palette_open = true;
+        self.command_palette_query = TextEdit::new("");
+        self.command_palette_selected = 0;
+        self.command_palette_status = None;
+        true
+    }
+
+    pub fn close_command_palette(&mut self) {
+        self.command_palette_open = false;
+        self.command_palette_query = TextEdit::new("");
+        self.command_palette_selected = 0;
+        self.command_palette_status = None;
+    }
+
+    pub fn command_palette_query_changed(&mut self) {
+        self.command_palette_selected = 0;
+        self.command_palette_status = None;
+    }
+
+    pub fn palette_items(&self) -> Vec<PaletteItem> {
+        vec![
+            PaletteItem::enabled(
+                "cmd.new_chat",
+                "New chat",
+                PaletteCategory::Chat,
+                PaletteCommand::NewChat,
+            )
+            .description("Start a fresh conversation")
+            .keywords(["chat", "nowy", "czat", "new"])
+            .shortcut(Some(self.keybinding_chord(KeybindingAction::NewChat)))
+            .into_disabled_if(self.busy, "A turn is running on the current chat."),
+            PaletteItem::enabled(
+                "cmd.toggle_left_sidebar",
+                "Toggle left sidebar",
+                PaletteCategory::Navigation,
+                PaletteCommand::ToggleLeftSidebar,
+            )
+            .description("Show or hide the session sidebar")
+            .keywords(["sidebar", "left", "panel", "lewy", "pasek"]),
+            PaletteItem::enabled(
+                "cmd.toggle_right_sidebar",
+                "Toggle right sidebar",
+                PaletteCategory::Navigation,
+                PaletteCommand::ToggleRightSidebar,
+            )
+            .description("Show or hide the right agent sidebar")
+            .keywords(["sidebar", "right", "panel", "prawy", "pasek"]),
+        ]
+    }
+
+    pub fn palette_matches(&self) -> Vec<PaletteItem> {
+        let query = self.command_palette_query.text.clone();
+        let mut items = self.palette_items();
+        if query.trim().is_empty() {
+            items.sort_by(|left, right| {
+                left.category
+                    .sort_order()
+                    .cmp(&right.category.sort_order())
+                    .then_with(|| {
+                        crate::palette::normalize_search_text(&left.title)
+                            .cmp(&crate::palette::normalize_search_text(&right.title))
+                    })
+                    .then_with(|| left.id.cmp(&right.id))
+            });
+            return items;
+        }
+        let mut scores = Vec::new();
+        items.retain(|item| match fuzzy_score(&query, item) {
+            Some(score) => {
+                scores.push((item.id.clone(), score));
+                true
+            }
+            None => false,
+        });
+        sort_palette_items(&mut items, &scores);
+        items
+    }
+
+    pub fn palette_selected_index(&self, len: usize) -> usize {
+        if len == 0 {
+            0
+        } else {
+            self.command_palette_selected.min(len - 1)
+        }
+    }
+
+    pub fn set_command_palette_selection(&mut self, index: usize) {
+        let len = self.palette_matches().len();
+        if len == 0 {
+            self.command_palette_selected = 0;
+        } else {
+            self.command_palette_selected = index.min(len - 1);
+        }
+    }
+
+    pub fn move_command_palette_selection(&mut self, delta: i32) {
+        let len = self.palette_matches().len();
+        if len == 0 {
+            self.command_palette_selected = 0;
+            return;
+        }
+        let current = self.command_palette_selected.min(len - 1) as i32;
+        self.command_palette_selected = (current + delta).rem_euclid(len as i32) as usize;
+        self.command_palette_status = None;
+    }
+
+    pub fn command_palette_select_first(&mut self) {
+        self.command_palette_selected = 0;
+    }
+
+    pub fn command_palette_select_last(&mut self) {
+        let len = self.palette_matches().len();
+        self.command_palette_selected = len.saturating_sub(1);
+    }
+
+    pub fn activate_command_palette_selected(&mut self) -> PaletteEffect {
+        if !self.command_palette_open {
+            return PaletteEffect::None;
+        }
+        let len = self.palette_matches().len();
+        if len == 0 {
+            self.command_palette_status = Some("No matching commands.".to_owned());
+            return PaletteEffect::None;
+        }
+        self.activate_command_palette_index(self.command_palette_selected.min(len - 1))
+    }
+
+    pub fn activate_command_palette_index(&mut self, index: usize) -> PaletteEffect {
+        if !self.command_palette_open {
+            return PaletteEffect::None;
+        }
+        let items = self.palette_matches();
+        let Some(item) = items.get(index).cloned() else {
+            self.command_palette_status = Some("No matching commands.".to_owned());
+            return PaletteEffect::None;
+        };
+        if !item.enabled {
+            self.command_palette_status = Some(
+                item.disabled_reason
+                    .unwrap_or_else(|| "This action is unavailable.".to_owned()),
+            );
+            return PaletteEffect::None;
+        }
+        self.close_command_palette();
+        match item.command {
+            PaletteCommand::NewChat => {
+                self.new_chat();
+                PaletteEffect::Focus("composer".to_owned())
+            }
+            PaletteCommand::ToggleLeftSidebar => {
+                self.toggle_left_sidebar();
+                PaletteEffect::None
+            }
+            PaletteCommand::ToggleRightSidebar => {
+                self.toggle_right_sidebar();
+                PaletteEffect::None
+            }
+            _ => PaletteEffect::None,
+        }
     }
 
     pub fn keybinding_action_for_event(&self, event: &rune::KeyEvent) -> Option<KeybindingAction> {
@@ -16696,6 +16892,13 @@ impl State {
                 _ => {}
             }
         }
+        if name == "palette" {
+            state.selected = Some("demo-rust".to_owned());
+            state.title = "Command palette demo".to_owned();
+            state.timeline = demo_timeline();
+            state.draft = TextEdit::new("Explain the approval bridge");
+            state.open_command_palette();
+        }
         if name == "attachments" {
             state.selected = Some("demo-rust".to_owned());
             state.title = "Attachments demo".to_owned();
@@ -20075,6 +20278,135 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["s-b"]
         );
+    }
+
+    #[test]
+    fn command_palette_keybinding_navigation_focus_and_modal_guard() {
+        let mut state = State::demo_scene("empty");
+        assert_eq!(
+            state.keybinding_chord(KeybindingAction::CommandPalette),
+            "cmd+p"
+        );
+        assert!(
+            crate::keybindings::KeyChord::parse(
+                &state.keybinding_chord(KeybindingAction::CommandPalette)
+            )
+            .unwrap()
+            .matches_event(&rune::KeyEvent {
+                key: rune::Key::Command('p'),
+                mods: rune::Mods::CTRL,
+            })
+        );
+        // Rebinding honors conflict detection and reset-all restores Ctrl/Cmd+P.
+        state.begin_keybinding_edit(KeybindingAction::NewChat);
+        state.keybinding_draft = TextEdit::new("ctrl+p");
+        state.apply_keybinding_edit();
+        assert!(
+            state
+                .keybinding_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Command palette")
+        );
+        state.cancel_keybinding_edit();
+        state.begin_keybinding_edit(KeybindingAction::CommandPalette);
+        state.keybinding_draft = TextEdit::new("cmd+shift+k");
+        state.apply_keybinding_edit();
+        assert_eq!(
+            state.keybinding_chord(KeybindingAction::CommandPalette),
+            "cmd+shift+k"
+        );
+        state.reset_all_keybindings();
+        assert_eq!(
+            state.keybinding_chord(KeybindingAction::CommandPalette),
+            "cmd+p"
+        );
+
+        assert!(state.open_command_palette());
+        state.command_palette_query = TextEdit::new("sidebar");
+        state.command_palette_query_changed();
+        let items = state.palette_matches();
+        assert_eq!(items.len(), 2);
+        assert!(items.iter().all(|item| item.title.contains("sidebar")));
+        state.command_palette_selected = 0;
+        state.move_command_palette_selection(1);
+        assert_eq!(state.command_palette_selected, 1);
+        state.move_command_palette_selection(1);
+        assert_eq!(state.command_palette_selected, 0, "selection wraps");
+        state.move_command_palette_selection(-1);
+        assert_eq!(state.command_palette_selected, 1);
+        state.move_command_palette_selection(-1);
+        assert_eq!(state.command_palette_selected, 0);
+        state.command_palette_select_last();
+        assert_eq!(state.command_palette_selected, 1);
+        state.command_palette_select_first();
+        assert_eq!(state.command_palette_selected, 0);
+        let _ = state.activate_command_palette_selected();
+        assert!(!state.command_palette_open);
+
+        // Disabled item keeps palette open and reports its reason.
+        let mut busy = State::demo_scene("empty");
+        busy.busy = true;
+        busy.open_command_palette();
+        busy.command_palette_query = TextEdit::new("new chat");
+        busy.command_palette_query_changed();
+        let effect = busy.activate_command_palette_selected();
+        assert_eq!(effect, PaletteEffect::None);
+        assert!(busy.command_palette_open);
+        assert!(
+            busy.command_palette_status
+                .as_deref()
+                .unwrap_or("")
+                .contains("turn is running")
+        );
+        busy.busy = false;
+        busy.command_palette_query = TextEdit::new("left sidebar");
+        busy.command_palette_query_changed();
+        let before = busy.left_sidebar_open();
+        let effect = busy.activate_command_palette_selected();
+        assert_eq!(effect, PaletteEffect::None);
+        assert!(!busy.command_palette_open);
+        assert_eq!(busy.left_sidebar_open(), !before);
+
+        // Empty / no-match state.
+        state.open_command_palette();
+        state.command_palette_query = TextEdit::new("zzzz-nothing-matches");
+        state.command_palette_query_changed();
+        assert!(state.palette_matches().is_empty());
+        assert_eq!(
+            state.activate_command_palette_selected(),
+            PaletteEffect::None
+        );
+        assert_eq!(
+            state.command_palette_status.as_deref(),
+            Some("No matching commands.")
+        );
+        state.close_command_palette();
+
+        // Focus restoration context: Settings search vs composer.
+        state.settings_open = true;
+        assert!(state.open_command_palette());
+        assert_eq!(state.command_palette_focus_return, "settings-search");
+        state.close_command_palette();
+        state.settings_open = false;
+        state.transcript_search_open = true;
+        assert!(state.open_command_palette());
+        assert_eq!(
+            state.command_palette_focus_return,
+            "transcript-search-input"
+        );
+        state.close_command_palette();
+        state.transcript_search_open = false;
+
+        // Decision modals block the shortcut.
+        state.connection_dialog_open = true;
+        assert!(!state.open_command_palette());
+        state.connection_dialog_open = false;
+        state.pending_approval = Some(PendingApproval::new(ApprovalReply::Demo, demo_approval()));
+        assert!(!state.open_command_palette());
+        state.pending_approval = None;
+        state.pending_clarify = Some(demo_clarify());
+        assert!(!state.open_command_palette());
     }
 
     #[test]

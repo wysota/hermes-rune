@@ -10,16 +10,18 @@ pub enum KeybindingAction {
     ZoomOut,
     ZoomReset,
     Reconnect,
+    CommandPalette,
 }
 
 impl KeybindingAction {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::NewChat,
         Self::TranscriptSearch,
         Self::ZoomIn,
         Self::ZoomOut,
         Self::ZoomReset,
         Self::Reconnect,
+        Self::CommandPalette,
     ];
 
     pub fn id(self) -> &'static str {
@@ -30,6 +32,7 @@ impl KeybindingAction {
             Self::ZoomOut => "zoom_out",
             Self::ZoomReset => "zoom_reset",
             Self::Reconnect => "reconnect",
+            Self::CommandPalette => "command_palette",
         }
     }
 
@@ -41,6 +44,7 @@ impl KeybindingAction {
             Self::ZoomOut => "Zoom out",
             Self::ZoomReset => "Reset zoom",
             Self::Reconnect => "Reconnect gateway",
+            Self::CommandPalette => "Command palette",
         }
     }
 
@@ -52,6 +56,7 @@ impl KeybindingAction {
             Self::ZoomOut => "cmd+-",
             Self::ZoomReset => "cmd+0",
             Self::Reconnect => "cmd+r",
+            Self::CommandPalette => "ctrl+p",
         }
     }
 

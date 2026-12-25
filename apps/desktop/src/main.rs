@@ -13,6 +13,7 @@ mod changelog;
 mod keybindings;
 mod markdown;
 mod media;
+mod palette;
 mod preferences;
 mod session_source;
 mod state;
@@ -218,6 +219,47 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         tx.instant();
         return true;
     }
+    if state.command_palette_open {
+        match &event.key {
+            Key::Escape => {
+                state.close_command_palette();
+                tx.instant();
+                return true;
+            }
+            Key::Up => {
+                state.move_command_palette_selection(-1);
+                tx.instant();
+                return true;
+            }
+            Key::Down => {
+                state.move_command_palette_selection(1);
+                tx.instant();
+                return true;
+            }
+            Key::Tab => {
+                state.move_command_palette_selection(if event.mods.shift { -1 } else { 1 });
+                tx.instant();
+                return true;
+            }
+            Key::Home => {
+                state.command_palette_select_first();
+                tx.instant();
+                return true;
+            }
+            Key::End => {
+                state.command_palette_select_last();
+                tx.instant();
+                return true;
+            }
+            Key::Enter => {
+                let effect = state.activate_command_palette_selected();
+                crate::view::apply_palette_effect(state, effect, tx);
+                tx.instant();
+                return true;
+            }
+            _ => {}
+        }
+    }
     if let Some(action) = state.keybinding_action_for_event(event) {
         match action {
             crate::keybindings::KeybindingAction::TranscriptSearch => {
@@ -251,6 +293,19 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
             crate::keybindings::KeybindingAction::Reconnect => {
                 if state.phase == Phase::Disconnected && !state.demo {
                     state.start_connect();
+                    return true;
+                }
+                return false;
+            }
+            crate::keybindings::KeybindingAction::CommandPalette => {
+                if state.command_palette_open {
+                    state.close_command_palette();
+                    tx.instant();
+                    return true;
+                }
+                if state.open_command_palette() {
+                    tx.focus("palette-search", true);
+                    tx.instant();
                     return true;
                 }
                 return false;
@@ -308,6 +363,7 @@ fn main() {
             ("connecting", |s| *s = State::demo_scene("connecting")),
             ("signin", |s| *s = State::demo_scene("signin")),
             ("disconnected", |s| *s = State::demo_scene("disconnected")),
+            ("palette", |s| *s = State::demo_scene("palette")),
         ],
         on_key: Some(on_key),
         ..AppSpec::new(

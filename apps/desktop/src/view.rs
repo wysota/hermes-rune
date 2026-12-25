@@ -24,6 +24,7 @@ use crate::markdown::{
     parse_blocks_streaming, parse_inline,
 };
 use crate::media::{self, MediaStatus};
+use crate::palette::{PaletteCategory, PaletteEffect};
 use crate::preferences::{ChatWidth, ToolActionPreview};
 use crate::session_source::{SourceBadge, SourceGlyph};
 use crate::state::{AttachmentKind, ComposerAttachment};
@@ -215,7 +216,358 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         );
     }
     root = root.child(full_page);
+    if state.command_palette_open {
+        root = root.child(command_palette_overlay(state, &p));
+    }
     root
+}
+
+pub(crate) fn apply_palette_effect(state: &mut State, effect: PaletteEffect, tx: &mut rune::Tx) {
+    match effect {
+        PaletteEffect::None => {}
+        PaletteEffect::CopyText(text) => tx.copy(&text),
+        PaletteEffect::Focus(key) => tx.focus(&key, true),
+        PaletteEffect::ExportSelectedSession => {
+            let options = FileDialogOptions {
+                title: "Export transcript".into(),
+                file_name: Some(state.suggested_export_filename()),
+                confirm_label: Some("Export".into()),
+                ..Default::default()
+            };
+            tx.save_file(options, move |s: &mut State, result, tx| match result {
+                Ok(Some(path)) => {
+                    s.export_session_to_path(&path);
+                    tx.instant();
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    s.error = Some(format!("Export dialog unavailable: {error}"));
+                    tx.instant();
+                }
+            });
+        }
+    }
+}
+
+fn command_palette_overlay(state: &State, p: &Palette) -> El {
+    let results = state.palette_matches();
+    let count = results.len();
+    let selected = state.palette_selected_index(count);
+    let query = state.command_palette_query.text.clone();
+    let selected_descendant = if count == 0 {
+        None
+    } else {
+        Some(format!("palette-item-{selected}"))
+    };
+    let mut search = text_input(
+        &state.command_palette_query,
+        TextStyle::new(14.0, 400.0).lh(20.0),
+    )
+    .key("palette-search")
+    .label("Search commands and sessions")
+    .placeholder(
+        "Type a command, session, profile or connection…",
+        p.text_faint,
+    )
+    .role("combobox")
+    .expanded(true)
+    .controls("palette-results")
+    .single_line()
+    .autofocus()
+    .color(p.text)
+    .selection_color(p.selection)
+    .grow(1.0)
+    .min_w(0.0)
+    .h(36.0)
+    .px(10.0)
+    .py(7.0)
+    .radius(9.0)
+    .fill(p.panel_alt)
+    .border(1.0, p.border)
+    .focus_border(p.accent)
+    .on_edit(|s: &mut State| &mut s.command_palette_query)
+    .on_input_change(|s: &mut State, tx: &mut rune::Tx| {
+        s.command_palette_query_changed();
+        tx.instant();
+    })
+    .on_input_key(
+        |s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| match &event.key {
+            rune::Key::Escape => {
+                s.close_command_palette();
+                tx.instant();
+                true
+            }
+            rune::Key::Up => {
+                s.move_command_palette_selection(-1);
+                tx.instant();
+                true
+            }
+            rune::Key::Down => {
+                s.move_command_palette_selection(1);
+                tx.instant();
+                true
+            }
+            rune::Key::Tab => {
+                s.move_command_palette_selection(if event.mods.shift { -1 } else { 1 });
+                tx.instant();
+                true
+            }
+            rune::Key::Home => {
+                s.command_palette_select_first();
+                tx.instant();
+                true
+            }
+            rune::Key::End => {
+                s.command_palette_select_last();
+                tx.instant();
+                true
+            }
+            rune::Key::Enter => {
+                let effect = s.activate_command_palette_selected();
+                apply_palette_effect(s, effect, tx);
+                tx.instant();
+                true
+            }
+            _ => false,
+        },
+    );
+    if let Some(descendant) = selected_descendant {
+        search = search.active_descendant(descendant);
+    }
+    let mut list = col()
+        .key("palette-results")
+        .role("listbox")
+        .label("Palette results")
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0);
+    if count == 0 {
+        list = list.child(
+            text(if query.trim().is_empty() {
+                "No commands are available in this context."
+            } else {
+                "No matching commands."
+            })
+            .key("palette-empty")
+            .role("status")
+            .w_full()
+            .wrap()
+            .px(10.0)
+            .py(16.0)
+            .font(BODY)
+            .color(p.text_muted),
+        );
+    } else {
+        let mut current_category: Option<PaletteCategory> = None;
+        for (index, item) in results.iter().enumerate() {
+            if current_category != Some(item.category) {
+                current_category = Some(item.category);
+                list = list.child(
+                    text(item.category.title().to_uppercase())
+                        .key(format!("palette-category-{}-{index}", item.category.id()))
+                        .w_full()
+                        .wrap()
+                        .px(8.0)
+                        .pt(8.0)
+                        .pb(2.0)
+                        .font(TextStyle::new(10.0, 700.0).lh(13.0))
+                        .color(p.text_faint),
+                );
+            }
+            let is_selected = index == selected;
+            let is_enabled = item.enabled;
+            let mut item_row = row()
+                .key(format!("palette-item-{index}"))
+                .role("option")
+                .label(item.title.clone())
+                .checked(is_selected)
+                .aria_disabled(!is_enabled)
+                .focusable(true)
+                .press_on_return()
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .gap(10.0)
+                .px(10.0)
+                .py(7.0)
+                .radius(8.0)
+                .fill(if is_selected {
+                    p.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(
+                    1.0,
+                    if is_selected {
+                        p.accent
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(item.title.clone())
+                                .w_full()
+                                .wrap()
+                                .font(SMALL_STRONG)
+                                .color(if is_enabled { p.text } else { p.text_faint }),
+                        )
+                        .child(
+                            text(if !is_enabled {
+                                item.disabled_reason
+                                    .clone()
+                                    .unwrap_or_else(|| "Unavailable.".to_owned())
+                            } else if item.description.trim().is_empty() {
+                                item.category.title().to_owned()
+                            } else {
+                                item.description.clone()
+                            })
+                            .w_full()
+                            .wrap()
+                            .font(SMALL)
+                            .color(if !is_enabled {
+                                p.danger
+                            } else {
+                                p.text_muted
+                            }),
+                        ),
+                );
+            if item.destructive {
+                item_row = item_row.child(
+                    text("destructive".to_owned())
+                        .font(TextStyle::new(10.0, 600.0).lh(13.0))
+                        .color(p.danger),
+                );
+            }
+            if let Some(shortcut) = &item.shortcut {
+                item_row =
+                    item_row.child(text(shortcut.clone()).font(CODE_LABEL).color(p.text_faint));
+            }
+            let hover_index = index;
+            item_row = item_row.on_hover(move |s: &mut State| {
+                if s.command_palette_selected != hover_index {
+                    s.set_command_palette_selection(hover_index);
+                }
+            });
+            item_row = item_row.on_press(move |s: &mut State, tx: &mut rune::Tx| {
+                let effect = s.activate_command_palette_index(index);
+                apply_palette_effect(s, effect, tx);
+                tx.instant();
+            });
+            list = list.child(item_row);
+        }
+    }
+    let mut card = col()
+        .key("command-palette-card")
+        .w(680.0)
+        .max_w(680.0)
+        .gap(8.0)
+        .padding(12.0)
+        .radius(14.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .shadow(
+            18.0,
+            36.0,
+            Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.42,
+            },
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text("Command palette".to_owned())
+                        .font(SMALL_STRONG)
+                        .color(p.text_muted),
+                )
+                .child(search),
+        );
+    if let Some(status) = &state.command_palette_status {
+        card = card.child(
+            text(status.clone())
+                .key("palette-status")
+                .role("alert")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.danger),
+        );
+    }
+    card = card
+        .child(
+            col()
+                .key("palette-results-scroll")
+                .w_full()
+                .max_h(380.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_edge_fade(12.0)
+                .padding(2.0)
+                .child(list)
+                .scroll_bar_styled(avatar_scroll_bar(p)),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .px(4.0)
+                .child(
+                    text(format!("{count} results"))
+                        .key("palette-count")
+                        .font(SMALL)
+                        .color(p.text_faint),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    text("↑↓/Tab navigate · Enter run · Esc close")
+                        .font(SMALL)
+                        .color(p.text_faint),
+                ),
+        );
+    let scrim = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.45,
+    };
+    col()
+        .key("command-palette")
+        .role("dialog")
+        .label("Command palette")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .items_center()
+        .pt(72.0)
+        .focusable(true)
+        .no_focus_ring()
+        .modal(true, State::close_command_palette)
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_command_palette())
+        .focus_return(state.command_palette_focus_return.clone())
+        .child(
+            el().key("command-palette-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(scrim)
+                .on_background_press(|s: &mut State, _tx: &mut rune::Tx| {
+                    s.close_command_palette();
+                })
+                .a11y_hidden(),
+        )
+        .child(card)
 }
 
 const SIDEBAR_HANDLE_WIDTH: f32 = 6.0;

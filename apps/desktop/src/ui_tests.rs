@@ -627,6 +627,154 @@ fn operations_actions_confirm_feedback_and_logs_pagination_render() {
 }
 
 #[test]
+fn command_palette_ctrl_p_navigation_filter_mouse_and_focus_return() {
+    use rune::{Key, KeyEvent, Mods};
+
+    let state = State::demo_scene("empty");
+    let mut rt = runtime(state, true);
+    rt.on_key = Some(crate::on_key);
+    click(&mut rt, "composer");
+    rt.key(KeyEvent {
+        key: Key::Command('p'),
+        mods: Mods::CTRL,
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.command_palette_open);
+    for key in [
+        "command-palette",
+        "command-palette-card",
+        "palette-search",
+        "palette-results",
+        "palette-item-0",
+        "palette-count",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    let elements = rt.elements();
+    assert!(elements.iter().any(|element| {
+        element.key.as_deref() == Some("command-palette") && element.role == "dialog"
+    }));
+    let search = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some("palette-search"))
+        .expect("palette search");
+    assert_eq!(search.role, "combobox");
+    assert_eq!(search.expanded, Some(true));
+    assert!(elements.iter().any(|element| {
+        element.key.as_deref() == Some("palette-results") && element.role == "listbox"
+    }));
+    assert!(elements.iter().any(|element| element.role == "option"));
+    assert_eq!(rt.presented_focus_key(), Some("palette-search"));
+
+    // Keyboard navigation changes selection and wraps.
+    let count = rt.state.palette_matches().len();
+    assert!(count >= 2);
+    rt.key(KeyEvent {
+        key: Key::Down,
+        mods: Mods::NONE,
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.command_palette_selected, 1);
+    rt.key(KeyEvent {
+        key: Key::End,
+        mods: Mods::NONE,
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.command_palette_selected, count - 1);
+    rt.key(KeyEvent {
+        key: Key::Home,
+        mods: Mods::NONE,
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.command_palette_selected, 0);
+
+    // Typing filters the list live; no-match shows an explicit empty state.
+    rt.key(KeyEvent {
+        key: Key::Text("sidebar".to_owned()),
+        mods: Mods::NONE,
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.command_palette_query.text.contains("sidebar"),
+        "typed query: {:?}",
+        rt.state.command_palette_query.text
+    );
+    assert_eq!(rt.state.palette_matches().len(), 2);
+    click(&mut rt, "palette-item-0");
+    assert!(!rt.state.command_palette_open);
+    assert!(rt.find("command-palette").is_none());
+    assert_eq!(rt.presented_focus_key(), Some("composer"));
+
+    // Reopen, filter to no match, then Escape restores focus.
+    rt.key(KeyEvent {
+        key: Key::Command('p'),
+        mods: Mods::CTRL,
+    });
+    rt.frame(1.0 / 60.0);
+    rt.key(KeyEvent {
+        key: Key::Text("zzzz-no-match".to_owned()),
+        mods: Mods::NONE,
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("palette-empty").is_some());
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::NONE,
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.command_palette_open);
+    assert_eq!(rt.presented_focus_key(), Some("composer"));
+
+    // The same Ctrl+P shortcut works while Settings has focus and returns focus there.
+    let mut settings_state = State::demo_scene("empty");
+    settings_state.settings_open = true;
+    let mut settings_rt = runtime(settings_state, true);
+    settings_rt.on_key = Some(crate::on_key);
+    click(&mut settings_rt, "settings-search");
+    settings_rt.key(KeyEvent {
+        key: Key::Command('p'),
+        mods: Mods::CTRL,
+    });
+    settings_rt.frame(1.0 / 60.0);
+    assert!(settings_rt.state.command_palette_open);
+    assert_eq!(
+        settings_rt.state.command_palette_focus_return,
+        "settings-search"
+    );
+    settings_rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::NONE,
+    });
+    settings_rt.frame(1.0 / 60.0);
+    assert!(!settings_rt.state.command_palette_open);
+    assert_eq!(settings_rt.presented_focus_key(), Some("settings-search"));
+}
+
+#[test]
+fn command_palette_scene_renders_in_both_themes_and_activation_happens_once() {
+    for dark in [true, false] {
+        let rt = runtime(State::demo_scene("palette"), dark);
+        assert!(rt.find("command-palette").is_some());
+        assert!(rt.find("palette-search").is_some());
+        assert!(rt.find("palette-item-0").is_some());
+        assert!(rt.find("palette-count").is_some());
+    }
+    let mut state = State::demo_scene("palette");
+    state.command_palette_query = rune::TextEdit::new("left sidebar");
+    state.command_palette_query_changed();
+    let before = state.left_sidebar_open();
+    assert_eq!(
+        state.activate_command_palette_selected(),
+        crate::palette::PaletteEffect::None
+    );
+    assert_eq!(state.left_sidebar_open(), !before);
+    assert!(!state.command_palette_open);
+    // A second activation after close is ignored (double Enter/click safety).
+    let _ = state.activate_command_palette_selected();
+    assert_eq!(state.left_sidebar_open(), !before);
+}
+
+#[test]
 fn session_bulk_selection_bar_actions_and_delete_confirmation_render() {
     let state = State::demo_scene("demo");
     let mut rt = runtime(state, true);

@@ -59,6 +59,14 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Command palette shell under `Ctrl/Cmd+P` (rebindable `command_palette` shortcut in Settings →
+  Keybindings with conflict validation and reset): a modal searchable overlay with a combobox
+  input, ARIA dialog/listbox/option roles, selected-row state, keyboard navigation
+  (↑/↓/Tab/Home/End/Enter/Escape), mouse hover/click activation, explicit empty/no-match state,
+  modal focus trap and focus restoration to the composer or Settings search. It is blocked while an
+  approval/clarify decision or the connection dialog is open, renders in both themes, and has a
+  deterministic `palette` demo scene; initial commands cover new chat and sidebars before the full
+  registry lands.
 - Sidebar multi-select mode (`Select sessions` → checkboxes/row toggle, select-all/clear and a
   selected count): bulk **Archive**, **Export** (combined Markdown file) and **Delete** actions.
   Delete requires an inline confirmation with the selected count; each session gets its own
