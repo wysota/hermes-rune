@@ -8402,3 +8402,68 @@ fn right_sidebar_scenes_keep_chat_and_composer_clear_of_the_sidebar() {
         }
     }
 }
+
+#[test]
+fn approval_text_renders_inline_code_and_keeps_markup_inert() {
+    let mut state = State::demo_scene("empty");
+    let request: ApprovalRequest = serde_json::from_value(json!({
+        "session_id": "s",
+        "request_id": "r-inline",
+        "command": "rm -rf build",
+        "description": "Clear `build` <img src=x onerror=alert(1)> [docs](https://evil.example)",
+        "tool_name": "terminal",
+        "choices": ["once", "deny"],
+        "allow_session": false,
+        "allow_permanent": false,
+        "risk": "Deletes `build/` only.",
+        "why": "Approval mode is `manual`; see @file:secret.txt and https://evil.example/x"
+    }))
+    .unwrap();
+    state.pending_approval = Some(PendingApproval::new(ApprovalReply::Demo, request));
+    let rt = runtime(state, true);
+
+    let why = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("approval-why"))
+        .expect("approval-why");
+    let why_text = why.text.clone().unwrap_or_default();
+    assert!(
+        why_text.contains("Why: Approval mode is manual"),
+        "{why_text:?}"
+    );
+    assert!(
+        !why_text.contains('`'),
+        "raw backticks left in `why`: {why_text:?}"
+    );
+    assert!(
+        why_text.contains("@file:secret.txt") && why_text.contains("https://evil.example/x"),
+        "mentions and URLs must stay plain text: {why_text:?}"
+    );
+    let card_text = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !card_text.contains("`build`"),
+        "raw backticks in description: {card_text}"
+    );
+    assert!(
+        !card_text.contains("`build/`"),
+        "raw backticks in risk: {card_text}"
+    );
+    // Markup is shown literally, exactly as the gateway sent it.
+    assert!(
+        card_text.contains("Clear build <img src=x onerror=alert(1)> [docs](https://evil.example)"),
+        "markup must stay literal text: {card_text}"
+    );
+    // Links and mentions must not become active targets.
+    assert!(
+        rt.elements()
+            .into_iter()
+            .all(|element| element.role != "link"),
+        "approval text must not expose links"
+    );
+}

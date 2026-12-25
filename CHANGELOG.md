@@ -17,6 +17,9 @@ GitHub and shown inside the app are extracted from the matching version section.
 - The composer footer no longer overflows under the right sidebar: its controls wrap onto a second
   row instead of pushing the keyboard hint and status text past the composer frame. Covered by a
   headless test on the `files` and `file-preview` scenes at 1240×800 and 1024×720.
+- Approval cards render backtick code spans in the description, risk and why lines as inline code
+  instead of showing raw backticks. Other text, including links, @-mentions and markup, is shown
+  exactly as sent and stays inert.
 - Connection supervision now has one owner per active profile: the desktop app registers its active
   connection with registry supervision explicitly disabled (`register_with_policy` /
   `set_auto_reconnect`), so State's backoff/retry loop and the registry supervisor cannot dial

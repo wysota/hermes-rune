@@ -9740,6 +9740,47 @@ fn media_placeholder(key: &str, name: &str, message: &str, p: &Palette, failed: 
         )
 }
 
+/// Approval texts come from the agent or gateway. Only backtick code spans are styled; the rest
+/// is shown exactly as sent, so mentions, URLs and markup never change meaning or become
+/// active targets. An unmatched backtick leaves the whole text literal.
+fn approval_inline_text(source: &str, style: TextStyle, p: &Palette, color: Color) -> El {
+    use crate::markdown::{InlineSpan, InlineStyle};
+    let segments: Vec<&str> = source.split('`').collect();
+    let balanced = segments.len() % 2 == 1;
+    let mut text = String::with_capacity(source.len());
+    let mut spans = Vec::new();
+    if balanced {
+        for (index, segment) in segments.iter().enumerate() {
+            let start = text.len();
+            text.push_str(segment);
+            if index % 2 == 1 && !segment.is_empty() {
+                spans.push(InlineSpan {
+                    start,
+                    end: text.len(),
+                    style: InlineStyle {
+                        bold: false,
+                        italic: false,
+                        code: true,
+                    },
+                });
+            }
+        }
+    } else {
+        text.push_str(source);
+    }
+    inline_text(
+        Inline {
+            text,
+            spans,
+            links: Vec::new(),
+            mentions: Vec::new(),
+        },
+        style,
+        p,
+        color,
+    )
+}
+
 fn inline_text(inline: Inline, style: TextStyle, p: &Palette, base_color: Color) -> El {
     let mut spans: Vec<Span> = inline
         .spans
@@ -10141,32 +10182,31 @@ fn approval_card(pending: &crate::state::PendingApproval, state: &State, p: &Pal
             );
         }
         if !request.description.trim().is_empty() {
-            card = card.child(
-                text(request.description.trim().to_owned())
-                    .w_full()
-                    .wrap()
-                    .font(BODY)
-                    .color(p.text_muted),
-            );
+            card = card.child(approval_inline_text(
+                request.description.trim(),
+                BODY,
+                p,
+                p.text_muted,
+            ));
         }
     }
     if !request.risk.trim().is_empty() {
-        card = card.child(
-            text(format!("Risk: {}", request.risk.trim()))
-                .w_full()
-                .wrap()
-                .font(SMALL)
-                .color(p.warning),
-        );
+        card = card.child(approval_inline_text(
+            &format!("Risk: {}", request.risk.trim()),
+            SMALL,
+            p,
+            p.warning,
+        ));
     }
     if !request.why.trim().is_empty() {
         card = card.child(
-            text(format!("Why: {}", request.why.trim()))
-                .key("approval-why")
-                .w_full()
-                .wrap()
-                .font(SMALL)
-                .color(p.text_muted),
+            approval_inline_text(
+                &format!("Why: {}", request.why.trim()),
+                SMALL,
+                p,
+                p.text_muted,
+            )
+            .key("approval-why"),
         );
     }
     if request.smart_denied {
