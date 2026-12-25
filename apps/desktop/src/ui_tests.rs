@@ -751,6 +751,64 @@ fn command_palette_ctrl_p_navigation_filter_mouse_and_focus_return() {
 }
 
 #[test]
+fn command_palette_app_actions_filter_and_run_settings_and_show_disabled_reason() {
+    let mut state = State::demo_scene("empty");
+    assert!(state.open_command_palette());
+    state.command_palette_query = rune::TextEdit::new("connection");
+    state.command_palette_query_changed();
+    let index = state
+        .palette_matches()
+        .iter()
+        .position(|item| item.id == "settings.connection")
+        .expect("settings connection item");
+    let mut rt = runtime(state, true);
+    rt.on_key = Some(crate::on_key);
+    assert!(rt.find(&format!("palette-item-{index}")).is_some());
+    assert!(
+        rt.elements().iter().any(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("Settings: Connection"))
+        }),
+        "settings action should be visible in filtered results"
+    );
+    click(&mut rt, &format!("palette-item-{index}"));
+    assert!(rt.state.settings_open);
+    assert_eq!(
+        rt.state.settings_section,
+        crate::state::SettingsSection::Connection
+    );
+    assert!(!rt.state.command_palette_open);
+    assert!(rt.find("settings-card-connection").is_some());
+    assert_eq!(rt.presented_focus_key(), Some("settings-search"));
+
+    // Disabled commands stay visible with a reason and do not execute.
+    let mut busy = State::demo_scene("empty");
+    busy.busy = true;
+    busy.sessions.clear();
+    busy.open_command_palette();
+    busy.command_palette_query = rune::TextEdit::new("new chat");
+    busy.command_palette_query_changed();
+    let index = busy
+        .palette_matches()
+        .iter()
+        .position(|item| item.id == "cmd.new_chat")
+        .expect("new chat item");
+    let mut busy_rt = runtime(busy, true);
+    busy_rt.on_key = Some(crate::on_key);
+    click(&mut busy_rt, &format!("palette-item-{index}"));
+    assert!(busy_rt.state.command_palette_open);
+    assert!(busy_rt.state.busy);
+    assert!(busy_rt.elements().iter().any(|element| {
+        element
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("turn is running"))
+    }));
+}
+
+#[test]
 fn command_palette_scene_renders_in_both_themes_and_activation_happens_once() {
     for dark in [true, false] {
         let rt = runtime(State::demo_scene("palette"), dark);

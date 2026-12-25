@@ -6,6 +6,82 @@
 
 use crate::state::SettingsSection;
 
+pub fn settings_section_meta(
+    section: SettingsSection,
+) -> (&'static str, &'static str, &'static str) {
+    match section {
+        SettingsSection::Preferences => (
+            "preferences",
+            "Preferences",
+            "preferences general appearance theme light dark system agent actions preview separate inline tool",
+        ),
+        SettingsSection::Connection => (
+            "connection",
+            "Connection",
+            "connection host profile bot sessions refresh gateway saved",
+        ),
+        SettingsSection::Models => (
+            "models",
+            "Models",
+            "models model preference reasoning effort fast reset clear",
+        ),
+        SettingsSection::Updates => (
+            "updates",
+            "Updates",
+            "updates update version check automatic restart release github changelog what's new",
+        ),
+        SettingsSection::Privacy => (
+            "privacy",
+            "Privacy & data",
+            "privacy data cache media reset preferences file secrets tokens",
+        ),
+        SettingsSection::KeybindingsNotifications => (
+            "keybindings",
+            "Keybindings & notifications",
+            "keybindings keyboard shortcuts sound notifications alerts",
+        ),
+        SettingsSection::LanguageBackup => (
+            "language",
+            "Language & backup",
+            "language locale polish english backup vault export encrypted",
+        ),
+        SettingsSection::PluginsBilling => (
+            "plugins_billing",
+            "Plugins & billing",
+            "plugins billing usage alerts subscriptions system",
+        ),
+        SettingsSection::Operations => (
+            "operations",
+            "Operations",
+            "operations cron schedule usage billing logs maintenance capabilities messaging webhooks inbox starmap modules",
+        ),
+        SettingsSection::Billing => (
+            "billing",
+            "Billing & usage",
+            "billing usage tokens cost subscription credits plan invoice",
+        ),
+        SettingsSection::System => (
+            "system",
+            "System",
+            "system gateway runtime capabilities version logs status diagnostics",
+        ),
+    }
+}
+
+pub const SETTINGS_SECTIONS: [SettingsSection; 11] = [
+    SettingsSection::Preferences,
+    SettingsSection::Connection,
+    SettingsSection::Models,
+    SettingsSection::Updates,
+    SettingsSection::Privacy,
+    SettingsSection::KeybindingsNotifications,
+    SettingsSection::LanguageBackup,
+    SettingsSection::PluginsBilling,
+    SettingsSection::Operations,
+    SettingsSection::Billing,
+    SettingsSection::System,
+];
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PaletteCategory {

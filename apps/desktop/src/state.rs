@@ -69,7 +69,8 @@ use serde_json::{Value, json};
 
 use crate::keybindings::KeybindingAction;
 use crate::palette::{
-    PaletteCategory, PaletteCommand, PaletteEffect, PaletteItem, fuzzy_score, sort_palette_items,
+    PaletteCategory, PaletteCommand, PaletteEffect, PaletteItem, SETTINGS_SECTIONS, fuzzy_score,
+    settings_section_meta, sort_palette_items,
 };
 use crate::preferences::{ChatWidth, ToolActionPreview};
 
@@ -3867,7 +3868,7 @@ impl State {
     }
 
     pub fn palette_items(&self) -> Vec<PaletteItem> {
-        vec![
+        let mut items = vec![
             PaletteItem::enabled(
                 "cmd.new_chat",
                 "New chat",
@@ -3885,7 +3886,7 @@ impl State {
                 PaletteCommand::ToggleLeftSidebar,
             )
             .description("Show or hide the session sidebar")
-            .keywords(["sidebar", "left", "panel", "lewy", "pasek"]),
+            .keywords(["sidebar", "left", "panel", "lewy", "pasek", "nawigacja"]),
             PaletteItem::enabled(
                 "cmd.toggle_right_sidebar",
                 "Toggle right sidebar",
@@ -3893,8 +3894,99 @@ impl State {
                 PaletteCommand::ToggleRightSidebar,
             )
             .description("Show or hide the right agent sidebar")
-            .keywords(["sidebar", "right", "panel", "prawy", "pasek"]),
-        ]
+            .keywords(["sidebar", "right", "panel", "prawy", "pasek", "nawigacja"]),
+            PaletteItem::enabled(
+                "cmd.transcript_search",
+                "Search transcript",
+                PaletteCategory::Navigation,
+                PaletteCommand::TranscriptSearch,
+            )
+            .description("Find text in the open conversation")
+            .keywords(["search", "find", "transcript", "szukaj", "transkrypt"])
+            .shortcut(Some(
+                self.keybinding_chord(KeybindingAction::TranscriptSearch),
+            )),
+            PaletteItem::enabled(
+                "cmd.zoom_in",
+                "Zoom in",
+                PaletteCategory::View,
+                PaletteCommand::ZoomIn,
+            )
+            .description("Increase interface zoom")
+            .keywords(["zoom", "larger", "powiększ", "widok"])
+            .shortcut(Some(self.keybinding_chord(KeybindingAction::ZoomIn))),
+            PaletteItem::enabled(
+                "cmd.zoom_out",
+                "Zoom out",
+                PaletteCategory::View,
+                PaletteCommand::ZoomOut,
+            )
+            .description("Decrease interface zoom")
+            .keywords(["zoom", "smaller", "pomniejsz", "widok"])
+            .shortcut(Some(self.keybinding_chord(KeybindingAction::ZoomOut))),
+            PaletteItem::enabled(
+                "cmd.zoom_reset",
+                "Reset zoom",
+                PaletteCategory::View,
+                PaletteCommand::ZoomReset,
+            )
+            .description("Restore 100% interface zoom")
+            .keywords(["zoom", "reset", "100", "widok"])
+            .shortcut(Some(self.keybinding_chord(KeybindingAction::ZoomReset))),
+            PaletteItem::enabled(
+                "cmd.toggle_theme",
+                "Toggle light/dark theme",
+                PaletteCategory::View,
+                PaletteCommand::ToggleTheme,
+            )
+            .description(match self.appearance {
+                Some(true) => "Currently dark; switch to light",
+                Some(false) => "Currently light; switch to dark",
+                None => "Currently system; force dark",
+            })
+            .keywords([
+                "theme",
+                "dark",
+                "light",
+                "appearance",
+                "motyw",
+                "ciemny",
+                "jasny",
+            ]),
+            PaletteItem::enabled(
+                "cmd.reconnect_gateway",
+                "Reconnect gateway",
+                PaletteCategory::Connection,
+                PaletteCommand::ReconnectGateway,
+            )
+            .description("Reconnect after a dropped gateway socket")
+            .keywords(["reconnect", "gateway", "connection", "połączenie", "ponów"])
+            .shortcut(Some(self.keybinding_chord(KeybindingAction::Reconnect)))
+            .into_disabled_if(
+                self.phase != Phase::Disconnected || self.demo,
+                "Reconnect is available only while disconnected.",
+            ),
+        ];
+        for section in SETTINGS_SECTIONS {
+            let (id, label, keywords) = settings_section_meta(section);
+            let mut keywords = keywords.split(' ').map(str::to_owned).collect::<Vec<_>>();
+            keywords.extend([
+                "settings".to_owned(),
+                "ustawienia".to_owned(),
+                "preferencje".to_owned(),
+            ]);
+            items.push(
+                PaletteItem::enabled(
+                    &format!("settings.{id}"),
+                    &format!("Settings: {label}"),
+                    PaletteCategory::Settings,
+                    PaletteCommand::OpenSettings(section),
+                )
+                .description(format!("Open Settings → {label}"))
+                .keywords(keywords),
+            );
+        }
+        items
     }
 
     pub fn palette_matches(&self) -> Vec<PaletteItem> {
@@ -4003,6 +4095,44 @@ impl State {
             PaletteCommand::ToggleRightSidebar => {
                 self.toggle_right_sidebar();
                 PaletteEffect::None
+            }
+            PaletteCommand::TranscriptSearch => {
+                self.open_transcript_search();
+                PaletteEffect::Focus("transcript-search-input".to_owned())
+            }
+            PaletteCommand::ZoomIn => {
+                self.zoom_in();
+                PaletteEffect::None
+            }
+            PaletteCommand::ZoomOut => {
+                self.zoom_out();
+                PaletteEffect::None
+            }
+            PaletteCommand::ZoomReset => {
+                self.reset_zoom();
+                PaletteEffect::None
+            }
+            PaletteCommand::ToggleTheme => {
+                let next = if self.appearance == Some(true) {
+                    Some(false)
+                } else {
+                    Some(true)
+                };
+                self.set_appearance(next);
+                PaletteEffect::None
+            }
+            PaletteCommand::ReconnectGateway => {
+                if self.phase == Phase::Disconnected && !self.demo {
+                    self.start_connect();
+                }
+                PaletteEffect::None
+            }
+            PaletteCommand::OpenSettings(section) => {
+                self.settings_open = true;
+                self.agents_open = false;
+                self.settings_search = TextEdit::new("");
+                self.set_settings_section(section);
+                PaletteEffect::Focus("settings-search".to_owned())
             }
             _ => PaletteEffect::None,
         }
@@ -20407,6 +20537,137 @@ mod tests {
         state.pending_approval = None;
         state.pending_clarify = Some(demo_clarify());
         assert!(!state.open_command_palette());
+    }
+
+    #[test]
+    fn command_palette_registry_covers_app_navigation_settings_actions() {
+        let mut state = State::demo_scene("empty");
+        let items = state.palette_items();
+        let ids: std::collections::HashSet<&str> =
+            items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(ids.len(), items.len(), "duplicate palette ids");
+        for category in [
+            PaletteCategory::Chat,
+            PaletteCategory::Navigation,
+            PaletteCategory::Settings,
+            PaletteCategory::View,
+            PaletteCategory::Connection,
+        ] {
+            assert!(
+                items.iter().any(|item| item.category == category),
+                "missing category {category:?}"
+            );
+        }
+        let settings_items = items
+            .iter()
+            .filter(|item| item.category == PaletteCategory::Settings)
+            .count();
+        assert_eq!(settings_items, SETTINGS_SECTIONS.len());
+        for item in &items {
+            assert!(!item.title.trim().is_empty());
+            assert!(!item.description.trim().is_empty());
+            if !item.enabled {
+                assert!(
+                    item.disabled_reason.is_some(),
+                    "{} disabled without reason",
+                    item.id
+                );
+            }
+        }
+        assert!(
+            items
+                .iter()
+                .find(|item| item.id == "cmd.reconnect_gateway")
+                .is_some_and(|item| !item.enabled)
+        );
+
+        // Settings navigation invokes set_settings_section and requests Settings search focus.
+        assert!(state.open_command_palette());
+        let index = state
+            .palette_matches()
+            .iter()
+            .position(|item| item.id == "settings.connection")
+            .expect("settings item");
+        let effect = state.activate_command_palette_index(index);
+        assert_eq!(effect, PaletteEffect::Focus("settings-search".to_owned()));
+        assert!(state.settings_open);
+        assert_eq!(state.settings_section, SettingsSection::Connection);
+        assert!(!state.command_palette_open);
+
+        // Transcript search opens and focuses its input.
+        assert!(state.open_command_palette());
+        let index = state
+            .palette_matches()
+            .iter()
+            .position(|item| item.id == "cmd.transcript_search")
+            .unwrap();
+        assert_eq!(
+            state.activate_command_palette_index(index),
+            PaletteEffect::Focus("transcript-search-input".to_owned())
+        );
+        assert!(state.transcript_search_open);
+
+        // Zoom actions update the existing zoom handler and theme toggles safely.
+        assert_eq!(state.zoom, 1.0);
+        assert!(state.open_command_palette());
+        let index = state
+            .palette_matches()
+            .iter()
+            .position(|item| item.id == "cmd.zoom_in")
+            .unwrap();
+        let _ = state.activate_command_palette_index(index);
+        assert!(state.zoom > 1.0);
+        assert!(state.open_command_palette());
+        let index = state
+            .palette_matches()
+            .iter()
+            .position(|item| item.id == "cmd.zoom_reset")
+            .unwrap();
+        let _ = state.activate_command_palette_index(index);
+        assert_eq!(state.zoom, 1.0);
+        state.appearance = None;
+        assert!(state.open_command_palette());
+        let index = state
+            .palette_matches()
+            .iter()
+            .position(|item| item.id == "cmd.toggle_theme")
+            .unwrap();
+        let _ = state.activate_command_palette_index(index);
+        assert_eq!(state.appearance, Some(true));
+        assert!(state.open_command_palette());
+        let index = state
+            .palette_matches()
+            .iter()
+            .position(|item| item.id == "cmd.toggle_theme")
+            .unwrap();
+        let _ = state.activate_command_palette_index(index);
+        assert_eq!(state.appearance, Some(false));
+
+        // Sidebar toggles and disabled busy reason.
+        let left = state.left_sidebar_open();
+        assert!(state.open_command_palette());
+        let index = state
+            .palette_matches()
+            .iter()
+            .position(|item| item.id == "cmd.toggle_left_sidebar")
+            .unwrap();
+        let _ = state.activate_command_palette_index(index);
+        assert_eq!(state.left_sidebar_open(), !left);
+        let mut busy = State::demo_scene("empty");
+        busy.busy = true;
+        let new_chat = busy
+            .palette_items()
+            .into_iter()
+            .find(|item| item.id == "cmd.new_chat")
+            .unwrap();
+        assert!(!new_chat.enabled);
+        assert!(
+            new_chat
+                .disabled_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("turn is running")
+        );
     }
 
     #[test]
