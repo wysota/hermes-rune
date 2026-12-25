@@ -22,6 +22,13 @@ pub struct ConnectionInfo {
     pub key: String,
     pub profile: String,
     pub host: String,
+    /// HTTP(S) origin for same-profile REST calls when the gateway exposed one (no credentials).
+    pub origin: Option<String>,
+    /// True when this entry has loopback local-gateway HTTP metadata for native REST/media calls.
+    pub local_http_available: bool,
+    /// True when the caller attached a retained imported remote session (reference only; no
+    /// cookie/token/header material is stored or shown here).
+    pub remote_session: bool,
     pub capabilities: CapabilitiesResult,
     /// Monotonic identity of this socket registration. Replacing or redialling a key gets a new
     /// instance, letting callers discard queued notices from the previous socket.
@@ -110,6 +117,28 @@ impl ConnectionRegistry {
         self.entries.get(key).map(|entry| entry.info.clone())
     }
 
+    /// Mark whether a retained imported remote session is attached to this connection. Only the
+    /// boolean reference is stored; cookies/tokens/headers stay in their existing in-memory owner.
+    pub fn set_remote_session(&mut self, key: &str, present: bool) -> bool {
+        let Some(entry) = self.entries.get_mut(key) else {
+            return false;
+        };
+        entry.info.remote_session = present;
+        true
+    }
+
+    /// Safe REST origin for the selected profile connection, if known.
+    pub fn rest_origin(&self, key: &str) -> Option<&str> {
+        self.entries.get(key)?.info.origin.as_deref()
+    }
+
+    /// True when this connection can route loopback native REST/media calls.
+    pub fn has_local_http(&self, key: &str) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|entry| entry.info.local_http_available)
+    }
+
     /// Dial `target` into its own socket and register it under `key`. `profile` becomes that
     /// connection's default profile for profile-scoped RPC methods. Replacing an existing key
     /// closes the previous connection only after the new one has completed its handshake.
@@ -144,6 +173,9 @@ impl ConnectionRegistry {
             key: key.clone(),
             profile,
             host: connection.target.display_host.clone(),
+            origin: connection.target.origin.clone(),
+            local_http_available: connection.target.local_http.is_some(),
+            remote_session: false,
             capabilities: connection.capabilities.clone(),
             instance,
         };

@@ -27,6 +27,9 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Connection registry entries now expose credential-free profile metadata (REST origin, local
+  HTTP availability and remote-session reference) and helpers for profile-scoped REST/media
+  routing without storing or logging secrets.
 - Operational-module protocol foundation: typed catalog for cron, usage/billing, logs, capabilities,
   messaging, webhooks, inbox and starmap plus namespace-guarded RPC routing through the existing
   authenticated gateway transport and unit tests.

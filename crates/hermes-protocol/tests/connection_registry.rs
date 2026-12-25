@@ -163,6 +163,14 @@ async fn two_profiles_keep_independent_sockets_and_route_rpcs() {
     assert_eq!(registry.keys(), ["personal", "work"]);
     assert_eq!(registry.len(), 2);
     assert_eq!(registry.info("work").unwrap().host, info_a.host);
+    assert!(info_a.origin.is_some());
+    assert!(!info_a.local_http_available);
+    assert!(!info_a.remote_session);
+    assert_eq!(registry.rest_origin("work"), info_a.origin.as_deref());
+    assert!(!registry.has_local_http("work"));
+    assert!(registry.set_remote_session("work", true));
+    assert!(registry.info("work").unwrap().remote_session);
+    assert!(!format!("{:?}", registry.info("work").unwrap()).contains("cf-secret"));
 
     // Both connections are live at the same time and answer concurrently.
     let (work, personal) = std::thread::scope(|scope| {
