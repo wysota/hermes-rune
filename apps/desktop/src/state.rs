@@ -41,8 +41,9 @@ use hermes_protocol::{
     ClarifyQuestion, ClientIdentity, CloudAuthRegion, CommandsCatalogResult, CompleteSlashResult,
     CompletionItem, CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse,
     ConfigSetReceipt, ConnectionRegistry, ConnectionRoute, ContextBreakdownResult,
-    DEFAULT_LOGIN_TIMEOUT, DetachedHold, Endpoint, Entry, FileAttachResult, GatewayClient,
-    GatewayEvent, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
+    DEFAULT_LOGIN_TIMEOUT, DetachedHold, Endpoint, Entry, FileAttachResult, GROUPS_CAPABILITIES,
+    GatewayClient, GatewayEvent, GroupCapabilitiesAssessment, GroupExecutionMode, GroupMethods,
+    GroupUnavailableReason, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
     ModelOptionsResult, ModelProvider, Notice, OpenRequestEntry, OperationAction,
     OperationalModule, PaginatedSessions, ProfileModelPin, ProfileRow, ProfilesConfigureResult,
     ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult,
@@ -56,8 +57,9 @@ use hermes_protocol::{
     SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow, SessionSearchHit,
     SessionSearchResult, SessionStats, SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry,
     SlashExecResult, SubagentInterruptResult, SubagentListResult, SubagentSteerResult,
-    SubagentTailResult, SupervisionPolicy, Timeline, ToolsetEntry, base64_data_url,
-    decode_data_url, encode_base64, encode_path_segment, flatten_project_sessions,
+    SubagentTailResult, SupervisionPolicy, Timeline, ToolsetEntry, assess_group_capabilities,
+    base64_data_url, classify_group_capabilities_protocol_error, decode_data_url, encode_base64,
+    encode_path_segment, flatten_project_sessions, groups_capabilities_params,
     import_hermes_session_with_headers, is_supported_server_request, normalize_remote_headers,
     oauth_session_from_tokens_with_headers, probe_remote_auth_with_headers, read_gateway_media_for,
     request_operation, resolve_target, sign_in_remote_with_provider_with_headers,
@@ -76,6 +78,10 @@ use crate::preferences::{ChatWidth, ToolActionPreview};
 
 /// How long a newly arrived live action stays visibly previewed after its group is collapsed.
 pub const TOOL_ACTION_PREVIEW_SECS: f64 = 4.0;
+
+/// Failed `groups.capabilities` reads are retried at this interval while the group panel is open
+/// and the socket stays open.
+const GROUP_CAPABILITIES_RETRY_DELAY: Duration = Duration::from_secs(2);
 
 /// Placeholder shown instead of connection header values in Settings; unchanged masked lines
 /// keep their in-memory value on Apply.
@@ -1582,6 +1588,72 @@ pub enum ScreenshotOutcome {
 /// capture). In the real app the View calls `Tx::capture_frame*` through `State` methods instead.
 pub type ScreenshotCapturer = Arc<dyn Fn(ScreenshotMode) -> ScreenshotOutcome + Send + Sync>;
 
+/// Capabilities route identity: one connection, one profile and one socket-opening generation.
+/// A reply from another identity must never publish into this route.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct GroupCapabilitiesRoute {
+    pub connection_id: String,
+    pub profile: String,
+    pub socket_generation: u64,
+}
+
+/// Why group chat capabilities are unavailable right now. Messages are static and safe; raw
+/// transport/RPC text is never stored or displayed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupCapabilitiesFailure {
+    NoConnection,
+    TooOld,
+    DriverUnavailable,
+    Unreachable,
+    Unreadable,
+}
+
+impl GroupCapabilitiesFailure {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::NoConnection => {
+                "Not connected to a gateway. Reconnect, then retry to check group chat support."
+            }
+            Self::TooOld => {
+                "This gateway is too old for gateway-owned group chats. Update Hermes on that computer and reconnect."
+            }
+            Self::DriverUnavailable => {
+                "The gateway's group chat driver is not running or is outdated. Restart or update Hermes on that computer, then retry."
+            }
+            Self::Unreachable => {
+                "Could not reach the gateway to check group chat support. Retry when the connection is back."
+            }
+            Self::Unreadable => {
+                "The gateway returned group chat capabilities this client could not read. Retry or update Hermes."
+            }
+        }
+    }
+}
+
+/// Per-route `groups.capabilities` state shown in the group chat panel and consumed by gates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupCapabilitiesStatus {
+    Checking,
+    Ready(GroupCapabilitiesAssessment),
+    Unavailable(GroupCapabilitiesFailure),
+}
+
+impl GroupCapabilitiesStatus {
+    pub fn methods(&self) -> GroupMethods {
+        match self {
+            Self::Ready(assessment) => assessment.methods.clone(),
+            _ => GroupMethods::Unknown,
+        }
+    }
+
+    pub fn seatable_profiles(&self) -> Option<Vec<String>> {
+        match self {
+            Self::Ready(assessment) => assessment.seatable_profiles.clone(),
+            _ => None,
+        }
+    }
+}
+
 pub struct State {
     pub endpoint: Endpoint,
     pub demo: bool,
@@ -1970,6 +2042,10 @@ pub struct State {
     pub screenshot_offer_file: bool,
     screenshot_request_seq: u64,
     screenshot_capturer: Option<ScreenshotCapturer>,
+    /// Group chat capability panel open state and per-route capabilities/gates.
+    pub groups_open: bool,
+    group_capabilities: HashMap<GroupCapabilitiesRoute, GroupCapabilitiesStatus>,
+    group_capabilities_seq: u64,
     /// Source path and matched-motion id of the image open in the full-window preview overlay.
     pub image_viewer: Option<ImageViewer>,
     pub diagram_viewer: Option<DiagramViewer>,
@@ -2933,6 +3009,9 @@ impl State {
             screenshot_offer_file: false,
             screenshot_request_seq: 0,
             screenshot_capturer: None,
+            groups_open: false,
+            group_capabilities: HashMap::new(),
+            group_capabilities_seq: 0,
             image_viewer: None,
             diagram_viewer: None,
             last_event_seq: None,
@@ -3522,6 +3601,7 @@ impl State {
         self.deferred_media_sync = false;
         self.reset_files_for_workspace_change();
         self.reset_screenshot_state();
+        self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
         self.profile = name.to_owned();
         self.profile_picker_open = false;
         self.selected = None;
@@ -3637,6 +3717,9 @@ impl State {
         }
         self.switch_profile_state_inner(name);
         self.schedule_deferred_profile_resume();
+        if self.groups_open {
+            self.refresh_group_capabilities();
+        }
     }
 
     /// Schedule deferred workspace work (media/attachment sync and replay-gap refresh) after a
@@ -3704,6 +3787,9 @@ impl State {
             .and_then(|key| self.connections.info(key))
             .map(|info| info.instance);
         self.persist_preferences();
+        if self.groups_open {
+            self.refresh_group_capabilities();
+        }
         if self.demo {
             self.sessions = demo_sessions();
             self.sessions_total = self.sessions.len() as i64;
@@ -3921,6 +4007,10 @@ impl State {
             self.model_options_open = false;
             self.session_menu_open = false;
             self.close_screenshot_menu();
+            if self.groups_open {
+                self.groups_open = false;
+                self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
+            }
             self.agents_open = false;
             self.settings_section = SettingsSection::default();
             self.settings_search = TextEdit::new("");
@@ -6626,6 +6716,10 @@ impl State {
         self.model_picker_open = false;
         self.model_options_open = false;
         self.close_screenshot_menu();
+        if self.groups_open {
+            self.groups_open = false;
+            self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
+        }
         self.rename_open = false;
         self.confirm_delete = None;
         let target = if self.profiles.iter().any(|row| row.name == self.profile) {
@@ -9461,6 +9555,312 @@ impl State {
         }
     }
 
+    /// The route used for the currently displayed connection/profile. In live mode it exists only
+    /// while the socket is Ready; demo scenes use a stable synthetic route.
+    pub fn active_group_capabilities_route(&self) -> Option<GroupCapabilitiesRoute> {
+        if self.demo {
+            return Some(GroupCapabilitiesRoute {
+                connection_id: "demo".to_owned(),
+                profile: self.profile.clone(),
+                socket_generation: self.connection_instance.unwrap_or(1),
+            });
+        }
+        if self.phase != Phase::Ready {
+            return None;
+        }
+        Some(GroupCapabilitiesRoute {
+            connection_id: self
+                .connection_key
+                .clone()
+                .unwrap_or_else(|| self.profile.clone()),
+            profile: self.profile.clone(),
+            socket_generation: self
+                .connection_instance
+                .unwrap_or_else(|| self.connect_gen.max(1)),
+        })
+    }
+
+    fn demo_group_capabilities_assessment() -> GroupCapabilitiesAssessment {
+        let value = json!({
+            "protocol_version": 2,
+            "driver": true,
+            "persistent_process": true,
+            "authority_gateway_id": "install:demo",
+            "room_link": {"enabled": false, "reason": "demo_fixture"},
+            "features": ["room_identity", "monotonic_log", "replayable_disband"],
+            "methods": [
+                "groups.capabilities", "groups.list", "groups.state", "groups.log",
+                "groups.create", "groups.rename", "groups.members.update", "groups.context",
+                "groups.disband", "groups.send", "groups.stop", "groups.continue",
+                "groups.retry", "groups.discard", "groups.approve",
+                "groups.attachment.upload", "groups.attachment.download",
+                "groups.peer.register", "groups.peer.invite", "groups.peer.revoke"
+            ],
+            "max_log_limit": 500,
+            "seatable_profiles": ["default", "research"]
+        });
+        assess_group_capabilities(&value)
+    }
+
+    /// Capabilities status for the current route (or NoConnection when there is no ready socket).
+    pub fn group_capabilities_status(&self) -> GroupCapabilitiesStatus {
+        let Some(route) = self.active_group_capabilities_route() else {
+            return GroupCapabilitiesStatus::Unavailable(GroupCapabilitiesFailure::NoConnection);
+        };
+        self.group_capabilities
+            .get(&route)
+            .cloned()
+            .unwrap_or(GroupCapabilitiesStatus::Checking)
+    }
+
+    #[allow(dead_code)]
+    pub fn group_capabilities_for_route(
+        &self,
+        route: &GroupCapabilitiesRoute,
+    ) -> Option<&GroupCapabilitiesStatus> {
+        self.group_capabilities.get(route)
+    }
+
+    /// Gate for normal group actions: unknown/pending/failed routes never offer them.
+    pub fn group_methods(&self) -> GroupMethods {
+        self.group_capabilities_status().methods()
+    }
+
+    #[allow(dead_code)]
+    pub fn group_methods_for_route(&self, route: &GroupCapabilitiesRoute) -> GroupMethods {
+        self.group_capabilities
+            .get(route)
+            .map(GroupCapabilitiesStatus::methods)
+            .unwrap_or_default()
+    }
+
+    pub fn group_offers_method(&self, method: &str) -> bool {
+        self.group_methods().offers_method(method)
+    }
+
+    pub fn group_offers_safety_method(&self, method: &str) -> bool {
+        self.group_methods().offers_safety_method(method)
+    }
+
+    #[allow(dead_code)]
+    pub fn group_offers_method_for_route(
+        &self,
+        route: &GroupCapabilitiesRoute,
+        method: &str,
+    ) -> bool {
+        self.group_methods_for_route(route).offers_method(method)
+    }
+
+    #[allow(dead_code)]
+    pub fn group_offers_safety_method_for_route(
+        &self,
+        route: &GroupCapabilitiesRoute,
+        method: &str,
+    ) -> bool {
+        self.group_methods_for_route(route)
+            .offers_safety_method(method)
+    }
+
+    /// Profiles `groups.create`/`groups.members.update` may seat, or `None` when the gateway
+    /// predates the field (no filter). An empty list stays empty (cautious: no profile offered).
+    pub fn group_seatable_profiles(&self) -> Option<Vec<String>> {
+        self.group_capabilities_status().seatable_profiles()
+    }
+
+    pub fn open_groups_panel(&mut self) {
+        self.groups_open = true;
+        self.settings_open = false;
+        self.agents_open = false;
+        self.profile_picker_open = false;
+        self.model_picker_open = false;
+        self.model_options_open = false;
+        self.session_menu_open = false;
+        self.close_screenshot_menu();
+        self.close_completions();
+        self.refresh_group_capabilities();
+    }
+
+    pub fn close_groups_panel(&mut self) {
+        self.groups_open = false;
+        self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
+    }
+
+    /// Start a fresh `groups.capabilities` read for the active route. Late replies from an older
+    /// request/profile/socket generation are dropped by `apply_group_capabilities_result`.
+    pub fn refresh_group_capabilities(&mut self) {
+        self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
+        let seq = self.group_capabilities_seq;
+        let Some(route) = self.active_group_capabilities_route() else {
+            return;
+        };
+        if self.demo {
+            match self.group_capabilities.get(&route).cloned() {
+                Some(GroupCapabilitiesStatus::Ready(_))
+                | Some(GroupCapabilitiesStatus::Checking) => {}
+                Some(GroupCapabilitiesStatus::Unavailable(_)) | None => {
+                    self.group_capabilities
+                        .insert(route, GroupCapabilitiesStatus::Checking);
+                }
+            }
+            return;
+        }
+        self.group_capabilities
+            .insert(route.clone(), GroupCapabilitiesStatus::Checking);
+        let Some(client) = self.client.clone() else {
+            self.group_capabilities.insert(
+                route,
+                GroupCapabilitiesStatus::Unavailable(GroupCapabilitiesFailure::NoConnection),
+            );
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            self.group_capabilities.insert(
+                route,
+                GroupCapabilitiesStatus::Unavailable(GroupCapabilitiesFailure::Unreachable),
+            );
+            return;
+        };
+        let profile = route.profile.clone();
+        let params = groups_capabilities_params(&profile);
+        let request_route = route.clone();
+        let spawned = rune::task::spawn("hermes groups.capabilities", move || {
+            let result = client.request(GROUPS_CAPABILITIES, params);
+            handle.update(move |s, tx| {
+                if s.apply_group_capabilities_result(&request_route, seq, result) {
+                    tx.instant();
+                }
+            });
+        });
+        if spawned.is_err() {
+            self.group_capabilities.insert(
+                route,
+                GroupCapabilitiesStatus::Unavailable(GroupCapabilitiesFailure::Unreachable),
+            );
+        }
+    }
+
+    fn group_capabilities_status_from_result(
+        result: Result<Value, ProtocolError>,
+    ) -> GroupCapabilitiesStatus {
+        match result {
+            Ok(value) => {
+                let assessment = assess_group_capabilities(&value);
+                match assessment.mode {
+                    GroupExecutionMode::Gateway => GroupCapabilitiesStatus::Ready(assessment),
+                    GroupExecutionMode::Legacy => {
+                        GroupCapabilitiesStatus::Unavailable(GroupCapabilitiesFailure::TooOld)
+                    }
+                    GroupExecutionMode::Unavailable(reason) => {
+                        GroupCapabilitiesStatus::Unavailable(match reason {
+                            GroupUnavailableReason::InvalidShape => {
+                                GroupCapabilitiesFailure::Unreadable
+                            }
+                            GroupUnavailableReason::DriverUnavailable => {
+                                GroupCapabilitiesFailure::DriverUnavailable
+                            }
+                            GroupUnavailableReason::GatewayTooOld => {
+                                GroupCapabilitiesFailure::TooOld
+                            }
+                            GroupUnavailableReason::Unreachable => {
+                                GroupCapabilitiesFailure::Unreachable
+                            }
+                        })
+                    }
+                }
+            }
+            Err(error) => match classify_group_capabilities_protocol_error(&error) {
+                GroupExecutionMode::Unavailable(reason) => {
+                    GroupCapabilitiesStatus::Unavailable(match reason {
+                        GroupUnavailableReason::InvalidShape => {
+                            GroupCapabilitiesFailure::Unreadable
+                        }
+                        GroupUnavailableReason::DriverUnavailable => {
+                            GroupCapabilitiesFailure::DriverUnavailable
+                        }
+                        GroupUnavailableReason::GatewayTooOld => GroupCapabilitiesFailure::TooOld,
+                        GroupUnavailableReason::Unreachable => {
+                            GroupCapabilitiesFailure::Unreachable
+                        }
+                    })
+                }
+                _ => GroupCapabilitiesStatus::Unavailable(GroupCapabilitiesFailure::Unreadable),
+            },
+        }
+    }
+
+    /// Apply a completed capabilities request if it still belongs to the active request sequence
+    /// and active `(connection, profile, socket generation)` route.
+    pub(crate) fn apply_group_capabilities_result(
+        &mut self,
+        route: &GroupCapabilitiesRoute,
+        seq: u64,
+        result: Result<Value, ProtocolError>,
+    ) -> bool {
+        if self.group_capabilities_seq != seq {
+            return false;
+        }
+        if self.active_group_capabilities_route().as_ref() != Some(route) {
+            return false;
+        }
+        let status = Self::group_capabilities_status_from_result(result);
+        let retryable = matches!(status, GroupCapabilitiesStatus::Unavailable(_));
+        self.group_capabilities.insert(route.clone(), status);
+        if retryable && self.groups_open && self.phase == Phase::Ready {
+            self.schedule_group_capabilities_retry(
+                route.clone(),
+                seq,
+                GROUP_CAPABILITIES_RETRY_DELAY,
+            );
+        }
+        true
+    }
+
+    fn schedule_group_capabilities_retry(
+        &mut self,
+        route: GroupCapabilitiesRoute,
+        seq: u64,
+        delay: Duration,
+    ) {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let retry_route = route.clone();
+        let _ = rune::task::spawn_after("hermes groups.capabilities retry", delay, move || {
+            handle.update(move |s, tx| {
+                if s.group_capabilities_seq != seq
+                    || !s.groups_open
+                    || s.phase != Phase::Ready
+                    || s.active_group_capabilities_route().as_ref() != Some(&retry_route)
+                {
+                    return;
+                }
+                s.refresh_group_capabilities();
+                tx.instant();
+            });
+        });
+    }
+
+    fn invalidate_active_group_capabilities(&mut self) {
+        let connection_id = self
+            .connection_key
+            .clone()
+            .unwrap_or_else(|| self.profile.clone());
+        let profile = self.profile.clone();
+        self.group_capabilities
+            .retain(|route, _| !(route.connection_id == connection_id && route.profile == profile));
+        self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_group_capabilities_status_for_test(
+        &mut self,
+        status: GroupCapabilitiesStatus,
+    ) {
+        if let Some(route) = self.active_group_capabilities_route() {
+            self.group_capabilities.insert(route, status);
+        }
+    }
+
     pub fn attachments_ready(&self) -> bool {
         self.attachments
             .iter()
@@ -11017,6 +11417,7 @@ impl State {
             })
             .and_then(|key| self.connections.endpoint_for(&key))
             .or_else(|| self.connections.endpoint_for(&self.profile));
+        self.invalidate_active_group_capabilities();
         if let Some(key) = self.connection_key.take() {
             self.connections.remove(&key);
         }
@@ -11335,6 +11736,9 @@ impl State {
                 if should_resume {
                     s.resume_active_session();
                 }
+                if s.groups_open {
+                    s.refresh_group_capabilities();
+                }
                 tx.instant();
             });
         });
@@ -11347,6 +11751,7 @@ impl State {
     /// selected conversation and its transcript, show the sign-in card in re-auth mode, and mark
     /// the session for a fresh reattach after the user signs in again.
     fn enter_reauth_required(&mut self, url: String, info: RemoteAuthInfo, message: String) {
+        self.invalidate_active_group_capabilities();
         // The saved session was rejected: drop retained routes/session references (logout-like
         // cleanup) before showing the sign-in card, so reconnect cannot resurrect stale cookies.
         self.connections.clear_retained_routes();
@@ -11404,6 +11809,7 @@ impl State {
     /// manual attempt surfaces the error immediately.
     fn fail_connect_attempt(&mut self, is_auto: bool, message: String) {
         const MAX_RECONNECT_ATTEMPTS: u32 = 10;
+        self.invalidate_active_group_capabilities();
         self.client = None;
         self.busy = false;
         self.can_stop = false;
@@ -20121,6 +20527,39 @@ impl State {
                 "notes.txt".to_owned(),
                 b"release checklist\n- verify media\n- test rewind\n".to_vec(),
             );
+        }
+        let demo_group_route = GroupCapabilitiesRoute {
+            connection_id: "demo".to_owned(),
+            profile: "default".to_owned(),
+            socket_generation: 1,
+        };
+        state.group_capabilities.insert(
+            demo_group_route.clone(),
+            GroupCapabilitiesStatus::Ready(State::demo_group_capabilities_assessment()),
+        );
+        if matches!(
+            name,
+            "groups-capabilities"
+                | "groups-checking"
+                | "groups-unavailable"
+                | "groups-driver"
+                | "groups-unreadable"
+        ) {
+            state.groups_open = true;
+            let status = match name {
+                "groups-checking" => GroupCapabilitiesStatus::Checking,
+                "groups-unavailable" => {
+                    GroupCapabilitiesStatus::Unavailable(GroupCapabilitiesFailure::TooOld)
+                }
+                "groups-driver" => GroupCapabilitiesStatus::Unavailable(
+                    GroupCapabilitiesFailure::DriverUnavailable,
+                ),
+                "groups-unreadable" => {
+                    GroupCapabilitiesStatus::Unavailable(GroupCapabilitiesFailure::Unreadable)
+                }
+                _ => GroupCapabilitiesStatus::Ready(State::demo_group_capabilities_assessment()),
+            };
+            state.group_capabilities.insert(demo_group_route, status);
         }
         state
     }
@@ -31991,5 +32430,429 @@ mod tests {
             .unwrap();
         accept_task.abort();
         let _ = accept_task.await;
+    }
+
+    fn live_group_capabilities_state() -> State {
+        let mut state = State::new(Endpoint::default(), None);
+        state.demo = false;
+        state.phase = Phase::Ready;
+        state.profile = "team".to_owned();
+        state.connection_key = Some("conn-team".to_owned());
+        state.connection_instance = Some(7);
+        state.connect_gen = 3;
+        state.groups_open = true;
+        state
+    }
+
+    fn gateway_group_capabilities_value() -> serde_json::Value {
+        json!({
+            "protocol_version": 2,
+            "driver": true,
+            "persistent_process": true,
+            "authority_gateway_id": "install:test",
+            "room_link": {"enabled": false, "reason": "test"},
+            "features": ["room_identity", "monotonic_log"],
+            "methods": [
+                "groups.capabilities", "groups.list", "groups.create", "groups.rename",
+                "groups.disband", "groups.send", "groups.stop", "groups.retry",
+                "groups.discard", "groups.approve", "groups.attachment.upload",
+                "groups.attachment.download"
+            ],
+            "max_log_limit": 500,
+            "seatable_profiles": ["team", "ops"]
+        })
+    }
+
+    #[test]
+    fn groups_capabilities_routes_ignore_stale_profile_and_socket_replies() {
+        let mut state = live_group_capabilities_state();
+        let route = state.active_group_capabilities_route().unwrap();
+        assert_eq!(route.connection_id, "conn-team");
+        assert_eq!(route.profile, "team");
+        assert_eq!(route.socket_generation, 7);
+
+        let seq = state.group_capabilities_seq.wrapping_add(1);
+        state.group_capabilities_seq = seq;
+        state
+            .group_capabilities
+            .insert(route.clone(), GroupCapabilitiesStatus::Checking);
+        assert!(state.apply_group_capabilities_result(
+            &route,
+            seq,
+            Ok(gateway_group_capabilities_value())
+        ));
+        assert!(matches!(
+            state.group_capabilities_status(),
+            GroupCapabilitiesStatus::Ready(_)
+        ));
+        assert!(state.group_offers_method(hermes_protocol::GROUPS_CREATE));
+        assert!(state.group_offers_method(hermes_protocol::GROUPS_DISCARD));
+        assert_eq!(
+            state.group_seatable_profiles(),
+            Some(vec!["team".to_owned(), "ops".to_owned()])
+        );
+
+        // Switching profile changes the active route and invalidates pending replies from the old
+        // route; the old profile's cached capabilities are not carried to the new profile.
+        state.switch_profile_state_inner("other");
+        let other_route = state.active_group_capabilities_route().unwrap();
+        assert_eq!(other_route.profile, "other");
+        assert_ne!(other_route, route);
+        assert_eq!(state.group_methods(), GroupMethods::Unknown);
+        assert!(!state.group_offers_method(hermes_protocol::GROUPS_CREATE));
+        assert!(state.group_offers_safety_method(hermes_protocol::GROUPS_STOP));
+        assert!(state.group_capabilities_for_route(&route).is_some());
+        assert!(
+            !state.apply_group_capabilities_result(
+                &route,
+                state.group_capabilities_seq,
+                Ok(gateway_group_capabilities_value())
+            ),
+            "late reply for the previous profile must be dropped"
+        );
+
+        // A new socket opening for the same connection/profile gets a new generation; a reply
+        // from the previous socket generation is ignored even if the request sequence matches.
+        state.profile = "team".to_owned();
+        state.connection_key = Some("conn-team".to_owned());
+        state.connection_instance = Some(8);
+        let new_route = state.active_group_capabilities_route().unwrap();
+        assert_eq!(new_route.socket_generation, 8);
+        assert_ne!(new_route, route);
+        let current_seq = state.group_capabilities_seq;
+        state
+            .group_capabilities
+            .insert(new_route.clone(), GroupCapabilitiesStatus::Checking);
+        assert!(!state.apply_group_capabilities_result(
+            &route,
+            current_seq,
+            Ok(gateway_group_capabilities_value())
+        ));
+        assert_eq!(
+            state.group_capabilities_status(),
+            GroupCapabilitiesStatus::Checking
+        );
+
+        // Success for the current route publishes its own methods/seatable profiles.
+        assert!(state.apply_group_capabilities_result(
+            &new_route,
+            current_seq,
+            Ok(gateway_group_capabilities_value())
+        ));
+        assert!(state.group_offers_method(hermes_protocol::GROUPS_RENAME));
+        assert_eq!(
+            state.group_seatable_profiles(),
+            Some(vec!["team".to_owned(), "ops".to_owned()])
+        );
+
+        // Closing the panel / disconnecting invalidates in-flight work and shows no connection.
+        state.close_groups_panel();
+        assert!(!state.groups_open);
+        assert!(!state.apply_group_capabilities_result(
+            &new_route,
+            current_seq,
+            Ok(gateway_group_capabilities_value())
+        ));
+        state.phase = Phase::Connecting;
+        assert_eq!(
+            state.group_capabilities_status(),
+            GroupCapabilitiesStatus::Unavailable(GroupCapabilitiesFailure::NoConnection)
+        );
+        assert!(!state.group_offers_method(hermes_protocol::GROUPS_LIST));
+        assert!(state.group_offers_safety_method(hermes_protocol::GROUPS_STOP));
+    }
+
+    #[test]
+    fn groups_capabilities_method_gate_and_seatable_profiles_follow_status_per_route() {
+        let mut state = State::demo_scene("groups-capabilities");
+        assert!(state.group_offers_method(hermes_protocol::GROUPS_CREATE));
+        assert!(state.group_offers_safety_method(hermes_protocol::GROUPS_STOP));
+        assert_eq!(
+            state.group_seatable_profiles(),
+            Some(vec!["default".to_owned(), "research".to_owned()])
+        );
+
+        // Before success (checking) no normal method is offered, but safety methods remain
+        // available while the method list is unknown.
+        state.seed_group_capabilities_status_for_test(GroupCapabilitiesStatus::Checking);
+        assert_eq!(state.group_methods(), GroupMethods::Unknown);
+        assert!(!state.group_offers_method(hermes_protocol::GROUPS_CREATE));
+        assert!(!state.group_offers_method(hermes_protocol::GROUPS_DISCARD));
+        assert!(state.group_offers_safety_method(hermes_protocol::GROUPS_STOP));
+        assert!(state.group_offers_safety_method(hermes_protocol::GROUPS_APPROVE));
+        assert_eq!(state.group_seatable_profiles(), None);
+
+        // A listed method set gates normal and safety methods; discard is hidden when omitted.
+        let route = state.active_group_capabilities_route().unwrap();
+        let listed = assess_group_capabilities(&json!({
+            "driver": true,
+            "persistent_process": true,
+            "features": [],
+            "methods": ["groups.list", "groups.stop"],
+            "seatable_profiles": []
+        }));
+        assert_eq!(listed.mode, GroupExecutionMode::Gateway);
+        state
+            .group_capabilities
+            .insert(route.clone(), GroupCapabilitiesStatus::Ready(listed));
+        assert!(state.group_offers_method(hermes_protocol::GROUPS_LIST));
+        assert!(!state.group_offers_method(hermes_protocol::GROUPS_CREATE));
+        assert!(!state.group_offers_method(hermes_protocol::GROUPS_DISCARD));
+        assert!(state.group_offers_method(hermes_protocol::GROUPS_STOP));
+        assert!(!state.group_offers_safety_method(hermes_protocol::GROUPS_APPROVE));
+        assert_eq!(state.group_seatable_profiles(), Some(Vec::new()));
+
+        // Successful answer without a methods list means all actions are supported; absent
+        // seatable_profiles means no profile filter (backward compatible).
+        let all = assess_group_capabilities(&json!({
+            "driver": true,
+            "persistent_process": false,
+            "features": ["authority_epoch"]
+        }));
+        assert_eq!(all.mode, GroupExecutionMode::Gateway);
+        state
+            .group_capabilities
+            .insert(route.clone(), GroupCapabilitiesStatus::Ready(all));
+        for method in hermes_protocol::GROUP_METHODS {
+            assert!(state.group_offers_method(method), "expected all: {method}");
+        }
+        assert_eq!(state.group_seatable_profiles(), None);
+
+        // Another connection/profile/socket route keeps its own method list without affecting
+        // the active route.
+        let other_route = GroupCapabilitiesRoute {
+            connection_id: "conn-other".to_owned(),
+            profile: "research".to_owned(),
+            socket_generation: 2,
+        };
+        let other = assess_group_capabilities(&json!({
+            "driver": true,
+            "persistent_process": true,
+            "features": [],
+            "methods": ["groups.list"],
+            "seatable_profiles": ["research"]
+        }));
+        state
+            .group_capabilities
+            .insert(other_route.clone(), GroupCapabilitiesStatus::Ready(other));
+        assert!(state.group_offers_method_for_route(&other_route, hermes_protocol::GROUPS_LIST));
+        assert!(!state.group_offers_method_for_route(&other_route, hermes_protocol::GROUPS_CREATE));
+        assert!(state.group_offers_method(hermes_protocol::GROUPS_CREATE));
+        assert_eq!(
+            state
+                .group_capabilities_for_route(&other_route)
+                .unwrap()
+                .seatable_profiles(),
+            Some(vec!["research".to_owned()])
+        );
+        assert_eq!(
+            state
+                .group_capabilities_for_route(&route)
+                .unwrap()
+                .methods(),
+            GroupMethods::All
+        );
+
+        // Unavailable status never publishes methods/seatable and carries static safe messages.
+        for failure in [
+            GroupCapabilitiesFailure::NoConnection,
+            GroupCapabilitiesFailure::TooOld,
+            GroupCapabilitiesFailure::DriverUnavailable,
+            GroupCapabilitiesFailure::Unreachable,
+            GroupCapabilitiesFailure::Unreadable,
+        ] {
+            state.seed_group_capabilities_status_for_test(GroupCapabilitiesStatus::Unavailable(
+                failure,
+            ));
+            assert_eq!(state.group_methods(), GroupMethods::Unknown);
+            assert_eq!(state.group_seatable_profiles(), None);
+            let message = failure.message();
+            assert!(!message.is_empty());
+            assert!(!message.contains("sk-"));
+        }
+        assert!(
+            GroupCapabilitiesFailure::TooOld
+                .message()
+                .contains("Update Hermes")
+        );
+        assert!(
+            GroupCapabilitiesFailure::DriverUnavailable
+                .message()
+                .contains("driver")
+        );
+        assert!(
+            GroupCapabilitiesFailure::NoConnection
+                .message()
+                .contains("Not connected")
+        );
+    }
+
+    #[test]
+    fn groups_capabilities_failures_map_to_expected_states_and_safe_messages() {
+        let mut state = live_group_capabilities_state();
+        let route = state.active_group_capabilities_route().unwrap();
+        let seq = state.group_capabilities_seq.wrapping_add(1);
+        state.group_capabilities_seq = seq;
+        state
+            .group_capabilities
+            .insert(route.clone(), GroupCapabilitiesStatus::Checking);
+
+        let cases: Vec<(Result<Value, ProtocolError>, GroupCapabilitiesFailure)> = vec![
+            (
+                Err(ProtocolError::rpc(-32601, "Method not found", None)),
+                GroupCapabilitiesFailure::TooOld,
+            ),
+            (
+                Err(ProtocolError::Timeout),
+                GroupCapabilitiesFailure::Unreachable,
+            ),
+            (
+                Err(ProtocolError::Transport("secret socket detail".to_owned())),
+                GroupCapabilitiesFailure::Unreachable,
+            ),
+            (
+                Err(ProtocolError::rpc(
+                    4001,
+                    "runtime_coordination_required",
+                    Some(json!({"reason": "runtime_coordination_required"})),
+                )),
+                GroupCapabilitiesFailure::DriverUnavailable,
+            ),
+            (
+                Err(ProtocolError::rpc(
+                    4001,
+                    "permission_denied",
+                    Some(json!({"reason": "permission_denied", "detail": "secret"})),
+                )),
+                GroupCapabilitiesFailure::Unreadable,
+            ),
+            (
+                Ok(json!({
+                    "driver": false, "persistent_process": false,
+                    "features": [], "methods": ["groups.list"]
+                })),
+                GroupCapabilitiesFailure::TooOld,
+            ),
+            (
+                Ok(json!({
+                    "driver": false, "persistent_process": false,
+                    "protocol_version": 2, "features": [], "methods": []
+                })),
+                GroupCapabilitiesFailure::DriverUnavailable,
+            ),
+            (
+                Ok(json!({"driver": true, "methods": null})),
+                GroupCapabilitiesFailure::Unreadable,
+            ),
+            (
+                Ok(gateway_group_capabilities_value()),
+                // ready handled separately below
+                GroupCapabilitiesFailure::NoConnection,
+            ),
+        ];
+        for (result, expected) in cases {
+            let status = State::group_capabilities_status_from_result(result);
+            if expected == GroupCapabilitiesFailure::NoConnection {
+                assert!(matches!(status, GroupCapabilitiesStatus::Ready(_)));
+            } else {
+                assert_eq!(
+                    status,
+                    GroupCapabilitiesStatus::Unavailable(expected),
+                    "unexpected status for case"
+                );
+                let message = expected.message();
+                assert!(!message.contains("secret"));
+                assert!(!message.contains("permission_denied"));
+            }
+        }
+
+        // Applying the failure through the request gate stores it and schedules a retry only
+        // while the panel is visible and the socket is open.
+        assert!(state.apply_group_capabilities_result(
+            &route,
+            seq,
+            Err(ProtocolError::Transport(
+                "raw transport sk-token".to_owned()
+            ))
+        ));
+        assert_eq!(
+            state.group_capabilities_status(),
+            GroupCapabilitiesStatus::Unavailable(GroupCapabilitiesFailure::Unreachable)
+        );
+        let status = state.group_capabilities_status();
+        let text = match status {
+            GroupCapabilitiesStatus::Unavailable(failure) => failure.message().to_owned(),
+            other => panic!("unexpected status {other:?}"),
+        };
+        assert!(!text.contains("sk-token"));
+        assert!(!text.contains("raw transport"));
+    }
+
+    #[test]
+    fn groups_capabilities_retry_runs_only_while_visible_and_current() {
+        assert_eq!(GROUP_CAPABILITIES_RETRY_DELAY, Duration::from_secs(2));
+
+        // A scheduled retry fires while the panel is open, the route is current and the socket is
+        // ready; refresh increments the request sequence. Without a client it settles as
+        // NoConnection, proving the retry callback ran without blocking the UI thread.
+        let state = live_group_capabilities_state();
+        let (mut rt, handle) = state_headless_runtime(state);
+        rt.frame(0.0);
+        let route = rt.state.active_group_capabilities_route().unwrap();
+        let seq = rt.state.group_capabilities_seq;
+        rt.state.group_capabilities.insert(
+            route.clone(),
+            GroupCapabilitiesStatus::Unavailable(GroupCapabilitiesFailure::Unreachable),
+        );
+        rt.state
+            .schedule_group_capabilities_retry(route.clone(), seq, Duration::from_millis(25));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            rt.frame(1.0 / 60.0);
+            if rt.state.group_capabilities_seq != seq {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "group capabilities retry did not run"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            rt.state.group_capabilities_status(),
+            GroupCapabilitiesStatus::Unavailable(GroupCapabilitiesFailure::NoConnection)
+        );
+        drop(rt);
+        drop(handle);
+
+        // Closing the panel cancels a scheduled retry.
+        let state = live_group_capabilities_state();
+        let (mut rt, handle) = state_headless_runtime(state);
+        rt.frame(0.0);
+        let route = rt.state.active_group_capabilities_route().unwrap();
+        let seq = rt.state.group_capabilities_seq;
+        rt.state.group_capabilities.insert(
+            route.clone(),
+            GroupCapabilitiesStatus::Unavailable(GroupCapabilitiesFailure::Unreachable),
+        );
+        rt.state
+            .schedule_group_capabilities_retry(route, seq, Duration::from_millis(25));
+        rt.state.close_groups_panel();
+        let closed_seq = rt.state.group_capabilities_seq;
+        let quiet_until = std::time::Instant::now() + Duration::from_millis(80);
+        while std::time::Instant::now() < quiet_until {
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            rt.state.group_capabilities_seq, closed_seq,
+            "closed panel retried"
+        );
+        assert_eq!(
+            rt.state.group_capabilities_status(),
+            GroupCapabilitiesStatus::Unavailable(GroupCapabilitiesFailure::Unreachable)
+        );
+        drop(rt);
+        drop(handle);
     }
 }

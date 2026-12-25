@@ -682,6 +682,230 @@ impl GroupsChangedRouter {
     }
 }
 
+// ── Capability classification and method gate ────────────────────────────────────────────────
+
+/// Why a gateway's group chat surface cannot be used by this client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupUnavailableReason {
+    /// The capabilities answer did not match the declared shape (or an RPC refusal carried no
+    /// usable surface).
+    InvalidShape,
+    /// A recognised group surface whose process-owned driver is not running / updated.
+    DriverUnavailable,
+    /// The gateway predates the `groups.*` surface (`-32601`) or is a legacy Desktop-driven build.
+    GatewayTooOld,
+    /// The gateway could not be reached (timeout, closed socket or transport failure).
+    Unreachable,
+}
+
+/// Result of classifying a `groups.capabilities` answer (the pure equivalent of Desktop's
+/// `groupExecutionMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupExecutionMode {
+    /// `driver === true` with valid optional `features`/`methods` arrays.
+    Gateway,
+    /// `driver === false`, `persistent_process === false` and no room-ownership fields: a legacy
+    /// Desktop-driven gateway. Rune never falls back to Desktop-driven group chat.
+    Legacy,
+    /// Missing/invalid shape, a stopped driver, an old gateway or a transport error. The reason
+    /// tells the UI what to say and whether Retry can help.
+    Unavailable(GroupUnavailableReason),
+}
+
+fn capability_string_list(
+    object: &Map<String, Value>,
+    key: &str,
+) -> Result<Option<Vec<String>>, ()> {
+    match object.get(key) {
+        None => Ok(None),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(text) = item.as_str() else {
+                    return Err(());
+                };
+                out.push(text.to_owned());
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err(()),
+    }
+}
+
+/// Classify one raw `groups.capabilities` result value.
+pub fn classify_group_capabilities(value: &Value) -> GroupExecutionMode {
+    let Some(object) = value.as_object() else {
+        return GroupExecutionMode::Unavailable(GroupUnavailableReason::InvalidShape);
+    };
+    let features = match capability_string_list(object, "features") {
+        Ok(items) => items.unwrap_or_default(),
+        Err(()) => return GroupExecutionMode::Unavailable(GroupUnavailableReason::InvalidShape),
+    };
+    let methods = match capability_string_list(object, "methods") {
+        Ok(items) => items.unwrap_or_default(),
+        Err(()) => return GroupExecutionMode::Unavailable(GroupUnavailableReason::InvalidShape),
+    };
+    match object.get("driver") {
+        Some(Value::Bool(true)) => GroupExecutionMode::Gateway,
+        Some(Value::Bool(false)) => {
+            let persistent = match object.get("persistent_process") {
+                Some(Value::Bool(value)) => *value,
+                _ => return GroupExecutionMode::Unavailable(GroupUnavailableReason::InvalidShape),
+            };
+            if persistent {
+                return GroupExecutionMode::Unavailable(GroupUnavailableReason::DriverUnavailable);
+            }
+            let owns_rooms = object.contains_key("protocol_version")
+                || object.contains_key("authority_gateway_id")
+                || methods.iter().any(|method| method == GROUPS_CREATE)
+                || features
+                    .iter()
+                    .any(|feature| feature == "canonical_session_owner");
+            if owns_rooms {
+                GroupExecutionMode::Unavailable(GroupUnavailableReason::DriverUnavailable)
+            } else {
+                GroupExecutionMode::Legacy
+            }
+        }
+        _ => GroupExecutionMode::Unavailable(GroupUnavailableReason::InvalidShape),
+    }
+}
+
+/// Classify a failed `groups.capabilities` call. Raw transport/RPC text is never inspected.
+pub fn classify_group_capabilities_error(error: &GroupError) -> GroupExecutionMode {
+    match error {
+        GroupError::MethodUnavailable => {
+            GroupExecutionMode::Unavailable(GroupUnavailableReason::GatewayTooOld)
+        }
+        GroupError::Transport(_) => {
+            GroupExecutionMode::Unavailable(GroupUnavailableReason::Unreachable)
+        }
+        GroupError::Refused { reason, .. } => match reason {
+            Some(GroupRefusalReason::RuntimeCoordinationRequired) => {
+                GroupExecutionMode::Unavailable(GroupUnavailableReason::DriverUnavailable)
+            }
+            _ => GroupExecutionMode::Unavailable(GroupUnavailableReason::InvalidShape),
+        },
+        GroupError::Other => GroupExecutionMode::Unavailable(GroupUnavailableReason::InvalidShape),
+    }
+}
+
+/// Classify a [`ProtocolError`] from `groups.capabilities`.
+pub fn classify_group_capabilities_protocol_error(error: &ProtocolError) -> GroupExecutionMode {
+    classify_group_capabilities_error(&decode_group_error(error))
+}
+
+/// Advertised group methods for a successful capabilities answer.
+///
+/// Before any successful read the caller uses [`GroupMethods::Unknown`]; once a read succeeds,
+/// a missing `methods` list means every action is supported ([`GroupMethods::All`]); an explicit
+/// list gates actions to its entries. `groups.discard` is never invented locally — a standalone
+/// surface that omits it keeps it hidden while an owning gateway that forwards it may list it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum GroupMethods {
+    /// No successful read yet (checking / failed / stale route).
+    #[default]
+    Unknown,
+    /// Successful answer without a `methods` list: all actions are supported.
+    All,
+    /// Successful answer with an explicit method list.
+    Listed(std::collections::BTreeSet<String>),
+}
+
+impl GroupMethods {
+    pub fn from_capabilities(capabilities: &GroupCapabilities) -> Self {
+        capabilities
+            .methods
+            .as_ref()
+            .map(|methods| Self::Listed(methods.iter().cloned().collect()))
+            .unwrap_or(Self::All)
+    }
+
+    pub fn is_known(&self) -> bool {
+        !matches!(self, Self::Unknown)
+    }
+
+    /// True only when the gateway confirmed support for `method`.
+    pub fn offers_method(&self, method: &str) -> bool {
+        match self {
+            Self::Unknown => false,
+            Self::All => true,
+            Self::Listed(methods) => methods.contains(method),
+        }
+    }
+
+    /// Stop and Deny only end work and an older gateway answers an unknown method harmlessly, so
+    /// safety methods remain offered while the method list is still unknown. A successful answer
+    /// without a list keeps offering them; a successful explicit list gates them normally.
+    pub fn offers_safety_method(&self, method: &str) -> bool {
+        matches!(self, Self::Unknown) || self.offers_method(method)
+    }
+}
+
+pub fn offers_group_method(methods: &GroupMethods, method: &str) -> bool {
+    methods.offers_method(method)
+}
+
+pub fn offers_group_safety_method(methods: &GroupMethods, method: &str) -> bool {
+    methods.offers_safety_method(method)
+}
+
+/// Read an explicit method gate from a raw successful capabilities answer. A missing list is
+/// [`GroupMethods::All`]; malformed lists are [`GroupMethods::Unknown`] (no action offered).
+pub fn group_methods_for_capabilities(value: &Value) -> GroupMethods {
+    let Some(object) = value.as_object() else {
+        return GroupMethods::Unknown;
+    };
+    match capability_string_list(object, "methods") {
+        Ok(None) => GroupMethods::All,
+        Ok(Some(methods)) => GroupMethods::Listed(methods.into_iter().collect()),
+        Err(()) => GroupMethods::Unknown,
+    }
+}
+
+/// `seatable_profiles`: absent or non-array means no filter (older gateways); an array keeps only
+/// string entries, and an empty/filtered-out list stays empty so a cautious caller offers no
+/// profile rather than silently treating an explicitly empty roster as unrestricted.
+pub fn group_seatable_profiles(value: &Value) -> Option<Vec<String>> {
+    let items = value.get("seatable_profiles")?.as_array()?;
+    Some(
+        items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// Everything the UI/state needs from one successful `groups.capabilities` answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupCapabilitiesAssessment {
+    pub mode: GroupExecutionMode,
+    pub methods: GroupMethods,
+    pub seatable_profiles: Option<Vec<String>>,
+}
+
+pub fn assess_group_capabilities(value: &Value) -> GroupCapabilitiesAssessment {
+    let mode = classify_group_capabilities(value);
+    let surface_known = matches!(
+        mode,
+        GroupExecutionMode::Gateway | GroupExecutionMode::Legacy
+    );
+    GroupCapabilitiesAssessment {
+        mode,
+        methods: if surface_known {
+            group_methods_for_capabilities(value)
+        } else {
+            GroupMethods::Unknown
+        },
+        seatable_profiles: if surface_known {
+            group_seatable_profiles(value)
+        } else {
+            None
+        },
+    }
+}
+
 // ── Response DTOs ─────────────────────────────────────────────────────────────────────────────
 
 fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -2214,5 +2438,243 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn groups_capabilities_classifier_covers_canonical_legacy_invalid_shape_and_errors() {
+        // Canonical gateway / standalone answer with driver true.
+        for value in [
+            json!({
+                "protocol_version": 2, "driver": true, "persistent_process": true,
+                "features": ["room_identity"], "methods": ["groups.list"], "max_log_limit": 500
+            }),
+            json!({
+                "protocol_version": 2, "driver": true, "persistent_process": false,
+                "features": ["authority_epoch"], "methods": [], "max_log_limit": 500
+            }),
+            // Missing optional lists are tolerated like the upstream stringList(undefined).
+            json!({"driver": true}),
+        ] {
+            assert_eq!(
+                classify_group_capabilities(&value),
+                GroupExecutionMode::Gateway,
+                "unexpected mode for {value}"
+            );
+        }
+
+        // Legacy Desktop-driven surface: explicit false/false and no room ownership fields.
+        let legacy = json!({
+            "driver": false, "persistent_process": false,
+            "features": ["some_legacy_feature"], "methods": ["groups.list"]
+        });
+        assert_eq!(
+            classify_group_capabilities(&legacy),
+            GroupExecutionMode::Legacy
+        );
+        // Any ownership marker or a persistent process turns it into an unavailable driver.
+        for owned in [
+            json!({"driver": false, "persistent_process": false, "protocol_version": 0}),
+            json!({"driver": false, "persistent_process": false, "protocol_version": null}),
+            json!({"driver": false, "persistent_process": false, "authority_gateway_id": "x"}),
+            json!({"driver": false, "persistent_process": false, "methods": ["groups.create"]}),
+            json!({"driver": false, "persistent_process": false, "features": ["canonical_session_owner"]}),
+            json!({"driver": false, "persistent_process": true, "features": [], "methods": []}),
+        ] {
+            assert_eq!(
+                classify_group_capabilities(&owned),
+                GroupExecutionMode::Unavailable(GroupUnavailableReason::DriverUnavailable),
+                "owner shape {owned}"
+            );
+        }
+
+        // Invalid shapes: non-object, wrong/missing driver, null/non-array/non-string lists.
+        for invalid in [
+            json!(null),
+            json!("driver"),
+            json!([]),
+            json!({}),
+            json!({"driver": "true", "persistent_process": false}),
+            json!({"driver": null, "persistent_process": false}),
+            json!({"driver": false}),
+            json!({"driver": false, "persistent_process": null}),
+            json!({"driver": true, "features": "room_identity"}),
+            json!({"driver": true, "features": null}),
+            json!({"driver": true, "methods": [1, 2]}),
+            json!({"driver": true, "methods": {"groups.list": true}}),
+        ] {
+            assert_eq!(
+                classify_group_capabilities(&invalid),
+                GroupExecutionMode::Unavailable(GroupUnavailableReason::InvalidShape),
+                "invalid shape {invalid}"
+            );
+        }
+
+        // Error classification: -32601 is an old gateway; transport failures are unreachable;
+        // a refused capability read is unreadable / driver-unavailable without exposing text.
+        assert_eq!(
+            classify_group_capabilities_error(&GroupError::MethodUnavailable),
+            GroupExecutionMode::Unavailable(GroupUnavailableReason::GatewayTooOld)
+        );
+        for transport in [
+            GroupTransportError::Timeout,
+            GroupTransportError::Disconnected,
+            GroupTransportError::Failed,
+        ] {
+            assert_eq!(
+                classify_group_capabilities_error(&GroupError::Transport(transport)),
+                GroupExecutionMode::Unavailable(GroupUnavailableReason::Unreachable)
+            );
+        }
+        assert_eq!(
+            classify_group_capabilities_error(&GroupError::Refused {
+                code: 4001,
+                reason: Some(GroupRefusalReason::RuntimeCoordinationRequired),
+                admitted_nothing: false,
+            }),
+            GroupExecutionMode::Unavailable(GroupUnavailableReason::DriverUnavailable)
+        );
+        assert_eq!(
+            classify_group_capabilities_error(&GroupError::Refused {
+                code: 4001,
+                reason: Some(GroupRefusalReason::PermissionDenied),
+                admitted_nothing: false,
+            }),
+            GroupExecutionMode::Unavailable(GroupUnavailableReason::InvalidShape)
+        );
+        assert_eq!(
+            classify_group_capabilities_error(&GroupError::Other),
+            GroupExecutionMode::Unavailable(GroupUnavailableReason::InvalidShape)
+        );
+        assert_eq!(
+            classify_group_capabilities_protocol_error(&ProtocolError::rpc(
+                -32601,
+                "Method not found",
+                None,
+            )),
+            GroupExecutionMode::Unavailable(GroupUnavailableReason::GatewayTooOld)
+        );
+        assert_eq!(
+            classify_group_capabilities_protocol_error(&ProtocolError::Timeout),
+            GroupExecutionMode::Unavailable(GroupUnavailableReason::Unreachable)
+        );
+    }
+
+    #[test]
+    fn groups_capabilities_method_gate_and_seatable_profiles_are_checked() {
+        let unknown = GroupMethods::Unknown;
+        assert!(!unknown.is_known());
+        assert!(!unknown.offers_method(GROUPS_LIST));
+        assert!(!unknown.offers_method(GROUPS_DISCARD));
+        // Unknown method list: safety actions remain offered, everything else waits for success.
+        assert!(unknown.offers_safety_method(GROUPS_STOP));
+        assert!(unknown.offers_safety_method(GROUPS_APPROVE));
+        assert!(!unknown.offers_method(GROUPS_STOP));
+
+        let all = GroupMethods::All;
+        assert!(all.is_known());
+        for method in GROUP_METHODS {
+            assert!(all.offers_method(method));
+            assert!(all.offers_safety_method(method));
+        }
+
+        let listed = GroupMethods::Listed(
+            [GROUPS_LIST, GROUPS_DISBAND, GROUPS_STOP]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+        );
+        assert!(listed.offers_method(GROUPS_LIST));
+        assert!(listed.offers_method(GROUPS_DISBAND));
+        assert!(!listed.offers_method(GROUPS_DISCARD));
+        assert!(!listed.offers_method(GROUPS_APPROVE));
+        assert!(listed.offers_safety_method(GROUPS_STOP));
+        // A successful explicit list that omits Deny/approve hides the safety action too.
+        assert!(!listed.offers_safety_method(GROUPS_APPROVE));
+        assert!(offers_group_method(&listed, GROUPS_LIST));
+        assert!(offers_group_safety_method(&listed, GROUPS_STOP));
+
+        let empty = GroupMethods::Listed(Default::default());
+        assert!(!empty.offers_method(GROUPS_LIST));
+        assert!(!empty.offers_safety_method(GROUPS_STOP));
+
+        let canonical = json!({
+            "protocol_version": 2, "driver": true, "persistent_process": true,
+            "features": ["room_identity"], "methods": ["groups.list", "groups.create"],
+            "seatable_profiles": ["default", "ops", 7, null]
+        });
+        let assessment = assess_group_capabilities(&canonical);
+        assert_eq!(assessment.mode, GroupExecutionMode::Gateway);
+        assert!(assessment.methods.offers_method(GROUPS_CREATE));
+        assert!(!assessment.methods.offers_method(GROUPS_DISCARD));
+        assert_eq!(
+            assessment.seatable_profiles,
+            Some(vec!["default".to_owned(), "ops".to_owned()])
+        );
+        assert_eq!(
+            group_methods_for_capabilities(&json!({"driver": true})),
+            GroupMethods::All
+        );
+        assert_eq!(
+            group_methods_for_capabilities(&json!({"methods": "bad"})),
+            GroupMethods::Unknown
+        );
+        assert_eq!(
+            group_methods_for_capabilities(&json!({"methods": ["groups.list", 1]})),
+            GroupMethods::Unknown
+        );
+
+        // Absent / non-array seatable_profiles means no filter; an explicit empty/invalid array
+        // stays an empty filter (cautious: no profile offered).
+        assert_eq!(group_seatable_profiles(&json!({"driver": true})), None);
+        assert_eq!(
+            group_seatable_profiles(&json!({"seatable_profiles": "default"})),
+            None
+        );
+        assert_eq!(
+            group_seatable_profiles(&json!({"seatable_profiles": null})),
+            None
+        );
+        assert_eq!(
+            group_seatable_profiles(&json!({"seatable_profiles": []})),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            group_seatable_profiles(&json!({"seatable_profiles": [1, false]})),
+            Some(Vec::new())
+        );
+
+        // Decoded DTO maps its methods list to the same gate.
+        let dto: GroupCapabilities = serde_json::from_value(json!({
+            "driver": true,
+            "persistent_process": true,
+            "features": ["room_identity"],
+            "methods": ["groups.list", "groups.create"],
+            "seatable_profiles": ["default", "ops"]
+        }))
+        .unwrap();
+        assert_eq!(
+            GroupMethods::from_capabilities(&dto),
+            GroupMethods::Listed(
+                [GROUPS_LIST, GROUPS_CREATE]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            )
+        );
+        let mut no_methods = dto.clone();
+        no_methods.methods = None;
+        assert_eq!(
+            GroupMethods::from_capabilities(&no_methods),
+            GroupMethods::All
+        );
+
+        // Failed shape classification never publishes methods/seatable.
+        let invalid = assess_group_capabilities(&json!({"driver": true, "methods": null}));
+        assert_eq!(
+            invalid.mode,
+            GroupExecutionMode::Unavailable(GroupUnavailableReason::InvalidShape)
+        );
+        assert_eq!(invalid.methods, GroupMethods::Unknown);
+        assert_eq!(invalid.seatable_profiles, None);
     }
 }

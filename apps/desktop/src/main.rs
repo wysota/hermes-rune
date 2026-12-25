@@ -374,6 +374,9 @@ fn main() {
                 *s = State::demo_scene("operations-logs")
             }),
             ("screenshot", |s| *s = State::demo_scene("screenshot")),
+            ("groups-capabilities", |s| {
+                *s = State::demo_scene("groups-capabilities")
+            }),
         ],
         on_key: Some(on_key),
         ..AppSpec::new(

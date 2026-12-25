@@ -81,7 +81,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let dark = state.appearance.unwrap_or_else(|| cx.system_dark());
     let mut p = palette(dark);
     let [top, right, bottom, left] = cx.safe_area();
-    let full_page_open = state.agents_open || state.settings_open;
+    let full_page_open = state.agents_open || state.settings_open || state.groups_open;
     // Keep the chat subtree mounted while a full-window page is open, so going back reuses its
     // memo/layout/text caches and scroll position instead of rebuilding a long transcript. The
     // opaque page covers the chat; inert/a11y_hidden keep it non-interactive and out of the
@@ -227,6 +227,14 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     } else if state.agents_open {
         full_page = full_page.child(
             agents_panel(state, &p)
+                .pt(top)
+                .pr(right)
+                .pb(bottom)
+                .pl(left),
+        );
+    } else if state.groups_open {
+        full_page = full_page.child(
+            groups_panel(state, &p)
                 .pt(top)
                 .pr(right)
                 .pb(bottom)
@@ -3158,6 +3166,18 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
         .w_full(),
     );
 
+    let groups_toggle = row().w_full().px(12.0).pt(4.0).child(
+        button(
+            "open-groups-panel",
+            "Group chats",
+            p,
+            ButtonKind::Secondary,
+            true,
+            |s| s.open_groups_panel(),
+        )
+        .w_full(),
+    );
+
     let bulk_toggle = if state.session_archive_view {
         el()
     } else {
@@ -3350,6 +3370,7 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
         )
         .child(new_chat)
         .child(archive_toggle)
+        .child(groups_toggle)
         .child(bulk_toggle);
 
     let mut search_section = col().key("session-search-section").w_full();
@@ -11121,6 +11142,251 @@ fn agent_matches_search(profile: &ProfileRow, label: &str, description: &str, qu
         || profile.name.to_lowercase().contains(query)
         || profile.description.to_lowercase().contains(query)
         || description.to_lowercase().contains(query)
+}
+
+fn groups_method_chip(key: &str, label: &str, p: &Palette) -> El {
+    row()
+        .key(key)
+        .role("status")
+        .label(label)
+        .items_center()
+        .px(8.0)
+        .py(5.0)
+        .radius(7.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .child(text(label).font(SMALL).color(p.text))
+}
+
+fn groups_panel(state: &State, p: &Palette) -> El {
+    let status = state.group_capabilities_status();
+    let route_text = match state.active_group_capabilities_route() {
+        Some(route) => format!(
+            "{} · {} · socket generation {}",
+            route.profile, route.connection_id, route.socket_generation
+        ),
+        None => format!("{} · no open connection", state.profile_label()),
+    };
+    let mut body = col()
+        .key("groups-capability-body")
+        .w_full()
+        .max_w(760.0)
+        .gap(10.0)
+        .child(text("Group chats".to_owned()).font(PAGE_TITLE).color(p.text))
+        .child(
+            text("Gateway group chat support".to_owned())
+                .font(H2)
+                .color(p.text),
+        )
+        .child(
+            text("Rune never falls back to a Desktop-driven group chat. Actions appear only after this route's gateway confirms support.".to_owned())
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        );
+    match &status {
+        crate::state::GroupCapabilitiesStatus::Checking => {
+            body = body.child(
+                row()
+                    .key("groups-capabilities-checking")
+                    .role("status")
+                    .w_full()
+                    .items_center()
+                    .gap(10.0)
+                    .px(14.0)
+                    .py(14.0)
+                    .radius(10.0)
+                    .fill(p.panel_alt)
+                    .border(1.0, p.border_soft)
+                    .child(
+                        text("Checking group chat support on this gateway…".to_owned())
+                            .font(BODY)
+                            .color(p.text_muted),
+                    ),
+            );
+        }
+        crate::state::GroupCapabilitiesStatus::Ready(_) => {
+            body = body.child(
+                text("Gateway group chats are available on this route.".to_owned())
+                    .key("groups-capabilities-ready")
+                    .role("status")
+                    .w_full()
+                    .wrap()
+                    .font(SMALL_STRONG)
+                    .color(p.success),
+            );
+            let action_defs = [
+                (
+                    "groups-action-create",
+                    "Create group",
+                    hermes_protocol::GROUPS_CREATE,
+                ),
+                (
+                    "groups-action-rename",
+                    "Rename group",
+                    hermes_protocol::GROUPS_RENAME,
+                ),
+                (
+                    "groups-action-disband",
+                    "Disband group",
+                    hermes_protocol::GROUPS_DISBAND,
+                ),
+                (
+                    "groups-action-retry",
+                    "Retry turn",
+                    hermes_protocol::GROUPS_RETRY,
+                ),
+                (
+                    "groups-action-discard",
+                    "Discard turn",
+                    hermes_protocol::GROUPS_DISCARD,
+                ),
+                (
+                    "groups-action-approve",
+                    "Allow / Deny approval",
+                    hermes_protocol::GROUPS_APPROVE,
+                ),
+                (
+                    "groups-action-stop",
+                    "Stop work",
+                    hermes_protocol::GROUPS_STOP,
+                ),
+                (
+                    "groups-action-upload",
+                    "Upload attachment",
+                    hermes_protocol::GROUPS_ATTACHMENT_UPLOAD,
+                ),
+                (
+                    "groups-action-download",
+                    "Download attachment",
+                    hermes_protocol::GROUPS_ATTACHMENT_DOWNLOAD,
+                ),
+            ];
+            let mut chips = row().w_full().flex_wrap().items_center().gap(6.0);
+            let mut shown = 0usize;
+            for (key, label, method) in action_defs {
+                let offered = if method == hermes_protocol::GROUPS_STOP {
+                    state.group_offers_safety_method(method)
+                } else {
+                    state.group_offers_method(method)
+                };
+                if offered {
+                    chips = chips.child(groups_method_chip(key, label, p));
+                    shown += 1;
+                }
+            }
+            if shown == 0 {
+                chips = chips.child(
+                    text(
+                        "This gateway advertises no group actions this client can use.".to_owned(),
+                    )
+                    .key("groups-actions-none")
+                    .font(SMALL)
+                    .color(p.text_faint),
+                );
+            }
+            // Attach the generated chips to the actions card by rebuilding the card body.
+            let card = col()
+                .key("groups-actions-card")
+                .w_full()
+                .gap(8.0)
+                .px(14.0)
+                .py(12.0)
+                .radius(10.0)
+                .fill(p.panel)
+                .border(1.0, p.border_soft)
+                .child(
+                    text("Confirmed actions".to_owned())
+                        .font(SMALL_STRONG)
+                        .color(p.text_muted),
+                )
+                .child(chips);
+            body = body.child(card);
+            let seatable = match state.group_seatable_profiles() {
+                None => "Seatable profiles: all profiles on this connection (no gateway filter reported).".to_owned(),
+                Some(list) if list.is_empty() => "Seatable profiles: none are currently seatable on this gateway.".to_owned(),
+                Some(list) => format!("Seatable profiles: {}", list.join(", ")),
+            };
+            body = body.child(
+                text(seatable)
+                    .key("groups-seatable-profiles")
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.text_muted),
+            );
+        }
+        crate::state::GroupCapabilitiesStatus::Unavailable(failure) => {
+            body = body.child(
+                col()
+                    .key("groups-capabilities-unavailable")
+                    .w_full()
+                    .gap(8.0)
+                    .px(14.0)
+                    .py(12.0)
+                    .radius(10.0)
+                    .fill(p.panel)
+                    .border(1.0, p.border_soft)
+                    .child(
+                        text(failure.message().to_owned())
+                            .key("groups-capabilities-error")
+                            .role("alert")
+                            .w_full()
+                            .wrap()
+                            .font(SMALL)
+                            .color(p.danger),
+                    )
+                    .child(agent_action_button(
+                        "groups-capabilities-retry",
+                        "Retry",
+                        true,
+                        p,
+                        |s| s.refresh_group_capabilities(),
+                    )),
+            );
+        }
+    }
+    let mut header = row()
+        .key("groups-panel-header")
+        .w_full()
+        .max_w(760.0)
+        .items_center()
+        .gap(12.0)
+        .child(
+            full_page_back_button("groups-back-to-app", true, p, |s| s.close_groups_panel())
+                .w(220.0),
+        )
+        .child(el().grow(1.0));
+    if !state.demo && state.phase == Phase::Ready {
+        header = header.child(agent_action_button(
+            "groups-capabilities-refresh",
+            "Refresh",
+            true,
+            p,
+            |s| s.refresh_group_capabilities(),
+        ));
+    }
+    col()
+        .key("groups-panel")
+        .w_full()
+        .h_full()
+        .fill(p.bg)
+        .items_center()
+        .gap(12.0)
+        .px(24.0)
+        .py(20.0)
+        .child(header)
+        .child(
+            text(route_text)
+                .key("groups-capabilities-route")
+                .max_w(760.0)
+                .w_full()
+                .truncate()
+                .font(SMALL)
+                .color(p.text_faint),
+        )
+        .child(body)
 }
 
 fn agents_panel(state: &State, p: &Palette) -> El {

@@ -59,6 +59,19 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Gateway group chat capability classification and availability gate: pure protocol classifier
+  (`classify_group_capabilities`, `assess_group_capabilities`, method gate and cautious
+  `seatable_profiles` reader) distinguishes canonical gateway/standalone, legacy Desktop-driven
+  gateways, malformed shapes, `-32601`, driver-unavailable and transport failures. State keeps
+  capabilities and methods per `(connection, profile, socket generation)` route, invalidates on
+  reconnect/profile/connection changes, ignores late replies from old profiles/sockets, retries
+  failed reads every 2 s while the group panel is visible and the socket stays open, and gates
+  normal actions until a successful read (Stop/Deny remain offered while the list is unknown;
+  missing list = all; explicit list filters; discard never invented locally). Adds a **Group
+  chats** sidebar panel/full page with Checking, Ready (confirmed action chips + seatable
+  profiles), and Unavailable states with safe static messages and Retry (no raw transport text,
+  no actions before confirmation), a `groups-capabilities` demo scene, state/headless tests and
+  README/CHANGELOG coverage.
 - Gateway group chat protocol foundation in `crates/hermes-protocol/src/groups.rs`: profile-scoped
   parameter builders for every canonical `groups.*` method (capabilities, list, state, log, create,
   rename, members.update, context, disband, send, stop, continue, retry, discard, approve,

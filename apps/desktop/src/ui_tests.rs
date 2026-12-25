@@ -7605,3 +7605,213 @@ fn signin_oauth_waiting_state_exposes_copy_link_action() {
         Some("https://idp.example/oauth/authorize?state=copy-me")
     );
 }
+
+#[test]
+fn groups_capabilities_panel_shows_checking_unavailable_and_retry_without_actions() {
+    use crate::state::{GroupCapabilitiesFailure, GroupCapabilitiesStatus};
+
+    let action_keys = [
+        "groups-action-create",
+        "groups-action-rename",
+        "groups-action-disband",
+        "groups-action-retry",
+        "groups-action-discard",
+        "groups-action-approve",
+        "groups-action-stop",
+        "groups-action-upload",
+        "groups-action-download",
+    ];
+
+    // Checking state: no action is offered before capabilities confirm support.
+    let mut rt = runtime(State::demo_scene("groups-checking"), true);
+    assert!(rt.find("groups-panel").is_some());
+    assert!(rt.find("groups-capabilities-checking").is_some());
+    assert!(rt.find("groups-capabilities-ready").is_none());
+    assert!(rt.find("groups-actions-card").is_none());
+    for key in action_keys {
+        assert!(
+            rt.find(key).is_none(),
+            "unexpected `{key}` before capabilities"
+        );
+    }
+    // The panel opens from the sidebar and closes back to the app.
+    click(&mut rt, "groups-back-to-app");
+    assert!(rt.find("groups-panel").is_none());
+    click(&mut rt, "open-groups-panel");
+    assert!(rt.find("groups-panel").is_some());
+
+    // Too-old / unavailable state shows a readable static message and Retry, never raw text
+    // or unconfirmed actions. Retry returns to the checking state.
+    let mut rt = runtime(State::demo_scene("groups-unavailable"), true);
+    assert!(rt.find("groups-capabilities-unavailable").is_some());
+    assert!(rt.find("groups-capabilities-error").is_some());
+    assert!(rt.find("groups-capabilities-retry").is_some());
+    for key in action_keys {
+        assert!(
+            rt.find(key).is_none(),
+            "unexpected `{key}` while unavailable"
+        );
+    }
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("too old for gateway-owned group chats"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Update Hermes"), "{rendered}");
+    assert!(
+        rendered.contains("Gateway group chat support"),
+        "{rendered}"
+    );
+    click(&mut rt, "groups-capabilities-retry");
+    assert!(rt.find("groups-capabilities-checking").is_some());
+    assert!(rt.find("groups-capabilities-unavailable").is_none());
+    assert!(rt.find("groups-capabilities-retry").is_none());
+    for key in action_keys {
+        assert!(rt.find(key).is_none(), "unexpected `{key}` after retry");
+    }
+
+    // Every unavailable reason renders its distinct safe message + Retry and no actions.
+    for (failure, expected) in [
+        (
+            GroupCapabilitiesFailure::NoConnection,
+            "Not connected to a gateway",
+        ),
+        (
+            GroupCapabilitiesFailure::TooOld,
+            "too old for gateway-owned group chats",
+        ),
+        (
+            GroupCapabilitiesFailure::DriverUnavailable,
+            "group chat driver is not running or is outdated",
+        ),
+        (
+            GroupCapabilitiesFailure::Unreachable,
+            "Could not reach the gateway",
+        ),
+        (
+            GroupCapabilitiesFailure::Unreadable,
+            "capabilities this client could not read",
+        ),
+    ] {
+        let mut state = State::demo_scene("groups-unavailable");
+        state
+            .seed_group_capabilities_status_for_test(GroupCapabilitiesStatus::Unavailable(failure));
+        let rt = runtime(state, true);
+        let rendered = rt
+            .elements()
+            .iter()
+            .filter_map(|element| element.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains(expected), "{failure:?}: {rendered}");
+        assert!(rt.find("groups-capabilities-retry").is_some());
+        assert!(rt.find("groups-capabilities-error").is_some());
+        for key in action_keys {
+            assert!(rt.find(key).is_none(), "{failure:?} offered `{key}`");
+        }
+    }
+}
+
+#[test]
+fn groups_capabilities_ready_panel_gates_methods_and_shows_seatable_profiles() {
+    use crate::state::GroupCapabilitiesStatus;
+
+    let rt = runtime(State::demo_scene("groups-capabilities"), true);
+    assert!(rt.find("groups-capabilities-ready").is_some());
+    assert!(rt.find("groups-actions-card").is_some());
+    assert!(rt.find("groups-actions-none").is_none());
+    for key in [
+        "groups-action-create",
+        "groups-action-rename",
+        "groups-action-disband",
+        "groups-action-retry",
+        "groups-action-discard",
+        "groups-action-approve",
+        "groups-action-stop",
+        "groups-action-upload",
+        "groups-action-download",
+    ] {
+        assert!(rt.find(key).is_some(), "missing confirmed action `{key}`");
+    }
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Seatable profiles: default, research"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("default · demo · socket generation 1"),
+        "{rendered}"
+    );
+    assert!(rt.find("groups-capabilities-retry").is_none());
+    assert!(rt.find("groups-capabilities-checking").is_none());
+
+    // The panel renders in the light theme as well.
+    let light = runtime(State::demo_scene("groups-capabilities"), false);
+    assert!(light.find("groups-panel").is_some());
+    assert!(light.find("groups-action-create").is_some());
+
+    // A gateway that lists only some methods gets only those confirmed actions in the UI.
+    let limited = hermes_protocol::assess_group_capabilities(&json!({
+        "driver": true,
+        "persistent_process": true,
+        "features": [],
+        "methods": ["groups.list"],
+        "seatable_profiles": []
+    }));
+    let mut state = State::demo_scene("groups-capabilities");
+    state.seed_group_capabilities_status_for_test(GroupCapabilitiesStatus::Ready(limited));
+    let rt = runtime(state, true);
+    assert!(rt.find("groups-actions-none").is_some());
+    assert!(rt.find("groups-action-create").is_none());
+    assert!(rt.find("groups-action-stop").is_none());
+    assert!(rt.find("groups-action-discard").is_none());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Seatable profiles: none are currently seatable"),
+        "{rendered}"
+    );
+
+    // Missing seatable_profiles stays backward compatible (no filter).
+    let no_seatable = hermes_protocol::assess_group_capabilities(&json!({
+        "driver": true,
+        "persistent_process": false,
+        "features": []
+    }));
+    let mut state = State::demo_scene("groups-capabilities");
+    state.seed_group_capabilities_status_for_test(GroupCapabilitiesStatus::Ready(no_seatable));
+    let rt = runtime(state, true);
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Seatable profiles: all profiles on this connection"),
+        "{rendered}"
+    );
+    // Successful answer without a methods list offers every action.
+    assert!(rt.find("groups-action-create").is_some());
+    assert!(rt.find("groups-action-discard").is_some());
+
+    // The regular demo scene opens the panel from the sidebar with the demo fixture ready.
+    let mut rt = runtime(State::demo_scene("empty"), true);
+    click(&mut rt, "open-groups-panel");
+    assert!(rt.find("groups-panel").is_some());
+    assert!(rt.find("groups-capabilities-ready").is_some());
+}
