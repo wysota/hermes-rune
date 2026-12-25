@@ -627,6 +627,54 @@ fn operations_actions_confirm_feedback_and_logs_pagination_render() {
 }
 
 #[test]
+fn operations_cron_panel_renders_schedule_jobs_and_empty_state() {
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.settings_section = crate::state::SettingsSection::Operations;
+    state.refresh_operations_module();
+    let mut rt = runtime(state, true);
+
+    for key in [
+        "cron-panel",
+        "cron-summary",
+        "cron-job-job-morning",
+        "cron-job-job-morning-name",
+        "cron-job-job-morning-schedule",
+        "cron-job-job-morning-next",
+        "cron-job-job-morning-last",
+        "cron-job-job-morning-status",
+        "cron-job-job-weekly",
+        "cron-job-job-weekly-status",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    let texts: Vec<String> = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect();
+    assert!(texts.iter().any(|text| text.contains("Morning brief")));
+    assert!(texts.iter().any(|text| text.contains("0 9 * * 1-5")));
+    assert!(texts.iter().any(|text| text.contains("Paused")));
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("Summarize today's inbox"))
+    );
+    assert!(
+        texts.iter().all(|text| !text.contains("demo-secret")),
+        "cron panel leaked a redacted field"
+    );
+
+    rt.update(|state, tx| {
+        state.operations_data = Some(json!({"jobs": []}));
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("cron-empty").is_some());
+}
+
+#[test]
 fn server_request_card_renders_and_submits_from_the_ui() {
     let mut state = State::demo_scene("empty");
     state.selected = Some("demo-rust".to_owned());

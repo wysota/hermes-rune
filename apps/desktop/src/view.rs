@@ -2,6 +2,8 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use serde_json::Value;
+
 use hermes_protocol::{
     Entry, EntryNotice, EntryRole, EntryStatus, ProfileRow, RollbackCheckpoint, SessionRow,
     ToolGroup,
@@ -12043,6 +12045,230 @@ fn model_confirm_card(state: &State, p: &Palette) -> El {
         )
 }
 
+fn cron_field_text(value: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        let Some(field) = value.get(*key) else {
+            continue;
+        };
+        if let Some(text) = field.as_str() {
+            let text = text.trim();
+            if !text.is_empty() {
+                return Some(text.to_owned());
+            }
+        } else if field.is_number() {
+            return Some(field.to_string());
+        } else if let Some(object) = field.as_object() {
+            for nested in ["display", "expr", "cron", "value", "at"] {
+                if let Some(text) = object.get(nested).and_then(Value::as_str) {
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        return Some(text.to_owned());
+                    }
+                }
+            }
+            let rendered = field.to_string();
+            if !rendered.is_empty() && rendered != "{}" && rendered != "null" {
+                return Some(clip(&rendered, 80));
+            }
+        }
+    }
+    None
+}
+
+fn cron_job_status(job: &Value) -> String {
+    let paused = job.get("paused").and_then(Value::as_bool) == Some(true)
+        || job
+            .get("state")
+            .and_then(Value::as_str)
+            .is_some_and(|state| state.eq_ignore_ascii_case("paused"));
+    if paused {
+        return "Paused".to_owned();
+    }
+    if job.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return "Disabled".to_owned();
+    }
+    let state = job
+        .get("state")
+        .and_then(Value::as_str)
+        .or_else(|| job.get("status").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|state| !state.is_empty());
+    match state {
+        Some(state) => {
+            let mut chars = state.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                None => "Scheduled".to_owned(),
+            }
+        }
+        None => "Scheduled".to_owned(),
+    }
+}
+
+fn operations_cron_panel(data: &Value, p: &Palette) -> El {
+    let jobs = data
+        .get("jobs")
+        .or_else(|| data.get("schedule"))
+        .or_else(|| data.get("scheduled_tasks"))
+        .and_then(Value::as_array);
+    let jobs: &[Value] = jobs.map(Vec::as_slice).unwrap_or(&[]);
+    let count = data
+        .get("count")
+        .and_then(Value::as_u64)
+        .map(|count| count as usize)
+        .unwrap_or(jobs.len())
+        .max(jobs.len());
+    let mut panel = col()
+        .key("cron-panel")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .px(12.0)
+        .py(10.0)
+        .radius(10.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .child(
+            text(format!("Schedule · {count} job(s)"))
+                .key("cron-summary")
+                .font(SMALL_STRONG)
+                .color(p.text),
+        );
+    if jobs.is_empty() {
+        return panel.child(
+            text("No scheduled tasks.".to_owned())
+                .key("cron-empty")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        );
+    }
+    let mut seen = std::collections::HashSet::new();
+    for (index, job) in jobs.iter().enumerate() {
+        let raw_id = cron_field_text(job, &["job_id", "id", "name"])
+            .unwrap_or_else(|| format!("job-{index}"));
+        let mut safe_id: String = raw_id
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                    ch
+                } else {
+                    '-'
+                }
+            })
+            .collect();
+        if safe_id.is_empty() {
+            safe_id = format!("job-{index}");
+        }
+        if !seen.insert(safe_id.clone()) {
+            safe_id = format!("{safe_id}-{index}");
+        }
+        let name =
+            cron_field_text(job, &["name", "title", "job_name"]).unwrap_or_else(|| raw_id.clone());
+        let schedule = cron_field_text(job, &["schedule", "schedule_display", "cron", "frequency"])
+            .unwrap_or_else(|| "—".to_owned());
+        let next = cron_field_text(
+            job,
+            &[
+                "next_run_at",
+                "next_run",
+                "next",
+                "next_fire_at",
+                "next_run_display",
+            ],
+        )
+        .unwrap_or_else(|| "—".to_owned());
+        let last_run = cron_field_text(
+            job,
+            &[
+                "last_run_at",
+                "last_run",
+                "last_fired_at",
+                "last_run_display",
+            ],
+        )
+        .unwrap_or_else(|| "—".to_owned());
+        let last_status = cron_field_text(
+            job,
+            &[
+                "last_status",
+                "last_result",
+                "last_delivery_error",
+                "last_error",
+            ],
+        );
+        let status = cron_job_status(job);
+        let prompt = cron_field_text(job, &["prompt_preview", "prompt", "description"]);
+        let last_line = match last_status {
+            Some(last_status) => format!("Last run: {last_run} · {last_status}"),
+            None => format!("Last run: {last_run}"),
+        };
+        let mut card = col()
+            .key(format!("cron-job-{safe_id}"))
+            .w_full()
+            .min_w(0.0)
+            .gap(3.0)
+            .px(8.0)
+            .py(6.0)
+            .radius(8.0)
+            .fill(p.panel)
+            .border(1.0, p.border_soft)
+            .child(
+                text(name)
+                    .key(format!("cron-job-{safe_id}-name"))
+                    .font(SMALL_STRONG)
+                    .color(p.text),
+            )
+            .child(
+                text(format!("Schedule: {schedule}"))
+                    .key(format!("cron-job-{safe_id}-schedule"))
+                    .w_full()
+                    .wrap()
+                    .font(CODE_LABEL)
+                    .color(p.text_muted),
+            )
+            .child(
+                text(format!("Next run: {next}"))
+                    .key(format!("cron-job-{safe_id}-next"))
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.text_muted),
+            )
+            .child(
+                text(last_line)
+                    .key(format!("cron-job-{safe_id}-last"))
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.text_muted),
+            )
+            .child(
+                text(format!("Status: {status}"))
+                    .key(format!("cron-job-{safe_id}-status"))
+                    .font(SMALL)
+                    .color(if status == "Paused" || status == "Disabled" {
+                        p.text_faint
+                    } else {
+                        p.success
+                    }),
+            );
+        if let Some(prompt) = prompt {
+            card = card.child(
+                text(clip(&prompt, 160))
+                    .key(format!("cron-job-{safe_id}-prompt"))
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.text_faint),
+            );
+        }
+        panel = panel.child(card);
+    }
+    panel
+}
+
 fn settings_choice_button(
     key: &str,
     label: &str,
@@ -14178,6 +14404,9 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                         .color(p.danger),
                 );
             } else if let Some(data) = &state.operations_data {
+                if state.operations_module == hermes_protocol::OperationalModule::Cron {
+                    body = body.child(operations_cron_panel(data, p));
+                }
                 let rendered =
                     serde_json::to_string_pretty(data).unwrap_or_else(|_| data.to_string());
                 let empty = data.is_null()

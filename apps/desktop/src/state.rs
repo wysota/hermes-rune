@@ -2864,22 +2864,53 @@ impl State {
         if self.demo {
             self.operations_loading = false;
             self.operations_error = None;
-            self.operations_data = Some(if module == OperationalModule::Logs {
-                json!({
+            let mut fixture = match module {
+                OperationalModule::Logs => json!({
                     "module": module.id(),
                     "demo": true,
                     "entries": [],
                     "limit": self.operations_logs_limit,
                     "offset": self.operations_logs_offset,
                     "has_more": false
-                })
-            } else {
-                json!({
+                }),
+                OperationalModule::Cron => json!({
+                    "module": module.id(),
+                    "demo": true,
+                    "count": 2,
+                    "jobs": [
+                        {
+                            "job_id": "job-morning",
+                            "name": "Morning brief",
+                            "schedule": "0 9 * * 1-5",
+                            "next_run_at": "2026-12-28T09:00:00+01:00",
+                            "last_run_at": "2026-12-25T09:00:02+01:00",
+                            "last_status": "ok",
+                            "enabled": true,
+                            "prompt_preview": "Summarize today's inbox",
+                            "api_key": "demo-secret-cron-key"
+                        },
+                        {
+                            "job_id": "job-weekly",
+                            "name": "Weekly report",
+                            "schedule": "0 18 * * 5",
+                            "next_run_at": "2027-01-01T18:00:00+01:00",
+                            "last_run_at": null,
+                            "last_status": null,
+                            "state": "paused",
+                            "enabled": false,
+                            "prompt_preview": "Write weekly summary",
+                            "refresh_token": "demo-secret-cron-refresh"
+                        }
+                    ]
+                }),
+                _ => json!({
                     "module": module.id(),
                     "demo": true,
                     "status": "fixture"
-                })
-            });
+                }),
+            };
+            redact_operation_value(&mut fixture);
+            self.operations_data = Some(fixture);
             return;
         }
         let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
@@ -19373,6 +19404,22 @@ mod tests {
         // Actions from another module are ignored even if called directly.
         state.begin_operations_action(OperationAction::CronRemove);
         assert!(state.operations_action_confirm.is_none());
+    }
+
+    #[test]
+    fn operations_cron_demo_fixture_is_structured_and_redacted() {
+        let mut state = State::demo_scene("empty");
+        state.select_operations_module(OperationalModule::Cron);
+        let data = state.operations_data.as_ref().expect("cron fixture");
+        let jobs = data["jobs"].as_array().expect("jobs array");
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0]["name"], "Morning brief");
+        assert_eq!(jobs[0]["schedule"], "0 9 * * 1-5");
+        assert_eq!(jobs[0]["api_key"], "••••");
+        assert_eq!(jobs[1]["refresh_token"], "••••");
+        assert_eq!(jobs[1]["state"], "paused");
+        let rendered = data.to_string();
+        assert!(!rendered.contains("demo-secret"), "{rendered}");
     }
 
     #[test]

@@ -59,6 +59,10 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Settings → Operations now has a dedicated Cron panel (`cron-panel`) rendering `cron.list`
+  jobs structurally: name, schedule/frequency, next and last run, status/paused/disabled, last
+  result and prompt preview, with a `cron-summary` count and explicit `cron-empty` state; demo
+  fixture is deterministic and redacted, raw JSON remains available below for unsupported shapes.
 - Settings → Operations now exposes module write actions through the guarded operational RPC
   router: cron job add/edit/pause/resume/remove, webhook secret rotation and inbox delivery retry,
   with required-field validation, redacted action responses and inline confirmation cards for
