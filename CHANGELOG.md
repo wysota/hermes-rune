@@ -16,7 +16,8 @@ GitHub and shown inside the app are extracted from the matching version section.
 - Release workflow caches Rust build artifacts (`Swatinem/rust-cache`), disables incremental
   compilation and runs the workspace tests in one locked invocation to shorten setup/test time.
 - Client-owned slash aliases (`/compress`, `/title`, `/fork`, `/new`, `/reset`) now route to the
-  same local handlers as their canonical commands, matching upstream Desktop slash parity.
+  same local handlers and appear in the `/` completion popover, and `unsupported_command` refusals
+  fall back to local handling for client-owned commands.
 - Right-sidebar session controls now expose the previously unwired actions: steer a live
   subagent, refresh session controls, show the session workspace diff, and move the session
   workspace directory; queue edits detect unchanged text without sending an RPC. Clippy cleanup

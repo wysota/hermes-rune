@@ -702,8 +702,13 @@ const LOCAL_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/undo", "Undo the last turn"),
     ("/retry", "Retry the latest reply"),
     ("/branch", "Branch this session"),
+    ("/fork", "Alias for /branch"),
     ("/compact", "Compact the conversation (optional focus)"),
+    ("/compress", "Alias for /compact"),
     ("/rename", "Rename the session: /rename <title>"),
+    ("/title", "Alias for /rename"),
+    ("/new", "Start a new chat"),
+    ("/reset", "Alias for /new"),
     ("/archive", "Archive the session"),
     ("/delete", "Delete the session"),
 ];
@@ -713,8 +718,13 @@ const DEMO_SLASH_COMMANDS: &[(&str, &str)] = &[
     ("/undo", "Undo the last turn"),
     ("/retry", "Retry the latest reply"),
     ("/branch", "Branch this session"),
+    ("/fork", "Alias for /branch"),
     ("/compact", "Compact the conversation (optional focus)"),
+    ("/compress", "Alias for /compact"),
     ("/rename", "Rename the session: /rename <title>"),
+    ("/title", "Alias for /rename"),
+    ("/new", "Start a new chat"),
+    ("/reset", "Alias for /new"),
     ("/archive", "Archive the session"),
     ("/delete", "Delete the session"),
     ("/model", "Switch the model for this chat"),
@@ -9396,6 +9406,13 @@ impl State {
                             "This gateway does not support the `{}` command.",
                             retry_command
                         ));
+                    }
+                    Err(error)
+                        if error.gateway_refusal() == Some("unsupported_command")
+                            && s.is_local_slash_command(&retry_command) =>
+                    {
+                        s.note = None;
+                        s.handle_slash_command(&retry_command);
                     }
                     Err(error) => {
                         s.note = None;
@@ -19595,6 +19612,29 @@ mod tests {
         });
         assert!(state.pending_server_request.is_none());
         assert!(state.note.as_deref().unwrap_or("").contains("not active"));
+    }
+
+    #[test]
+    fn slash_completion_offers_upstream_aliases() {
+        for (alias, canonical) in [
+            ("/compress", "/compact"),
+            ("/title", "/rename"),
+            ("/fork", "/branch"),
+            ("/reset", "/new"),
+        ] {
+            let items = demo_slash_items(alias);
+            assert!(
+                items.iter().any(|item| item.text == alias),
+                "missing completion for {alias} (canonical {canonical})"
+            );
+        }
+        let local = super::local_slash_items("", None);
+        for alias in ["/compress", "/title", "/fork", "/reset", "/new"] {
+            assert!(
+                local.iter().any(|item| item.text == alias),
+                "missing local alias {alias}"
+            );
+        }
     }
 
     #[test]
