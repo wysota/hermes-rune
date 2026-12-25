@@ -22,7 +22,7 @@ use crate::markdown::{
     parse_blocks_streaming, parse_inline,
 };
 use crate::media::{self, MediaStatus};
-use crate::preferences::ToolActionPreview;
+use crate::preferences::{ChatWidth, ToolActionPreview};
 use crate::session_source::{SourceBadge, SourceGlyph};
 use crate::state::{AttachmentKind, ComposerAttachment};
 use crate::state::{
@@ -119,7 +119,8 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         let right_width = state.right_sidebar_width().min(chat_width);
         chat_width = (chat_width - right_width).max(0.0);
     }
-    p.max_diagram_width = (chat_width.min(880.0) - 96.0).clamp(260.0, 840.0);
+    let content_limit = state.chat_width.max_width().unwrap_or(chat_width);
+    p.max_diagram_width = (chat_width.min(content_limit) - 96.0).clamp(260.0, 1_560.0);
     let max_right_sidebar_width = (available_width - left_width - MIN_MAIN_CHAT_WIDTH).max(0.0);
     if state.left_sidebar_open() {
         app = app.child(sidebar_shell(state, &p, dark));
@@ -4226,6 +4227,10 @@ fn sign_in_view(sign_in: &SignInState, p: &Palette) -> El {
         .child(card)
 }
 
+fn chat_panel_max_width(state: &State) -> f32 {
+    state.chat_width.max_width().unwrap_or(100_000.0)
+}
+
 fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> El {
     let transcript_key = format!(
         "transcript-{}-{}",
@@ -4235,7 +4240,7 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
     let mut column = col()
         .key("transcript-column")
         .w_full()
-        .max_w(880.0)
+        .max_w(chat_panel_max_width(state))
         .self_center()
         .gap(14.0);
 
@@ -4558,7 +4563,7 @@ fn transcript_search_bar(state: &State, p: &Palette) -> El {
         .child(
             row()
                 .w_full()
-                .max_w(880.0)
+                .max_w(chat_panel_max_width(state))
                 .self_center()
                 .items_center()
                 .gap(6.0)
@@ -12475,6 +12480,30 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                     p,
                     |s: &mut State| s.set_tool_action_preview_mode(ToolActionPreview::Inline),
                 ));
+            let chat_width = row()
+                .items_center()
+                .gap(6.0)
+                .child(settings_choice_button(
+                    "settings-chat-width-standard",
+                    "Standard",
+                    state.chat_width == ChatWidth::Standard,
+                    p,
+                    |s: &mut State| s.set_chat_width(ChatWidth::Standard),
+                ))
+                .child(settings_choice_button(
+                    "settings-chat-width-wide",
+                    "Wide",
+                    state.chat_width == ChatWidth::Wide,
+                    p,
+                    |s: &mut State| s.set_chat_width(ChatWidth::Wide),
+                ))
+                .child(settings_choice_button(
+                    "settings-chat-width-full",
+                    "Full",
+                    state.chat_width == ChatWidth::Full,
+                    p,
+                    |s: &mut State| s.set_chat_width(ChatWidth::Full),
+                ));
             settings_card(
                 "settings-card-preferences",
                 "General",
@@ -12483,6 +12512,12 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                         "Appearance",
                         "Choose a theme for the whole application. System follows your desktop setting.",
                         appearance,
+                        p,
+                    ),
+                    settings_row(
+                        "Chat panel width",
+                        "Standard centers the transcript at 880 pt, Wide at 1200 pt, Full uses all available space beside the sidebars.",
+                        chat_width,
                         p,
                     ),
                     settings_row(
@@ -14227,7 +14262,7 @@ fn composer(state: &State, p: &Palette) -> El {
                 ),
         );
 
-    let mut column = col().w_full().max_w(880.0).gap(6.0);
+    let mut column = col().w_full().max_w(chat_panel_max_width(state)).gap(6.0);
     if let Some(banner) = update_banner(state, p) {
         column = column.child(banner);
     }

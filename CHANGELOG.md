@@ -50,6 +50,9 @@ GitHub and shown inside the app are extracted from the matching version section.
   active connection, and import Hermes Desktop `gateway-connections.json` entries with clear
   warnings for unsupported kinds, encrypted `safeStorage` credentials or invalid URLs. Secrets
   stay in memory and never enter preferences, backups, UI text or preferences JSON.
+- Chat panel width setting in Settings → Appearance: **Standard** (880 pt), **Wide** (1200 pt)
+  and **Full** (available width beside sidebars) applied to transcript, search bar, composer and
+  Mermaid diagram sizing, persisted as a safe preference with headless width tests.
 - Extended Settings sections for notification sound, compact keybindings, interface language,
   encrypted backup preference, plugins and usage/billing alerts, stored as non-secret
   preferences with headless UI coverage.

@@ -66,7 +66,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use crate::keybindings::KeybindingAction;
-use crate::preferences::ToolActionPreview;
+use crate::preferences::{ChatWidth, ToolActionPreview};
 
 /// How long a newly arrived live action stays visibly previewed after its group is collapsed.
 pub const TOOL_ACTION_PREVIEW_SECS: f64 = 4.0;
@@ -1314,6 +1314,7 @@ pub struct State {
     pub default_profile: Option<String>,
     pub notification_sound: bool,
     pub compact_keybindings: bool,
+    pub chat_width: ChatWidth,
     pub locale: String,
     pub backup_encrypted: bool,
     pub plugins_enabled: bool,
@@ -1787,6 +1788,7 @@ impl State {
             default_profile: None,
             notification_sound: true,
             compact_keybindings: false,
+            chat_width: ChatWidth::default(),
             locale: "system".to_owned(),
             backup_encrypted: true,
             plugins_enabled: true,
@@ -2530,6 +2532,7 @@ impl State {
         self.tool_action_preview_mode = prefs.tool_action_preview;
         self.notification_sound = prefs.notification_sound;
         self.compact_keybindings = prefs.compact_keybindings;
+        self.chat_width = prefs.chat_width;
         self.locale = prefs.locale;
         self.backup_encrypted = prefs.backup_encrypted;
         self.plugins_enabled = prefs.plugins_enabled;
@@ -2571,6 +2574,11 @@ impl State {
         self.keybinding_overrides().len()
     }
 
+    #[cfg(test)]
+    pub(crate) fn build_preferences_for_tests(&self) -> crate::preferences::Preferences {
+        self.build_preferences(false)
+    }
+
     fn build_preferences(&self, include_last_seen: bool) -> crate::preferences::Preferences {
         let mut prefs = crate::preferences::Preferences::from_state(
             &self.profile,
@@ -2587,6 +2595,7 @@ impl State {
         }
         prefs.notification_sound = self.notification_sound;
         prefs.compact_keybindings = self.compact_keybindings;
+        prefs.chat_width = self.chat_width;
         prefs.locale = self.locale.clone();
         prefs.backup_encrypted = self.backup_encrypted;
         prefs.plugins_enabled = self.plugins_enabled;
@@ -3305,6 +3314,15 @@ impl State {
     pub fn set_compact_keybindings(&mut self, enabled: bool) {
         self.compact_keybindings = enabled;
         self.persist_preferences();
+    }
+
+    pub fn set_chat_width(&mut self, width: ChatWidth) {
+        if self.chat_width == width {
+            return;
+        }
+        self.chat_width = width;
+        self.persist_preferences();
+        self.note = Some(format!("Chat panel width: {}", width.label()));
     }
 
     pub fn keybinding_chord(&self, action: KeybindingAction) -> String {
@@ -23056,5 +23074,33 @@ mod tests {
             state.right_sidebar_tabs()[0],
             RightSidebarTab::Agent
         ));
+    }
+    #[test]
+    fn chat_width_setting_persists_only_safe_preference_and_applies() {
+        let mut state = State::demo_scene("empty");
+        assert_eq!(state.chat_width, ChatWidth::Standard);
+        state.set_chat_width(ChatWidth::Wide);
+        assert_eq!(state.chat_width, ChatWidth::Wide);
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Chat panel width: Wide")
+        );
+        let prefs = state.build_preferences(false);
+        assert_eq!(prefs.chat_width, ChatWidth::Wide);
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(json.contains("\"chat_width\":\"wide\""));
+        state.apply_preferences(crate::preferences::Preferences {
+            chat_width: ChatWidth::Full,
+            ..crate::preferences::Preferences::default()
+        });
+        assert_eq!(state.chat_width, ChatWidth::Full);
+        state.set_chat_width(ChatWidth::Standard);
+        assert_eq!(
+            state.build_preferences(false).chat_width,
+            ChatWidth::Standard
+        );
     }
 }

@@ -5964,3 +5964,51 @@ fn diagram_click_opens_full_viewer_and_context_menu_adds_sidebar_tab() {
     click(&mut rt, "right-sidebar-tab-close-1");
     assert_eq!(rt.state.right_sidebar_tabs().len(), 1);
 }
+
+#[test]
+fn chat_width_setting_controls_transcript_panel_width_and_persists_choice() {
+    let width_for = |width: crate::preferences::ChatWidth| {
+        let mut state = State::demo_scene("empty");
+        state.chat_width = width;
+        let rt = runtime_with_size(state, true, (1800.0, 900.0));
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("transcript-column"))
+            .expect("transcript-column")
+            .rect[2]
+    };
+    let standard = width_for(crate::preferences::ChatWidth::Standard);
+    let wide = width_for(crate::preferences::ChatWidth::Wide);
+    let full = width_for(crate::preferences::ChatWidth::Full);
+    assert!(
+        standard > 0.0 && wide > standard + 100.0,
+        "standard={standard} wide={wide}"
+    );
+    assert!(full > wide + 50.0, "wide={wide} full={full}");
+
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.settings_section = crate::state::SettingsSection::Preferences;
+    let mut rt = runtime_with_size(state, true, (1240.0, 900.0));
+    for key in [
+        "settings-chat-width-standard",
+        "settings-chat-width-wide",
+        "settings-chat-width-full",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    click(&mut rt, "settings-chat-width-wide");
+    assert_eq!(rt.state.chat_width, crate::preferences::ChatWidth::Wide);
+    assert_eq!(
+        rt.state.build_preferences_for_tests().chat_width,
+        crate::preferences::ChatWidth::Wide
+    );
+    click(&mut rt, "settings-chat-width-full");
+    assert_eq!(rt.state.chat_width, crate::preferences::ChatWidth::Full);
+    click(&mut rt, "settings-chat-width-standard");
+    assert_eq!(rt.state.chat_width, crate::preferences::ChatWidth::Standard);
+    assert_eq!(
+        rt.state.build_preferences_for_tests().chat_width,
+        crate::preferences::ChatWidth::Standard
+    );
+}

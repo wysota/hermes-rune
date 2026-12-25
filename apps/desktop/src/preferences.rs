@@ -20,6 +20,35 @@ pub struct PreferenceModel {
     pub model: String,
 }
 
+/// Width preset for the central chat panel (transcript and composer).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatWidth {
+    #[default]
+    Standard,
+    Wide,
+    Full,
+}
+
+impl ChatWidth {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::Wide => "Wide",
+            Self::Full => "Full",
+        }
+    }
+
+    /// Maximum content width in points, or `None` for the full available panel width.
+    pub fn max_width(self) -> Option<f32> {
+        match self {
+            Self::Standard => Some(880.0),
+            Self::Wide => Some(1200.0),
+            Self::Full => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolActionPreview {
@@ -94,6 +123,9 @@ pub struct Preferences {
     #[serde(default)]
     pub keybindings: BTreeMap<String, String>,
     /// Saved connections (labels/URLs/kinds only; secrets stay in memory).
+    /// Width of the central chat panel.
+    #[serde(default)]
+    pub chat_width: ChatWidth,
     #[serde(default)]
     pub connections: Vec<SavedConnection>,
     /// Active saved connection id.
@@ -137,6 +169,7 @@ impl Default for Preferences {
             usage_alerts: true,
             cloud_region: default_cloud_region(),
             keybindings: BTreeMap::new(),
+            chat_width: ChatWidth::default(),
             connections: Vec::new(),
             active_connection: None,
         }
@@ -180,6 +213,7 @@ impl Preferences {
             usage_alerts: true,
             cloud_region: default_cloud_region(),
             keybindings: BTreeMap::new(),
+            chat_width: ChatWidth::default(),
             connections: Vec::new(),
             active_connection: None,
         }
@@ -305,5 +339,23 @@ mod tests {
         fs::write(&path, "{not json").expect("corrupt");
         assert_eq!(load_from(&path), Preferences::default());
         let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn chat_width_preference_roundtrips_as_safe_setting() {
+        assert_eq!(ChatWidth::default(), ChatWidth::Standard);
+        let mut prefs = Preferences {
+            chat_width: ChatWidth::Wide,
+            ..Preferences::default()
+        };
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(json.contains("\"chat_width\":\"wide\""));
+        let restored: Preferences = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.chat_width, ChatWidth::Wide);
+        prefs.chat_width = ChatWidth::Full;
+        assert_eq!(prefs.chat_width.max_width(), None);
+        assert_eq!(ChatWidth::Standard.max_width(), Some(880.0));
+        assert_eq!(ChatWidth::Wide.max_width(), Some(1200.0));
+        let defaulted: Preferences = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaulted.chat_width, ChatWidth::Standard);
     }
 }
