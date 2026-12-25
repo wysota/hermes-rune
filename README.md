@@ -115,7 +115,7 @@ hermes-rune --demo
 - **Attachments:** use **+ Attach**, drag files onto the window, or paste images/files. Files are uploaded when you send the message.
 - **Models:** use the model pill in the composer to pick a provider/model, and the options pill beside it for **Thinking**, **Fast** and **Effort**. Switching a guarded or expensive model asks for confirmation.
 - **Message actions:** copy replies; edit the latest user message or regenerate the latest assistant reply.
-- **Approvals:** approval cards offer explicit actions before the agent continues.
+- **Approvals:** approval cards show the command or target, the policy `why`, one-time/session/permanent choices (honoring `smart_denied` and permanent-allow flags), and a checklist for batched scheduled jobs whose kept indices are sent as `include`. Command edits on the card are local copies for pasting into the composer; the gateway always runs the original requested command.
 - **Profiles and agents:** use the profile switcher to change bots or open **Manage agents…** for avatars, names, colors, `SOUL.md`, model defaults, Chat/Memory/Workspace/Limits/Safety settings, Skills, Toolsets and MCP servers.
 - **Sidebars:** use the panel buttons in the chat header to collapse or show the left navigation sidebar and the right tabbed sidebar. Both sidebars resize by dragging their divider; the right sidebar can grow to any width that still leaves the main chat column at least 400 pt and shrinks automatically when the window or left sidebar needs the space. The right sidebar opens on the agent summary (avatar, name, readiness, description) and gains closable image tabs from the right-click menu on chat images; tab images scale to the sidebar's full inner width with their aspect ratio kept.
 - **Settings:** **Appearance**, **Connection**, **Models**, **Updates** and **Privacy & data**. **Settings → Updates** also shows the changelog for the running version and any offered update. After an update, a one-time **What's new** banner links straight to the changes. Preferences save automatically to `~/.config/hermes-rune/preferences.json` (or `$XDG_CONFIG_HOME/hermes-rune/preferences.json`).
@@ -245,7 +245,7 @@ HERMES_RUNE_UPDATE_INITIAL_DELAY_MS=500 ~/.local/bin/hermes-rune --local
 - **Session import.** Transcript export is supported through the gateway with a local Markdown fallback. Importing session archives is not offered as an action yet; only export is wired.
 - **Remote sign-in.** Username/password, Hermes Desktop cookie reuse, static tokens and unauthenticated gateways are supported; OAuth/OIDC browser sign-in is not.
 - **One active connection and turn.** Use one gateway profile at a time; session switching waits for an in-flight turn.
-- **Approvals and clarify.** Approval cards are supported; canonical clarify questions are skipped with an empty answer.
+- **Approvals and clarify.** Approval cards and canonical clarify prompts are supported; editing a command on an approval card is a local copy only (the gateway executes the original command).
 - **Credentials stay in memory.** Restarting Hermes Rune requires signing in to a password-protected remote again.
 - **System tray on Linux** needs a StatusNotifier host (KDE, waybar, most bars; GNOME needs an extension).
 - **Rune is pre-release.** Its API can change between revisions; this project pins a single Rune revision.

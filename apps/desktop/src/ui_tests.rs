@@ -1,11 +1,11 @@
 //! Headless Rune interaction tests. They run the real layout and hit-testing path with no window.
 
-use hermes_protocol::{Endpoint, GatewayEvent};
+use hermes_protocol::{ApprovalRequest, Endpoint, GatewayEvent};
 use rune::{Cursor, Env, Key, KeyEvent, Mods, Runtime};
 use serde_json::json;
 
 use crate::preferences::ToolActionPreview;
-use crate::state::State;
+use crate::state::{ApprovalReply, PendingApproval, State};
 use crate::view::view;
 
 fn runtime(state: State, dark: bool) -> Runtime<State> {
@@ -247,6 +247,148 @@ fn approving_from_the_card_removes_it() {
     assert!(rt.state.pending_approval.is_none());
     assert!(rt.find("approval-card").is_none());
     assert!(rt.state.note.as_deref().unwrap_or("").contains("once"));
+}
+
+#[test]
+fn schedule_approval_card_renders_jobs_why_and_keeps_include() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    let request: ApprovalRequest = serde_json::from_value(json!({
+        "kind": "approval",
+        "prompt_id": "batch-1",
+        "approval_kind": "schedule",
+        "command": "<cronjob_manage>",
+        "description": "Schedule three jobs",
+        "choices": ["once", "session", "always", "deny"],
+        "allow_session": true,
+        "allow_permanent": true,
+        "why": "Saved rule does not match.",
+        "jobs": [
+            {"index": 1, "name": "Check-in"},
+            {"index": 2, "name": "Pack"},
+            {"index": 3, "name": "Report"}
+        ]
+    }))
+    .unwrap();
+    state.pending_approval = Some(PendingApproval::new(ApprovalReply::Demo, request));
+    let mut rt = runtime(state, true);
+    for key in [
+        "approval-card",
+        "approval-why",
+        "approval-jobs",
+        "approval-job-1",
+        "approval-job-2",
+        "approval-job-3",
+        "approval-jobs-count",
+        "approval-session",
+        "approval-always",
+        "approval-once",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    click(&mut rt, "approval-job-2");
+    assert_eq!(
+        rt.state
+            .pending_approval
+            .as_ref()
+            .unwrap()
+            .include_indices(),
+        vec![1, 3]
+    );
+    click(&mut rt, "approval-once");
+    assert!(rt.state.pending_approval.is_none());
+    assert!(rt.state.note.as_deref().unwrap_or("").contains("jobs 1, 3"));
+}
+
+#[test]
+fn schedule_approval_card_blocks_empty_selection() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    let request: ApprovalRequest = serde_json::from_value(json!({
+        "kind": "approval",
+        "prompt_id": "batch-2",
+        "approval_kind": "schedule",
+        "command": "<cronjob_manage>",
+        "description": "Schedule three jobs",
+        "choices": ["once", "session", "always", "deny"],
+        "allow_session": true,
+        "allow_permanent": true,
+        "why": "Saved rule does not match.",
+        "jobs": [
+            {"index": 1, "name": "Check-in"},
+            {"index": 2, "name": "Pack"},
+            {"index": 3, "name": "Report"}
+        ]
+    }))
+    .unwrap();
+    state.pending_approval = Some(PendingApproval::new(ApprovalReply::Demo, request));
+    let mut rt = runtime(state, true);
+    for index in [1, 2, 3] {
+        click(&mut rt, &format!("approval-job-{index}"));
+    }
+    click(&mut rt, "approval-once");
+    assert!(rt.state.pending_approval.is_some());
+    assert!(
+        rt.state
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("Select at least one job")
+    );
+    click(&mut rt, "approval-deny");
+    assert!(rt.state.pending_approval.is_none());
+    assert!(rt.find("approval-card").is_none());
+}
+
+#[test]
+fn approval_card_honors_scope_flags_and_smart_denied() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    let request: ApprovalRequest = serde_json::from_value(json!({
+        "kind": "approval",
+        "prompt_id": "cmd-1",
+        "approval_kind": "command",
+        "command": "rm -rf /tmp/x",
+        "description": "Delete temp files",
+        "choices": ["once", "session", "always", "deny"],
+        "allow_permanent": false,
+        "allow_session": false,
+        "smart_denied": true,
+        "why": "Saved rule does not match.",
+        "edit": {"path": "/tmp/x", "summary": "change"}
+    }))
+    .unwrap();
+    state.pending_approval = Some(PendingApproval::new(ApprovalReply::Demo, request));
+    let rt = runtime(state, true);
+    for key in [
+        "approval-once",
+        "approval-deny",
+        "approval-smart-denied",
+        "approval-why",
+        "approval-edit",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    assert!(rt.find("approval-session").is_none());
+    assert!(rt.find("approval-always").is_none());
+}
+
+#[test]
+fn approval_command_editor_copies_and_cancels() {
+    let mut rt = runtime(State::demo_scene("approval"), true);
+    assert!(rt.find("approval-edit-toggle").is_some());
+    click(&mut rt, "approval-edit-toggle");
+    for key in [
+        "approval-command-editor",
+        "approval-command-input",
+        "approval-edit-copy",
+        "approval-edit-cancel",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    click(&mut rt, "approval-edit-cancel");
+    assert!(rt.find("approval-command-editor").is_none());
+    assert!(rt.state.approval_command_draft.is_none());
 }
 
 #[test]

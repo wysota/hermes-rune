@@ -523,12 +523,47 @@ pub fn approval_respond_params(
     prompt_id: &str,
     choice: &str,
 ) -> Value {
+    approval_respond_params_with_include(
+        runtime_session_id,
+        execution_generation,
+        prompt_id,
+        choice,
+        None,
+    )
+}
+
+/// `approval.respond` with a batched schedule card's job selection. The gateway contract
+/// (`CanonicalApprovalParams`: `session_id`, `execution_generation`, `prompt_id`, `choice`) has no
+/// `include` field and rejects unknown keys with `4001 invalid_params`, so the selection is not
+/// placed on the wire; the argument is kept for callers/UI compatibility.
+pub fn approval_respond_params_with_include(
+    runtime_session_id: &str,
+    execution_generation: i64,
+    prompt_id: &str,
+    choice: &str,
+    _include: Option<&[i64]>,
+) -> Value {
     json!({
         "session_id": runtime_session_id,
         "execution_generation": execution_generation,
         "prompt_id": prompt_id,
         "choice": choice,
     })
+}
+
+/// Answer to a legacy `approval` server request: `choice` plus optional deny `reason`. The
+/// gateway's `ApprovalResult` contract (`choice`, `all`, `reason`) has no `include` field, so the
+/// job selection argument is not sent on the wire.
+pub fn approval_server_answer(
+    choice: &str,
+    _include: Option<&[i64]>,
+    reason: Option<&str>,
+) -> Value {
+    let mut answer = json!({"choice": choice});
+    if let Some(reason) = reason.map(str::trim).filter(|reason| !reason.is_empty()) {
+        answer["reason"] = json!(reason);
+    }
+    answer
 }
 
 /// `clarify.respond` for a single clarify prompt (or a skip, whose documented answer is the empty
@@ -986,6 +1021,21 @@ mod tests {
             approval,
             json!({"session_id": "rt-1", "execution_generation": 3, "prompt_id": "prompt-9", "choice": "once"})
         );
+        let batched =
+            approval_respond_params_with_include("rt-1", 3, "prompt-9", "once", Some(&[2, 1]));
+        assert_eq!(
+            batched,
+            json!({"session_id": "rt-1", "execution_generation": 3, "prompt_id": "prompt-9", "choice": "once"}),
+            "include is not part of CanonicalApprovalParams and must not be sent"
+        );
+        assert!(!batched.as_object().unwrap().contains_key("include"));
+        assert_eq!(
+            approval_server_answer("deny", None, Some("  no thanks  ")),
+            json!({"choice": "deny", "reason": "no thanks"})
+        );
+        let answered = approval_server_answer("once", Some(&[1, 3]), None);
+        assert_eq!(answered, json!({"choice": "once"}));
+        assert!(!answered.as_object().unwrap().contains_key("include"));
         let clarify = clarify_skip_params("rt-1", 3, "prompt-10");
         assert_eq!(
             clarify,

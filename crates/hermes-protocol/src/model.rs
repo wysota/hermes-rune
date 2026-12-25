@@ -1215,8 +1215,31 @@ pub struct PromptSubmitResult {
     pub execution_generation: Option<i64>,
 }
 
-/// Parameters for the `approval` server request. `extra` keeps kind-specific fields
-/// (`kind`, `path`, `host`, `access`) available for the card.
+/// One job of a batched scheduled-jobs approval card. `index` is the 1-based number named by the
+/// answer's `include` list; `name` and `summary` are the redacted display lines.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct ApprovalJob {
+    #[serde(default)]
+    pub index: i64,
+    #[serde(default, deserialize_with = "string_default")]
+    pub name: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub summary: String,
+}
+
+impl ApprovalJob {
+    pub fn label(&self) -> &str {
+        if self.name.trim().is_empty() {
+            self.summary.trim()
+        } else {
+            self.name.trim()
+        }
+    }
+}
+
+/// Parameters for the `approval` server request and the canonical `approval.request` payload.
+/// `extra` keeps kind-specific fields (`path`, `host`, `access`, `effect`, ...) available for the
+/// card.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ApprovalRequest {
     #[serde(default, deserialize_with = "string_default")]
@@ -1245,8 +1268,25 @@ pub struct ApprovalRequest {
     pub allow_session: Option<bool>,
     #[serde(default)]
     pub allow_permanent: Option<bool>,
+    /// Whether a Smart DENY still lets the owner override this one operation (only once/deny).
+    #[serde(default)]
+    pub smart_denied: bool,
+    /// Legacy/server-request card kind (`command`, `access`, `network`, `schedule`, ...).
     #[serde(default)]
     pub kind: Option<String>,
+    /// Canonical prompt field carrying the card kind; `kind` on canonical events names the prompt
+    /// type (`approval`) instead.
+    #[serde(default)]
+    pub approval_kind: Option<String>,
+    /// One line saying which policy asked and what saved choices already cover.
+    #[serde(default, deserialize_with = "string_default")]
+    pub why: String,
+    /// A batched schedule card's jobs (two or more); `include` names the kept 1-based indices.
+    #[serde(default, deserialize_with = "vec_default")]
+    pub jobs: Vec<ApprovalJob>,
+    /// Optional structured edit details/preview (canonical `prompt.edit`).
+    #[serde(default)]
+    pub edit: Option<Value>,
     #[serde(default)]
     pub path: Option<String>,
     #[serde(default)]
@@ -1262,13 +1302,97 @@ impl ApprovalRequest {
         serde_json::from_value(params.clone())
     }
 
+    /// Card kind: canonical `approval_kind` wins, then a legacy `kind` (ignoring the canonical
+    /// prompt-type value `approval`), defaulting to a command approval.
+    pub fn card_kind(&self) -> &str {
+        self.approval_kind
+            .as_deref()
+            .map(str::trim)
+            .filter(|kind| !kind.is_empty())
+            .or_else(|| {
+                self.kind
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|kind| !kind.is_empty() && *kind != "approval")
+            })
+            .unwrap_or("command")
+    }
+
+    pub fn is_schedule_kind(&self) -> bool {
+        matches!(self.card_kind(), "schedule" | "schedule_edit")
+    }
+
+    pub fn is_batched_schedule(&self) -> bool {
+        !self.batched_jobs().is_empty()
+    }
+
+    /// Valid 1-based jobs of a batched schedule card. A single job (or malformed rows) is a plain
+    /// one-job card, matching the Desktop contract.
+    pub fn batched_jobs(&self) -> Vec<&ApprovalJob> {
+        let jobs: Vec<&ApprovalJob> = self.jobs.iter().filter(|job| job.index > 0).collect();
+        if jobs.len() >= 2 { jobs } else { Vec::new() }
+    }
+
     /// The choices to show, in the server's order. Falls back to the safe pair when an older
-    /// backend omitted the list.
+    /// backend omitted the list. Smart-DENY cards and `allow_permanent: false` hide
+    /// `session`/`always`; `allow_session: false` hides `session`.
     pub fn offered_choices(&self) -> Vec<String> {
-        if !self.choices.is_empty() {
-            return self.choices.clone();
+        let raw = if self.choices.is_empty() {
+            vec!["once".to_owned(), "deny".to_owned()]
+        } else {
+            self.choices.clone()
+        };
+        let allow_session = self.allow_session.unwrap_or(true) && !self.smart_denied;
+        let allow_permanent = self.allow_permanent.unwrap_or(true) && !self.smart_denied;
+        let mut offered: Vec<String> = raw
+            .into_iter()
+            .filter(|choice| match choice.as_str() {
+                "session" => allow_session,
+                "always" => allow_permanent,
+                _ => true,
+            })
+            .collect();
+        if offered.is_empty() {
+            offered.push("deny".to_owned());
         }
-        vec!["once".to_owned(), "deny".to_owned()]
+        offered
+    }
+
+    /// Human-readable text of the server's optional `edit` details, when the prompt carried any.
+    pub fn edit_summary(&self) -> Option<String> {
+        let edit = self.edit.as_ref()?;
+        match edit {
+            Value::Null => None,
+            Value::String(text) if text.trim().is_empty() => None,
+            Value::String(text) => Some(text.trim().to_owned()),
+            Value::Object(map) if map.is_empty() => None,
+            Value::Object(map) => Some(
+                map.iter()
+                    .map(|(key, value)| {
+                        let value = value
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| value.to_string());
+                        format!("{key}: {value}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            Value::Array(items) if items.is_empty() => None,
+            Value::Array(items) => Some(
+                items
+                    .iter()
+                    .map(|value| {
+                        value
+                            .as_str()
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| value.to_string())
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+            other => Some(other.to_string()),
+        }
     }
 
     /// A short human-readable subject for the card.
@@ -1811,6 +1935,62 @@ mod tests {
         assert!(attached.attached);
         assert_eq!(attached.path.as_deref(), Some("/cache/images/upload-1.png"));
         assert_eq!(attached.mime.as_deref(), Some("image/png"));
+    }
+
+    #[test]
+    fn approval_parses_rich_prompt_fields_and_gates_choices() {
+        let request: ApprovalRequest = serde_json::from_str(
+            r#"{
+                "kind": "approval",
+                "prompt_id": "p1",
+                "approval_kind": "schedule",
+                "smart_denied": true,
+                "why": "Saved rule `rm -rf build` does not match.",
+                "command": "<cronjob_manage> (schedule two jobs)",
+                "description": "Schedule two jobs",
+                "choices": ["once", "session", "always", "deny"],
+                "allow_session": false,
+                "allow_permanent": false,
+                "jobs": [
+                    {"index": 1, "name": "Check-in", "summary": "morning"},
+                    {"index": 2, "name": "Pack", "summary": "evening"},
+                    {"name": "no index"}
+                ],
+                "edit": {"path": "/tmp/jobs.json", "summary": "Add two jobs"}
+            }"#,
+        )
+        .expect("rich approval parses");
+        assert_eq!(request.card_kind(), "schedule");
+        assert!(request.is_schedule_kind());
+        assert!(request.is_batched_schedule());
+        let jobs = request.batched_jobs();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].index, 1);
+        assert_eq!(jobs[0].label(), "Check-in");
+        assert_eq!(request.offered_choices(), ["once", "deny"]);
+        assert_eq!(
+            request.edit_summary().as_deref(),
+            Some("path: /tmp/jobs.json\nsummary: Add two jobs")
+        );
+        assert_eq!(request.why, "Saved rule `rm -rf build` does not match.");
+        assert_eq!(request.kind.as_deref(), Some("approval"));
+    }
+
+    #[test]
+    fn approval_allow_flags_hide_only_their_scope_and_batched_jobs_need_two() {
+        let mut request: ApprovalRequest = serde_json::from_str(
+            r#"{"kind":"access","command":"ls","path":"/srv","choices":["once","session","always","deny"],"allow_permanent":false,"jobs":[{"index":1,"name":"Only"}]}"#,
+        )
+        .expect("approval parses");
+        assert_eq!(request.card_kind(), "access");
+        assert_eq!(request.offered_choices(), ["once", "session", "deny"]);
+        assert!(!request.is_batched_schedule());
+        request.allow_session = Some(false);
+        assert_eq!(request.offered_choices(), ["once", "deny"]);
+        request.smart_denied = true;
+        request.allow_session = Some(true);
+        request.allow_permanent = Some(true);
+        assert_eq!(request.offered_choices(), ["once", "deny"]);
     }
 
     #[test]

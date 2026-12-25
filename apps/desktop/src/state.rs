@@ -11,22 +11,22 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hermes_protocol::requests::{
-    approval_respond_params, archive_mutate_params, branch_mutate_params, clarify_lock_params,
-    clarify_respond_params, clarify_skip_params, command_dispatch_params, commands_catalog_params,
-    complete_path_params, complete_slash_params, compress_mutate_params,
-    create_session_params_with_selection, delete_mutate_params, events_since_params,
-    fast_config_set_params, file_attach_data_url_params, fresh_id, image_attach_bytes_params,
-    interrupt_params, model_mutate_confirm_params, model_mutate_params, model_options_params,
-    profile_bot_meta_params, profile_clear_asset_params, profile_create_params,
-    profile_describe_params, profile_description_params, profile_get_asset_params,
-    profile_mcp_servers_params, profile_model_params, profile_set_asset_params,
-    profile_skills_params, profile_soul_params, profile_toolsets_params, profiles_list_params,
-    prompt_history_list_params, reasoning_mutate_params, reattach_session_params,
-    rename_mutate_params, resume_session_params, rewind_mutate_params, session_activate_params,
-    session_active_list_params, session_delete_params, session_detach_params,
-    session_export_params, session_info_params, session_list_params, session_search_params,
-    show_reasoning_config_set_params, slash_exec_params, steer_params, submit_prompt_params,
-    submit_prompt_params_with_attachments,
+    approval_respond_params, approval_respond_params_with_include, approval_server_answer,
+    archive_mutate_params, branch_mutate_params, clarify_lock_params, clarify_respond_params,
+    clarify_skip_params, command_dispatch_params, commands_catalog_params, complete_path_params,
+    complete_slash_params, compress_mutate_params, create_session_params_with_selection,
+    delete_mutate_params, events_since_params, fast_config_set_params, file_attach_data_url_params,
+    fresh_id, image_attach_bytes_params, interrupt_params, model_mutate_confirm_params,
+    model_mutate_params, model_options_params, profile_bot_meta_params, profile_clear_asset_params,
+    profile_create_params, profile_describe_params, profile_description_params,
+    profile_get_asset_params, profile_mcp_servers_params, profile_model_params,
+    profile_set_asset_params, profile_skills_params, profile_soul_params, profile_toolsets_params,
+    profiles_list_params, prompt_history_list_params, reasoning_mutate_params,
+    reattach_session_params, rename_mutate_params, resume_session_params, rewind_mutate_params,
+    session_activate_params, session_active_list_params, session_delete_params,
+    session_detach_params, session_export_params, session_info_params, session_list_params,
+    session_search_params, show_reasoning_config_set_params, slash_exec_params, steer_params,
+    submit_prompt_params, submit_prompt_params_with_attachments,
 };
 use hermes_protocol::{
     ApprovalRequest, AttachedImageResult, AuthProvider, ClarifyPrompt, ClarifyQuestion,
@@ -134,6 +134,63 @@ pub enum ApprovalReply {
 pub struct PendingApproval {
     pub reply: ApprovalReply,
     pub request: ApprovalRequest,
+    /// 1-based jobs of a batched schedule card the user currently keeps checked. Starts with every
+    /// job selected; `include` sends them in card order.
+    pub selected_jobs: Vec<i64>,
+}
+
+impl PendingApproval {
+    pub fn new(reply: ApprovalReply, request: ApprovalRequest) -> Self {
+        let selected_jobs = request.batched_jobs().iter().map(|job| job.index).collect();
+        Self {
+            reply,
+            request,
+            selected_jobs,
+        }
+    }
+
+    pub fn toggle_job(&mut self, index: i64) {
+        if !self
+            .request
+            .batched_jobs()
+            .iter()
+            .any(|job| job.index == index)
+        {
+            return;
+        }
+        if let Some(position) = self.selected_jobs.iter().position(|item| *item == index) {
+            self.selected_jobs.remove(position);
+        } else {
+            self.selected_jobs.push(index);
+            self.selected_jobs.sort_unstable();
+        }
+    }
+
+    pub fn includes_job(&self, index: i64) -> bool {
+        self.selected_jobs.contains(&index)
+    }
+
+    /// Kept job numbers in card order; `None` when the card is not a batched schedule.
+    pub fn include_indices(&self) -> Vec<i64> {
+        self.request
+            .batched_jobs()
+            .into_iter()
+            .filter(|job| self.selected_jobs.contains(&job.index))
+            .map(|job| job.index)
+            .collect()
+    }
+
+    /// `include` for an answer: batched allow needs a non-empty selection; deny never carries it.
+    pub fn include_for_choice(&self, choice: &str) -> Result<Option<Vec<i64>>, &'static str> {
+        if !self.request.is_batched_schedule() || choice == "deny" {
+            return Ok(None);
+        }
+        let include = self.include_indices();
+        if include.is_empty() {
+            return Err("Select at least one job to allow.");
+        }
+        Ok(Some(include))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -797,6 +854,9 @@ pub struct State {
     /// so the main pane keeps the Connecting view instead of flashing the empty-chat welcome.
     pub loading_initial_chat: bool,
     pub pending_approval: Option<PendingApproval>,
+    /// Inline command editor for the open approval card (local copy; the gateway still executes
+    /// the original command, so the edited text is for copying into the composer).
+    pub approval_command_draft: Option<TextEdit>,
     pub pending_clarify: Option<PendingClarify>,
     pending_clarifies: VecDeque<PendingClarify>,
     clarify_drafts: HashMap<String, TextEdit>,
@@ -1093,6 +1153,7 @@ impl State {
             loading_history: false,
             loading_initial_chat: false,
             pending_approval: None,
+            approval_command_draft: None,
             pending_clarify: None,
             pending_clarifies: VecDeque::new(),
             clarify_drafts: HashMap::new(),
@@ -9655,12 +9716,64 @@ impl State {
         });
     }
 
+    pub fn toggle_approval_job(&mut self, index: i64) {
+        if let Some(pending) = self.pending_approval.as_mut() {
+            pending.toggle_job(index);
+            self.error = None;
+        }
+    }
+
+    /// Enter/leave the inline command editor on the approval card.
+    pub fn toggle_approval_command_edit(&mut self) {
+        if self.approval_command_draft.is_some() {
+            self.approval_command_draft = None;
+            return;
+        }
+        let Some(pending) = self.pending_approval.as_ref() else {
+            return;
+        };
+        let command = pending.request.command.trim();
+        if command.is_empty() {
+            return;
+        }
+        self.approval_command_draft = Some(TextEdit::new(command));
+    }
+
+    pub fn cancel_approval_command_edit(&mut self) {
+        self.approval_command_draft = None;
+    }
+
     pub fn respond_approval(&mut self, choice: &str) {
         let Some(pending) = self.pending_approval.take() else {
             return;
         };
+        let include = match pending.include_for_choice(choice) {
+            Ok(include) => include,
+            Err(message) => {
+                self.pending_approval = Some(pending);
+                self.error = Some(message.to_owned());
+                return;
+            }
+        };
         if self.demo || matches!(pending.reply, ApprovalReply::Demo) {
-            self.note = Some(format!("Demo: answered `{choice}` (nothing was sent)."));
+            self.approval_command_draft = None;
+            let suffix = include
+                .as_deref()
+                .filter(|indices| !indices.is_empty())
+                .map(|indices| {
+                    format!(
+                        " (jobs {})",
+                        indices
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })
+                .unwrap_or_default();
+            self.note = Some(format!(
+                "Demo: answered `{choice}`{suffix} (nothing was sent)."
+            ));
             return;
         }
         let Some(client) = self.client.clone() else {
@@ -9675,8 +9788,9 @@ impl State {
         let choice = choice.to_owned();
         match pending.reply.clone() {
             ApprovalReply::ServerRequest(server_id) => {
-                let _ = rune::task::spawn("hermes approval response", move || {
-                    let result = client.respond(server_id, json!({"choice": choice}));
+                let answer = approval_server_answer(&choice, include.as_deref(), None);
+                let spawned = rune::task::spawn("hermes approval response", move || {
+                    let result = client.respond(server_id, answer);
                     handle.update(move |s, tx| {
                         if s.connect_gen != connection_generation {
                             return;
@@ -9696,6 +9810,11 @@ impl State {
                         tx.instant();
                     });
                 });
+                if spawned.is_ok() {
+                    self.approval_command_draft = None;
+                } else {
+                    self.pending_approval = Some(pending);
+                }
             }
             ApprovalReply::Canonical {
                 prompt_id,
@@ -9705,9 +9824,14 @@ impl State {
                     self.pending_approval = Some(pending);
                     return;
                 };
-                let params =
-                    approval_respond_params(&runtime, execution_generation, &prompt_id, &choice);
-                let _ = rune::task::spawn("hermes approval.respond", move || {
+                let params = approval_respond_params_with_include(
+                    &runtime,
+                    execution_generation,
+                    &prompt_id,
+                    &choice,
+                    include.as_deref(),
+                );
+                let spawned = rune::task::spawn("hermes approval.respond", move || {
                     let result = client.request("approval.respond", params);
                     handle.update(move |s, tx| {
                         if s.connect_gen != connection_generation {
@@ -9728,6 +9852,11 @@ impl State {
                         tx.instant();
                     });
                 });
+                if spawned.is_ok() {
+                    self.approval_command_draft = None;
+                } else {
+                    self.pending_approval = Some(pending);
+                }
             }
             ApprovalReply::Demo => unreachable!("handled above"),
         }
@@ -10041,10 +10170,11 @@ impl State {
                                         .to_owned(),
                                 );
                             } else {
-                                self.pending_approval = Some(PendingApproval {
-                                    reply: ApprovalReply::ServerRequest(id),
+                                self.pending_approval = Some(PendingApproval::new(
+                                    ApprovalReply::ServerRequest(id),
                                     request,
-                                });
+                                ));
+                                self.approval_command_draft = None;
                                 self.note = None;
                             }
                         }
@@ -10398,13 +10528,14 @@ impl State {
         match ApprovalRequest::from_params(&event.payload) {
             Ok(mut request) => {
                 request.request_id = prompt_id.clone();
-                self.pending_approval = Some(PendingApproval {
-                    reply: ApprovalReply::Canonical {
+                self.pending_approval = Some(PendingApproval::new(
+                    ApprovalReply::Canonical {
                         prompt_id,
                         execution_generation: generation,
                     },
                     request,
-                });
+                ));
+                self.approval_command_draft = None;
                 self.note = None;
             }
             Err(error) => {
@@ -10604,10 +10735,8 @@ impl State {
                 state.timeline = demo_timeline();
                 state.busy = true;
                 state.can_stop = true;
-                state.pending_approval = Some(PendingApproval {
-                    reply: ApprovalReply::Demo,
-                    request: demo_approval(),
-                });
+                state.pending_approval =
+                    Some(PendingApproval::new(ApprovalReply::Demo, demo_approval()));
             }
             "streaming" => {
                 state.selected = Some("demo-rust".to_owned());
@@ -12277,7 +12406,8 @@ fn demo_approval() -> ApprovalRequest {
         "choices": ["once", "session", "always", "deny"],
         "allow_session": true,
         "allow_permanent": true,
-        "risk": "Deletes files under target/debug only."
+        "risk": "Deletes files under target/debug only.",
+        "why": "Approval mode is `manual`; no saved allow rule covers this command."
     }))
     .unwrap_or_default()
 }
@@ -14351,6 +14481,176 @@ mod tests {
     }
 
     #[test]
+    fn batched_schedule_approval_toggles_jobs_and_sends_only_kept_include() {
+        let request: ApprovalRequest = serde_json::from_value(json!({
+            "kind": "approval",
+            "prompt_id": "batch-1",
+            "approval_kind": "schedule",
+            "command": "<cronjob_manage> (schedule 3 jobs)",
+            "description": "Schedule these 3 jobs",
+            "choices": ["once", "session", "always", "deny"],
+            "allow_session": true,
+            "allow_permanent": true,
+            "jobs": [
+                {"index": 1, "name": "Check-in", "summary": "morning"},
+                {"index": 2, "name": "Pack", "summary": "evening"},
+                {"index": 3, "name": "Report", "summary": "friday"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(request.card_kind(), "schedule");
+        assert_eq!(request.batched_jobs().len(), 3);
+        let mut pending = PendingApproval::new(ApprovalReply::Demo, request);
+        assert_eq!(pending.include_indices(), [1, 2, 3]);
+        pending.toggle_job(2);
+        assert!(!pending.includes_job(2));
+        assert_eq!(pending.include_indices(), [1, 3]);
+        assert_eq!(pending.include_for_choice("once"), Ok(Some(vec![1, 3])));
+        assert_eq!(pending.include_for_choice("session"), Ok(Some(vec![1, 3])));
+        assert_eq!(pending.include_for_choice("always"), Ok(Some(vec![1, 3])));
+        assert_eq!(pending.include_for_choice("deny"), Ok(None));
+
+        pending.toggle_job(1);
+        pending.toggle_job(3);
+        assert!(pending.include_indices().is_empty());
+        assert_eq!(
+            pending.include_for_choice("once"),
+            Err("Select at least one job to allow.")
+        );
+        assert_eq!(pending.include_for_choice("deny"), Ok(None));
+    }
+
+    #[test]
+    fn schedule_approval_blocks_empty_allow_and_reports_demo_include() {
+        let request: ApprovalRequest = serde_json::from_value(json!({
+            "kind": "approval",
+            "prompt_id": "batch-demo",
+            "approval_kind": "schedule",
+            "command": "<cronjob_manage>",
+            "description": "Schedule two jobs",
+            "choices": ["once", "deny"],
+            "jobs": [
+                {"index": 1, "name": "One"},
+                {"index": 2, "name": "Two"}
+            ]
+        }))
+        .unwrap();
+        let mut state = State::demo_scene("empty");
+        state.pending_approval = Some(PendingApproval::new(ApprovalReply::Demo, request));
+        state.toggle_approval_job(1);
+        state.toggle_approval_job(2);
+        state.respond_approval("once");
+        assert!(
+            state.pending_approval.is_some(),
+            "empty selection keeps the card"
+        );
+        assert!(
+            state
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Select at least one job")
+        );
+
+        state.toggle_approval_job(2);
+        state.respond_approval("once");
+        assert!(state.pending_approval.is_none());
+        assert!(state.error.is_none());
+        assert!(
+            state.note.as_deref().unwrap_or("").contains("jobs 2"),
+            "note was {:?}",
+            state.note
+        );
+
+        let request: ApprovalRequest = serde_json::from_value(json!({
+            "kind": "approval",
+            "approval_kind": "schedule",
+            "command": "<cronjob_manage>",
+            "choices": ["once", "deny"],
+            "jobs": [{"index": 1, "name": "One"}, {"index": 2, "name": "Two"}]
+        }))
+        .unwrap();
+        state.pending_approval = Some(PendingApproval::new(ApprovalReply::Demo, request));
+        state.respond_approval("deny");
+        assert!(state.pending_approval.is_none());
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("answered `deny` (nothing was sent)")
+        );
+    }
+
+    #[test]
+    fn approval_command_edit_opens_cancels_and_keeps_gateway_choice_unchanged() {
+        let mut state = State::demo_scene("approval");
+        assert!(state.approval_command_draft.is_none());
+        state.toggle_approval_command_edit();
+        assert_eq!(
+            state
+                .approval_command_draft
+                .as_ref()
+                .map(|draft| draft.text.as_str()),
+            Some("rm -rf target/debug && cargo test -p hermes-protocol")
+        );
+        state.approval_command_draft = Some(TextEdit::new("cargo test -p hermes-rune"));
+        state.toggle_approval_command_edit();
+        assert!(state.approval_command_draft.is_none());
+
+        state.toggle_approval_command_edit();
+        state.respond_approval("once");
+        assert!(state.pending_approval.is_none());
+        assert!(state.approval_command_draft.is_none());
+        assert!(state.note.as_deref().unwrap_or("").contains("once"));
+    }
+
+    #[test]
+    fn approval_command_draft_survives_unsent_attempts() {
+        let mut state = live_state("rt-1", 2);
+        let request: ApprovalRequest = serde_json::from_value(json!({
+            "kind": "approval",
+            "command": "rm -rf build",
+            "choices": ["once", "deny"]
+        }))
+        .unwrap();
+        state.pending_approval = Some(PendingApproval::new(
+            ApprovalReply::Canonical {
+                prompt_id: "prompt-draft".to_owned(),
+                execution_generation: 2,
+            },
+            request.clone(),
+        ));
+        state.approval_command_draft = Some(TextEdit::new("echo edited command"));
+        // No client/handle in this unit state: the answer cannot be sent.
+        state.respond_approval("once");
+        assert!(state.pending_approval.is_some(), "card must come back");
+        assert_eq!(
+            state
+                .approval_command_draft
+                .as_ref()
+                .map(|draft| draft.text.as_str()),
+            Some("echo edited command"),
+            "command draft must survive a failed send"
+        );
+
+        // Server-request cards also preserve the draft when there is no client.
+        state.pending_approval = Some(PendingApproval::new(
+            ApprovalReply::ServerRequest(json!(7)),
+            request,
+        ));
+        state.respond_approval("once");
+        assert!(state.pending_approval.is_some());
+        assert_eq!(
+            state
+                .approval_command_draft
+                .as_ref()
+                .map(|draft| draft.text.as_str()),
+            Some("echo edited command")
+        );
+    }
+
+    #[test]
     fn canonical_approval_event_opens_a_fenced_card_and_settled_clears_it() {
         let mut state = live_state("rt-1", 2);
         state.handle_event(GatewayEvent {
@@ -14391,6 +14691,57 @@ mod tests {
         assert!(
             state.pending_approval.is_none(),
             "settled prompt closes the card"
+        );
+    }
+
+    #[test]
+    fn canonical_schedule_approval_restores_jobs_why_flags_and_edit_details() {
+        let mut state = live_state("rt-1", 2);
+        state.handle_event(GatewayEvent {
+            kind: "approval.request".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            execution_generation: Some(2),
+            payload: json!({
+                "kind": "approval",
+                "prompt_id": "batch-7",
+                "execution_generation": 2,
+                "approval_kind": "schedule",
+                "command": "<cronjob_manage> (schedule two jobs)",
+                "description": "Schedule \"Check-in\" and \"Pack\"",
+                "choices": ["once", "session", "always", "deny"],
+                "allow_session": false,
+                "allow_permanent": false,
+                "smart_denied": true,
+                "why": "Saved rule `cron_create` does not cover this job.",
+                "edit": {"path": "/tmp/jobs.json", "summary": "Add two jobs"},
+                "jobs": [
+                    {"index": 1, "name": "Check-in", "summary": "every 2h"},
+                    {"index": 2, "name": "Pack", "summary": "every day"}
+                ]
+            }),
+            ..GatewayEvent::default()
+        });
+        let pending = state
+            .pending_approval
+            .as_ref()
+            .expect("schedule card opens");
+        assert_eq!(pending.request.card_kind(), "schedule");
+        assert!(pending.request.is_batched_schedule());
+        assert_eq!(
+            pending.request.offered_choices(),
+            ["once", "deny"],
+            "smart-denied schedule card offers one-shot allow/deny only"
+        );
+        assert!(pending.request.why.contains("cron_create"));
+        assert_eq!(
+            pending.request.edit_summary().as_deref(),
+            Some("path: /tmp/jobs.json\nsummary: Add two jobs")
+        );
+        assert_eq!(pending.selected_jobs, [1, 2]);
+        state.toggle_approval_job(1);
+        assert_eq!(
+            state.pending_approval.as_ref().unwrap().include_indices(),
+            [2]
         );
     }
 

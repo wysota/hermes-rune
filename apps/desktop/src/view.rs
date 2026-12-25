@@ -2926,7 +2926,7 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
     }
 
     if let Some(pending) = &state.pending_approval {
-        column = column.child(approval_card(pending, p));
+        column = column.child(approval_card(pending, state, p));
     }
     if let Some(pending) = &state.pending_clarify {
         column = column.child(clarify_card(pending, state, p));
@@ -6099,8 +6099,19 @@ fn syntax_spans(spans: &[SyntaxSpan], p: &Palette) -> Vec<Span> {
         .collect()
 }
 
-fn approval_card(pending: &crate::state::PendingApproval, p: &Palette) -> El {
+fn approval_card(pending: &crate::state::PendingApproval, state: &State, p: &Palette) -> El {
     let request = &pending.request;
+    let card_kind = request.card_kind();
+    let schedule = request.is_schedule_kind();
+    let batched = request.is_batched_schedule();
+    let title = match card_kind {
+        "access" => "FOLDER ACCESS",
+        "network" => "WEBSITE ACCESS",
+        "schedule" if batched => "SCHEDULE THESE JOBS?",
+        "schedule" => "SCHEDULE THIS JOB?",
+        "schedule_edit" => "CHANGE THIS JOB?",
+        _ => "APPROVAL REQUIRED",
+    };
     let mut card = col()
         .key("approval-card")
         .role("alert")
@@ -6118,7 +6129,7 @@ fn approval_card(pending: &crate::state::PendingApproval, p: &Palette) -> El {
                 .gap(8.0)
                 .child(el().size(8.0, 8.0).radius(4.0).fill(p.warning))
                 .child(
-                    text("APPROVAL REQUIRED")
+                    text(title)
                         .font(TextStyle::new(11.0, 700.0).lh(15.0))
                         .color(p.warning),
                 )
@@ -6134,35 +6145,48 @@ fn approval_card(pending: &crate::state::PendingApproval, p: &Palette) -> El {
                 ),
         );
 
-    let subject = request.subject();
-    if !subject.is_empty() {
-        card = card.child(
-            col()
-                .w_full()
-                .px(12.0)
-                .py(9.0)
-                .radius(9.0)
-                .fill(p.code_bg)
-                .border(1.0, p.border_soft)
-                .child(
-                    text(subject.clone())
-                        .w_full()
-                        .wrap()
-                        .selectable(true)
-                        .selection_color(p.selection)
-                        .font(CODE)
-                        .color(p.text),
-                ),
-        );
-    }
-    if !request.description.trim().is_empty() {
-        card = card.child(
-            text(request.description.trim().to_owned())
-                .w_full()
-                .wrap()
-                .font(BODY)
-                .color(p.text_muted),
-        );
+    if schedule {
+        let body = request.description.trim();
+        if !body.is_empty() {
+            card = card.child(
+                text(body.to_owned())
+                    .w_full()
+                    .wrap()
+                    .font(BODY_STRONG)
+                    .color(p.text),
+            );
+        }
+    } else {
+        let subject = request.subject();
+        if !subject.is_empty() {
+            card = card.child(
+                col()
+                    .w_full()
+                    .px(12.0)
+                    .py(9.0)
+                    .radius(9.0)
+                    .fill(p.code_bg)
+                    .border(1.0, p.border_soft)
+                    .child(
+                        text(subject.clone())
+                            .w_full()
+                            .wrap()
+                            .selectable(true)
+                            .selection_color(p.selection)
+                            .font(CODE)
+                            .color(p.text),
+                    ),
+            );
+        }
+        if !request.description.trim().is_empty() {
+            card = card.child(
+                text(request.description.trim().to_owned())
+                    .w_full()
+                    .wrap()
+                    .font(BODY)
+                    .color(p.text_muted),
+            );
+        }
     }
     if !request.risk.trim().is_empty() {
         card = card.child(
@@ -6173,50 +6197,284 @@ fn approval_card(pending: &crate::state::PendingApproval, p: &Palette) -> El {
                 .color(p.warning),
         );
     }
+    if !request.why.trim().is_empty() {
+        card = card.child(
+            text(format!("Why: {}", request.why.trim()))
+                .key("approval-why")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        );
+    }
+    if request.smart_denied {
+        card = card.child(
+            text("Smart DENY: only a one-time allow or deny is offered.")
+                .key("approval-smart-denied")
+                .w_full()
+                .wrap()
+                .font(SMALL_STRONG)
+                .color(p.warning),
+        );
+    }
+    if let Some(summary) = request.edit_summary() {
+        card = card.child(
+            col()
+                .key("approval-edit")
+                .w_full()
+                .px(12.0)
+                .py(9.0)
+                .radius(9.0)
+                .fill(p.code_bg)
+                .border(1.0, p.border_soft)
+                .child(
+                    text(format!("Edit details: {summary}"))
+                        .w_full()
+                        .wrap()
+                        .selectable(true)
+                        .selection_color(p.selection)
+                        .font(CODE)
+                        .color(p.text),
+                ),
+        );
+    }
+
+    let mut kept = 0usize;
+    if batched {
+        let jobs = request.batched_jobs();
+        let total = jobs.len();
+        kept = pending.include_indices().len();
+        let mut list = col().key("approval-jobs").w_full().gap(6.0);
+        for job in jobs {
+            let index = job.index;
+            let checked = pending.includes_job(index);
+            let label = job.label().to_owned();
+            let summary = job.summary.trim().to_owned();
+            let mut details = col().gap(2.0).grow(1.0).min_w(0.0).child(
+                text(format!("{index}. {label}"))
+                    .font(SMALL_STRONG)
+                    .color(p.text),
+            );
+            if !summary.is_empty() {
+                details = details.child(
+                    text(summary)
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text_faint),
+                );
+            }
+            list = list.child(
+                row()
+                    .key(format!("approval-job-{index}"))
+                    .role("checkbox")
+                    .label(format!("Include job {index}: {label}"))
+                    .focusable(true)
+                    .press_on_return()
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .px(10.0)
+                    .py(7.0)
+                    .radius(8.0)
+                    .fill(if checked { p.accent_soft } else { p.panel_alt })
+                    .border(1.0, if checked { p.accent } else { p.border_soft })
+                    .hover_fill(p.hover)
+                    .on_press(move |s: &mut State| s.toggle_approval_job(index))
+                    .child(
+                        text(if checked { "[x]" } else { "[ ]" })
+                            .font(CODE_LABEL)
+                            .color(if checked { p.accent } else { p.text_faint }),
+                    )
+                    .child(details),
+            );
+        }
+        card = card.child(list);
+        card = card.child(
+            text(if kept > 0 {
+                format!("{kept} of {total} selected")
+            } else {
+                "Select at least one job to allow".to_owned()
+            })
+            .key("approval-jobs-count")
+            .font(SMALL)
+            .color(if kept > 0 { p.text_muted } else { p.danger }),
+        );
+    }
+
+    if card_kind == "command" && !request.command.trim().is_empty() {
+        let editing = state.approval_command_draft.is_some();
+        let toggle_label = if editing {
+            "Hide editor"
+        } else {
+            "Edit command"
+        };
+        card = card.child(
+            row().w_full().child(
+                el().key("approval-edit-toggle")
+                    .role("button")
+                    .label(toggle_label)
+                    .focusable(true)
+                    .press_on_return()
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(8.0)
+                    .fill(p.panel_alt)
+                    .border(1.0, p.border_soft)
+                    .hover_fill(p.hover)
+                    .on_press(|s: &mut State| s.toggle_approval_command_edit())
+                    .child(text(toggle_label).font(SMALL_STRONG).color(p.text_muted)),
+            ),
+        );
+        if let Some(draft) = state.approval_command_draft.as_ref() {
+            let mut editor = col()
+                .key("approval-command-editor")
+                .w_full()
+                .gap(8.0)
+                .px(12.0)
+                .py(10.0)
+                .radius(9.0)
+                .fill(p.panel_alt)
+                .border(1.0, p.border_soft)
+                .child(
+                    text_input(draft, TextStyle::new(13.0, 400.0).lh(18.0).mono())
+                        .key("approval-command-input")
+                        .label("Edit command")
+                        .color(p.text)
+                        .selection_color(p.selection)
+                        .w_full()
+                        .min_h(34.0)
+                        .px(9.0)
+                        .py(6.0)
+                        .radius(8.0)
+                        .fill(p.code_bg)
+                        .border(1.0, p.border_soft)
+                        .focus_border(p.accent)
+                        .on_edit(|s: &mut State| {
+                            s.approval_command_draft
+                                .get_or_insert_with(|| TextEdit::new(""))
+                        }),
+                )
+                .child(
+                    text("Local copy only — the gateway still runs the original command. Copy it into the composer to run the edited version.")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text_muted),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .child(
+                            el().key("approval-edit-copy")
+                                .role("button")
+                                .label("Copy edited command")
+                                .focusable(true)
+                                .press_on_return()
+                                .px(12.0)
+                                .py(7.0)
+                                .radius(8.0)
+                                .fill(p.panel)
+                                .border(1.0, p.border)
+                                .hover_fill(p.hover)
+                                .on_press(|s: &mut State, tx: &mut rune::Tx| {
+                                    if let Some(draft) = s.approval_command_draft.as_ref() {
+                                        let text = draft.text.clone();
+                                        if !text.trim().is_empty() {
+                                            tx.copy(text);
+                                        }
+                                    }
+                                })
+                                .child(
+                                    text("Copy edited command")
+                                        .font(SMALL_STRONG)
+                                        .color(p.text),
+                                ),
+                        )
+                        .child(
+                            el().key("approval-edit-cancel")
+                                .role("button")
+                                .label("Cancel")
+                                .focusable(true)
+                                .press_on_return()
+                                .px(12.0)
+                                .py(7.0)
+                                .radius(8.0)
+                                .fill(p.panel)
+                                .border(1.0, p.border)
+                                .hover_fill(p.hover)
+                                .on_press(|s: &mut State| s.cancel_approval_command_edit())
+                                .child(text("Cancel").font(SMALL_STRONG).color(p.text)),
+                        ),
+                );
+            editor = editor.w_full();
+            card = card.child(editor);
+        }
+    }
 
     let mut choices = row().w_full().gap(8.0).flex_wrap();
     for choice in request.offered_choices() {
-        let (label, kind) = match choice.as_str() {
-            "once" => ("Allow once", ButtonKind::Primary),
-            "session" => ("Allow for session", ButtonKind::Secondary),
-            "always" => ("Always allow", ButtonKind::Secondary),
-            "deny" => ("Deny", ButtonKind::Danger),
-            other => (other, ButtonKind::Secondary),
+        let (label, kind) = match (schedule, choice.as_str()) {
+            (true, "once") => ("Allow", ButtonKind::Primary),
+            (true, "session") => ("Allow for this chat", ButtonKind::Secondary),
+            (true, "always") => ("Always allow new jobs…", ButtonKind::Secondary),
+            (true, "deny") => ("Deny", ButtonKind::Danger),
+            (false, "once") => ("Allow once", ButtonKind::Primary),
+            (false, "session") => ("Allow for session", ButtonKind::Secondary),
+            (false, "always") => ("Always allow", ButtonKind::Secondary),
+            (false, "deny") => ("Deny", ButtonKind::Danger),
+            (_, other) => (other, ButtonKind::Secondary),
+        };
+        let blocked = batched && kept == 0 && choice != "deny";
+        let fill = if blocked {
+            p.panel_alt
+        } else {
+            match kind {
+                ButtonKind::Primary => p.accent,
+                ButtonKind::Secondary => p.panel_alt,
+                ButtonKind::Danger => p.danger_bg,
+            }
+        };
+        let border = if blocked {
+            p.border_soft
+        } else {
+            match kind {
+                ButtonKind::Danger => p.danger,
+                ButtonKind::Primary => p.accent,
+                ButtonKind::Secondary => p.border,
+            }
+        };
+        let fg = if blocked {
+            p.text_faint
+        } else {
+            match kind {
+                ButtonKind::Primary => p.accent_text,
+                ButtonKind::Danger => p.danger,
+                ButtonKind::Secondary => p.text,
+            }
         };
         let response = choice.clone();
-        choices = choices.child(
-            el().key(format!("approval-{choice}"))
-                .role("button")
-                .label(label)
-                .focusable(true)
-                .press_on_return()
-                .px(14.0)
-                .py(8.0)
-                .radius(9.0)
-                .fill(match kind {
-                    ButtonKind::Primary => p.accent,
-                    ButtonKind::Secondary => p.panel_alt,
-                    ButtonKind::Danger => p.danger_bg,
-                })
-                .border(
-                    1.0,
-                    match kind {
-                        ButtonKind::Danger => p.danger,
-                        ButtonKind::Primary => p.accent,
-                        ButtonKind::Secondary => p.border,
-                    },
-                )
-                .hover_fill(match kind {
-                    ButtonKind::Primary => p.accent,
-                    _ => p.hover,
-                })
-                .on_press(move |s: &mut State| s.respond_approval(&response))
-                .child(text(label).font(SMALL_STRONG).color(match kind {
-                    ButtonKind::Primary => p.accent_text,
-                    ButtonKind::Danger => p.danger,
-                    ButtonKind::Secondary => p.text,
-                })),
-        );
+        let mut button = el()
+            .key(format!("approval-{choice}"))
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .press_on_return()
+            .px(14.0)
+            .py(8.0)
+            .radius(9.0)
+            .fill(fill)
+            .border(1.0, border)
+            .on_press(move |s: &mut State| s.respond_approval(&response))
+            .child(text(label).font(SMALL_STRONG).color(fg));
+        if !blocked {
+            button = button.hover_fill(match kind {
+                ButtonKind::Primary => p.accent,
+                _ => p.hover,
+            });
+        }
+        choices = choices.child(button);
     }
     card.child(choices)
 }
