@@ -1181,6 +1181,10 @@ struct ProfileWorkspace {
     buffered_events: VecDeque<GatewayEvent>,
     replay_gap_pending: bool,
     replay_gap_refreshes: u8,
+    /// True while a deferred replay-gap snapshot refresh is in flight for this workspace.
+    replay_gap_refresh_in_flight: bool,
+    /// Deferred media/attachment preview sync queued by background-only events.
+    deferred_media_sync: bool,
     applying_replay: bool,
     own_prompt_pending: bool,
     external_turn: bool,
@@ -1940,6 +1944,12 @@ pub struct State {
     /// Refresh attempts performed for replay gaps on this session selection/connection; at most
     /// one automatic refresh is allowed to avoid a snapshot/gap loop.
     replay_gap_refreshes: u8,
+    /// True while a deferred replay-gap snapshot refresh is in flight for this workspace.
+    replay_gap_refresh_in_flight: bool,
+    /// Background events skipped media/attachment sync; replay it when this profile returns.
+    deferred_media_sync: bool,
+    /// Debounce generation for scheduled profile-resume work (rapid switching cancels stale runs).
+    profile_resume_seq: u64,
     /// True while a `session.events.since` answer and parked live frames are being applied, so a
     /// replay-gap refresh waits for the current replay pass to finish.
     applying_replay: bool,
@@ -2859,6 +2869,9 @@ impl State {
             buffered_events: VecDeque::new(),
             replay_gap_pending: false,
             replay_gap_refreshes: 0,
+            replay_gap_refresh_in_flight: false,
+            deferred_media_sync: false,
+            profile_resume_seq: 0,
             applying_replay: false,
             own_prompt_pending: false,
             external_turn: false,
@@ -3266,6 +3279,14 @@ impl State {
             &mut self.replay_gap_refreshes,
             &mut workspace.replay_gap_refreshes,
         );
+        std::mem::swap(
+            &mut self.replay_gap_refresh_in_flight,
+            &mut workspace.replay_gap_refresh_in_flight,
+        );
+        std::mem::swap(
+            &mut self.deferred_media_sync,
+            &mut workspace.deferred_media_sync,
+        );
         std::mem::swap(&mut self.applying_replay, &mut workspace.applying_replay);
         std::mem::swap(
             &mut self.own_prompt_pending,
@@ -3393,10 +3414,23 @@ impl State {
         true
     }
 
-    fn switch_profile_state(&mut self, name: &str) {
+    fn switch_profile_state_inner(&mut self, name: &str) {
         let name = name.trim();
         if name.is_empty() {
             return;
+        }
+        // Cancel any debounced resume for the profile we are leaving. If a replay-gap refresh
+        // was already in flight, keep the gap owed for the next return instead of losing it to
+        // the stale snapshot response.
+        self.profile_resume_seq = self.profile_resume_seq.wrapping_add(1);
+        if self.replay_gap_refresh_in_flight {
+            self.replay_gap_refresh_in_flight = false;
+            self.replay_gap_pending = true;
+            self.replay_gap_refreshes = 0;
+            self.loading_history = false;
+            self.buffering_events = false;
+            self.buffered_events.clear();
+            self.applying_replay = false;
         }
         let previous_connection_key = self.connection_key.clone();
         let previous_instance = self.connection_instance;
@@ -3410,6 +3444,8 @@ impl State {
         }
         self.history_seq = self.history_seq.wrapping_add(1);
         self.replay_gap_refreshes = 0;
+        self.replay_gap_refresh_in_flight = false;
+        self.deferred_media_sync = false;
         self.reset_files_for_workspace_change();
         self.profile = name.to_owned();
         self.profile_picker_open = false;
@@ -3513,11 +3549,58 @@ impl State {
             if self.note.is_none() {
                 self.note = Some(format!("Switched to {}", self.profile_label()));
             }
-            self.sync_media();
         } else {
             self.connection_instance = None;
         }
         self.ensure_right_sidebar_agent_tab();
+    }
+
+    fn switch_profile_state(&mut self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() || name == self.profile {
+            return;
+        }
+        self.switch_profile_state_inner(name);
+        self.schedule_deferred_profile_resume();
+    }
+
+    /// Schedule deferred workspace work (media/attachment sync and replay-gap refresh) after a
+    /// profile switch. With an app handle this is debounced so rapid switching drops stale work;
+    /// without a scheduler (headless/demo) it runs immediately for deterministic state.
+    fn schedule_deferred_profile_resume(&mut self) {
+        self.profile_resume_seq = self.profile_resume_seq.wrapping_add(1);
+        let seq = self.profile_resume_seq;
+        if let Some(handle) = self.handle.clone() {
+            let spawned = rune::task::spawn_after(
+                "hermes profile resume deferred",
+                Duration::from_millis(40),
+                move || {
+                    handle.update(move |s, tx| {
+                        if s.profile_resume_seq != seq {
+                            return;
+                        }
+                        if s.run_deferred_profile_resume() {
+                            tx.instant();
+                        }
+                    });
+                },
+            );
+            if spawned.is_err() {
+                self.run_deferred_profile_resume();
+            }
+        } else {
+            self.run_deferred_profile_resume();
+        }
+    }
+
+    /// Execute the deferred media/attachment sync and replay-gap refresh for the active profile.
+    fn run_deferred_profile_resume(&mut self) -> bool {
+        self.deferred_media_sync = false;
+        self.sync_media();
+        if self.replay_gap_pending && !self.applying_replay {
+            self.refresh_after_replay_gap();
+        }
+        true
     }
 
     pub fn select_profile(&mut self, name: &str) {
@@ -3526,7 +3609,7 @@ impl State {
             self.profile_picker_open = false;
             return;
         }
-        self.switch_profile_state(name);
+        self.switch_profile_state_inner(name);
         if let Some(key) = self.connection_key.clone() {
             if self.connections.rekey(&key, &self.profile, &self.profile) {
                 self.connection_key = Some(self.profile.clone());
@@ -3555,6 +3638,7 @@ impl State {
                 model: "claude-sonnet-4.5".to_owned(),
             });
             self.reasoning_effort = "medium".to_owned();
+            self.schedule_deferred_profile_resume();
             return;
         }
         if let Some(client) = &self.client {
@@ -3562,6 +3646,7 @@ impl State {
         }
         self.fetch_model_defaults(false);
         self.refresh_sessions();
+        self.schedule_deferred_profile_resume();
     }
 
     pub fn load_preferences(&mut self) {
@@ -9182,8 +9267,10 @@ impl State {
     /// current transcript.
     pub fn sync_media(&mut self) {
         if self.suppress_side_effects {
+            self.deferred_media_sync = true;
             return;
         }
+        self.deferred_media_sync = false;
         let current_session = self
             .selected
             .clone()
@@ -12330,6 +12417,7 @@ impl State {
                     return;
                 }
                 s.loading_history = false;
+                s.replay_gap_refresh_in_flight = false;
                 match result {
                     Ok(snapshot) => s.apply_resumed_session(snapshot, &requested),
                     Err(error) => {
@@ -12465,6 +12553,7 @@ impl State {
             self.queue_held = held;
         }
         self.replay_gap_pending = false;
+        self.replay_gap_refresh_in_flight = false;
         // Outstanding prompts arrive inside the snapshot on canonical owners; feed them through
         // the same handler as live events so approval and clarify cards are restored.
         for prompt in prompts {
@@ -12559,9 +12648,11 @@ impl State {
             && self.replay_gap_refreshes == 0;
         if can_refresh {
             self.replay_gap_refreshes = self.replay_gap_refreshes.saturating_add(1);
+            self.replay_gap_refresh_in_flight = true;
             self.note = Some("Refreshing the session after a replay gap…".to_owned());
             self.resume_active_session();
             if !self.loading_history {
+                self.replay_gap_refresh_in_flight = false;
                 self.note = Some(
                     "The gateway could not replay every missed event; reopen the session to refresh."
                         .to_owned(),
@@ -18501,11 +18592,15 @@ impl State {
             }
         }
         self.handle_event_inner(event);
-        if !self.suppress_side_effects {
-            self.sync_media();
-            if self.replay_gap_pending && !self.applying_replay {
-                self.refresh_after_replay_gap();
-            }
+        if self.suppress_side_effects {
+            // Background workspace events must stay side-effect free; remember that media /
+            // attachment previews and a replay-gap refresh are owed when the profile returns.
+            self.deferred_media_sync = true;
+            return;
+        }
+        self.sync_media();
+        if self.replay_gap_pending && !self.applying_replay {
+            self.refresh_after_replay_gap();
         }
     }
 
@@ -28969,10 +29064,60 @@ mod tests {
                 .any(|entry| entry.text.contains("stale-beta"))
         );
 
-        // Switching profiles swaps the full workspaces without losing transcripts or drafts.
+        // Background events that need side effects (replay-gap snapshot refresh and media /
+        // attachment sync) stay deferred in the saved workspace until it becomes active.
+        assert!(state.dispatch_routed_notice(RoutedNotice {
+            key: "beta".to_owned(),
+            profile: "beta".to_owned(),
+            instance: info_b.instance,
+            notice: Notice::Event(GatewayEvent::new(
+                "session.replay_gap",
+                Some("rt-b"),
+                json!({"latest_seq": 12}),
+            )),
+        }));
+        assert!(state.dispatch_routed_notice(RoutedNotice {
+            key: "beta".to_owned(),
+            profile: "beta".to_owned(),
+            instance: info_b.instance,
+            notice: Notice::Event(GatewayEvent::new(
+                "message.delta",
+                Some("rt-b"),
+                json!({"text": "\n\nMEDIA:/tmp/beta-refresh.png"}),
+            )),
+        }));
+        let saved_beta = state.profile_workspaces.get("beta").unwrap();
+        assert!(saved_beta.replay_gap_pending);
+        assert!(saved_beta.deferred_media_sync);
+        assert!(
+            state
+                .media_entry_for_profile("beta", "/tmp/beta-refresh.png")
+                .is_none(),
+            "background media must not be fetched before the profile returns"
+        );
+
+        // Switching profiles swaps the full workspaces without losing transcripts or drafts and
+        // runs the deferred media queue + replay-gap refresh.
         state.switch_profile_state("beta");
         assert_eq!(state.profile, "beta");
         assert_eq!(state.draft.text, "draft-b");
+        assert!(!state.replay_gap_pending);
+        assert!(!state.deferred_media_sync);
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("reopen the session"),
+            "deferred replay gap should execute on return: {:?}",
+            state.note
+        );
+        assert!(matches!(
+            state
+                .media_entry_for_profile("beta", "/tmp/beta-refresh.png")
+                .map(|entry| &entry.status),
+            Some(crate::media::MediaStatus::Loading)
+        ));
         assert_eq!(state.queued_admissions[0].text, "queued-b");
         assert!(state.pending_approval.is_some());
         assert!(
@@ -29047,6 +29192,130 @@ mod tests {
         assert_eq!(state.selected.as_deref(), Some("stored-b"));
         assert_eq!(state.draft.text, "draft beta");
     }
+    #[test]
+    fn interrupted_replay_gap_refresh_is_restored_for_next_profile_return() {
+        let mut state = State::demo_scene("empty");
+        state.profile = "alpha".to_owned();
+        state.selected = Some("stored-a".to_owned());
+        state.runtime_session = Some("rt-a".to_owned());
+        state.replay_gap_refresh_in_flight = true;
+        state.replay_gap_pending = false;
+        state.replay_gap_refreshes = 1;
+        state.loading_history = true;
+        state.buffering_events = true;
+        state.buffered_events.push_back(GatewayEvent::new(
+            "message.delta",
+            Some("rt-a"),
+            json!({"text": "parked"}),
+        ));
+        state.switch_profile_state_inner("beta");
+        let alpha = state.profile_workspaces.get("alpha").expect("alpha saved");
+        assert!(!alpha.replay_gap_refresh_in_flight);
+        assert!(alpha.replay_gap_pending);
+        assert_eq!(alpha.replay_gap_refreshes, 0);
+        assert!(!alpha.loading_history);
+        assert!(!alpha.buffering_events);
+        assert!(alpha.buffered_events.is_empty());
+        assert_eq!(state.profile, "beta");
+        assert!(!state.loading_history);
+    }
+
+    #[test]
+    fn rapid_profile_switches_throttle_deferred_media_sync() {
+        let mut state = State::demo_scene("empty");
+        state.profile = "alpha".to_owned();
+        let workspace_with_media = |runtime: &str, path: &str| {
+            let mut timeline = Timeline::new();
+            timeline.apply_event(&GatewayEvent::new(
+                "message.complete",
+                None,
+                json!({"text": format!("MEDIA:{path}")}),
+            ));
+            ProfileWorkspace {
+                selected: Some(format!("stored-{runtime}")),
+                runtime_session: Some(runtime.to_owned()),
+                deferred_media_sync: true,
+                replay_gap_pending: true,
+                timeline,
+                ..ProfileWorkspace::default()
+            }
+        };
+        state.profile_workspaces.insert(
+            "beta".to_owned(),
+            workspace_with_media("rt-beta", "/tmp/beta-deferred.png"),
+        );
+        state.profile_workspaces.insert(
+            "gamma".to_owned(),
+            workspace_with_media("rt-gamma", "/tmp/gamma-deferred.png"),
+        );
+        let (mut rt, handle) = state_headless_runtime(state);
+        rt.frame(0.0);
+        handle.update(|s, tx| {
+            s.select_profile("beta");
+            tx.instant();
+        });
+        rt.frame(0.0);
+        handle.update(|s, tx| {
+            s.select_profile("gamma");
+            tx.instant();
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.profile, "gamma");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            rt.frame(1.0 / 60.0);
+            if rt
+                .state
+                .media_entry_for_profile("gamma", "/tmp/gamma-deferred.png")
+                .is_some()
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "deferred media sync for the last profile did not run: note={:?}",
+                rt.state.note
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The beta debounce timer was superseded before firing; only gamma's deferred work ran.
+        std::thread::sleep(Duration::from_millis(80));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.state
+                .media_entry_for_profile("beta", "/tmp/beta-deferred.png")
+                .is_none(),
+            "stale profile debounce must be cancelled by the rapid switch"
+        );
+        assert!(
+            rt.state
+                .media_entry_for_profile("gamma", "/tmp/gamma-deferred.png")
+                .is_some()
+        );
+        assert!(
+            !rt.state.replay_gap_pending,
+            "deferred replay-gap refresh ran for the last profile"
+        );
+        assert!(
+            rt.state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("reopen the session"),
+            "deferred replay gap fell back cleanly without a live session: {:?}",
+            rt.state.note
+        );
+        assert!(
+            rt.state
+                .profile_workspaces
+                .get("beta")
+                .is_some_and(|workspace| workspace.replay_gap_pending),
+            "cancelled profile keeps its deferred replay gap for its next return"
+        );
+        rt.state.connections.clear();
+    }
+
     #[test]
     fn keybinding_editor_rejects_conflicts_persists_and_resets() {
         let mut state = State::demo_scene("empty");

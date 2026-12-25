@@ -59,6 +59,15 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Deferred background workspace resume work: events routed to inactive profiles remain
+  side-effect free but now record pending media/attachment preview sync
+  (`deferred_media_sync`) alongside any replay-gap snapshot need; returning to the profile runs
+  `sync_media` and `refresh_after_replay_gap` after the connection/profile setup instead of only
+  syncing media too early. A 40 ms debounced profile-resume pass drops stale work when switching
+  rapidly (generation counter), and switching away while a replay-gap refresh is in flight clears
+  the stale loading state, restores `replay_gap_pending` with the refresh budget reset and lets
+  the next return retry. Includes headless Rune tests for rapid-switch throttling with deferred
+  media + replay gap and a routed background replay-gap/media test.
 - Profile/instance-scoped inline media cache keys: gateway-served image paths are keyed by
   profile + live registry connection instance (default/demo fixtures and local `attachment:` /
   `data:` / `blob:` / `file://` / external HTTP(S) sources stay raw), so the same path in two
