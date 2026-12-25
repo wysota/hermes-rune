@@ -80,7 +80,7 @@ pub struct NativeAuthorizeParams<'a> {
     pub provider: Option<&'a str>,
 }
 
-fn endpoint_url(base_url: &str, suffix: &str) -> Result<Url, ProtocolError> {
+pub(crate) fn endpoint_url(base_url: &str, suffix: &str) -> Result<Url, ProtocolError> {
     let raw = base_url.trim();
     if raw.is_empty() {
         return Err(ProtocolError::Config("gateway URL is empty".to_owned()));
@@ -565,7 +565,7 @@ pub struct NativeAuthorizeLaunch {
 
 const NATIVE_AUTHORIZE_REDIRECT_LIMIT: usize = 5;
 
-fn http_client_with_headers(
+pub(crate) fn http_client_with_headers(
     headers: &BTreeMap<String, String>,
     action: &str,
 ) -> Result<reqwest::blocking::Client, ProtocolError> {

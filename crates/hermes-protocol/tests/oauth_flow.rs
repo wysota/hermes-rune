@@ -1154,3 +1154,436 @@ fn authorize_preflight_cancellation_returns_promptly_while_gateway_is_slow() {
     canceller.join().expect("canceller");
     server.join().expect("mock server");
 }
+
+#[test]
+fn cloud_region_config_discovery_and_validation_are_safe_and_redacted() {
+    use hermes_protocol::{
+        CloudRegionDirectory, CloudRegionKind, fetch_cloud_regions_from_portal,
+        parse_cloud_regions_config, validate_cloud_region_url,
+    };
+
+    let config = r#"{
+        "regions": [
+            {
+                "id": "eu",
+                "label": "EU Gateway",
+                "base_url": "https://eu.example/hermes/",
+                "client_id": "eu-client",
+                "kind": "gateway"
+            },
+            {
+                "id": "staging_portal",
+                "label": "Staging Portal",
+                "base_url": "https://portal.staging.example/",
+                "kind": "portal",
+                "client_id": "portal-client",
+                "supports_socket_ticket": false
+            }
+        ]
+    }"#;
+    let directory = CloudRegionDirectory::from_sources(
+        "https://gateway.example/hermes/",
+        Some(config),
+        Some("https://portal.override.example/"),
+    )
+    .expect("directory from sources");
+    assert_eq!(
+        directory
+            .regions()
+            .iter()
+            .map(|region| region.id.as_str())
+            .collect::<Vec<_>>(),
+        ["gateway", "nous_portal", "eu", "staging_portal"]
+    );
+    let gateway = directory.resolve("gateway").expect("gateway");
+    assert_eq!(gateway.base_url, "https://gateway.example/hermes");
+    assert_eq!(gateway.kind, CloudRegionKind::Gateway);
+    assert!(gateway.supports_socket_ticket);
+    let portal = directory.resolve("portal").expect("portal alias");
+    assert_eq!(portal.id, "nous_portal");
+    assert_eq!(portal.base_url, "https://portal.override.example");
+    assert_eq!(portal.kind, CloudRegionKind::Portal);
+    assert!(!portal.supports_socket_ticket);
+    assert_eq!(
+        portal.client_id_for_provider("ignored-provider"),
+        hermes_protocol::DEFAULT_DEVICE_CLIENT_ID
+    );
+    let eu = directory.resolve("eu").expect("eu");
+    assert_eq!(eu.label, "EU Gateway");
+    assert_eq!(eu.client_id_for_provider("other"), "eu-client");
+    let staging = directory.resolve("staging_portal").expect("staging");
+    assert_eq!(staging.kind, CloudRegionKind::Portal);
+    assert_eq!(staging.client_id_for_provider("other"), "portal-client");
+    assert!(directory.resolve("missing").is_err());
+
+    // Loopback HTTP is allowed for local dev/tests; remote plain HTTP is rejected.
+    assert_eq!(
+        validate_cloud_region_url("http://127.0.0.1:8080/hermes/").expect("loopback http"),
+        "http://127.0.0.1:8080/hermes"
+    );
+    assert_eq!(
+        validate_cloud_region_url("https://eu.example/hermes/").expect("https"),
+        "https://eu.example/hermes"
+    );
+    for rejected in [
+        "",
+        "ftp://eu.example",
+        "http://eu.example",
+        "https://user:url-secret@eu.example",
+        "https://eu.example/?token=url-secret",
+        "https://eu.example/#url-secret",
+        "https://eu.example/bad path",
+    ] {
+        let error = validate_cloud_region_url(rejected).expect_err("must reject endpoint");
+        let rendered = format!("{error} {error:?}");
+        assert!(
+            !rendered.contains("url-secret"),
+            "leaked secret: {rendered}"
+        );
+        assert!(
+            !rendered.contains("eu.example"),
+            "validation error echoed the rejected URL: {rendered}"
+        );
+    }
+    for (bad, expected) in [
+        ("not json", "not valid JSON"),
+        (
+            r#"[{"id":"x","base_url":"https://x.example"},{"id":"x","base_url":"https://y.example"}]"#,
+            "duplicate",
+        ),
+        (r#"[{"id":"x"}]"#, "missing base_url"),
+        (r#"{"regions":"nope"}"#, "regions"),
+    ] {
+        let error = parse_cloud_regions_config(bad).expect_err("invalid config");
+        assert!(
+            error.to_string().contains(expected),
+            "expected `{expected}` in {error}"
+        );
+    }
+    let debug = format!("{:?}", directory);
+    assert!(!debug.contains("url-secret"));
+
+    // Portal discovery sends connection headers, validates the advertised endpoints and omits
+    // secrets from its errors.
+    let (base, requests, server) = spawn_mock(1, |request| {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/api/oauth/regions");
+        assert_eq!(
+            request
+                .headers
+                .get("cf-access-client-id")
+                .map(String::as_str),
+            Some("cf-id")
+        );
+        assert_eq!(
+            request
+                .headers
+                .get("cf-access-client-secret")
+                .map(String::as_str),
+            Some("cf-discovery-secret")
+        );
+        MockResponse::json(
+            200,
+            r#"{"regions":[{"id":"us","label":"US Portal","base_url":"http://127.0.0.1:9","kind":"portal"}]}"#,
+        )
+    });
+    let discovered = fetch_cloud_regions_from_portal(
+        &base,
+        [
+            ("CF-Access-Client-Id".to_owned(), "cf-id".to_owned()),
+            (
+                "CF-Access-Client-Secret".to_owned(),
+                "cf-discovery-secret".to_owned(),
+            ),
+        ],
+    )
+    .expect("discover regions");
+    assert_eq!(discovered.len(), 1);
+    assert_eq!(discovered[0].id, "us");
+    assert_eq!(discovered[0].kind, CloudRegionKind::Portal);
+    server.join().expect("mock portal");
+    assert_eq!(requests.lock().expect("lock").len(), 1);
+    let directory = directory
+        .with_portal_discovery(&serde_json::json!({ "regions": [
+            { "id": "us", "label": "US Portal", "base_url": "http://127.0.0.1:9", "kind": "portal" }
+        ]}))
+        .expect("merge discovered regions");
+    assert!(directory.resolve("us").is_ok());
+
+    let (base, _requests, server) = spawn_mock(1, |_request| {
+        MockResponse::json(404, r#"{"detail":"no discovery here"}"#)
+    });
+    let error = fetch_cloud_regions_from_portal(
+        &base,
+        [("X-Secret".to_owned(), "cf-discovery-secret".to_owned())],
+    )
+    .expect_err("404 discovery must fail clearly");
+    let rendered = format!("{error} {error:?}");
+    assert!(rendered.contains("HTTP 404"), "{rendered}");
+    assert!(!rendered.contains("cf-discovery-secret"), "{rendered}");
+    server.join().expect("mock portal");
+
+    // Plain-text error bodies still carry the status/detail without leaking headers.
+    let (base, _requests, server) =
+        spawn_mock(1, |_request| MockResponse::json(404, "not-found-plain"));
+    let error = fetch_cloud_regions_from_portal(
+        &base,
+        [("X-Secret".to_owned(), "cf-discovery-secret".to_owned())],
+    )
+    .expect_err("plain 404 discovery must fail clearly");
+    let rendered = format!("{error} {error:?}");
+    assert!(rendered.contains("HTTP 404"), "{rendered}");
+    assert!(rendered.contains("not-found-plain"), "{rendered}");
+    assert!(!rendered.contains("cf-discovery-secret"), "{rendered}");
+    server.join().expect("mock portal");
+}
+
+#[test]
+fn cloud_token_mapping_verifies_gateway_tickets_and_exchanges_portal_tokens() {
+    use hermes_protocol::{
+        CloudRegionEndpoint, CloudRegionKind, CredentialKind, OAuthTokens,
+        exchange_portal_token_for_agent, map_cloud_tokens_to_gateway_session,
+    };
+
+    let tokens = |access: &str, refresh: &str| OAuthTokens {
+        access_token: access.to_owned(),
+        refresh_token: refresh.to_owned(),
+        expires_at: 0.0,
+        provider: "nous".to_owned(),
+        user_id: "user-1".to_owned(),
+        login_id: String::new(),
+    };
+
+    // Gateway-region tokens are directly verified by minting a socket ticket at the same origin.
+    let (base, requests, server) = spawn_mock(1, |request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/api/auth/ws-ticket");
+        assert_eq!(
+            request.headers.get("authorization").map(String::as_str),
+            Some("Bearer gateway-access-secret")
+        );
+        assert_eq!(
+            request.headers.get("x-edge").map(String::as_str),
+            Some("edge-secret")
+        );
+        MockResponse::json(200, r#"{"ticket":"ticket-gw"}"#)
+    });
+    let region = CloudRegionEndpoint {
+        id: "gateway".to_owned(),
+        label: "Gateway".to_owned(),
+        base_url: base.clone(),
+        client_id: String::new(),
+        kind: CloudRegionKind::Gateway,
+        supports_socket_ticket: true,
+    };
+    let session = map_cloud_tokens_to_gateway_session(
+        &region,
+        &base,
+        tokens("gateway-access-secret", "gateway-refresh-secret"),
+        None,
+        [("X-Edge".to_owned(), "edge-secret".to_owned())],
+    )
+    .expect("gateway session");
+    assert_eq!(session.credential_kind(), CredentialKind::OAuth);
+    let debug = format!("{session:?}");
+    assert!(!debug.contains("gateway-access-secret"));
+    assert!(!debug.contains("gateway-refresh-secret"));
+    server.join().expect("mock gateway");
+    assert_eq!(requests.lock().expect("lock").len(), 1);
+
+    // A gateway/region that cannot mint a socket ticket returns a clear capability error.
+    let (base, _requests, server) = spawn_mock(1, |_request| {
+        MockResponse::json(404, r#"{"detail":"not found"}"#)
+    });
+    let no_ticket = CloudRegionEndpoint {
+        id: "gateway".to_owned(),
+        label: "Regional Gateway".to_owned(),
+        base_url: base.clone(),
+        client_id: String::new(),
+        kind: CloudRegionKind::Gateway,
+        supports_socket_ticket: true,
+    };
+    let error = map_cloud_tokens_to_gateway_session(
+        &no_ticket,
+        &base,
+        tokens("gateway-access-secret", "gateway-refresh-secret"),
+        None,
+        std::iter::empty::<(String, String)>(),
+    )
+    .expect_err("missing socket ticket must fail clearly");
+    let rendered = format!("{error} {error:?}");
+    assert!(
+        rendered.contains("does not support gateway socket tickets"),
+        "{rendered}"
+    );
+    assert!(rendered.contains("Regional Gateway"), "{rendered}");
+    assert!(!rendered.contains("gateway-access-secret"), "{rendered}");
+    assert!(!rendered.contains("gateway-refresh-secret"), "{rendered}");
+    server.join().expect("mock gateway");
+
+    // Portal tokens are never replayed directly without a mapping: no agent id -> clear error
+    // (no HTTP request is made at all).
+    let portal_region = CloudRegionEndpoint {
+        id: "nous_portal".to_owned(),
+        label: "Nous Portal".to_owned(),
+        base_url: "https://portal.example".to_owned(),
+        client_id: "hermes-cli".to_owned(),
+        kind: CloudRegionKind::Portal,
+        supports_socket_ticket: false,
+    };
+    let error = map_cloud_tokens_to_gateway_session(
+        &portal_region,
+        "https://gateway.example",
+        tokens("portal-access-secret", "portal-refresh-secret"),
+        None,
+        std::iter::empty::<(String, String)>(),
+    )
+    .expect_err("portal tokens need an agent mapping");
+    let rendered = format!("{error} {error:?}");
+    assert!(rendered.contains("Portal tokens"), "{rendered}");
+    assert!(rendered.contains("agent id"), "{rendered}");
+    assert!(rendered.contains("Gateway region"), "{rendered}");
+    assert!(!rendered.contains("portal-access-secret"), "{rendered}");
+    assert!(!rendered.contains("portal-refresh-secret"), "{rendered}");
+
+    // Never forward one region's tokens to another gateway host.
+    let other = CloudRegionEndpoint {
+        id: "eu".to_owned(),
+        label: "EU".to_owned(),
+        base_url: "https://eu.example".to_owned(),
+        client_id: String::new(),
+        kind: CloudRegionKind::Gateway,
+        supports_socket_ticket: true,
+    };
+    let error = map_cloud_tokens_to_gateway_session(
+        &other,
+        "https://gateway.example",
+        tokens("gateway-access-secret", "gateway-refresh-secret"),
+        None,
+        std::iter::empty::<(String, String)>(),
+    )
+    .expect_err("cross-origin tokens must be refused");
+    let rendered = format!("{error} {error:?}");
+    assert!(rendered.contains("different gateway host"), "{rendered}");
+    assert!(!rendered.contains("gateway-access-secret"), "{rendered}");
+
+    // Portal token with an agent id: RFC 8693 exchange at the Portal, then the minted bearer is
+    // used for the target gateway's socket ticket (custom headers attached to both requests).
+    let (portal_base, portal_requests, portal_server) = spawn_mock(1, |request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/api/oauth/token");
+        assert_eq!(
+            request.headers.get("x-edge").map(String::as_str),
+            Some("edge-secret")
+        );
+        let form: HashMap<String, String> = url::form_urlencoded::parse(request.body.as_bytes())
+            .into_owned()
+            .collect();
+        assert_eq!(
+            form.get("grant_type").map(String::as_str),
+            Some(hermes_protocol::PORTAL_TOKEN_EXCHANGE_GRANT)
+        );
+        assert_eq!(
+            form.get("client_id").map(String::as_str),
+            Some("hermes-desktop")
+        );
+        assert_eq!(
+            form.get("subject_token").map(String::as_str),
+            Some("portal-access-secret")
+        );
+        assert_eq!(
+            form.get("subject_token_type").map(String::as_str),
+            Some(hermes_protocol::PORTAL_ACCESS_TOKEN_TYPE)
+        );
+        assert_eq!(
+            form.get("audience").map(String::as_str),
+            Some("agent:agent-7")
+        );
+        MockResponse::json(
+            200,
+            r#"{"access_token":"agent-bearer-secret","expires_in":3600,"provider":"portal"}"#,
+        )
+    });
+    let (gateway_base, gateway_requests, gateway_server) = spawn_mock(1, |request| {
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/api/auth/ws-ticket");
+        assert_eq!(
+            request.headers.get("authorization").map(String::as_str),
+            Some("Bearer agent-bearer-secret")
+        );
+        assert_eq!(
+            request.headers.get("x-edge").map(String::as_str),
+            Some("edge-secret")
+        );
+        MockResponse::json(200, r#"{"ticket":"ticket-agent"}"#)
+    });
+    let portal_region = CloudRegionEndpoint {
+        base_url: portal_base.clone(),
+        ..portal_region
+    };
+    let session = map_cloud_tokens_to_gateway_session(
+        &portal_region,
+        &gateway_base,
+        tokens("portal-access-secret", "portal-refresh-secret"),
+        Some("agent-7"),
+        [("X-Edge".to_owned(), "edge-secret".to_owned())],
+    )
+    .expect("agent gateway session");
+    assert_eq!(session.credential_kind(), CredentialKind::OAuth);
+    assert_eq!(session.base_url(), gateway_base.trim_end_matches('/'));
+    let debug = format!("{session:?}");
+    assert!(!debug.contains("agent-bearer-secret"));
+    assert!(!debug.contains("portal-access-secret"));
+    assert!(!debug.contains("portal-refresh-secret"));
+    portal_server.join().expect("mock portal");
+    gateway_server.join().expect("mock gateway");
+    assert_eq!(portal_requests.lock().expect("lock").len(), 1);
+    assert_eq!(gateway_requests.lock().expect("lock").len(), 1);
+
+    // Unsupported token exchange is a clear error, and error details redact the subject token
+    // even if the portal echoes it back.
+    let (portal_base, _requests, portal_server) = spawn_mock(1, |_request| {
+        MockResponse::json(
+            404,
+            r#"{"error":"unsupported","error_description":"no exchange for portal-access-secret"}"#,
+        )
+    });
+    let error = exchange_portal_token_for_agent(
+        &portal_base,
+        "portal-access-secret",
+        "agent-7",
+        std::iter::empty::<(String, String)>(),
+    )
+    .expect_err("unsupported exchange");
+    let rendered = format!("{error} {error:?}");
+    assert!(
+        rendered.contains("does not support Portal token exchange"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("portal-access-secret"), "{rendered}");
+    portal_server.join().expect("mock portal");
+
+    // A configured region that claims no socket-ticket support fails before any request.
+    let no_ticket_region = CloudRegionEndpoint {
+        id: "custom".to_owned(),
+        label: "Custom Cloud".to_owned(),
+        base_url: "https://cloud.example".to_owned(),
+        client_id: String::new(),
+        kind: CloudRegionKind::Gateway,
+        supports_socket_ticket: false,
+    };
+    let error = map_cloud_tokens_to_gateway_session(
+        &no_ticket_region,
+        "https://cloud.example",
+        tokens("gateway-access-secret", "gateway-refresh-secret"),
+        None,
+        std::iter::empty::<(String, String)>(),
+    )
+    .expect_err("no advertised socket ticket support");
+    let rendered = format!("{error} {error:?}");
+    assert!(
+        rendered.contains("does not advertise gateway socket-ticket support"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("gateway-access-secret"), "{rendered}");
+}

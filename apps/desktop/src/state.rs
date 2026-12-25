@@ -8897,9 +8897,30 @@ impl State {
         };
         let url = sign_in.url.clone();
         let headers = sign_in.headers.clone();
-        let region = CloudAuthRegion::parse(&sign_in.cloud_region);
-        let endpoint_url = region.base_url(&url);
-        let client_id = region.client_id(&sign_in.provider);
+        let region_id = sign_in.cloud_region.clone();
+        let provider = sign_in.provider.clone();
+        let directory = match hermes_protocol::CloudRegionDirectory::from_environment(&url) {
+            Ok(directory) => directory,
+            Err(error) => {
+                if let Some(sign_in) = self.sign_in.as_mut() {
+                    sign_in.error = Some(friendly_error(&error));
+                }
+                return;
+            }
+        };
+        let region = match directory.resolve(&region_id) {
+            Ok(region) => region.clone(),
+            Err(error) => {
+                if let Some(sign_in) = self.sign_in.as_mut() {
+                    sign_in.error = Some(friendly_error(&error));
+                }
+                return;
+            }
+        };
+        let endpoint_url = region.base_url.clone();
+        let client_id = region.client_id_for_provider(&provider);
+        let mapping_region = region.clone();
+        let mapping_gateway_url = url.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_for_worker = cancel.clone();
         if let Some(sign_in) = self.sign_in.as_mut() {
@@ -8969,14 +8990,14 @@ impl State {
                 Some(&cancel_for_worker),
             );
             let outcome = tokens.and_then(|tokens| {
-                let session = hermes_protocol::oauth_session_from_tokens_with_headers(
-                    &endpoint_url,
+                let session = hermes_protocol::map_cloud_tokens_to_gateway_session(
+                    &mapping_region,
+                    &mapping_gateway_url,
                     tokens,
+                    None,
                     headers_vec.iter().cloned(),
                 )?;
-                let session = Arc::new(session);
-                let _ = session.gateway_target()?;
-                Ok(session)
+                Ok(Arc::new(session))
             });
             let cancel_for_ui = cancel_for_worker.clone();
             handle.update(move |s, tx| {

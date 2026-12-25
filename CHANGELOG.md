@@ -59,6 +59,16 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Configurable cloud-sign-in regions (`hermes-protocol::cloud_auth`): validated region endpoint URLs
+  (HTTPS outside loopback, no credentials/query/fragment, errors never echoing rejected URLs), a
+  `CloudRegionDirectory` built from built-ins + `HERMES_PORTAL_BASE_URL`/`NOUS_PORTAL_BASE_URL`
+  overrides + JSON config (`HERMES_RUNE_CLOUD_REGIONS`, `HERMES_RUNE_CLOUD_REGIONS_FILE` or
+  `$HERMES_HOME/cloud-regions.json`) + optional portal discovery at `/api/oauth/regions`. Device
+  sign-in resolves its region through this directory, and Portal tokens are mapped safely to a
+  gateway session: same-origin gateway regions verify socket-ticket support, Portal tokens require
+  an RFC 8693 exchange for a Hermes Cloud agent (or a clear error choosing a Gateway region), and
+  missing ticket support produces a clear capability error. Tests cover mock discovery/exchange,
+  validation, redaction and cross-origin refusal.
 - Protocol helpers `archived_session_list_path`, `restore_session_snapshot_path`,
   `restore_session_patch_path`, `parse_restore_snapshot` and `restore_session_patch_body` centralize
   the profile-scoped REST archive/restore contract (shared by state), with unit and mock-HTTP tests

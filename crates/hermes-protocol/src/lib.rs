@@ -9,6 +9,7 @@
 pub mod attach;
 pub mod auth;
 pub mod client;
+pub mod cloud_auth;
 pub mod error;
 pub mod hermes_config;
 pub mod markers;
@@ -41,6 +42,13 @@ pub use auth::{
 pub use client::{
     Connection, DEFAULT_REQUEST_TIMEOUT, GatewayClient, Notice, WS_CLOSE_GATEWAY_LOST,
     WS_CLOSE_GATEWAY_UNAVAILABLE, is_relay_gateway_close_code,
+};
+pub use cloud_auth::{
+    CLOUD_REGION_CONFIG_ENV, CLOUD_REGION_CONFIG_FILE_ENV, CLOUD_REGION_PORTAL_PATH,
+    CloudRegionDirectory, CloudRegionEndpoint, CloudRegionKind, PORTAL_ACCESS_TOKEN_TYPE,
+    PORTAL_CLIENT_ID, PORTAL_TOKEN_EXCHANGE_GRANT, exchange_portal_token_for_agent,
+    fetch_cloud_regions_from_portal, load_cloud_regions_config,
+    map_cloud_tokens_to_gateway_session, parse_cloud_regions_config, validate_cloud_region_url,
 };
 pub use error::ProtocolError;
 pub use hermes_config::{
