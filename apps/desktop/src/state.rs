@@ -898,9 +898,34 @@ pub struct ImageContextMenu {
     pub matched: String,
 }
 
+/// Per-profile UI workspace kept in memory so switching profiles does not discard the current
+/// transcript, draft, session list or model prompts while another profile is active.
+#[derive(Clone)]
+struct ProfileWorkspace {
+    sessions: Vec<SessionRow>,
+    sessions_total: i64,
+    selected: Option<String>,
+    runtime_session: Option<String>,
+    execution_generation: Option<i64>,
+    title: String,
+    timeline: Timeline,
+    draft: TextEdit,
+    active_model: Option<ModelChoice>,
+    preferred_model: Option<ModelChoice>,
+    pending_model: Option<ModelChoice>,
+    pending_approval: Option<PendingApproval>,
+    approval_command_draft: Option<TextEdit>,
+    busy: bool,
+    can_stop: bool,
+    loading_history: bool,
+    error: Option<String>,
+    note: Option<String>,
+}
+
 pub struct State {
     pub endpoint: Endpoint,
     pub demo: bool,
+    profile_workspaces: HashMap<String, ProfileWorkspace>,
     /// `Some(true)` forces the dark palette, `Some(false)` the light palette; `None` follows the OS.
     pub appearance: Option<bool>,
     /// Whole-window UI zoom (`1.0` = 100%), applied through `Cx::zoom`.
@@ -1294,6 +1319,7 @@ impl State {
         Self {
             endpoint,
             demo: false,
+            profile_workspaces: HashMap::new(),
             appearance: None,
             zoom: 1.0,
             sidebar_width: SIDEBAR_DEFAULT_WIDTH,
@@ -1600,10 +1626,59 @@ impl State {
         self.profile_picker_open = false;
     }
 
+    fn capture_profile_workspace(&self) -> ProfileWorkspace {
+        ProfileWorkspace {
+            sessions: self.sessions.clone(),
+            sessions_total: self.sessions_total,
+            selected: self.selected.clone(),
+            runtime_session: self.runtime_session.clone(),
+            execution_generation: self.execution_generation,
+            title: self.title.clone(),
+            timeline: self.timeline.clone(),
+            draft: self.draft.clone(),
+            active_model: self.active_model.clone(),
+            preferred_model: self.preferred_model.clone(),
+            pending_model: self.pending_model.clone(),
+            pending_approval: self.pending_approval.clone(),
+            approval_command_draft: self.approval_command_draft.clone(),
+            busy: self.busy,
+            can_stop: self.can_stop,
+            loading_history: self.loading_history,
+            error: self.error.clone(),
+            note: self.note.clone(),
+        }
+    }
+
+    fn restore_profile_workspace(&mut self, workspace: ProfileWorkspace) {
+        self.sessions = workspace.sessions;
+        self.sessions_total = workspace.sessions_total;
+        self.selected = workspace.selected;
+        self.runtime_session = workspace.runtime_session;
+        self.execution_generation = workspace.execution_generation;
+        self.title = workspace.title;
+        self.timeline = workspace.timeline;
+        self.draft = workspace.draft;
+        self.active_model = workspace.active_model;
+        self.preferred_model = workspace.preferred_model;
+        self.pending_model = workspace.pending_model;
+        self.pending_approval = workspace.pending_approval;
+        self.approval_command_draft = workspace.approval_command_draft;
+        self.busy = workspace.busy;
+        self.can_stop = workspace.can_stop;
+        self.loading_history = workspace.loading_history;
+        self.error = workspace.error;
+        self.note = workspace.note;
+    }
+
     fn switch_profile_state(&mut self, name: &str) {
         let name = name.trim();
         if name.is_empty() {
             return;
+        }
+        if !self.profile.is_empty() {
+            let previous = self.capture_profile_workspace();
+            self.profile_workspaces
+                .insert(self.profile.clone(), previous);
         }
         self.history_seq = self.history_seq.wrapping_add(1);
         self.replay_gap_refreshes = 0;
@@ -1688,6 +1763,10 @@ impl State {
         self.loading_initial_chat = !self.demo;
         self.error = None;
         self.note = Some(format!("Switched to {}", self.profile_label()));
+        if let Some(saved) = self.profile_workspaces.remove(name) {
+            self.restore_profile_workspace(saved);
+            self.note = Some(format!("Switched to {}", self.profile_label()));
+        }
     }
 
     pub fn select_profile(&mut self, name: &str) {
@@ -19509,5 +19588,43 @@ mod tests {
             state.error
         );
         assert!(state.note.is_none());
+    }
+
+    #[test]
+    fn switching_profiles_preserves_and_restores_profile_workspaces() {
+        let mut state = State::demo_scene("empty");
+        state.profile = "alpha".to_owned();
+        state.selected = Some("stored-a".to_owned());
+        state.runtime_session = Some("rt-a".to_owned());
+        state.title = "Alpha chat".to_owned();
+        state.draft = TextEdit::new("draft alpha");
+        state.timeline.add_user_message("Alpha question", None);
+        state.timeline.push_notice("Alpha notice");
+
+        state.switch_profile_state("beta");
+        assert_eq!(state.profile, "beta");
+        assert!(state.selected.is_none());
+        assert!(state.timeline.is_empty());
+        state.selected = Some("stored-b".to_owned());
+        state.draft = TextEdit::new("draft beta");
+        state.timeline.add_user_message("Beta question", None);
+
+        state.switch_profile_state("alpha");
+        assert_eq!(state.profile, "alpha");
+        assert_eq!(state.selected.as_deref(), Some("stored-a"));
+        assert_eq!(state.runtime_session.as_deref(), Some("rt-a"));
+        assert_eq!(state.title, "Alpha chat");
+        assert_eq!(state.draft.text, "draft alpha");
+        assert!(
+            state
+                .timeline
+                .entries()
+                .iter()
+                .any(|e| e.text.contains("Alpha"))
+        );
+
+        state.switch_profile_state("beta");
+        assert_eq!(state.selected.as_deref(), Some("stored-b"));
+        assert_eq!(state.draft.text, "draft beta");
     }
 }
