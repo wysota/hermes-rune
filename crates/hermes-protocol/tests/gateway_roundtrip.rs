@@ -13,8 +13,8 @@ use hermes_protocol::requests::{
 use hermes_protocol::{
     ClientIdentity, GatewayClient, Notice, ProfilesConfigureResult, ProfilesCreateResult,
     ProfilesDescribeResult, ProfilesSetAssetResult, ProtocolError, SessionEventsSinceResult,
-    SessionResumeResult, SessionRow, flatten_project_sessions, resolve_remote,
-    resolve_remote_with_headers,
+    SessionResumeResult, SessionRow, flatten_project_sessions, negotiated_server_requests,
+    resolve_remote, resolve_remote_with_headers, server_request_answer,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -252,11 +252,11 @@ async fn unsupported_server_requests_are_refused_so_the_gateway_never_hangs() {
         .await;
         send_text(
             &mut ws,
-            json!({"jsonrpc":"2.0","id":"sudo-1","method":"sudo","params":{"prompt":"Password"}}),
+            json!({"jsonrpc":"2.0","id":"future-1","method":"future.unknown","params":{"prompt":"Password"}}),
         )
         .await;
         let refusal = read_json(&mut ws).await;
-        assert_eq!(refusal["id"], "sudo-1");
+        assert_eq!(refusal["id"], "future-1");
         assert_eq!(refusal["error"]["code"], -32601);
         let _ = ws
             .close(Some(CloseFrame {
@@ -273,7 +273,7 @@ async fn unsupported_server_requests_are_refused_so_the_gateway_never_hangs() {
         matches!(notice, Notice::UnsupportedServerRequest { .. })
     });
     match unsupported {
-        Notice::UnsupportedServerRequest { method } => assert_eq!(method, "sudo"),
+        Notice::UnsupportedServerRequest { method } => assert_eq!(method, "future.unknown"),
         _ => unreachable!(),
     }
     server.await.unwrap();
@@ -1041,6 +1041,108 @@ async fn custom_headers_reach_the_websocket_upgrade_request() {
     let mut connection = GatewayClient::connect(target, ClientIdentity::default()).unwrap();
     let notices = connection.take_notices().unwrap();
     let _closed = next_matching(&notices, |notice| matches!(notice, Notice::Closed { .. }));
+    server.await.unwrap();
+    connection.join();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn supported_extension_server_requests_route_to_ui_and_answer() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        send_text(
+            &mut ws,
+            json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}}),
+        )
+        .await;
+        let caps = read_json(&mut ws).await;
+        assert_eq!(caps["method"], "client.capabilities");
+        assert_eq!(caps["params"]["server_requests"], true);
+        send_text(
+            &mut ws,
+            json!({"jsonrpc":"2.0","id":caps["id"],"result":{
+                "server_requests":["secret","plugin.request","future.unknown"],
+                "declines_not_shown":true
+            }}),
+        )
+        .await;
+
+        send_text(
+            &mut ws,
+            json!({"jsonrpc":"2.0","id":"secret-1","method":"secret","params":{
+                "session_id":"rt-1","env_var":"API_KEY","prompt":"Paste your API key"
+            }}),
+        )
+        .await;
+        let secret_answer = read_json(&mut ws).await;
+        assert_eq!(secret_answer["id"], "secret-1");
+        assert_eq!(secret_answer["result"], json!({"value":"key-value"}));
+
+        send_text(
+            &mut ws,
+            json!({"jsonrpc":"2.0","id":"plugin-1","method":"plugin.request","params":{
+                "session_id":"rt-1","plugin":"weather","name":"forecast","payload":{"city":"Gdansk"}
+            }}),
+        )
+        .await;
+        let plugin_answer = read_json(&mut ws).await;
+        assert_eq!(plugin_answer["id"], "plugin-1");
+        assert_eq!(
+            plugin_answer["result"],
+            json!({"ok":true,"value":{"temperature":21}})
+        );
+        let _ = ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "done".into(),
+            }))
+            .await;
+    });
+
+    let target = resolve_remote(&format!("ws://{addr}"), None).unwrap();
+    let mut connection = GatewayClient::connect(target, ClientIdentity::default()).unwrap();
+    let notices = connection.take_notices().unwrap();
+    assert_eq!(
+        negotiated_server_requests(&connection.capabilities),
+        ["plugin.request", "secret"]
+    );
+    assert!(connection.supports_server_request("secret"));
+    assert!(connection.supports_server_request("plugin.request"));
+    assert!(!connection.supports_server_request("future.unknown"));
+
+    let secret = next_matching(
+        &notices,
+        |notice| matches!(notice, Notice::ServerRequest { method, .. } if method == "secret"),
+    );
+    let Notice::ServerRequest { id, method, .. } = secret else {
+        unreachable!()
+    };
+    assert_eq!(id, json!("secret-1"));
+    connection
+        .client
+        .respond(id, server_request_answer(&method, "key-value", false))
+        .unwrap();
+
+    let plugin = next_matching(
+        &notices,
+        |notice| matches!(notice, Notice::ServerRequest { method, .. } if method == "plugin.request"),
+    );
+    let Notice::ServerRequest { id, method, .. } = plugin else {
+        unreachable!()
+    };
+    assert_eq!(id, json!("plugin-1"));
+    connection
+        .client
+        .respond(
+            id,
+            server_request_answer(&method, r#"{"temperature":21}"#, false),
+        )
+        .unwrap();
+
+    let closed = next_matching(&notices, |notice| matches!(notice, Notice::Closed { .. }));
+    assert!(matches!(closed, Notice::Closed { .. }));
     server.await.unwrap();
     connection.join();
 }

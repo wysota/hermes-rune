@@ -17,6 +17,7 @@ mod notice;
 pub mod oauth;
 pub mod registry;
 pub mod requests;
+pub mod server_requests;
 pub mod timeline;
 
 pub use attach::{
@@ -101,5 +102,9 @@ pub use requests::{
     slash_exec_params, steer_params, subagent_interrupt_params, subagent_list_params,
     subagent_steer_params, subagent_tail_params, submit_prompt_params,
     submit_prompt_params_with_attachments,
+};
+pub use server_requests::{
+    SUPPORTED_SERVER_REQUESTS, ServerRequestCard, is_supported_server_request,
+    negotiated_server_requests, server_request_answer, server_request_negotiated,
 };
 pub use timeline::{Entry, EntryNotice, EntryRole, EntryStatus, Timeline, ToolGroup};

@@ -35,8 +35,7 @@ pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const WS_CLOSE_GATEWAY_UNAVAILABLE: u16 = 4513;
 /// Relay close code: the relay lost its loopback socket to the gateway without a close frame.
 pub const WS_CLOSE_GATEWAY_LOST: u16 = 4514;
-/// Server requests this client can actually answer. Anything else receives JSON-RPC -32601.
-const SUPPORTED_SERVER_REQUESTS: &[&str] = &["approval"];
+use crate::server_requests::is_supported_server_request;
 
 /// True for close codes emitted by the relay when the upstream gateway is unavailable or lost.
 pub fn is_relay_gateway_close_code(code: Option<u16>) -> bool {
@@ -213,6 +212,11 @@ impl Connection {
     /// Move the notice receiver to a dedicated UI bridge thread. Can be called once.
     pub fn take_notices(&mut self) -> Option<Receiver<Notice>> {
         self.notices.take()
+    }
+
+    /// True when the gateway advertised `method` in its capabilities and this client supports it.
+    pub fn supports_server_request(&self, method: &str) -> bool {
+        crate::server_requests::server_request_negotiated(&self.capabilities, method)
     }
 
     /// Wait for the connection thread to finish. Useful in tests; normal apps just drop the handle.
@@ -661,7 +665,7 @@ async fn connection_main(
                                 }
                             }
                             Ok(ClassifiedFrame::ServerRequest { id, method, params }) => {
-                                if SUPPORTED_SERVER_REQUESTS.contains(&method.as_str()) {
+                                if is_supported_server_request(&method) {
                                     let notice = Notice::ServerRequest { id: id.clone(), method: method.clone(), params };
                                     if notice_tx.send(notice).is_err() {
                                         reason = "UI notice receiver dropped".to_owned();
@@ -840,7 +844,7 @@ async fn establish(
                     buffered.push(Notice::Event(event));
                 }
                 ClassifiedFrame::ServerRequest { id, method, params } => {
-                    if SUPPORTED_SERVER_REQUESTS.contains(&method.as_str()) {
+                    if is_supported_server_request(&method) {
                         buffered.push(Notice::ServerRequest { id, method, params });
                     } else {
                         let body = response_frame(
