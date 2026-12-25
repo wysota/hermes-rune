@@ -6190,3 +6190,33 @@ fn branch_from_message_button_confirms_when_busy_and_dispatches() {
             .contains("branch created locally from this message")
     );
 }
+
+#[test]
+fn server_request_option_card_selects_an_option_and_submits() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.pending_server_request = Some(PendingServerRequest::new(
+        json!("theme-1"),
+        "theme.pick".to_owned(),
+        &json!({"session_id": "demo-runtime", "picker": "layout"}),
+    ));
+    let mut rt = runtime(state, true);
+    for key in [
+        "server-request-card",
+        "server-request-options",
+        "server-request-option-0",
+        "server-request-option-1",
+        "server-request-submit",
+        "server-request-skip",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    click(&mut rt, "server-request-option-1");
+    assert_eq!(
+        rt.state.server_request_choice.as_deref(),
+        Some("terminal-deck")
+    );
+    click(&mut rt, "server-request-skip");
+    assert!(rt.state.pending_server_request.is_none());
+    assert!(rt.state.server_request_choice.is_none());
+}

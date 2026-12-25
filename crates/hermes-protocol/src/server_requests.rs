@@ -23,6 +23,8 @@ pub const SUPPORTED_SERVER_REQUESTS: &[&str] = &[
     "vault.save_login",
     "vault.code",
     "theme.apply",
+    "theme.pick",
+    "clarify",
 ];
 
 /// True when `method` is a server→client request this client knows how to present and answer.
@@ -55,6 +57,12 @@ pub fn server_request_negotiated(capabilities: &CapabilitiesResult, method: &str
 
 /// UI-facing description of one supported server→client request card.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerRequestOption {
+    pub id: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerRequestCard {
     pub method: String,
     pub title: String,
@@ -64,6 +72,47 @@ pub struct ServerRequestCard {
     pub secret: bool,
     pub submit_label: String,
     pub cancel_label: String,
+    /// Structured choices (setup beat card.options and theme accents/layouts).
+    pub options: Vec<ServerRequestOption>,
+    /// Setup beat or theme picker kind used to shape the answer contract.
+    pub answer_kind: Option<String>,
+}
+
+fn parse_options(value: Option<&Value>) -> Vec<ServerRequestOption> {
+    value
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| match item {
+                    Value::Object(map) => {
+                        let id = map
+                            .get("id")
+                            .and_then(Value::as_str)
+                            .or_else(|| map.get("value").and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())?;
+                        let label = map
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .or_else(|| map.get("name").and_then(Value::as_str))
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .unwrap_or(id);
+                        Some(ServerRequestOption {
+                            id: id.to_owned(),
+                            label: label.to_owned(),
+                        })
+                    }
+                    Value::String(value) if !value.trim().is_empty() => Some(ServerRequestOption {
+                        id: value.trim().to_owned(),
+                        label: value.trim().to_owned(),
+                    }),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 impl ServerRequestCard {
@@ -79,6 +128,8 @@ impl ServerRequestCard {
                 .filter(|value| !value.is_empty())
                 .map(str::to_owned)
         };
+        let mut options: Vec<ServerRequestOption> = Vec::new();
+        let mut answer_kind: Option<String> = None;
         let (title, prompt, detail, placeholder, secret, submit_label, cancel_label) = match method
         {
             "setup_beat" | "setup" => {
@@ -86,6 +137,15 @@ impl ServerRequestCard {
                 let prompt = text("question")
                     .or_else(|| Some(format!("Setup: {}", humanize(&beat))))
                     .unwrap_or_default();
+                options = parse_options(
+                    params
+                        .get("card")
+                        .and_then(|card| card.get("options"))
+                        .or_else(|| params.get("options")),
+                );
+                if !options.is_empty() {
+                    answer_kind = Some(beat.clone());
+                }
                 let detail = params
                     .get("card")
                     .filter(|value| !value.is_null())
@@ -94,7 +154,11 @@ impl ServerRequestCard {
                     "SETUP".to_owned(),
                     prompt,
                     detail,
-                    "Optional response (JSON or text)…".to_owned(),
+                    if options.is_empty() {
+                        "Optional response (JSON or text)…".to_owned()
+                    } else {
+                        "Optional response (or pick an option)…".to_owned()
+                    },
                     false,
                     "Continue".to_owned(),
                     "Skip".to_owned(),
@@ -229,6 +293,78 @@ impl ServerRequestCard {
                     "Skip".to_owned(),
                 )
             }
+            "theme.pick" => {
+                let picker = text("picker").unwrap_or_else(|| "accent".to_owned());
+                let (title, prompt, choices) = match picker.as_str() {
+                    "layout" => (
+                        "PICK LAYOUT".to_owned(),
+                        "Choose a layout.".to_owned(),
+                        vec![
+                            ServerRequestOption {
+                                id: "sidebar-left".to_owned(),
+                                label: "Basic".to_owned(),
+                            },
+                            ServerRequestOption {
+                                id: "terminal-deck".to_owned(),
+                                label: "Elite".to_owned(),
+                            },
+                        ],
+                    ),
+                    _ => (
+                        "PICK ACCENT".to_owned(),
+                        "Choose an accent color.".to_owned(),
+                        vec![
+                            ServerRequestOption {
+                                id: "theme".to_owned(),
+                                label: "Theme default".to_owned(),
+                            },
+                            ServerRequestOption {
+                                id: "mono".to_owned(),
+                                label: "Mono".to_owned(),
+                            },
+                            ServerRequestOption {
+                                id: "green".to_owned(),
+                                label: "GitHub green".to_owned(),
+                            },
+                            ServerRequestOption {
+                                id: "cyan".to_owned(),
+                                label: "Cyber cyan".to_owned(),
+                            },
+                            ServerRequestOption {
+                                id: "nous".to_owned(),
+                                label: "Nous blue".to_owned(),
+                            },
+                            ServerRequestOption {
+                                id: "violet".to_owned(),
+                                label: "Ultraviolet".to_owned(),
+                            },
+                            ServerRequestOption {
+                                id: "pink".to_owned(),
+                                label: "Barbie pink".to_owned(),
+                            },
+                            ServerRequestOption {
+                                id: "red".to_owned(),
+                                label: "Electric red".to_owned(),
+                            },
+                            ServerRequestOption {
+                                id: "orange".to_owned(),
+                                label: "Safety orange".to_owned(),
+                            },
+                        ],
+                    ),
+                };
+                options = choices;
+                answer_kind = Some(format!("theme:{picker}"));
+                (
+                    title,
+                    prompt,
+                    None,
+                    "Or type your own answer…".to_owned(),
+                    false,
+                    "Apply".to_owned(),
+                    "Cancel".to_owned(),
+                )
+            }
             "theme.apply" => {
                 let summary = ["accent", "mode", "layout"]
                     .into_iter()
@@ -272,7 +408,48 @@ impl ServerRequestCard {
             secret,
             submit_label,
             cancel_label,
+            options,
+            answer_kind,
         }
+    }
+
+    /// Shape the JSON-RPC result for a card, honoring a picked option when present.
+    pub fn answer(&self, input: &str, choice: Option<&str>, cancelled: bool) -> Value {
+        if let Some(kind) = self.answer_kind.as_deref() {
+            if let Some(picker) = kind.strip_prefix("theme:") {
+                if cancelled {
+                    return json!({"cancelled": true});
+                }
+                if let Some(choice) = choice.map(str::trim).filter(|choice| !choice.is_empty()) {
+                    return if picker == "layout" {
+                        json!({"picked": {"layout": choice}})
+                    } else if choice == "theme" {
+                        json!({"picked": {"accent": null}})
+                    } else {
+                        json!({"picked": {"accent": choice}})
+                    };
+                }
+                let said = input.trim();
+                return if said.is_empty() {
+                    json!({"cancelled": true})
+                } else {
+                    json!({"said": said})
+                };
+            }
+            if self.method == "setup_beat" || self.method == "setup" {
+                if cancelled {
+                    return json!({});
+                }
+                if let Some(choice) = choice.map(str::trim).filter(|choice| !choice.is_empty()) {
+                    let key = match kind {
+                        "layout" | "tour" | "build" => kind,
+                        _ => "value",
+                    };
+                    return json!({"answer": {key: choice}});
+                }
+            }
+        }
+        server_request_answer(&self.method, input, cancelled)
     }
 }
 
@@ -360,6 +537,8 @@ mod tests {
             "vault.save_login",
             "vault.code",
             "theme.apply",
+            "theme.pick",
+            "clarify",
         ] {
             assert!(is_supported_server_request(method), "missing {method}");
         }
@@ -397,6 +576,43 @@ mod tests {
         assert_eq!(setup.title, "SETUP");
         assert_eq!(setup.prompt, "Pick layout");
         assert!(setup.detail.as_deref().unwrap_or("").contains("Split"));
+        assert_eq!(setup.options.len(), 1);
+        assert_eq!(setup.options[0].id, "split");
+        assert_eq!(setup.options[0].label, "Split");
+        assert_eq!(
+            setup.answer("", Some("split"), false),
+            json!({"answer": {"layout": "split"}})
+        );
+        assert_eq!(setup.answer("", None, true), json!({}));
+
+        let theme = ServerRequestCard::from_params(
+            "theme.pick",
+            &json!({"session_id":"rt-1","picker":"accent"}),
+        );
+        assert_eq!(theme.title, "PICK ACCENT");
+        assert_eq!(theme.options.first().map(|o| o.id.as_str()), Some("theme"));
+        assert!(theme.options.iter().any(|o| o.id == "nous"));
+        assert_eq!(
+            theme.answer("", Some("nous"), false),
+            json!({"picked": {"accent": "nous"}})
+        );
+        assert_eq!(
+            theme.answer("", Some("theme"), false),
+            json!({"picked": {"accent": null}})
+        );
+        assert_eq!(theme.answer("", None, true), json!({"cancelled": true}));
+        assert_eq!(
+            theme.answer("something warm", None, false),
+            json!({"said": "something warm"})
+        );
+        let layout = ServerRequestCard::from_params(
+            "theme.pick",
+            &json!({"session_id":"rt-1","picker":"layout"}),
+        );
+        assert_eq!(
+            layout.answer("", Some("terminal-deck"), false),
+            json!({"picked": {"layout": "terminal-deck"}})
+        );
     }
 
     #[test]

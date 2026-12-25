@@ -8773,6 +8773,44 @@ fn server_request_card(
                 .color(p.text_muted),
         );
     }
+    if !card.options.is_empty() {
+        let mut options_row = row()
+            .key("server-request-options")
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap(6.0);
+        for (index, option) in card.options.iter().enumerate() {
+            let selected = state.server_request_choice.as_deref() == Some(option.id.as_str());
+            let option_id = option.id.clone();
+            let mut button = el()
+                .key(format!("server-request-option-{index}"))
+                .role("button")
+                .label(format!("{} ({})", option.label, option.id))
+                .focusable(!state.server_request_submitting)
+                .press_on_return()
+                .px(10.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(if selected { p.accent_soft } else { p.panel_alt })
+                .border(1.0, if selected { p.accent } else { p.border_soft })
+                .child(
+                    text(option.label.clone())
+                        .font(SMALL_STRONG)
+                        .color(if selected { p.accent } else { p.text }),
+                );
+            if state.server_request_submitting {
+                button = button.disabled(true);
+            } else {
+                button = button
+                    .hover_fill(p.hover)
+                    .press_fill(p.selected)
+                    .on_press(move |s: &mut State| s.select_server_request_option(&option_id));
+            }
+            options_row = options_row.child(button);
+        }
+        root = root.child(options_row);
+    }
     root = root.child(
         text_input(
             &state.server_request_draft,

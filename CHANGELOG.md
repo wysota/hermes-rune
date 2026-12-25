@@ -46,6 +46,11 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Structured server-request cards: `theme.pick` accent/layout choices and `setup_beat`
+  `card.options` render selectable buttons in the generic card and answer with the exact
+  `ThemePickResult` / `SetupBeatResult` shapes; legacy `clarify` server requests open the existing
+  clarify question card and reply with `ClarifyResult`. Protocol, state and headless UI tests cover
+  option selection and clarify mapping.
 - Message-level **Branch from here** action on durable user/assistant bubbles: sends the
   canonical `session.mutate` branch payload with `through_message_id`, requires inline
   confirmation while a turn is running or the composer has unsaved text, inserts/selects the

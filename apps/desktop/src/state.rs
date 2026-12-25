@@ -60,7 +60,7 @@ use hermes_protocol::{
     flatten_project_sessions, import_hermes_session_with_headers, is_supported_server_request,
     normalize_remote_headers, oauth_session_from_tokens_with_headers,
     probe_remote_auth_with_headers, read_gateway_media_for, request_operation, resolve_target,
-    server_request_answer, sign_in_remote_with_provider_with_headers, start_native_login,
+    sign_in_remote_with_provider_with_headers, start_native_login,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -336,6 +336,8 @@ pub enum ClarifyReply {
         /// never re-read from whatever session happens to be active later.
         runtime: String,
     },
+    /// Legacy server→client `clarify` request answered by JSON-RPC result `ClarifyResult`.
+    ServerRequest { id: Value },
 }
 
 #[derive(Debug, Clone)]
@@ -358,7 +360,7 @@ pub struct PendingClarify {
 impl PendingClarify {
     fn new(reply: ClarifyReply, mut request: ClarifyPrompt) -> Self {
         let prompt_id = match &reply {
-            ClarifyReply::Demo => request.prompt_id.clone(),
+            ClarifyReply::Demo | ClarifyReply::ServerRequest { .. } => request.prompt_id.clone(),
             ClarifyReply::Canonical { prompt_id, .. } => prompt_id.clone(),
         };
         request.prompt_id = prompt_id.clone();
@@ -1020,6 +1022,7 @@ struct ProfileWorkspace {
     queued_server_requests: VecDeque<PendingServerRequest>,
     server_request_submitting: bool,
     server_request_draft: TextEdit,
+    server_request_choice: Option<String>,
     queued_admissions: Vec<QueuedAdmission>,
     queue_held: bool,
     queue_fence: Option<QueueFence>,
@@ -1210,6 +1213,8 @@ pub struct State {
     pub server_request_submitting: bool,
     /// Text typed into the open generic server-request card.
     pub server_request_draft: TextEdit,
+    /// Picked structured option on the open server-request card.
+    pub server_request_choice: Option<String>,
     /// Server-owned pending admissions for the active session, in owner FIFO order.
     pub queued_admissions: Vec<QueuedAdmission>,
     /// True while a person's Stop holds the owner's queue until `prompt.resume_queue`.
@@ -1722,6 +1727,7 @@ impl State {
             queued_server_requests: VecDeque::new(),
             server_request_submitting: false,
             server_request_draft: TextEdit::new(""),
+            server_request_choice: None,
             queued_admissions: Vec::new(),
             queue_held: false,
             queue_fence: None,
@@ -2146,6 +2152,10 @@ impl State {
         std::mem::swap(
             &mut self.server_request_draft,
             &mut workspace.server_request_draft,
+        );
+        std::mem::swap(
+            &mut self.server_request_choice,
+            &mut workspace.server_request_choice,
         );
         std::mem::swap(
             &mut self.queued_admissions,
@@ -14221,6 +14231,23 @@ impl State {
         self.approval_command_draft = None;
     }
 
+    /// Pick a structured option on the open server-request card (`setup_beat` options, theme
+    /// accent/layout pickers).
+    pub fn select_server_request_option(&mut self, option_id: &str) {
+        let Some(pending) = self.pending_server_request.as_ref() else {
+            return;
+        };
+        if pending
+            .card
+            .options
+            .iter()
+            .any(|option| option.id == option_id)
+        {
+            self.server_request_choice = Some(option_id.to_owned());
+            self.error = None;
+        }
+    }
+
     /// Send the generic server-request card's current input (or skip/decline it) back over the
     /// connection that emitted the request.
     pub fn submit_server_request(&mut self) {
@@ -14241,9 +14268,14 @@ impl State {
         };
         let method = pending.method.clone();
         let id = pending.id.clone();
-        let answer = server_request_answer(&method, &self.server_request_draft.text, cancelled);
+        let answer = pending.card.answer(
+            &self.server_request_draft.text,
+            self.server_request_choice.as_deref(),
+            cancelled,
+        );
         if self.demo {
             self.pending_server_request = None;
+            self.server_request_choice = None;
             self.advance_server_request_queue();
             self.note = Some(format!(
                 "Demo: {} server request `{}` (nothing was sent).",
@@ -14319,6 +14351,7 @@ impl State {
     }
 
     fn advance_server_request_queue(&mut self) {
+        self.server_request_choice = None;
         if let Some(next) = self.queued_server_requests.pop_front() {
             self.server_request_draft = if next.card.secret {
                 TextEdit::new("").secure()
@@ -14393,6 +14426,7 @@ impl State {
             } else {
                 TextEdit::new("")
             };
+            self.server_request_choice = None;
             self.pending_server_request = Some(pending);
             self.note = None;
         }
@@ -14406,6 +14440,7 @@ impl State {
         let previous_id = previous_pending.as_ref().map(|pending| pending.id.clone());
         let previous_secret = previous_pending.as_ref().map(|pending| pending.card.secret);
         let previous_draft = std::mem::replace(&mut self.server_request_draft, TextEdit::new(""));
+        let _previous_choice = self.server_request_choice.take();
         let mut previous: Vec<PendingServerRequest> = previous_pending
             .into_iter()
             .chain(self.queued_server_requests.drain(..))
@@ -14753,6 +14788,62 @@ impl State {
             );
             return;
         }
+        if let ClarifyReply::ServerRequest { id } = pending.reply.clone() {
+            for question in &pending.questions {
+                self.clarify_drafts
+                    .remove(&pending.draft_key(&question.qid));
+            }
+            let mut answer_map = serde_json::Map::new();
+            for (qid, answer) in &answers {
+                answer_map.insert(
+                    qid.clone(),
+                    answer.clone().map(Value::String).unwrap_or(Value::Null),
+                );
+            }
+            let result = if skip || !any_answer {
+                json!({"outcome": "cancelled"})
+            } else {
+                json!({"answers": answer_map, "outcome": "submitted"})
+            };
+            self.record_clarify_answer(&pending, &answers, skip || !any_answer);
+            self.pending_clarify = self.pending_clarifies.pop_front();
+            if self.demo {
+                self.note = Some(if skip || !any_answer {
+                    "Demo: skipped the clarify question (nothing was sent).".to_owned()
+                } else {
+                    "Demo: answered the clarify question (nothing was sent).".to_owned()
+                });
+                return;
+            }
+            let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+                self.pending_clarify = Some(pending);
+                return;
+            };
+            let connection_generation = self.connect_gen;
+            let _ = rune::task::spawn("hermes clarify server request", move || {
+                let outcome = client.respond(id, result);
+                handle.update(move |s, tx| {
+                    if s.connect_gen != connection_generation {
+                        return;
+                    }
+                    match outcome {
+                        Ok(()) => {
+                            s.note = None;
+                            s.error = None;
+                        }
+                        Err(error) => {
+                            s.note = None;
+                            s.error = Some(format!(
+                                "Clarify answer was not delivered: {}",
+                                friendly_error(&error)
+                            ));
+                        }
+                    }
+                    tx.instant();
+                });
+            });
+            return;
+        }
         let ClarifyReply::Canonical {
             prompt_id,
             execution_generation,
@@ -14931,6 +15022,8 @@ impl State {
                             "Declined a server request for a session that is not active."
                                 .to_owned(),
                         );
+                    } else if method == "clarify" {
+                        self.open_server_request_clarify(id, &params);
                     } else {
                         self.enqueue_server_request(PendingServerRequest::new(id, method, &params));
                     }
@@ -14964,6 +15057,38 @@ impl State {
                 let message = format!("Connection lost: {}", clip(&reason, 160));
                 self.fail_connect_attempt(true, message);
             }
+        }
+    }
+
+    /// Route a legacy server→client `clarify` request into the canonical clarify card and answer
+    /// it with the contract's `ClarifyResult` shape.
+    fn open_server_request_clarify(&mut self, id: Value, params: &Value) {
+        let mut prompt = match ClarifyPrompt::from_params(params) {
+            Ok(prompt) => prompt,
+            Err(error) => {
+                self.decline_server_request(id, "malformed clarify request");
+                self.note = Some(format!("Declined a malformed clarify request ({error})."));
+                return;
+            }
+        };
+        if prompt.prompt_id.trim().is_empty() {
+            prompt.prompt_id = match &id {
+                Value::String(value) => value.clone(),
+                other => other.to_string(),
+            };
+        }
+        let pending = PendingClarify::new(ClarifyReply::ServerRequest { id: id.clone() }, prompt);
+        if pending.questions.is_empty() {
+            self.decline_server_request(id, "clarify request has no question");
+            self.note = Some("Declined a clarify request with no question.".to_owned());
+            return;
+        }
+        if self.pending_clarify.is_none() {
+            self.pending_clarify = Some(pending);
+            self.note = None;
+        } else {
+            self.pending_clarifies.push_back(pending);
+            self.note = Some("A new clarify question is waiting behind the open one.".to_owned());
         }
     }
 
@@ -17521,6 +17646,7 @@ fn demo_media_timeline() -> Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hermes_protocol::server_request_answer;
 
     #[test]
     fn choosing_a_model_for_a_new_chat_remembers_it_for_later_new_chats() {
@@ -24642,5 +24768,101 @@ mod tests {
         assert!(state.pending_branch_message.is_some());
         state.new_chat();
         assert!(state.pending_branch_message.is_none());
+    }
+
+    #[test]
+    fn structured_server_request_cards_and_clarify_mapping_answer_by_contract() {
+        let mut state = State::demo_scene("empty");
+        state.selected = Some("demo-rust".to_owned());
+        state.runtime_session = Some("rt-1".to_owned());
+
+        // theme.pick renders structured accent options and shapes ThemePickResult answers.
+        state.pending_server_request = Some(PendingServerRequest::new(
+            json!("theme-1"),
+            "theme.pick".to_owned(),
+            &json!({"session_id": "rt-1", "picker": "accent"}),
+        ));
+        let theme_card = state
+            .pending_server_request
+            .as_ref()
+            .expect("theme card")
+            .card
+            .clone();
+        assert_eq!(theme_card.title, "PICK ACCENT");
+        assert!(theme_card.options.iter().any(|option| option.id == "nous"));
+        assert_eq!(
+            theme_card.answer("", Some("nous"), false),
+            json!({"picked": {"accent": "nous"}})
+        );
+        state.select_server_request_option("nous");
+        assert_eq!(state.server_request_choice.as_deref(), Some("nous"));
+        state.submit_server_request();
+        assert!(state.pending_server_request.is_none());
+        assert!(state.server_request_choice.is_none());
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Demo: answered server request `theme.pick`")
+        );
+
+        // setup_beat card.options accepts the picked id and shapes SetupBeatResult.
+        state.pending_server_request = Some(PendingServerRequest::new(
+            json!("setup-1"),
+            "setup_beat".to_owned(),
+            &json!({
+                "session_id": "rt-1",
+                "beat": "layout",
+                "question": "Pick a layout",
+                "card": {"options": [{"id": "split", "label": "Split"}, {"id": "deck", "label": "Deck"}]}
+            }),
+        ));
+        let setup_card = state
+            .pending_server_request
+            .as_ref()
+            .expect("setup card")
+            .card
+            .clone();
+        assert_eq!(setup_card.options.len(), 2);
+        assert_eq!(
+            setup_card.answer("", Some("split"), false),
+            json!({"answer": {"layout": "split"}})
+        );
+        state.select_server_request_option("split");
+        state.submit_server_request();
+        assert!(state.pending_server_request.is_none());
+
+        // Legacy server→client clarify maps to the existing question card.
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("clarify-1"),
+            method: "clarify".to_owned(),
+            params: json!({
+                "session_id": "rt-1",
+                "questions": [{
+                    "qid": "q1",
+                    "question": "Which environment?",
+                    "choices": ["staging", "prod"]
+                }]
+            }),
+        });
+        {
+            let clarify = state.pending_clarify.as_ref().expect("clarify card");
+            assert!(matches!(
+                &clarify.reply,
+                ClarifyReply::ServerRequest { id } if id == &json!("clarify-1")
+            ));
+            assert_eq!(clarify.questions.len(), 1);
+        }
+        state.clarify_select_choice("q1", "prod");
+        state.submit_clarify();
+        assert!(state.pending_clarify.is_none());
+        assert!(
+            state
+                .timeline
+                .entries()
+                .iter()
+                .any(|entry| entry.text.contains("Clarify: Which environment? — prod"))
+        );
     }
 }
