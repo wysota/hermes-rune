@@ -15,6 +15,7 @@ pub mod markers;
 pub mod model;
 mod notice;
 pub mod oauth;
+pub mod registry;
 pub mod requests;
 pub mod timeline;
 
@@ -76,6 +77,7 @@ pub use oauth::{
     parse_token_response, refresh_native_tokens, refresh_native_tokens_with_headers,
     start_native_login,
 };
+pub use registry::{ConnectionInfo, ConnectionRegistry};
 pub use requests::{
     approval_respond_params, approval_respond_params_with_include, approval_server_answer,
     archive_mutate_params, branch_mutate_params, clarify_lock_params, clarify_respond_params,
