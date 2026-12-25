@@ -11,6 +11,9 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Fixed
 
+- Updated the pinned Rune revision to `fe9b5cfd` which includes the image-atlas residency and
+  visible-slot pinning fixes, so avatars and inline images no longer disappear until hover
+  triggers a repaint.
 - Right-sidebar UI test helper scrolls against the actual `right-sidebar-content` viewport
   rectangle instead of fixed y bounds, making deterministic interaction checks reliable.
 - Release workflow caches Rust build artifacts (`Swatinem/rust-cache`), disables incremental

@@ -14,7 +14,7 @@ It does **not** compare equivalent workloads: the Rune spike is a single chat sl
 | Machine | Intel Core i7-6900K, 16 hardware threads |
 | OS / session | Linux 7.0.0-44-generic, Wayland (`wayland-0`) |
 | Toolchain | Rust 1.99.1 |
-| Rune | `dev` @ `0e61c4de061e8d85c019e6d0dadb157b7c6bf359`, with `rune-highlights` at the same revision |
+| Rune | `dev` @ `fe9b5cfd5409a32d66958d3ecad4645197ae2c75`, with `rune-highlights` at the same revision |
 | Spike binary | `target/release/hermes-rune` unless a row says "debug" |
 | Window size | 1240 × 800 logical points |
 
