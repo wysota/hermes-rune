@@ -84,7 +84,7 @@ pub use operations::{
     OperationalModule, operational_module, operational_modules, request_operation,
     request_operation_with_timeout, validate_operation_method,
 };
-pub use registry::{ConnectionInfo, ConnectionRegistry, RoutedNotice};
+pub use registry::{ConnectionInfo, ConnectionRegistry, ConnectionStatus, RoutedNotice};
 pub use requests::{
     approval_respond_params, approval_respond_params_with_include, approval_server_answer,
     archive_mutate_params, branch_mutate_params, clarify_lock_params, clarify_respond_params,

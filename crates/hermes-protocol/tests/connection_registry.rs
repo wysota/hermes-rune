@@ -428,6 +428,16 @@ async fn routed_notices_tag_events_and_answer_through_the_originating_connection
         }
     }
 
+    // Registry status tracks the closed socket independently of the surviving one.
+    assert_eq!(
+        registry.info("work").unwrap().status,
+        hermes_protocol::ConnectionStatus::Closed
+    );
+    assert_eq!(
+        registry.info("personal").unwrap().status,
+        hermes_protocol::ConnectionStatus::Ready
+    );
+
     // The surviving profile keeps serving requests after the other socket closed.
     let info = registry
         .request(

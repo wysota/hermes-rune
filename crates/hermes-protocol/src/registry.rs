@@ -17,6 +17,12 @@ use crate::error::ProtocolError;
 use crate::model::{CapabilitiesResult, ClientIdentity};
 
 /// Metadata for one live connection in a [`ConnectionRegistry`]. Contains no credentials.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionStatus {
+    Ready,
+    Closed,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectionInfo {
     pub key: String,
@@ -29,6 +35,7 @@ pub struct ConnectionInfo {
     /// True when the caller attached a retained imported remote session (reference only; no
     /// cookie/token/header material is stored or shown here).
     pub remote_session: bool,
+    pub status: ConnectionStatus,
     pub capabilities: CapabilitiesResult,
     /// Monotonic identity of this socket registration. Replacing or redialling a key gets a new
     /// instance, letting callers discard queued notices from the previous socket.
@@ -50,6 +57,7 @@ struct RegistryEntry {
     owned: Mutex<Connection>,
     /// Current routing identity read by the notice bridge; updated by [`ConnectionRegistry::rekey`].
     identity: Arc<RwLock<RouteIdentity>>,
+    status: Arc<RwLock<ConnectionStatus>>,
     /// Bridge forwarding this connection's notices into the shared routed stream.
     forwarder: Option<JoinHandle<()>>,
 }
@@ -114,7 +122,29 @@ impl ConnectionRegistry {
     }
 
     pub fn info(&self, key: &str) -> Option<ConnectionInfo> {
-        self.entries.get(key).map(|entry| entry.info.clone())
+        self.entries.get(key).map(|entry| {
+            let mut info = entry.info.clone();
+            info.status = *entry
+                .status
+                .read()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            info
+        })
+    }
+
+    /// Redial an existing key with the same profile, replacing its socket/instance.
+    pub fn reconnect(
+        &mut self,
+        key: &str,
+        target: crate::attach::GatewayTarget,
+        identity: ClientIdentity,
+    ) -> Result<ConnectionInfo, ProtocolError> {
+        let profile = self
+            .entries
+            .get(key)
+            .map(|entry| entry.info.profile.clone())
+            .ok_or_else(|| ProtocolError::Config(format!("unknown gateway connection `{key}`")))?;
+        self.connect(key, &profile, target, identity)
     }
 
     /// Mark whether a retained imported remote session is attached to this connection. Only the
@@ -176,6 +206,7 @@ impl ConnectionRegistry {
             origin: connection.target.origin.clone(),
             local_http_available: connection.target.local_http.is_some(),
             remote_session: false,
+            status: ConnectionStatus::Ready,
             capabilities: connection.capabilities.clone(),
             instance,
         };
@@ -186,6 +217,7 @@ impl ConnectionRegistry {
             profile: info.profile.clone(),
             instance,
         }));
+        let status = Arc::new(RwLock::new(ConnectionStatus::Ready));
         let notices = if self.notice_tx.is_some() {
             connection.take_notices()
         } else {
@@ -194,6 +226,7 @@ impl ConnectionRegistry {
         let forwarder = match (&self.notice_tx, notices) {
             (Some(sender), Some(receiver)) => Some(spawn_notice_forwarder(
                 identity.clone(),
+                status.clone(),
                 receiver,
                 sender.clone(),
             )?),
@@ -214,6 +247,7 @@ impl ConnectionRegistry {
                 client,
                 owned: Mutex::new(connection),
                 identity,
+                status,
                 forwarder,
             },
         );
@@ -241,7 +275,12 @@ impl ConnectionRegistry {
                 .ok()
                 .and_then(|connection| connection.take_notices());
             if let Some(notices) = notices {
-                match spawn_notice_forwarder(entry.identity.clone(), notices, sender.clone()) {
+                match spawn_notice_forwarder(
+                    entry.identity.clone(),
+                    entry.status.clone(),
+                    notices,
+                    sender.clone(),
+                ) {
                     Ok(handle) => entry.forwarder = Some(handle),
                     Err(_) => {
                         // A forwarder can only fail here if the OS refuses a thread; keep the
@@ -410,6 +449,7 @@ impl Drop for ConnectionRegistry {
 
 fn spawn_notice_forwarder(
     identity: Arc<RwLock<RouteIdentity>>,
+    status: Arc<RwLock<ConnectionStatus>>,
     notices: Receiver<Notice>,
     sender: Sender<RoutedNotice>,
 ) -> Result<JoinHandle<()>, ProtocolError> {
@@ -417,6 +457,12 @@ fn spawn_notice_forwarder(
         .name("hermes-notice-route".to_owned())
         .spawn(move || {
             for notice in notices {
+                if matches!(notice, Notice::Closed { .. }) {
+                    *status
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+                        ConnectionStatus::Closed;
+                }
                 let identity = identity
                     .read()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())

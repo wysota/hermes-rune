@@ -28,6 +28,8 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Connection registry lifecycle status (`Ready`/`Closed`), shared notice-driven status updates and
+  profile-preserving per-entry `reconnect`.
 - Extended Settings sections for notification sound, compact keybindings, interface language,
   encrypted backup preference, plugins and usage/billing alerts, stored as non-secret
   preferences with headless UI coverage.
