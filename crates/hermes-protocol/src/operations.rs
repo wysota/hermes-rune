@@ -11,8 +11,9 @@ use crate::client::GatewayClient;
 use crate::error::ProtocolError;
 
 /// One operational module exposed by the gateway.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum OperationalModule {
+    #[default]
     Cron,
     UsageBilling,
     Logs,
@@ -71,6 +72,20 @@ impl OperationalModule {
             Self::Webhooks => "Incoming and outgoing webhooks",
             Self::Inbox => "Delegated messages and async inbox items",
             Self::Starmap => "Session/tool/agent map view",
+        }
+    }
+
+    /// Read/list method used by the generic module view first (gateways may refuse it on older builds).
+    pub fn primary_method(self) -> &'static str {
+        match self {
+            Self::Cron => "cron.list",
+            Self::UsageBilling => "usage.summary",
+            Self::Logs => "logs.list",
+            Self::Capabilities => "runtime.describe",
+            Self::Messaging => "messaging.status",
+            Self::Webhooks => "webhooks.list",
+            Self::Inbox => "inbox.list",
+            Self::Starmap => "starmap.get",
         }
     }
 
@@ -160,6 +175,12 @@ mod tests {
             assert!(!module.title().is_empty());
             assert!(!module.description().is_empty());
             assert!(!module.method_prefixes().is_empty());
+            assert!(
+                module.allows_method(module.primary_method()),
+                "primary method {} outside {} namespace",
+                module.primary_method(),
+                module.id()
+            );
             assert_eq!(operational_module(module.id()), Some(*module));
         }
         assert_eq!(ids.len(), 8);

@@ -11371,6 +11371,12 @@ fn settings_nav_meta(
             "plugins billing usage alerts subscriptions system",
             &glyphs::INFO,
         ),
+        SettingsSection::Operations => (
+            "settings-nav-operations",
+            "Operations",
+            "operations cron schedule usage billing logs maintenance capabilities messaging webhooks inbox starmap modules",
+            &glyphs::INFO,
+        ),
     }
 }
 
@@ -11832,6 +11838,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
         SettingsSection::KeybindingsNotifications,
         SettingsSection::LanguageBackup,
         SettingsSection::PluginsBilling,
+        SettingsSection::Operations,
     ] {
         let (key, label, keywords, glyph) = settings_nav_meta(section);
         if !query.is_empty() && !label.to_lowercase().contains(&query) && !keywords.contains(&query)
@@ -12420,6 +12427,113 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 rows,
                 p,
             )
+        }
+        SettingsSection::Operations => {
+            let mut tabs = row().w_full().flex_wrap().items_center().gap(6.0);
+            for module in hermes_protocol::operational_modules() {
+                let selected = state.operations_module == *module;
+                let id = module.id().to_owned();
+                tabs = tabs.child(
+                    el().key(format!("operations-module-{id}"))
+                        .role("button")
+                        .label(module.title().to_owned())
+                        .focusable(true)
+                        .press_on_return()
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(8.0)
+                        .fill(if selected { p.accent } else { p.panel_alt })
+                        .border(1.0, if selected { p.accent } else { p.border_soft })
+                        .hover_fill(if selected { p.accent } else { p.hover })
+                        .on_press(move |s: &mut State| {
+                            let module =
+                                hermes_protocol::operational_module(&id).unwrap_or_default();
+                            s.select_operations_module(module);
+                        })
+                        .child(
+                            text(module.title().to_owned())
+                                .font(SMALL_STRONG)
+                                .color(if selected { p.accent_text } else { p.text }),
+                        ),
+                );
+            }
+            let mut body = col().w_full().gap(8.0).child(tabs).child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .child(agent_action_button(
+                        "operations-refresh",
+                        "Refresh",
+                        !state.operations_loading && !state.demo,
+                        p,
+                        |s| s.refresh_operations_module(),
+                    ))
+                    .child(
+                        text(format!(
+                            "{} — {}",
+                            state.operations_module.title(),
+                            state.operations_module.description()
+                        ))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text_muted),
+                    ),
+            );
+            if state.operations_loading {
+                body = body.child(
+                    text("Loading operational data…")
+                        .key("operations-loading")
+                        .w_full()
+                        .wrap()
+                        .font(BODY)
+                        .color(p.text_muted),
+                );
+            } else if let Some(error) = &state.operations_error {
+                body = body.child(
+                    text(error.clone())
+                        .key("operations-error")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.danger),
+                );
+            } else if let Some(data) = &state.operations_data {
+                let rendered =
+                    serde_json::to_string_pretty(data).unwrap_or_else(|_| data.to_string());
+                let empty = data.is_null()
+                    || data.as_array().is_some_and(|items| items.is_empty())
+                    || data.as_object().is_some_and(|map| map.is_empty());
+                body = body.child(
+                    text(if empty {
+                        "No data reported by this module.".to_owned()
+                    } else {
+                        clip(&rendered, 6000)
+                    })
+                    .key(if empty {
+                        "operations-empty"
+                    } else {
+                        "operations-content"
+                    })
+                    .w_full()
+                    .wrap()
+                    .selectable(true)
+                    .font(CODE)
+                    .color(p.text_muted),
+                );
+            } else {
+                body = body.child(
+                    text("Press Refresh to load this module.")
+                        .key("operations-empty")
+                        .w_full()
+                        .wrap()
+                        .font(BODY)
+                        .color(p.text_faint),
+                );
+            }
+            settings_card("settings-card-operations", "Operations", vec![body], p)
         }
         SettingsSection::Privacy => {
             let prefs_path = crate::preferences::default_path()

@@ -42,7 +42,7 @@ use hermes_protocol::{
     ConfigSetReceipt, ConnectionRegistry, ContextBreakdownResult, DEFAULT_LOGIN_TIMEOUT,
     DetachedHold, Endpoint, Entry, FileAttachResult, GatewayClient, GatewayEvent,
     LocalGatewayAccess, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
-    ModelOptionsResult, ModelProvider, Notice, ProfileModelPin, ProfileRow,
+    ModelOptionsResult, ModelProvider, Notice, OperationalModule, ProfileModelPin, ProfileRow,
     ProfilesConfigureResult, ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult,
     ProfilesListResult, ProfilesSetAssetResult, PromptHistoryListResult, PromptReceiptResult,
     PromptRecheckDetachedHoldResult, PromptSubmitResult, ProtocolError, RemoteAuthInfo,
@@ -58,9 +58,9 @@ use hermes_protocol::{
     flatten_project_sessions, import_hermes_session_with_headers, is_supported_server_request,
     list_local_gateway_sessions, list_remote_sessions_for_profile_with_headers,
     normalize_remote_headers, oauth_session_from_tokens_with_headers, open_browser,
-    probe_remote_auth_with_headers, profile_rest_request, read_gateway_media_for, resolve_target,
-    search_gateway_sessions, server_request_answer, sign_in_remote_with_provider_with_headers,
-    start_native_login,
+    probe_remote_auth_with_headers, profile_rest_request, read_gateway_media_for,
+    request_operation, resolve_target, search_gateway_sessions, server_request_answer,
+    sign_in_remote_with_provider_with_headers, start_native_login,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -469,6 +469,7 @@ pub enum SettingsSection {
     KeybindingsNotifications,
     LanguageBackup,
     PluginsBilling,
+    Operations,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1172,6 +1173,11 @@ pub struct State {
     pub plugins_enabled: bool,
     pub usage_alerts: bool,
     pub cloud_region: String,
+    pub operations_module: OperationalModule,
+    pub operations_loading: bool,
+    pub operations_error: Option<String>,
+    pub operations_data: Option<Value>,
+    operations_seq: u64,
     demo_agent_souls: HashMap<String, String>,
     pub avatar_photos: crate::media::MediaStore,
     // ── model / provider picker ─────────────────────────────────────────────────────────────
@@ -1296,6 +1302,39 @@ fn run_gateway_slash_command(
                 .and_then(|value| parse_value::<SlashExecResult>(value, "command.dispatch"))
         }
         Err(error) => Err(error),
+    }
+}
+
+/// Recursively mask fields that look like credentials before rendering operational module data.
+fn redact_operation_value(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                let lower = key.to_ascii_lowercase();
+                if [
+                    "token",
+                    "secret",
+                    "password",
+                    "authorization",
+                    "cookie",
+                    "api_key",
+                    "apikey",
+                ]
+                .iter()
+                .any(|needle| lower.contains(needle))
+                {
+                    *item = Value::String("••••".to_owned());
+                } else {
+                    redact_operation_value(item);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                redact_operation_value(item);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1519,6 +1558,11 @@ impl State {
             plugins_enabled: true,
             usage_alerts: true,
             cloud_region: "gateway".to_owned(),
+            operations_module: OperationalModule::default(),
+            operations_loading: false,
+            operations_error: None,
+            operations_data: None,
+            operations_seq: 0,
             demo_agent_souls: HashMap::new(),
             avatar_photos: crate::media::MediaStore::default(),
             model_providers: Vec::new(),
@@ -2004,12 +2048,82 @@ impl State {
         self.settings_model_search = TextEdit::new("");
     }
 
+    /// Select an operational module in the Settings → Operations view and load its read model.
+    pub fn select_operations_module(&mut self, module: OperationalModule) {
+        self.operations_module = module;
+        self.refresh_operations_module();
+    }
+
+    /// Fetch the selected operational module through the guarded `request_operation` helper.
+    pub fn refresh_operations_module(&mut self) {
+        let module = self.operations_module;
+        if self.demo {
+            self.operations_loading = false;
+            self.operations_error = None;
+            self.operations_data = Some(json!({
+                "module": module.id(),
+                "demo": true,
+                "status": "fixture"
+            }));
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            self.operations_error =
+                Some("Connect to a gateway to load operational modules.".to_owned());
+            return;
+        };
+        self.operations_seq = self.operations_seq.wrapping_add(1);
+        let seq = self.operations_seq;
+        let generation = self.connect_gen;
+        self.operations_loading = true;
+        self.operations_error = None;
+        self.operations_data = None;
+        let method = module.primary_method();
+        let _ = rune::task::spawn("hermes operational module", move || {
+            let result = request_operation(&client, module, method, json!({}));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.operations_seq != seq {
+                    return;
+                }
+                s.operations_loading = false;
+                match result {
+                    Ok(mut value) => {
+                        redact_operation_value(&mut value);
+                        s.operations_data = Some(value);
+                        s.operations_error = None;
+                    }
+                    Err(error) if error.is_method_not_found() => {
+                        s.operations_data = None;
+                        s.operations_error = Some(format!(
+                            "This gateway does not provide the `{method}` operational method."
+                        ));
+                    }
+                    Err(error) => {
+                        s.operations_data = None;
+                        s.operations_error = Some(format!(
+                            "Could not load {}: {}",
+                            module.title(),
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
     pub fn set_settings_section(&mut self, section: SettingsSection) {
         self.settings_section = section;
         self.settings_model_open = false;
         self.settings_model_search = TextEdit::new("");
         if section == SettingsSection::Connection {
             self.sync_connection_headers_draft();
+        }
+        if section == SettingsSection::Operations
+            && self.operations_data.is_none()
+            && !self.operations_loading
+        {
+            self.refresh_operations_module();
         }
     }
 
@@ -16306,6 +16420,29 @@ mod tests {
         state.sign_in.as_mut().unwrap().oauth_cancel = Some(second.clone());
         assert!(!oauth_attempt_current(&state, generation, &first));
         assert!(oauth_attempt_current(&state, generation, &second));
+    }
+
+    #[test]
+    fn operational_module_selection_demo_and_redaction() {
+        let mut state = State::demo_scene("empty");
+        state.select_operations_module(OperationalModule::Starmap);
+        assert_eq!(state.operations_module, OperationalModule::Starmap);
+        assert!(state.operations_data.is_some());
+        assert!(state.operations_error.is_none());
+
+        let mut value = json!({
+            "session": {"api_key": "secret-1", "title": "Visible"},
+            "items": [{"refresh_token": "secret-2", "name": "cron"}],
+            "safe": "ok"
+        });
+        super::redact_operation_value(&mut value);
+        assert_eq!(value["session"]["api_key"], "••••");
+        assert_eq!(value["items"][0]["refresh_token"], "••••");
+        assert_eq!(value["session"]["title"], "Visible");
+        assert_eq!(value["items"][0]["name"], "cron");
+        assert_eq!(value["safe"], "ok");
+        assert!(!value.to_string().contains("secret-1"));
+        assert!(!value.to_string().contains("secret-2"));
     }
 
     #[test]

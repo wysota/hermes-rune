@@ -483,6 +483,43 @@ fn device_code_signin_card_renders_code_link_and_cancel() {
 }
 
 #[test]
+fn settings_operations_view_lists_all_modules_and_states() {
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.settings_section = crate::state::SettingsSection::Operations;
+    state.refresh_operations_module();
+    let mut rt = runtime(state, true);
+    assert!(rt.find("settings-card-operations").is_some());
+    assert!(rt.find("operations-refresh").is_some());
+    for module in hermes_protocol::operational_modules() {
+        let key = format!("operations-module-{}", module.id());
+        assert!(rt.find(&key).is_some(), "missing `{key}`");
+    }
+    assert!(rt.find("operations-content").is_some());
+
+    click(&mut rt, "operations-module-webhooks");
+    assert_eq!(
+        rt.state.operations_module,
+        hermes_protocol::OperationalModule::Webhooks
+    );
+    assert!(rt.find("operations-content").is_some());
+
+    let mut loading = State::demo_scene("empty");
+    loading.settings_open = true;
+    loading.settings_section = crate::state::SettingsSection::Operations;
+    loading.operations_loading = true;
+    let rt = runtime(loading, true);
+    assert!(rt.find("operations-loading").is_some());
+
+    let mut failed = State::demo_scene("empty");
+    failed.settings_open = true;
+    failed.settings_section = crate::state::SettingsSection::Operations;
+    failed.operations_error = Some("gateway refused".to_owned());
+    let rt = runtime(failed, true);
+    assert!(rt.find("operations-error").is_some());
+}
+
+#[test]
 fn server_request_card_renders_and_submits_from_the_ui() {
     let mut state = State::demo_scene("empty");
     state.selected = Some("demo-rust".to_owned());

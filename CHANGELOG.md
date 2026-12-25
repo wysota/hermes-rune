@@ -48,9 +48,10 @@ GitHub and shown inside the app are extracted from the matching version section.
 - Connection registry entries now expose credential-free profile metadata (REST origin, local
   HTTP availability and remote-session reference) and helpers for profile-scoped REST/media
   routing without storing or logging secrets.
-- Operational-module protocol foundation: typed catalog for cron, usage/billing, logs, capabilities,
-  messaging, webhooks, inbox and starmap plus namespace-guarded RPC routing through the existing
-  authenticated gateway transport and unit tests.
+- Operations view in Settings with tabs for cron, usage/billing, logs, capabilities, messaging,
+  webhooks, inbox and starmap; namespace-guarded RPC routing through the existing authenticated
+  transport, loading/empty/error states, redacted credential-like fields, headless UI tests and
+  protocol unit tests.
 - Device-code sign-in card for Hermes Portal/cloud gateways with user code, verification link,
   polling/cancel, in-memory session installation and Gateway / Nous Portal endpoint selection
   persisted as a safe non-secret region preference.
