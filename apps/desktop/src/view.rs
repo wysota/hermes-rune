@@ -11257,6 +11257,24 @@ fn settings_nav_meta(
             "privacy data cache media reset preferences file secrets tokens",
             &glyphs::LOCK,
         ),
+        SettingsSection::KeybindingsNotifications => (
+            "settings-nav-keybindings",
+            "Keybindings & notifications",
+            "keybindings keyboard shortcuts sound notifications alerts",
+            &glyphs::STAR,
+        ),
+        SettingsSection::LanguageBackup => (
+            "settings-nav-language",
+            "Language & backup",
+            "language locale polish english backup vault export encrypted",
+            &glyphs::INFO,
+        ),
+        SettingsSection::PluginsBilling => (
+            "settings-nav-plugins-billing",
+            "Plugins & billing",
+            "plugins billing usage alerts subscriptions system",
+            &glyphs::INFO,
+        ),
     }
 }
 
@@ -11715,6 +11733,9 @@ fn settings_popup(state: &State, p: &Palette) -> El {
         SettingsSection::Models,
         SettingsSection::Updates,
         SettingsSection::Privacy,
+        SettingsSection::KeybindingsNotifications,
+        SettingsSection::LanguageBackup,
+        SettingsSection::PluginsBilling,
     ] {
         let (key, label, keywords, glyph) = settings_nav_meta(section);
         if !query.is_empty() && !label.to_lowercase().contains(&query) && !keywords.contains(&query)
@@ -12134,6 +12155,175 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 .gap(18.0)
                 .child(settings_card("settings-card-updates", "Updates", rows, p))
                 .child(settings_changelog_card(state, p))
+        }
+        SettingsSection::KeybindingsNotifications => {
+            let rows = vec![
+                settings_row(
+                    "Notification sound",
+                    "Play a subtle sound for approvals and completion alerts (safe preference only).",
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(settings_choice_button(
+                            "settings-notify-sound-on",
+                            "On",
+                            state.notification_sound,
+                            p,
+                            |s| s.set_notification_sound(true),
+                        ))
+                        .child(settings_choice_button(
+                            "settings-notify-sound-off",
+                            "Off",
+                            !state.notification_sound,
+                            p,
+                            |s| s.set_notification_sound(false),
+                        )),
+                    p,
+                ),
+                settings_row(
+                    "Compact keybindings",
+                    "Prefer compact shortcut hints where supported.",
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(settings_choice_button(
+                            "settings-keybindings-compact",
+                            "Compact",
+                            state.compact_keybindings,
+                            p,
+                            |s| s.set_compact_keybindings(true),
+                        ))
+                        .child(settings_choice_button(
+                            "settings-keybindings-full",
+                            "Full",
+                            !state.compact_keybindings,
+                            p,
+                            |s| s.set_compact_keybindings(false),
+                        )),
+                    p,
+                ),
+            ];
+            settings_card(
+                "settings-card-keybindings",
+                "Keybindings & notifications",
+                rows,
+                p,
+            )
+        }
+        SettingsSection::LanguageBackup => {
+            let rows = vec![
+                settings_row(
+                    "Language",
+                    "Interface language preference (system follows the OS).",
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(settings_choice_button(
+                            "settings-locale-system",
+                            "System",
+                            state.locale == "system",
+                            p,
+                            |s| s.set_locale("system"),
+                        ))
+                        .child(settings_choice_button(
+                            "settings-locale-en",
+                            "English",
+                            state.locale == "en",
+                            p,
+                            |s| s.set_locale("en"),
+                        ))
+                        .child(settings_choice_button(
+                            "settings-locale-pl",
+                            "Polski",
+                            state.locale == "pl",
+                            p,
+                            |s| s.set_locale("pl"),
+                        )),
+                    p,
+                ),
+                settings_row(
+                    "Encrypted backup / vault",
+                    "Prefer encrypted local backups; secrets never enter preferences.json.",
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(settings_choice_button(
+                            "settings-backup-encrypted-on",
+                            "Encrypted",
+                            state.backup_encrypted,
+                            p,
+                            |s| s.set_backup_encrypted(true),
+                        ))
+                        .child(settings_choice_button(
+                            "settings-backup-encrypted-off",
+                            "Plain",
+                            !state.backup_encrypted,
+                            p,
+                            |s| s.set_backup_encrypted(false),
+                        )),
+                    p,
+                ),
+            ];
+            settings_card(
+                "settings-card-language-backup",
+                "Language & backup",
+                rows,
+                p,
+            )
+        }
+        SettingsSection::PluginsBilling => {
+            let rows = vec![
+                settings_row(
+                    "Plugins",
+                    "Allow gateway plugin commands and desktop plugin requests.",
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(settings_choice_button(
+                            "settings-plugins-on",
+                            "Enabled",
+                            state.plugins_enabled,
+                            p,
+                            |s| s.set_plugins_enabled(true),
+                        ))
+                        .child(settings_choice_button(
+                            "settings-plugins-off",
+                            "Disabled",
+                            !state.plugins_enabled,
+                            p,
+                            |s| s.set_plugins_enabled(false),
+                        )),
+                    p,
+                ),
+                settings_row(
+                    "Usage & billing alerts",
+                    "Show budget and subscription usage alerts (credentials stay in memory).",
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(settings_choice_button(
+                            "settings-usage-alerts-on",
+                            "On",
+                            state.usage_alerts,
+                            p,
+                            |s| s.set_usage_alerts(true),
+                        ))
+                        .child(settings_choice_button(
+                            "settings-usage-alerts-off",
+                            "Off",
+                            !state.usage_alerts,
+                            p,
+                            |s| s.set_usage_alerts(false),
+                        )),
+                    p,
+                ),
+            ];
+            settings_card(
+                "settings-card-plugins-billing",
+                "Plugins & billing",
+                rows,
+                p,
+            )
         }
         SettingsSection::Privacy => {
             let prefs_path = crate::preferences::default_path()

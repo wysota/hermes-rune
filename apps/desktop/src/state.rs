@@ -466,6 +466,9 @@ pub enum SettingsSection {
     Models,
     Updates,
     Privacy,
+    KeybindingsNotifications,
+    LanguageBackup,
+    PluginsBilling,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1145,6 +1148,12 @@ pub struct State {
     pub agent_manage_busy: bool,
     agent_manage_seq: u64,
     pub default_profile: Option<String>,
+    pub notification_sound: bool,
+    pub compact_keybindings: bool,
+    pub locale: String,
+    pub backup_encrypted: bool,
+    pub plugins_enabled: bool,
+    pub usage_alerts: bool,
     demo_agent_souls: HashMap<String, String>,
     pub avatar_photos: crate::media::MediaStore,
     // ── model / provider picker ─────────────────────────────────────────────────────────────
@@ -1484,6 +1493,12 @@ impl State {
             agent_manage_busy: false,
             agent_manage_seq: 0,
             default_profile: None,
+            notification_sound: true,
+            compact_keybindings: false,
+            locale: "system".to_owned(),
+            backup_encrypted: true,
+            plugins_enabled: true,
+            usage_alerts: true,
             demo_agent_souls: HashMap::new(),
             avatar_photos: crate::media::MediaStore::default(),
             model_providers: Vec::new(),
@@ -1860,6 +1875,12 @@ impl State {
             self.service_tier = if fast { "priority" } else { "normal" }.to_owned();
         }
         self.tool_action_preview_mode = prefs.tool_action_preview;
+        self.notification_sound = prefs.notification_sound;
+        self.compact_keybindings = prefs.compact_keybindings;
+        self.locale = prefs.locale;
+        self.backup_encrypted = prefs.backup_encrypted;
+        self.plugins_enabled = prefs.plugins_enabled;
+        self.usage_alerts = prefs.usage_alerts;
         self.updater.set_auto_check_pref(prefs.auto_check);
     }
 
@@ -1879,6 +1900,12 @@ impl State {
             self.updater.auto_check,
         );
         prefs.last_seen_version = self.last_seen_version.clone();
+        prefs.notification_sound = self.notification_sound;
+        prefs.compact_keybindings = self.compact_keybindings;
+        prefs.locale = self.locale.clone();
+        prefs.backup_encrypted = self.backup_encrypted;
+        prefs.plugins_enabled = self.plugins_enabled;
+        prefs.usage_alerts = self.usage_alerts;
         let _ = crate::preferences::save(&prefs);
     }
 
@@ -2374,6 +2401,41 @@ impl State {
         self.media_players.clear();
         self.sync_media();
         self.note = Some(format!("Cleared {items} cached media item(s)."));
+    }
+
+    pub fn set_notification_sound(&mut self, enabled: bool) {
+        self.notification_sound = enabled;
+        self.persist_preferences();
+    }
+
+    pub fn set_compact_keybindings(&mut self, enabled: bool) {
+        self.compact_keybindings = enabled;
+        self.persist_preferences();
+    }
+
+    pub fn set_locale(&mut self, locale: &str) {
+        self.locale = match locale.trim() {
+            "en" => "en",
+            "pl" => "pl",
+            _ => "system",
+        }
+        .to_owned();
+        self.persist_preferences();
+    }
+
+    pub fn set_backup_encrypted(&mut self, enabled: bool) {
+        self.backup_encrypted = enabled;
+        self.persist_preferences();
+    }
+
+    pub fn set_plugins_enabled(&mut self, enabled: bool) {
+        self.plugins_enabled = enabled;
+        self.persist_preferences();
+    }
+
+    pub fn set_usage_alerts(&mut self, enabled: bool) {
+        self.usage_alerts = enabled;
+        self.persist_preferences();
     }
 
     pub fn reset_saved_preferences(&mut self) {
@@ -15053,6 +15115,7 @@ mod tests {
             tool_action_preview: crate::preferences::ToolActionPreview::Inline,
             auto_check: true,
             last_seen_version: Some("0.1.0".to_owned()),
+            ..crate::preferences::Preferences::default()
         });
         assert_eq!(state.last_seen_version.as_deref(), Some("0.1.0"));
         assert_eq!(

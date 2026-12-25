@@ -53,10 +53,30 @@ pub struct Preferences {
     /// Last Hermes Rune version the user has seen, used to announce changes after an update.
     #[serde(default)]
     pub last_seen_version: Option<String>,
+    #[serde(default = "default_true")]
+    pub notification_sound: bool,
+    #[serde(default)]
+    pub compact_keybindings: bool,
+    #[serde(default = "default_locale")]
+    pub locale: String,
+    #[serde(default = "default_true")]
+    pub backup_encrypted: bool,
+    #[serde(default = "default_true")]
+    pub plugins_enabled: bool,
+    #[serde(default = "default_true")]
+    pub usage_alerts: bool,
 }
 
 pub fn default_auto_check() -> bool {
     true
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_locale() -> String {
+    "system".to_owned()
 }
 
 impl Default for Preferences {
@@ -71,6 +91,12 @@ impl Default for Preferences {
             tool_action_preview: ToolActionPreview::default(),
             auto_check: default_auto_check(),
             last_seen_version: None,
+            notification_sound: true,
+            compact_keybindings: false,
+            locale: "system".to_owned(),
+            backup_encrypted: true,
+            plugins_enabled: true,
+            usage_alerts: true,
         }
     }
 }
@@ -104,6 +130,12 @@ impl Preferences {
             tool_action_preview,
             auto_check,
             last_seen_version: None,
+            notification_sound: true,
+            compact_keybindings: false,
+            locale: "system".to_owned(),
+            backup_encrypted: true,
+            plugins_enabled: true,
+            usage_alerts: true,
         }
     }
 }
@@ -206,6 +238,7 @@ mod tests {
             tool_action_preview: ToolActionPreview::Inline,
             auto_check: false,
             last_seen_version: Some("0.1.0".to_owned()),
+            ..Preferences::default()
         };
         save_to(&path, &prefs).expect("save");
         assert_eq!(load_from(&path), prefs);

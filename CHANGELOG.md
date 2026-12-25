@@ -27,6 +27,9 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Extended Settings sections for notification sound, compact keybindings, interface language,
+  encrypted backup preference, plugins and usage/billing alerts, stored as non-secret
+  preferences with headless UI coverage.
 - Markdown transcript support for GFM task-list checkboxes, indented nested lists, footnote
   definition blocks, mermaid fenced blocks and literal-safe HTML text.
 - Connection registry entries now expose credential-free profile metadata (REST origin, local

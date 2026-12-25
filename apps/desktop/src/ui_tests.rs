@@ -4635,6 +4635,31 @@ fn scroll_right_sidebar_to(rt: &mut Runtime<State>, key: &str) {
 }
 
 #[test]
+fn settings_expose_keybindings_language_backup_plugins_and_billing() {
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    let mut rt = runtime(state, true);
+    click(&mut rt, "settings-nav-keybindings");
+    assert!(rt.find("settings-card-keybindings").is_some());
+    click(&mut rt, "settings-notify-sound-off");
+    assert!(!rt.state.notification_sound);
+
+    click(&mut rt, "settings-nav-language");
+    assert!(rt.find("settings-card-language-backup").is_some());
+    click(&mut rt, "settings-locale-pl");
+    assert_eq!(rt.state.locale, "pl");
+    click(&mut rt, "settings-backup-encrypted-off");
+    assert!(!rt.state.backup_encrypted);
+
+    click(&mut rt, "settings-nav-plugins-billing");
+    assert!(rt.find("settings-card-plugins-billing").is_some());
+    click(&mut rt, "settings-plugins-off");
+    assert!(!rt.state.plugins_enabled);
+    click(&mut rt, "settings-usage-alerts-off");
+    assert!(!rt.state.usage_alerts);
+}
+
+#[test]
 fn chat_image_context_menu_adds_and_closes_sidebar_image_tab() {
     let mut rt = runtime(State::demo_scene("media"), true);
     let entry_id = rt.state.timeline.entries()[1].id.clone();
