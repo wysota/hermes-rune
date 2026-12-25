@@ -59,6 +59,14 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Sidebar multi-select mode (`Select sessions` → checkboxes/row toggle, select-all/clear and a
+  selected count): bulk **Archive**, **Export** (combined Markdown file) and **Delete** actions.
+  Delete requires an inline confirmation with the selected count; each session gets its own
+  outcome line and partial failures stay selected with a per-session error while successful
+  sessions are still archived/deleted/exported. Selection is scoped strictly to the active
+  profile's loaded sessions and clears on profile switch, session change, new chat, archive view
+  or connection change; headless UI and state tests cover the bar, confirmation, demo mutations,
+  export file contents and partial-failure reporting.
 - Settings → Operations now has a dedicated Cron panel (`cron-panel`) rendering `cron.list`
   jobs structurally: name, schedule/frequency, next and last run, status/paused/disabled, last
   result and prompt preview, with a `cron-summary` count and explicit `cron-empty` state; demo

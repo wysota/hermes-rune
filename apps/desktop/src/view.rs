@@ -2225,6 +2225,26 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
         .w_full(),
     );
 
+    let bulk_toggle = if state.session_archive_view {
+        el()
+    } else {
+        row().w_full().px(12.0).pt(4.0).child(
+            button(
+                "session-bulk-toggle",
+                if state.session_bulk_mode {
+                    "Done selecting"
+                } else {
+                    "Select sessions"
+                },
+                p,
+                ButtonKind::Secondary,
+                archive_enabled && !state.session_bulk_busy,
+                |s| s.toggle_session_bulk_mode(),
+            )
+            .w_full(),
+        )
+    };
+
     let mut list = col().key("session-list").w_full().gap(3.0).px(10.0).py(4.0);
     if state.session_archive_view {
         if state.archived_sessions_loading && state.archived_sessions.is_empty() {
@@ -2303,6 +2323,9 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
             );
         }
     } else {
+        if state.session_bulk_mode {
+            list = list.child(session_bulk_bar(state, p));
+        }
         let visible = state.visible_sessions();
         if visible.is_empty() {
             let searching = !state.session_search.text.trim().is_empty();
@@ -2393,7 +2416,8 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
                 .child(profile_pill(state, p)),
         )
         .child(new_chat)
-        .child(archive_toggle);
+        .child(archive_toggle)
+        .child(bulk_toggle);
 
     let mut search_section = col().key("session-search-section").w_full();
     if !state.session_archive_view {
@@ -2571,6 +2595,177 @@ fn archived_restore_panel(p: &Palette) -> El {
         )
 }
 
+fn session_bulk_bar(state: &State, p: &Palette) -> El {
+    let count = state.session_bulk_selected_count();
+    let busy = state.session_bulk_busy;
+    let can_act = count > 0 && !busy && !state.session_bulk_confirm_delete;
+    let all_selected = state.all_bulk_sessions_selected();
+    let mut bar = col()
+        .key("session-bulk-bar")
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .px(4.0)
+        .py(6.0)
+        .radius(9.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    text(format!("{count} selected"))
+                        .key("session-bulk-count")
+                        .grow(1.0)
+                        .font(SMALL_STRONG)
+                        .color(p.text),
+                )
+                .child(
+                    mini_action_button(
+                        "session-bulk-select-all",
+                        if all_selected { "Clear" } else { "Select all" },
+                        p,
+                    )
+                    .on_press(|s: &mut State| s.toggle_all_bulk_sessions()),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap(5.0)
+                .child(agent_action_button(
+                    "session-bulk-archive",
+                    "Archive",
+                    can_act,
+                    p,
+                    |s| s.bulk_archive_selected(),
+                ))
+                .child(if can_act {
+                    mini_action_button("session-bulk-export", "Export", p).on_press(
+                        |_: &mut State, tx: &mut rune::Tx| {
+                            let options = FileDialogOptions {
+                                title: "Export selected sessions".into(),
+                                file_name: Some("sessions-export.md".into()),
+                                confirm_label: Some("Export".into()),
+                                ..Default::default()
+                            };
+                            tx.save_file(options, move |s: &mut State, result, tx| match result {
+                                Ok(Some(path)) => {
+                                    s.bulk_export_selected_to_path(&path);
+                                    tx.instant();
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    s.session_bulk_status =
+                                        Some(format!("Export dialog unavailable: {error}"));
+                                    tx.instant();
+                                }
+                            });
+                        },
+                    )
+                } else {
+                    mini_action_button("session-bulk-export", "Export", p).disabled(true)
+                })
+                .child(agent_action_button(
+                    "session-bulk-delete",
+                    "Delete",
+                    can_act,
+                    p,
+                    |s| s.request_bulk_delete_selected(),
+                )),
+        );
+    if state.session_bulk_confirm_delete {
+        bar = bar.child(
+            col()
+                .key("session-bulk-confirm-delete")
+                .w_full()
+                .min_w(0.0)
+                .gap(5.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(p.danger_bg)
+                .border(1.0, p.danger)
+                .child(
+                    text(format!(
+                        "Delete {count} selected session(s)? This cannot be undone."
+                    ))
+                    .w_full()
+                    .wrap()
+                    .font(SMALL_STRONG)
+                    .color(p.danger),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(5.0)
+                        .child(
+                            mini_action_button(
+                                "session-bulk-confirm-delete-execute",
+                                &format!("Delete {count}"),
+                                p,
+                            )
+                            .on_press(|s: &mut State| s.confirm_bulk_delete_selected()),
+                        )
+                        .child(
+                            mini_action_button("session-bulk-confirm-delete-cancel", "Cancel", p)
+                                .on_press(|s: &mut State| s.cancel_bulk_delete_selected()),
+                        ),
+                )
+                .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.cancel_bulk_delete_selected()),
+        );
+    }
+    if let Some(status) = &state.session_bulk_status {
+        bar = bar.child(
+            text(status.clone())
+                .key("session-bulk-status")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(
+                    if state
+                        .session_bulk_results
+                        .iter()
+                        .any(|result| result.error.is_some())
+                    {
+                        p.danger
+                    } else {
+                        p.text_muted
+                    },
+                ),
+        );
+    }
+    for (index, result) in state.session_bulk_results.iter().enumerate() {
+        let line = match &result.error {
+            Some(error) => format!(
+                "{} ({}): failed — {}",
+                result.title, result.session_id, error
+            ),
+            None => format!("{} ({}): ok", result.title, result.session_id),
+        };
+        bar = bar.child(
+            text(clip(&line, 240))
+                .key(format!("session-bulk-result-{index}"))
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(if result.error.is_some() {
+                    p.danger
+                } else {
+                    p.text_faint
+                }),
+        );
+    }
+    bar
+}
+
 fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, dark: bool) -> El {
     let selected = state.selected.as_deref() == Some(session.id.as_str());
     // Gateway list rows mark any session active in the last 300s via `is_active`; that heuristic
@@ -2583,6 +2778,8 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, d
     let id = session.id.clone();
     let source_badge = crate::session_source::messaging_badge(&session.source);
     let pinned = state.is_session_pinned(&session.id);
+    let bulk_mode = state.session_bulk_mode;
+    let bulk_selected = state.is_session_bulk_selected(&session.id);
     let mut meta = if pinned {
         format!("Pinned · {} messages", session.message_count)
     } else {
@@ -2684,7 +2881,17 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, d
             .child(session_meta_row(index, source_badge, &meta, p));
     }
     if enabled && !renaming {
-        main = main.on_press(move |s: &mut State| s.select_session(&id));
+        if bulk_mode {
+            let toggle_id = id.clone();
+            main = main
+                .role("checkbox")
+                .label(format!("Select session {title}"))
+                .checked(bulk_selected)
+                .on_press(move |s: &mut State| s.toggle_session_bulk_selection(&toggle_id));
+        } else {
+            let open_id = id.clone();
+            main = main.on_press(move |s: &mut State| s.select_session(&open_id));
+        }
     } else if !enabled && !renaming {
         main = main.disabled(true);
     }
@@ -2693,13 +2900,49 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, d
         .w_full()
         .items_center()
         .gap(4.0)
-        .pl(10.0)
+        .pl(if bulk_mode { 6.0 } else { 10.0 })
         .pr(5.0)
         .radius(9.0)
         .fill(fill)
-        .border(1.0, if selected { p.border } else { p.sidebar })
-        .child(main);
-    if selected && enabled && !renaming && !state.busy {
+        .border(1.0, if selected { p.border } else { p.sidebar });
+    if bulk_mode {
+        let check_id = id.clone();
+        card = card.child(
+            row()
+                .key(format!("session-bulk-check-{index}"))
+                .role("checkbox")
+                .label(format!("Select {title}"))
+                .checked(bulk_selected)
+                .focusable(true)
+                .press_on_return()
+                .size(24.0, 24.0)
+                .center()
+                .radius(6.0)
+                .fill(if bulk_selected {
+                    p.accent_soft
+                } else {
+                    p.panel
+                })
+                .border(
+                    1.0,
+                    if bulk_selected {
+                        p.accent
+                    } else {
+                        p.border_soft
+                    },
+                )
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .on_press(move |s: &mut State| s.toggle_session_bulk_selection(&check_id))
+                .child(
+                    text(if bulk_selected { "✓" } else { "" })
+                        .font(SMALL_STRONG)
+                        .color(p.accent),
+                ),
+        );
+    }
+    card = card.child(main);
+    if !bulk_mode && selected && enabled && !renaming && !state.busy {
         let open = state.session_menu_open;
         card = card.child(
             row()

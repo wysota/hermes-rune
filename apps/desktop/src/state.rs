@@ -981,6 +981,21 @@ pub struct ImageContextMenu {
     pub diagram: bool,
 }
 
+/// One per-session result of a bulk sidebar action (partial failures stay visible).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BulkSessionOutcome {
+    pub session_id: String,
+    pub title: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+enum BulkSessionAction {
+    Archive,
+    Delete,
+    Export(PathBuf),
+}
+
 /// Per-profile UI workspace kept in memory so switching profiles does not discard session
 /// list/selection, transcript, draft, models, approval/clarify/queue/server-request cards,
 /// session panels, errors or routing metadata.
@@ -1158,6 +1173,14 @@ pub struct State {
     pub confirm_restore_session: Option<String>,
     /// Archived session currently being restored on the gateway.
     pub restoring_archived: Option<String>,
+    /// Sidebar multi-select mode (bulk actions operate only on the active profile's sessions).
+    pub session_bulk_mode: bool,
+    pub session_bulk_selected: Vec<String>,
+    pub session_bulk_busy: bool,
+    pub session_bulk_confirm_delete: bool,
+    pub session_bulk_status: Option<String>,
+    pub session_bulk_results: Vec<BulkSessionOutcome>,
+    session_bulk_seq: u64,
     pub selected: Option<String>,
     /// Runtime id the gateway uses in events; differs from the durable session id.
     pub runtime_session: Option<String>,
@@ -1708,6 +1731,13 @@ impl State {
             archived_sessions_seq: 0,
             confirm_restore_session: None,
             restoring_archived: None,
+            session_bulk_mode: false,
+            session_bulk_selected: Vec::new(),
+            session_bulk_busy: false,
+            session_bulk_confirm_delete: false,
+            session_bulk_status: None,
+            session_bulk_results: Vec::new(),
+            session_bulk_seq: 0,
             selected: None,
             runtime_session: None,
             execution_generation: None,
@@ -2500,6 +2530,7 @@ impl State {
         self.loading_history = false;
         self.loading_more_sessions = false;
         self.session_archive_view = false;
+        self.clear_session_bulk_state();
         self.archived_sessions.clear();
         self.archived_sessions_total = 0;
         self.archived_sessions_loading = false;
@@ -8023,6 +8054,7 @@ impl State {
         }
         self.client = None;
         self.connection_instance = None;
+        self.clear_session_bulk_state();
         self.phase = Phase::Connecting;
         self.host = "Connecting…".to_owned();
         self.error = None;
@@ -9535,6 +9567,7 @@ impl State {
         if self.phase != Phase::Ready && !self.demo {
             return;
         }
+        self.clear_session_bulk_state();
         self.session_archive_view = !self.session_archive_view;
         self.session_menu_open = false;
         self.confirm_delete = None;
@@ -10290,6 +10323,7 @@ impl State {
         }
         self.busy = false;
         self.can_stop = false;
+        self.clear_session_bulk_selection();
         self.close_completions();
         self.pending_approval = None;
         self.clear_clarify_prompts();
@@ -10423,6 +10457,7 @@ impl State {
         self.reconnect_attempt = 0;
         self.auto_reconnect = false;
         self.session_archive_view = false;
+        self.clear_session_bulk_state();
         self.confirm_restore_session = None;
         self.pending_branch_message = None;
         self.branch_busy = false;
@@ -10867,6 +10902,416 @@ impl State {
             return;
         }
         self.start_session_action(SessionAction::Archive(true));
+    }
+
+    pub fn clear_session_bulk_state(&mut self) {
+        self.session_bulk_mode = false;
+        self.session_bulk_selected.clear();
+        self.session_bulk_busy = false;
+        self.session_bulk_confirm_delete = false;
+        self.session_bulk_status = None;
+        self.session_bulk_results.clear();
+        self.session_bulk_seq = self.session_bulk_seq.wrapping_add(1);
+    }
+
+    pub fn toggle_session_bulk_mode(&mut self) {
+        if self.session_bulk_busy || self.session_archive_view {
+            return;
+        }
+        self.session_bulk_mode = !self.session_bulk_mode;
+        self.session_bulk_selected.clear();
+        self.session_bulk_confirm_delete = false;
+        self.session_bulk_status = None;
+        self.session_bulk_results.clear();
+        if self.session_bulk_mode {
+            self.session_menu_open = false;
+            self.confirm_delete = None;
+            self.rename_open = false;
+        }
+    }
+
+    pub fn is_session_bulk_selected(&self, id: &str) -> bool {
+        self.session_bulk_selected
+            .iter()
+            .any(|selected| selected == id)
+    }
+
+    pub fn session_bulk_selected_count(&self) -> usize {
+        self.session_bulk_selected
+            .iter()
+            .filter(|id| self.sessions.iter().any(|row| row.id == **id))
+            .count()
+    }
+
+    pub fn session_bulk_selected_ids(&self) -> Vec<String> {
+        self.sessions
+            .iter()
+            .filter(|row| self.is_session_bulk_selected(&row.id))
+            .map(|row| row.id.clone())
+            .collect()
+    }
+
+    pub fn all_bulk_sessions_selected(&self) -> bool {
+        !self.sessions.is_empty()
+            && self
+                .sessions
+                .iter()
+                .all(|row| self.is_session_bulk_selected(&row.id))
+    }
+
+    pub fn toggle_session_bulk_selection(&mut self, id: &str) {
+        if !self.session_bulk_mode
+            || self.session_bulk_busy
+            || (self.phase != Phase::Ready && !self.demo)
+            || !self.sessions.iter().any(|row| row.id == id)
+        {
+            return;
+        }
+        if let Some(index) = self
+            .session_bulk_selected
+            .iter()
+            .position(|selected| selected == id)
+        {
+            self.session_bulk_selected.remove(index);
+        } else {
+            self.session_bulk_selected.push(id.to_owned());
+        }
+        self.session_bulk_confirm_delete = false;
+    }
+
+    pub fn toggle_all_bulk_sessions(&mut self) {
+        if !self.session_bulk_mode || self.session_bulk_busy {
+            return;
+        }
+        if self.all_bulk_sessions_selected() {
+            self.session_bulk_selected.clear();
+        } else {
+            self.session_bulk_selected = self.sessions.iter().map(|row| row.id.clone()).collect();
+        }
+        self.session_bulk_confirm_delete = false;
+    }
+
+    pub fn clear_session_bulk_selection(&mut self) {
+        if self.session_bulk_busy {
+            return;
+        }
+        self.session_bulk_selected.clear();
+        self.session_bulk_confirm_delete = false;
+        self.session_bulk_status = None;
+        self.session_bulk_results.clear();
+    }
+
+    fn bulk_selected_rows(&self) -> Vec<(String, String)> {
+        let ids = self.session_bulk_selected_ids();
+        ids.into_iter()
+            .filter_map(|id| {
+                self.sessions
+                    .iter()
+                    .find(|row| row.id == id)
+                    .map(|row| (id, row.display_title().to_owned()))
+            })
+            .collect()
+    }
+
+    pub fn bulk_archive_selected(&mut self) {
+        if !self.session_bulk_mode || self.session_bulk_busy {
+            return;
+        }
+        self.session_bulk_confirm_delete = false;
+        self.run_bulk_session_action(BulkSessionAction::Archive);
+    }
+
+    pub fn request_bulk_delete_selected(&mut self) {
+        if !self.session_bulk_mode
+            || self.session_bulk_busy
+            || self.session_bulk_selected_count() == 0
+        {
+            return;
+        }
+        self.session_bulk_confirm_delete = true;
+        self.session_bulk_status = None;
+    }
+
+    pub fn cancel_bulk_delete_selected(&mut self) {
+        self.session_bulk_confirm_delete = false;
+    }
+
+    pub fn confirm_bulk_delete_selected(&mut self) {
+        if !self.session_bulk_confirm_delete {
+            return;
+        }
+        self.session_bulk_confirm_delete = false;
+        self.run_bulk_session_action(BulkSessionAction::Delete);
+    }
+
+    pub fn bulk_export_selected_to_path(&mut self, path: &std::path::Path) {
+        if !self.session_bulk_mode || self.session_bulk_busy {
+            return;
+        }
+        self.run_bulk_session_action(BulkSessionAction::Export(path.to_path_buf()));
+    }
+
+    fn run_bulk_session_action(&mut self, action: BulkSessionAction) {
+        if self.session_bulk_busy {
+            return;
+        }
+        let rows = self.bulk_selected_rows();
+        if rows.is_empty() {
+            self.session_bulk_status = Some("Select at least one session.".to_owned());
+            return;
+        }
+        self.session_bulk_busy = true;
+        self.session_bulk_results.clear();
+        self.session_bulk_status = Some(
+            match action {
+                BulkSessionAction::Archive => "Archiving selected sessions…",
+                BulkSessionAction::Delete => "Deleting selected sessions…",
+                BulkSessionAction::Export(_) => "Exporting selected sessions…",
+            }
+            .to_owned(),
+        );
+        if self.demo {
+            let outcomes = self.demo_bulk_outcomes(&action, &rows);
+            self.session_bulk_busy = false;
+            self.apply_bulk_outcomes(&action, outcomes);
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            self.session_bulk_busy = false;
+            self.session_bulk_status = Some("Connect to a gateway first.".to_owned());
+            return;
+        };
+        self.session_bulk_seq = self.session_bulk_seq.wrapping_add(1);
+        let seq = self.session_bulk_seq;
+        let generation = self.connect_gen;
+        let profile = self.profile.clone();
+        let key = self.active_connection_key();
+        let action_for_ui = action.clone();
+        let _ = rune::task::spawn("hermes bulk session action", move || {
+            let outcomes = match action {
+                BulkSessionAction::Archive | BulkSessionAction::Delete => {
+                    let delete = matches!(action, BulkSessionAction::Delete);
+                    rows.into_iter()
+                        .map(|(session_id, title)| {
+                            let result = session_action_blocking(
+                                &client,
+                                Some(session_id.clone()),
+                                None,
+                                None,
+                                None,
+                                if delete {
+                                    SessionAction::Delete
+                                } else {
+                                    SessionAction::Archive(true)
+                                },
+                            );
+                            BulkSessionOutcome {
+                                session_id,
+                                title,
+                                error: result.err().map(|error| friendly_error(&error)),
+                            }
+                        })
+                        .collect()
+                }
+                BulkSessionAction::Export(path) => {
+                    let mut outcomes = Vec::new();
+                    let mut sections = Vec::new();
+                    for (session_id, title) in rows {
+                        let result = client
+                            .request(
+                                "session.export",
+                                session_export_params(&session_id, Some("markdown")),
+                            )
+                            .and_then(|value| {
+                                parse_value::<SessionExportResult>(value, "session.export")
+                            });
+                        match result {
+                            Ok(export) => {
+                                sections.push(export.content);
+                                outcomes.push(BulkSessionOutcome {
+                                    session_id,
+                                    title,
+                                    error: None,
+                                });
+                            }
+                            Err(error) => {
+                                outcomes.push(BulkSessionOutcome {
+                                    session_id,
+                                    title,
+                                    error: Some(friendly_error(&error)),
+                                });
+                            }
+                        }
+                    }
+                    if outcomes.iter().any(|outcome| outcome.error.is_none()) {
+                        let content = sections.join("\n\n---\n\n");
+                        if let Err(message) = std::fs::write(&path, content) {
+                            let message = format!("Could not write export file: {message}");
+                            for outcome in &mut outcomes {
+                                if outcome.error.is_none() {
+                                    outcome.error = Some(message.clone());
+                                }
+                            }
+                        }
+                    }
+                    outcomes
+                }
+            };
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.session_bulk_seq != seq
+                    || s.profile != profile
+                    || key
+                        .as_deref()
+                        .is_some_and(|key| s.active_connection_key().as_deref() != Some(key))
+                {
+                    return;
+                }
+                s.session_bulk_busy = false;
+                s.apply_bulk_outcomes(&action_for_ui, outcomes);
+                tx.instant();
+            });
+        });
+    }
+
+    fn demo_bulk_outcomes(
+        &mut self,
+        action: &BulkSessionAction,
+        rows: &[(String, String)],
+    ) -> Vec<BulkSessionOutcome> {
+        match action {
+            BulkSessionAction::Archive => {
+                let mut active_removed = false;
+                let outcomes = rows
+                    .iter()
+                    .map(|(session_id, title)| {
+                        if let Some(index) =
+                            self.sessions.iter().position(|row| row.id == *session_id)
+                        {
+                            let mut row = self.sessions.remove(index);
+                            row.archived = true;
+                            self.archived_sessions
+                                .retain(|existing| existing.id != *session_id);
+                            self.archived_sessions.insert(0, row);
+                            self.archived_sessions_total = self.archived_sessions.len() as i64;
+                            self.forget_pinned_session(session_id);
+                            if self.selected.as_deref() == Some(session_id.as_str()) {
+                                active_removed = true;
+                            }
+                        }
+                        BulkSessionOutcome {
+                            session_id: session_id.clone(),
+                            title: title.clone(),
+                            error: None,
+                        }
+                    })
+                    .collect();
+                if active_removed {
+                    self.clear_active_after_removal();
+                }
+                self.sessions_total = self.sessions.len() as i64;
+                outcomes
+            }
+            BulkSessionAction::Delete => {
+                let mut active_removed = false;
+                let outcomes = rows
+                    .iter()
+                    .map(|(session_id, title)| {
+                        self.sessions.retain(|row| row.id != *session_id);
+                        self.forget_pinned_session(session_id);
+                        if self.selected.as_deref() == Some(session_id.as_str()) {
+                            active_removed = true;
+                        }
+                        BulkSessionOutcome {
+                            session_id: session_id.clone(),
+                            title: title.clone(),
+                            error: None,
+                        }
+                    })
+                    .collect();
+                if active_removed {
+                    self.clear_active_after_removal();
+                }
+                self.sessions_total = self.sessions.len() as i64;
+                outcomes
+            }
+            BulkSessionAction::Export(path) => {
+                let selected = self.selected.clone();
+                let selected_export = self.fallback_session_export();
+                let mut sections = Vec::new();
+                for (session_id, title) in rows {
+                    if selected.as_deref() == Some(session_id.as_str()) {
+                        sections.push(selected_export.content.clone());
+                    } else {
+                        sections.push(format!(
+                            "# {title}\n\n_Demo session {session_id} exported locally._\n"
+                        ));
+                    }
+                }
+                let write_error = std::fs::write(path, sections.join("\n\n---\n\n"))
+                    .err()
+                    .map(|error| format!("Could not write export file: {error}"));
+                rows.iter()
+                    .map(|(session_id, title)| BulkSessionOutcome {
+                        session_id: session_id.clone(),
+                        title: title.clone(),
+                        error: write_error.clone(),
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    fn apply_bulk_outcomes(
+        &mut self,
+        action: &BulkSessionAction,
+        outcomes: Vec<BulkSessionOutcome>,
+    ) {
+        let failed: Vec<String> = outcomes
+            .iter()
+            .filter(|outcome| outcome.error.is_some())
+            .map(|outcome| outcome.session_id.clone())
+            .collect();
+        self.session_bulk_selected
+            .retain(|id| failed.iter().any(|failed_id| failed_id == id));
+        if !matches!(action, BulkSessionAction::Export(_)) {
+            let mut active_removed = false;
+            for outcome in outcomes.iter().filter(|outcome| outcome.error.is_none()) {
+                self.sessions.retain(|row| row.id != outcome.session_id);
+                self.forget_pinned_session(&outcome.session_id);
+                if self.selected.as_deref() == Some(outcome.session_id.as_str()) {
+                    active_removed = true;
+                }
+            }
+            if active_removed {
+                self.clear_active_after_removal();
+            }
+            self.sessions_total = self.sessions.len() as i64;
+        }
+        let ok = outcomes
+            .iter()
+            .filter(|outcome| outcome.error.is_none())
+            .count();
+        let total = outcomes.len();
+        let failed_count = total - ok;
+        let verb = match action {
+            BulkSessionAction::Archive => "Archived",
+            BulkSessionAction::Delete => "Deleted",
+            BulkSessionAction::Export(_) => "Exported",
+        };
+        let mut status = if failed_count == 0 {
+            format!("{verb} {ok} of {total} session(s).")
+        } else {
+            format!("{verb} {ok} of {total} sessions; {failed_count} failed.")
+        };
+        if let BulkSessionAction::Export(path) = action {
+            status.push_str(&format!(" File: {}", path.display()));
+        }
+        self.session_bulk_status = Some(status);
+        self.session_bulk_results = outcomes;
+        if !self.demo && !matches!(action, BulkSessionAction::Export(_)) {
+            self.refresh_sessions();
+        }
     }
 
     pub fn branch_current(&mut self) {
@@ -19458,6 +19903,178 @@ mod tests {
         state.set_operations_logs_limit(50);
         assert_eq!(state.operations_logs_offset, 0);
         assert_eq!(state.operations_logs_limit, 50);
+    }
+
+    #[test]
+    fn session_bulk_selection_stays_on_active_profile_and_runs_actions() {
+        let mut state = State::demo_scene("empty");
+        state.sessions = ["s-a", "s-b", "s-c"]
+            .into_iter()
+            .map(|id| SessionRow {
+                id: id.to_owned(),
+                title: id.to_owned(),
+                ..SessionRow::default()
+            })
+            .collect();
+        state.selected = Some("s-a".to_owned());
+        state.toggle_session_bulk_mode();
+        assert!(state.session_bulk_mode);
+        state.toggle_session_bulk_selection("s-a");
+        state.toggle_session_bulk_selection("s-c");
+        assert_eq!(state.session_bulk_selected_count(), 2);
+        assert_eq!(state.session_bulk_selected_ids(), ["s-a", "s-c"]);
+        // Only sessions in the active profile's list can be selected.
+        state.toggle_session_bulk_selection("other-profile-session");
+        assert_eq!(state.session_bulk_selected_count(), 2);
+        state.toggle_all_bulk_sessions();
+        assert!(state.all_bulk_sessions_selected());
+        state.toggle_all_bulk_sessions();
+        assert_eq!(state.session_bulk_selected_count(), 0);
+
+        // Archive selected sessions in demo: active selected session is cleared, pins dropped.
+        state.set_session_pinned("s-a", true);
+        state.toggle_session_bulk_selection("s-a");
+        state.toggle_session_bulk_selection("s-c");
+        state.bulk_archive_selected();
+        assert_eq!(
+            state
+                .sessions
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["s-b"]
+        );
+        assert!(state.archived_sessions.iter().any(|row| row.id == "s-a"));
+        assert!(state.archived_sessions.iter().any(|row| row.id == "s-c"));
+        assert!(!state.is_session_pinned("s-a"));
+        assert!(state.selected.is_none());
+        assert_eq!(state.session_bulk_selected_count(), 0);
+        assert!(
+            state
+                .session_bulk_status
+                .as_deref()
+                .unwrap_or("")
+                .contains("Archived 2 of 2")
+        );
+        assert_eq!(state.session_bulk_results.len(), 2);
+        assert!(
+            state
+                .session_bulk_results
+                .iter()
+                .all(|result| result.error.is_none())
+        );
+
+        // Bulk delete requires confirmation; cancel leaves selection and sessions untouched.
+        state.toggle_session_bulk_selection("s-b");
+        state.request_bulk_delete_selected();
+        assert!(state.session_bulk_confirm_delete);
+        state.cancel_bulk_delete_selected();
+        assert!(!state.session_bulk_confirm_delete);
+        assert_eq!(state.session_bulk_selected_count(), 1);
+        state.request_bulk_delete_selected();
+        state.confirm_bulk_delete_selected();
+        assert!(state.sessions.is_empty());
+        assert!(state.session_bulk_selected.is_empty());
+        assert!(
+            state
+                .session_bulk_status
+                .as_deref()
+                .unwrap_or("")
+                .contains("Deleted 1 of 1")
+        );
+
+        // Profile switch clears selection/mode so sessions from two profiles can never mix.
+        state.sessions = vec![SessionRow {
+            id: "alpha-1".to_owned(),
+            title: "Alpha".to_owned(),
+            ..SessionRow::default()
+        }];
+        state.toggle_session_bulk_selection("alpha-1");
+        state.switch_profile_state("beta");
+        assert!(!state.session_bulk_mode);
+        assert!(state.session_bulk_selected.is_empty());
+        assert!(state.session_bulk_results.is_empty());
+    }
+
+    #[test]
+    fn session_bulk_export_and_partial_failures_are_reported_per_session() {
+        let mut state = State::demo_scene("empty");
+        state.sessions = ["s-a", "s-b", "s-c"]
+            .into_iter()
+            .map(|id| SessionRow {
+                id: id.to_owned(),
+                title: format!("Title {id}"),
+                ..SessionRow::default()
+            })
+            .collect();
+        state.selected = Some("s-a".to_owned());
+        state.toggle_session_bulk_mode();
+        state.toggle_session_bulk_selection("s-a");
+        state.toggle_session_bulk_selection("s-b");
+        let path =
+            std::env::temp_dir().join(format!("hermes-rune-bulk-export-{}.md", std::process::id()));
+        state.bulk_export_selected_to_path(&path);
+        let written = std::fs::read_to_string(&path).expect("bulk export file");
+        assert!(written.contains("Demo session s-b exported locally."));
+        assert!(written.contains("---"));
+        assert_eq!(state.session_bulk_results.len(), 2);
+        assert!(
+            state
+                .session_bulk_status
+                .as_deref()
+                .unwrap_or("")
+                .contains("Exported 2 of 2")
+        );
+        assert!(state.session_bulk_selected.is_empty());
+        let _ = std::fs::remove_file(&path);
+
+        // Partial failure keeps the failed session selected and reports both successes and error.
+        state.toggle_session_bulk_selection("s-a");
+        state.toggle_session_bulk_selection("s-b");
+        state.toggle_session_bulk_selection("s-c");
+        state.apply_bulk_outcomes(
+            &BulkSessionAction::Archive,
+            vec![
+                BulkSessionOutcome {
+                    session_id: "s-a".to_owned(),
+                    title: "Title s-a".to_owned(),
+                    error: None,
+                },
+                BulkSessionOutcome {
+                    session_id: "s-b".to_owned(),
+                    title: "Title s-b".to_owned(),
+                    error: Some("gateway refused".to_owned()),
+                },
+                BulkSessionOutcome {
+                    session_id: "s-c".to_owned(),
+                    title: "Title s-c".to_owned(),
+                    error: None,
+                },
+            ],
+        );
+        assert_eq!(
+            state
+                .sessions
+                .iter()
+                .map(|row| row.id.as_str())
+                .collect::<Vec<_>>(),
+            ["s-b"]
+        );
+        assert_eq!(state.session_bulk_selected, ["s-b"]);
+        let status = state.session_bulk_status.as_deref().unwrap_or("");
+        assert!(
+            status.contains("Archived 2 of 3 sessions; 1 failed"),
+            "{status}"
+        );
+        assert_eq!(
+            state
+                .session_bulk_results
+                .iter()
+                .filter(|result| result.error.is_some())
+                .map(|result| result.session_id.as_str())
+                .collect::<Vec<_>>(),
+            ["s-b"]
+        );
     }
 
     #[test]

@@ -627,6 +627,62 @@ fn operations_actions_confirm_feedback_and_logs_pagination_render() {
 }
 
 #[test]
+fn session_bulk_selection_bar_actions_and_delete_confirmation_render() {
+    let state = State::demo_scene("demo");
+    let mut rt = runtime(state, true);
+    assert!(rt.find("session-bulk-toggle").is_some());
+    click(&mut rt, "session-bulk-toggle");
+    assert!(rt.state.session_bulk_mode);
+    for key in [
+        "session-bulk-bar",
+        "session-bulk-count",
+        "session-bulk-select-all",
+        "session-bulk-archive",
+        "session-bulk-export",
+        "session-bulk-delete",
+        "session-bulk-check-0",
+        "session-bulk-check-1",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    click(&mut rt, "session-bulk-check-0");
+    assert_eq!(rt.state.session_bulk_selected_count(), 1);
+    assert!(rt.state.is_session_bulk_selected(&rt.state.sessions[0].id));
+    click(&mut rt, "session-bulk-select-all");
+    if rt.state.all_bulk_sessions_selected() {
+        // Selecting all from a partial selection selects every active-profile session.
+        assert!(rt.state.session_bulk_selected_count() >= 2);
+        click(&mut rt, "session-bulk-select-all");
+    }
+    assert_eq!(rt.state.session_bulk_selected_count(), 0);
+
+    // Select two sessions and archive them in demo.
+    click(&mut rt, "session-bulk-check-0");
+    click(&mut rt, "session-bulk-check-1");
+    let before = rt.state.sessions.len();
+    click(&mut rt, "session-bulk-archive");
+    assert!(rt.state.sessions.len() < before);
+    assert!(rt.find("session-bulk-result-0").is_some());
+    assert!(rt.find("session-bulk-status").is_some());
+
+    // Delete requires the inline confirmation card.
+    click(&mut rt, "session-bulk-select-all");
+    assert!(rt.state.session_bulk_selected_count() > 0);
+    click(&mut rt, "session-bulk-delete");
+    assert!(rt.find("session-bulk-confirm-delete").is_some());
+    click(&mut rt, "session-bulk-confirm-delete-cancel");
+    assert!(rt.find("session-bulk-confirm-delete").is_none());
+    click(&mut rt, "session-bulk-delete");
+    click(&mut rt, "session-bulk-confirm-delete-execute");
+    assert!(rt.find("session-bulk-confirm-delete").is_none());
+    assert!(rt.state.sessions.is_empty());
+
+    click(&mut rt, "session-bulk-toggle");
+    assert!(!rt.state.session_bulk_mode);
+    assert!(rt.find("session-bulk-bar").is_none());
+}
+
+#[test]
 fn operations_cron_panel_renders_schedule_jobs_and_empty_state() {
     let mut state = State::demo_scene("empty");
     state.settings_open = true;
