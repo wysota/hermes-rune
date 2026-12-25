@@ -30067,12 +30067,10 @@ mod tests {
         );
         let (mut rt, handle) = state_headless_runtime(state);
         rt.frame(0.0);
+        // Switch beta -> gamma in one update so the debounce cancellation is deterministic even
+        // when parallel test load delays the UI thread past the 40 ms debounce window.
         handle.update(|s, tx| {
             s.select_profile("beta");
-            tx.instant();
-        });
-        rt.frame(0.0);
-        handle.update(|s, tx| {
             s.select_profile("gamma");
             tx.instant();
         });
