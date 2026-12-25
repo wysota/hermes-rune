@@ -1103,11 +1103,14 @@ struct ProfileWorkspace {
     loading_initial_chat: bool,
     pending_approval: Option<PendingApproval>,
     approval_command_draft: Option<TextEdit>,
+    approval_command_drafts: HashMap<String, TextEdit>,
     pending_server_request: Option<PendingServerRequest>,
     queued_server_requests: VecDeque<PendingServerRequest>,
     server_request_submitting: bool,
     server_request_draft: TextEdit,
     server_request_choice: Option<String>,
+    server_request_drafts: HashMap<String, TextEdit>,
+    server_request_choices: HashMap<String, String>,
     queued_admissions: Vec<QueuedAdmission>,
     queue_held: bool,
     queue_fence: Option<QueueFence>,
@@ -1306,6 +1309,8 @@ pub struct State {
     /// Inline command editor for the open approval card (local copy; the gateway still executes
     /// the original command, so the edited text is for copying into the composer).
     pub approval_command_draft: Option<TextEdit>,
+    /// Approval command-editor drafts retained by request id across reconnects/queue changes.
+    approval_command_drafts: HashMap<String, TextEdit>,
     /// Generic server→client request card (non-approval families).
     pub pending_server_request: Option<PendingServerRequest>,
     queued_server_requests: VecDeque<PendingServerRequest>,
@@ -1315,6 +1320,9 @@ pub struct State {
     pub server_request_draft: TextEdit,
     /// Picked structured option on the open server-request card.
     pub server_request_choice: Option<String>,
+    /// Generic request drafts/choices retained by request id across reconnects/reordering.
+    server_request_drafts: HashMap<String, TextEdit>,
+    server_request_choices: HashMap<String, String>,
     /// Server-owned pending admissions for the active session, in owner FIFO order.
     pub queued_admissions: Vec<QueuedAdmission>,
     /// True while a person's Stop holds the owner's queue until `prompt.resume_queue`.
@@ -1852,11 +1860,14 @@ impl State {
             loading_initial_chat: false,
             pending_approval: None,
             approval_command_draft: None,
+            approval_command_drafts: HashMap::new(),
             pending_server_request: None,
             queued_server_requests: VecDeque::new(),
             server_request_submitting: false,
             server_request_draft: TextEdit::new(""),
             server_request_choice: None,
+            server_request_drafts: HashMap::new(),
+            server_request_choices: HashMap::new(),
             queued_admissions: Vec::new(),
             queue_held: false,
             queue_fence: None,
@@ -2282,6 +2293,10 @@ impl State {
             &mut workspace.approval_command_draft,
         );
         std::mem::swap(
+            &mut self.approval_command_drafts,
+            &mut workspace.approval_command_drafts,
+        );
+        std::mem::swap(
             &mut self.pending_server_request,
             &mut workspace.pending_server_request,
         );
@@ -2300,6 +2315,14 @@ impl State {
         std::mem::swap(
             &mut self.server_request_choice,
             &mut workspace.server_request_choice,
+        );
+        std::mem::swap(
+            &mut self.server_request_drafts,
+            &mut workspace.server_request_drafts,
+        );
+        std::mem::swap(
+            &mut self.server_request_choices,
+            &mut workspace.server_request_choices,
         );
         std::mem::swap(
             &mut self.queued_admissions,
@@ -9402,7 +9425,7 @@ impl State {
         self.loading_history = false;
         self.loading_initial_chat = false;
         self.loading_more_sessions = false;
-        self.pending_approval = None;
+        self.clear_pending_approval_keep_draft();
         self.clear_clarify_prompts_keep_requests();
         self.reset_queue_state();
         self.close_completions();
@@ -9683,7 +9706,7 @@ impl State {
                 s.loading_history = false;
                 s.loading_initial_chat = s.selected.is_none() && !s.auto_selected;
                 s.loading_more_sessions = false;
-                s.pending_approval = None;
+                s.clear_pending_approval_keep_draft();
                 s.clear_clarify_prompts_keep_requests();
                 s.timeline.finalize_streaming();
                 let should_resume = s.pending_resume && s.selected.is_some();
@@ -9772,7 +9795,7 @@ impl State {
         self.loading_history = false;
         self.loading_initial_chat = false;
         self.loading_more_sessions = false;
-        self.pending_approval = None;
+        self.clear_pending_approval_keep_draft();
         self.clear_clarify_prompts_keep_requests();
         self.reset_queue_state();
         self.buffering_events = false;
@@ -11314,7 +11337,7 @@ impl State {
         self.applying_replay = false;
         self.runtime_session = None;
         self.execution_generation = None;
-        self.pending_approval = None;
+        self.clear_pending_approval_keep_draft();
         self.clear_clarify_prompts_keep_requests();
         self.busy = false;
         self.can_stop = false;
@@ -11456,7 +11479,7 @@ impl State {
         let running = running.unwrap_or(false);
         self.busy = running;
         self.can_stop = running && self.execution_generation.is_some();
-        self.pending_approval = None;
+        self.clear_pending_approval_keep_draft();
         self.clear_clarify_prompts_keep_requests();
         self.server_request_submitting = false;
         self.reset_queue_state();
@@ -11498,7 +11521,7 @@ impl State {
             self.handle_event_inner(event);
             self.sync_media();
         }
-        self.restore_open_server_requests(open_requests);
+        self.restore_open_requests(open_requests);
         self.request_session_info(&session_id);
         self.replay_events_since(session_id, last_sequence, replay_epoch);
     }
@@ -16308,10 +16331,62 @@ impl State {
         }
     }
 
+    /// Preserve the active approval editor's draft under its request id before the card is
+    /// cleared for a reconnect or replaced.
+    fn stash_approval_draft(&mut self) {
+        if let (Some(pending), Some(draft)) = (
+            self.pending_approval.as_ref(),
+            self.approval_command_draft.as_ref(),
+        ) {
+            self.approval_command_drafts
+                .insert(approval_draft_key(pending), draft.clone());
+        }
+    }
+
+    fn load_pending_approval_draft(&mut self) {
+        self.approval_command_draft = self.pending_approval.as_ref().and_then(|pending| {
+            self.approval_command_drafts
+                .get(&approval_draft_key(pending))
+                .cloned()
+        });
+    }
+
+    fn set_pending_approval(&mut self, pending: PendingApproval) {
+        self.pending_approval = Some(pending);
+        self.load_pending_approval_draft();
+    }
+
+    fn drop_approval_draft_key(&mut self, key: &str) {
+        self.approval_command_drafts.remove(key);
+    }
+
+    fn drop_active_approval_draft(&mut self) {
+        if let Some(pending) = self.pending_approval.as_ref() {
+            self.approval_command_drafts
+                .remove(&approval_draft_key(pending));
+        }
+        self.approval_command_draft = None;
+    }
+
+    /// Clear the open approval card for reconnect arbitration while keeping its draft keyed by id.
+    fn clear_pending_approval_keep_draft(&mut self) {
+        self.stash_approval_draft();
+        self.pending_approval = None;
+        self.approval_command_draft = None;
+    }
+
+    fn clear_pending_approval_drop_draft(&mut self) {
+        if let Some(pending) = self.pending_approval.take() {
+            self.approval_command_drafts
+                .remove(&approval_draft_key(&pending));
+        }
+        self.approval_command_draft = None;
+    }
+
     /// Enter/leave the inline command editor on the approval card.
     pub fn toggle_approval_command_edit(&mut self) {
         if self.approval_command_draft.is_some() {
-            self.approval_command_draft = None;
+            self.drop_active_approval_draft();
             return;
         }
         let Some(pending) = self.pending_approval.as_ref() else {
@@ -16321,11 +16396,108 @@ impl State {
         if command.is_empty() {
             return;
         }
-        self.approval_command_draft = Some(TextEdit::new(command));
+        let key = approval_draft_key(pending);
+        let draft = TextEdit::new(command);
+        self.approval_command_drafts.insert(key, draft.clone());
+        self.approval_command_draft = Some(draft);
     }
 
     pub fn cancel_approval_command_edit(&mut self) {
-        self.approval_command_draft = None;
+        self.drop_active_approval_draft();
+    }
+
+    /// Preserve the active generic card's draft and option choice under its request id.
+    fn stash_server_request_draft(&mut self) {
+        let Some(open) = self.pending_server_request.as_ref() else {
+            return;
+        };
+        let key = request_id_key(&open.id);
+        self.server_request_drafts
+            .insert(key.clone(), self.server_request_draft.clone());
+        if let Some(choice) = self.server_request_choice.clone() {
+            self.server_request_choices.insert(key, choice);
+        } else {
+            self.server_request_choices.remove(&key);
+        }
+    }
+
+    fn drop_server_request_draft_key(&mut self, key: &str) {
+        self.server_request_drafts.remove(key);
+        self.server_request_choices.remove(key);
+        let is_active = self
+            .pending_server_request
+            .as_ref()
+            .is_some_and(|open| request_id_key(&open.id) == key);
+        if is_active {
+            self.server_request_draft = TextEdit::new("");
+            self.server_request_choice = None;
+        }
+    }
+
+    fn load_server_request_active_draft(&mut self) {
+        let Some(open) = self.pending_server_request.as_ref() else {
+            return;
+        };
+        let key = request_id_key(&open.id);
+        let secret = open.card.secret;
+        let option_ids: Vec<String> = open
+            .card
+            .options
+            .iter()
+            .map(|option| option.id.clone())
+            .collect();
+        let mismatch = self
+            .server_request_drafts
+            .get(&key)
+            .is_some_and(|draft| draft.is_secure() != secret);
+        if mismatch {
+            self.server_request_drafts.remove(&key);
+            self.server_request_choices.remove(&key);
+        }
+        let stored = if mismatch {
+            None
+        } else {
+            self.server_request_drafts.get(&key).cloned()
+        };
+        let stored_choice = self
+            .server_request_choices
+            .get(&key)
+            .filter(|choice| option_ids.iter().any(|id| id == *choice))
+            .cloned();
+        self.server_request_draft = stored.unwrap_or_else(|| fresh_server_request_draft(secret));
+        self.server_request_choice = stored_choice;
+    }
+
+    fn activate_server_request(&mut self, pending: PendingServerRequest) {
+        self.pending_server_request = Some(pending);
+        self.load_server_request_active_draft();
+    }
+
+    /// Drop drafts and choices whose request is no longer open in the current session.
+    fn prune_request_drafts(&mut self) {
+        let mut keep_server = std::collections::HashSet::new();
+        if let Some(open) = self.pending_server_request.as_ref() {
+            keep_server.insert(request_id_key(&open.id));
+        }
+        for queued in &self.queued_server_requests {
+            keep_server.insert(request_id_key(&queued.id));
+        }
+        self.server_request_drafts
+            .retain(|key, _| keep_server.contains(key));
+        self.server_request_choices
+            .retain(|key, _| keep_server.contains(key));
+        let keep_approval = self.pending_approval.as_ref().map(approval_draft_key);
+        self.approval_command_drafts
+            .retain(|key, _| keep_approval.as_deref() == Some(key.as_str()));
+        let mut keep_clarify: Vec<String> = Vec::new();
+        if let Some(open) = self.pending_clarify.as_ref() {
+            keep_clarify.push(format!("{}:", open.prompt_id));
+        }
+        for queued in &self.pending_clarifies {
+            keep_clarify.push(format!("{}:", queued.prompt_id));
+        }
+        self.clarify_drafts
+            .retain(|key, _| keep_clarify.iter().any(|prefix| key.starts_with(prefix)));
     }
 
     /// Pick a structured option on the open server-request card (`setup_beat` options, theme
@@ -16371,8 +16543,9 @@ impl State {
             cancelled,
         );
         if self.demo {
+            let key = request_id_key(&id);
             self.pending_server_request = None;
-            self.server_request_choice = None;
+            self.drop_server_request_draft_key(&key);
             self.advance_server_request_queue();
             self.note = Some(format!(
                 "Demo: {} server request `{}` (nothing was sent).",
@@ -16428,7 +16601,9 @@ impl State {
                     .as_ref()
                     .is_some_and(|pending| &pending.id == id)
                 {
+                    let key = request_id_key(id);
                     self.pending_server_request = None;
+                    self.drop_server_request_draft_key(&key);
                     self.advance_server_request_queue();
                 }
             }
@@ -16448,57 +16623,61 @@ impl State {
     }
 
     fn advance_server_request_queue(&mut self) {
-        self.server_request_choice = None;
         if let Some(next) = self.queued_server_requests.pop_front() {
-            self.server_request_draft = if next.card.secret {
-                TextEdit::new("").secure()
-            } else {
-                TextEdit::new("")
-            };
-            self.pending_server_request = Some(next);
+            self.activate_server_request(next);
         } else {
             self.pending_server_request = None;
             self.server_request_draft = TextEdit::new("");
+            self.server_request_choice = None;
         }
     }
 
     /// Route one supported server request into the open card or the queue, keeping order and
     /// replacing any existing entry with the same request id. Requests scoped to a different
-    /// session than the active one are never shown or queued.
+    /// session than the active one are never shown or queued. Drafts/choices follow the request
+    /// id, and a changed secret flag discards the old draft instead of transferring it.
     fn enqueue_server_request(&mut self, pending: PendingServerRequest) {
         let active = self.runtime_session.clone();
         if pending.session_id.is_some() && pending.session_id != active {
             return;
         }
+        self.stash_server_request_draft();
         if let Some(active) = active.as_deref() {
             self.queued_server_requests.retain(|queued| {
                 queued.session_id.is_none() || queued.session_id.as_deref() == Some(active)
             });
-            if self.pending_server_request.as_ref().is_some_and(|open| {
+            let stale_open = self.pending_server_request.as_ref().is_some_and(|open| {
                 open.session_id
                     .as_deref()
                     .is_some_and(|session| session != active)
-            }) {
-                self.pending_server_request = None;
+            });
+            if stale_open {
+                if let Some(open) = self.pending_server_request.take() {
+                    self.drop_server_request_draft_key(&request_id_key(&open.id));
+                }
                 self.server_request_draft = TextEdit::new("");
+                self.server_request_choice = None;
             }
         }
-        if let Some(open) = self.pending_server_request.as_mut()
-            && open.id == pending.id
+        if self
+            .pending_server_request
+            .as_ref()
+            .is_some_and(|open| open.id == pending.id)
         {
             if self.server_request_submitting {
                 self.note = Some("Ignored a duplicate of the in-flight server request.".to_owned());
                 return;
             }
-            let secret_changed = open.card.secret != pending.card.secret;
-            *open = pending;
+            let key = request_id_key(&pending.id);
+            let secret_changed = self
+                .pending_server_request
+                .as_ref()
+                .is_some_and(|open| open.card.secret != pending.card.secret);
+            self.pending_server_request = Some(pending);
             if secret_changed {
-                self.server_request_draft = if open.card.secret {
-                    TextEdit::new("").secure()
-                } else {
-                    TextEdit::new("")
-                };
+                self.drop_server_request_draft_key(&key);
             }
+            self.load_server_request_active_draft();
             self.note = Some("Replaced a duplicate open server request.".to_owned());
             return;
         }
@@ -16507,6 +16686,10 @@ impl State {
             .iter()
             .position(|queued| queued.id == pending.id)
         {
+            let key = request_id_key(&pending.id);
+            if self.queued_server_requests[index].card.secret != pending.card.secret {
+                self.drop_server_request_draft_key(&key);
+            }
             self.queued_server_requests[index] = pending;
             self.note = Some("Replaced a duplicate queued server request.".to_owned());
             return;
@@ -16518,44 +16701,39 @@ impl State {
             self.queued_server_requests.push_back(pending);
             self.note = Some("Queued a server request behind the open card.".to_owned());
         } else {
-            self.server_request_draft = if pending.card.secret {
-                TextEdit::new("").secure()
-            } else {
-                TextEdit::new("")
-            };
-            self.server_request_choice = None;
-            self.pending_server_request = Some(pending);
+            self.activate_server_request(pending);
             self.note = None;
         }
     }
 
-    /// Reconcile server-request cards with the unanswered `open_requests` from a resumed
-    /// snapshot. Snapshot order is authoritative; duplicates and requests for other sessions
-    /// are dropped, and the open draft survives when the same card stays first.
-    fn restore_open_server_requests(&mut self, requests: Vec<OpenRequestEntry>) {
+    /// Reconcile every card family with a resumed snapshot's unanswered `open_requests`.
+    ///
+    /// Generic server requests use snapshot order as authoritative (deduped by id, wrong-session
+    /// requests declined, drafts keyed by request id preserved through reordering). Approval and
+    /// clarify entries restore the same cards as the live handlers when the snapshot did not
+    /// return those prompts (or its prompt could not be restored); duplicate cards are never
+    /// created. Finally stale drafts for requests no longer open are pruned.
+    fn restore_open_requests(&mut self, requests: Vec<OpenRequestEntry>) {
+        self.stash_server_request_draft();
         let previous_pending = self.pending_server_request.take();
-        let previous_id = previous_pending.as_ref().map(|pending| pending.id.clone());
-        let previous_secret = previous_pending.as_ref().map(|pending| pending.card.secret);
-        let previous_draft = std::mem::replace(&mut self.server_request_draft, TextEdit::new(""));
-        let _previous_choice = self.server_request_choice.take();
+        self.server_request_draft = TextEdit::new("");
+        self.server_request_choice = None;
         let mut previous: Vec<PendingServerRequest> = previous_pending
             .into_iter()
             .chain(self.queued_server_requests.drain(..))
             .collect();
         let mut restored: Vec<PendingServerRequest> = Vec::new();
         let mut seen: Vec<String> = Vec::new();
+        let clarify_from_prompts =
+            self.pending_clarify.is_some() || !self.pending_clarifies.is_empty();
+        let mut approval_card_present = self.pending_approval.is_some();
         for entry in requests {
             let id = entry.id.trim().to_owned();
             let method = entry.method.trim().to_owned();
-            if id.is_empty()
-                || method.is_empty()
-                || matches!(method.as_str(), "approval" | "clarify")
-                || !is_supported_server_request(&method)
-            {
+            if id.is_empty() || method.is_empty() || !is_supported_server_request(&method) {
                 continue;
             }
-            let key = id.clone();
-            if seen.contains(&key) {
+            if seen.iter().any(|seen_id| seen_id == &id) {
                 continue;
             }
             let scoped_to = entry
@@ -16577,38 +16755,118 @@ impl State {
                 );
                 continue;
             }
-            seen.push(key);
+            if method == "approval" {
+                seen.push(id.clone());
+                if approval_card_present {
+                    continue;
+                }
+                match ApprovalRequest::from_params(&entry.params) {
+                    Ok(mut request) => {
+                        if request.request_id.trim().is_empty() {
+                            request.request_id = id.clone();
+                        }
+                        let pending = PendingApproval::new(
+                            ApprovalReply::ServerRequest(Value::String(id)),
+                            request,
+                        );
+                        self.set_pending_approval(pending);
+                        approval_card_present = true;
+                        self.note = None;
+                    }
+                    Err(error) => {
+                        self.decline_server_request(
+                            Value::String(id),
+                            "approval request was malformed",
+                        );
+                        self.note =
+                            Some(format!("Declined a malformed approval request ({error})."));
+                    }
+                }
+                continue;
+            }
+            if method == "clarify" {
+                seen.push(id.clone());
+                if clarify_from_prompts {
+                    continue;
+                }
+                let mut prompt = match ClarifyPrompt::from_params(&entry.params) {
+                    Ok(prompt) => prompt,
+                    Err(error) => {
+                        self.decline_server_request(Value::String(id), "malformed clarify request");
+                        self.note =
+                            Some(format!("Declined a malformed clarify request ({error})."));
+                        continue;
+                    }
+                };
+                if prompt.prompt_id.trim().is_empty() {
+                    prompt.prompt_id = id.clone();
+                }
+                if self.settled_clarify_ids.contains(&prompt.prompt_id)
+                    || self
+                        .pending_clarify
+                        .as_ref()
+                        .is_some_and(|open| open.prompt_id == prompt.prompt_id)
+                    || self
+                        .pending_clarifies
+                        .iter()
+                        .any(|queued| queued.prompt_id == prompt.prompt_id)
+                {
+                    continue;
+                }
+                let pending = PendingClarify::new(
+                    ClarifyReply::ServerRequest {
+                        id: Value::String(id.clone()),
+                    },
+                    prompt,
+                );
+                if pending.questions.is_empty() {
+                    self.decline_server_request(
+                        Value::String(id),
+                        "clarify request has no question",
+                    );
+                    self.note = Some("Declined a clarify request with no question.".to_owned());
+                    continue;
+                }
+                if self.pending_clarify.is_none() {
+                    self.pending_clarify = Some(pending);
+                    self.note = None;
+                } else {
+                    self.pending_clarifies.push_back(pending);
+                    self.note =
+                        Some("A new clarify question is waiting behind the open one.".to_owned());
+                }
+                continue;
+            }
+            seen.push(id.clone());
             let existing = previous
                 .iter()
                 .position(|pending| pending.id == Value::String(id.clone()))
                 .map(|index| previous.remove(index));
             let pending = match existing {
                 Some(existing) if existing.method == method => existing,
-                _ => PendingServerRequest::new(Value::String(id), method, &entry.params),
+                _ => {
+                    self.drop_server_request_draft_key(&request_id_key(&Value::String(id.clone())));
+                    PendingServerRequest::new(Value::String(id), method, &entry.params)
+                }
             };
             restored.push(pending);
         }
         self.server_request_submitting = false;
-        if restored.is_empty() {
+        if let Some(first) = restored.first().cloned() {
+            restored.remove(0);
+            self.activate_server_request(first);
+            self.queued_server_requests = restored.into();
+        } else {
             self.pending_server_request = None;
             self.server_request_draft = TextEdit::new("");
-            return;
+            self.server_request_choice = None;
         }
-        let first = restored.remove(0);
-        let keep_draft =
-            previous_id.as_ref() == Some(&first.id) && previous_secret == Some(first.card.secret);
-        self.server_request_draft = if keep_draft {
-            previous_draft
-        } else if first.card.secret {
-            TextEdit::new("").secure()
-        } else {
-            TextEdit::new("")
-        };
-        self.pending_server_request = Some(first);
-        self.queued_server_requests = restored.into();
+        self.prune_request_drafts();
     }
 
     pub fn respond_approval(&mut self, choice: &str) {
+        self.stash_approval_draft();
+        let draft_key = self.pending_approval.as_ref().map(approval_draft_key);
         let Some(pending) = self.pending_approval.take() else {
             return;
         };
@@ -16616,12 +16874,16 @@ impl State {
             Ok(include) => include,
             Err(message) => {
                 self.pending_approval = Some(pending);
+                self.load_pending_approval_draft();
                 self.error = Some(message.to_owned());
                 return;
             }
         };
         if self.demo || matches!(pending.reply, ApprovalReply::Demo) {
             self.approval_command_draft = None;
+            if let Some(key) = draft_key {
+                self.drop_approval_draft_key(&key);
+            }
             let suffix = include
                 .as_deref()
                 .filter(|indices| !indices.is_empty())
@@ -16643,10 +16905,12 @@ impl State {
         }
         let Some(client) = self.client.clone() else {
             self.pending_approval = Some(pending);
+            self.load_pending_approval_draft();
             return;
         };
         let Some(handle) = self.handle.clone() else {
             self.pending_approval = Some(pending);
+            self.load_pending_approval_draft();
             return;
         };
         let connection_generation = self.connect_gen;
@@ -16677,8 +16941,12 @@ impl State {
                 });
                 if spawned.is_ok() {
                     self.approval_command_draft = None;
+                    if let Some(key) = draft_key {
+                        self.drop_approval_draft_key(&key);
+                    }
                 } else {
                     self.pending_approval = Some(pending);
+                    self.load_pending_approval_draft();
                 }
             }
             ApprovalReply::Canonical {
@@ -16687,6 +16955,7 @@ impl State {
             } => {
                 let Some(runtime) = self.runtime_session.clone() else {
                     self.pending_approval = Some(pending);
+                    self.load_pending_approval_draft();
                     return;
                 };
                 let params = approval_respond_params_with_include(
@@ -16719,8 +16988,12 @@ impl State {
                 });
                 if spawned.is_ok() {
                     self.approval_command_draft = None;
+                    if let Some(key) = draft_key {
+                        self.drop_approval_draft_key(&key);
+                    }
                 } else {
                     self.pending_approval = Some(pending);
+                    self.load_pending_approval_draft();
                 }
             }
             ApprovalReply::Demo => unreachable!("handled above"),
@@ -16735,6 +17008,12 @@ impl State {
         self.clarify_drafts
             .entry(key.to_owned())
             .or_insert_with(|| TextEdit::new(""))
+    }
+
+    fn drop_clarify_drafts(&mut self, prompt_id: &str) {
+        let prefix = format!("{prompt_id}:");
+        self.clarify_drafts
+            .retain(|key, _| !key.starts_with(&prefix));
     }
 
     /// Pick or toggle a choice on the open clarify card. Single-select replaces the answer;
@@ -16869,10 +17148,7 @@ impl State {
             return;
         }
         if self.demo || matches!(pending.reply, ClarifyReply::Demo) {
-            for question in &pending.questions {
-                self.clarify_drafts
-                    .remove(&pending.draft_key(&question.qid));
-            }
+            self.drop_clarify_drafts(&pending.prompt_id);
             self.record_clarify_answer(&pending, &answers, skip || !any_answer);
             self.pending_clarify = self.pending_clarifies.pop_front();
             self.note = Some(
@@ -16886,10 +17162,7 @@ impl State {
             return;
         }
         if let ClarifyReply::ServerRequest { id } = pending.reply.clone() {
-            for question in &pending.questions {
-                self.clarify_drafts
-                    .remove(&pending.draft_key(&question.qid));
-            }
+            let draft_prompt_id = pending.prompt_id.clone();
             let mut answer_map = serde_json::Map::new();
             for (qid, answer) in &answers {
                 answer_map.insert(
@@ -16905,6 +17178,7 @@ impl State {
             self.record_clarify_answer(&pending, &answers, skip || !any_answer);
             self.pending_clarify = self.pending_clarifies.pop_front();
             if self.demo {
+                self.drop_clarify_drafts(&draft_prompt_id);
                 self.note = Some(if skip || !any_answer {
                     "Demo: skipped the clarify question (nothing was sent).".to_owned()
                 } else {
@@ -16917,12 +17191,14 @@ impl State {
                 return;
             };
             let connection_generation = self.connect_gen;
+            let draft_prompt_id_for_ui = draft_prompt_id.clone();
             let _ = rune::task::spawn("hermes clarify server request", move || {
                 let outcome = client.respond(id, result);
                 handle.update(move |s, tx| {
                     if s.connect_gen != connection_generation {
                         return;
                     }
+                    s.drop_clarify_drafts(&draft_prompt_id_for_ui);
                     match outcome {
                         Ok(()) => {
                             s.note = None;
@@ -17016,10 +17292,6 @@ impl State {
         });
         if spawned.is_ok() {
             self.record_clarify_answer(&pending, &answers, skip || !any_answer);
-            for question in &pending.questions {
-                self.clarify_drafts
-                    .remove(&pending.draft_key(&question.qid));
-            }
             self.pending_clarify = self.pending_clarifies.pop_front();
         } else {
             self.restore_failed_clarify(pending, "Clarify answer could not start.".to_owned());
@@ -17043,6 +17315,7 @@ impl State {
         }
         match result {
             Ok(()) => {
+                self.drop_clarify_drafts(&pending.prompt_id);
                 self.note = Some(
                     if skipped {
                         "Skipped the clarify question."
@@ -17091,11 +17364,10 @@ impl State {
                                         .to_owned(),
                                 );
                             } else {
-                                self.pending_approval = Some(PendingApproval::new(
+                                self.set_pending_approval(PendingApproval::new(
                                     ApprovalReply::ServerRequest(id),
                                     request,
                                 ));
-                                self.approval_command_draft = None;
                                 self.note = None;
                             }
                         }
@@ -17147,7 +17419,7 @@ impl State {
                 if self.selected.is_some() {
                     self.pending_resume = true;
                 }
-                self.pending_approval = None;
+                self.clear_pending_approval_keep_draft();
                 self.clear_clarify_prompts_keep_requests();
                 self.server_request_submitting = false;
                 self.timeline.finalize_streaming();
@@ -17173,6 +17445,17 @@ impl State {
                 Value::String(value) => value.clone(),
                 other => other.to_string(),
             };
+        }
+        if self
+            .pending_clarify
+            .as_ref()
+            .is_some_and(|open| open.prompt_id == prompt.prompt_id)
+            || self
+                .pending_clarifies
+                .iter()
+                .any(|queued| queued.prompt_id == prompt.prompt_id)
+        {
+            return;
         }
         let pending = PendingClarify::new(ClarifyReply::ServerRequest { id: id.clone() }, prompt);
         if pending.questions.is_empty() {
@@ -17306,19 +17589,32 @@ impl State {
                     }
                 }
             }
+            "request.cancel" => {
+                if event
+                    .session_id
+                    .as_deref()
+                    .is_none_or(|session| self.runtime_session.as_deref() == Some(session))
+                {
+                    self.on_request_cancel(&event.payload);
+                }
+            }
             "approval.request" => {
                 self.on_canonical_approval_request(&event, event_generation);
             }
             "approval.settled" => {
                 let prompt_id = event.payload.get("prompt_id").and_then(Value::as_str);
-                if let (Some(prompt_id), Some(pending)) =
-                    (prompt_id, self.pending_approval.as_ref())
-                    && matches!(
-                        &pending.reply,
-                        ApprovalReply::Canonical { prompt_id: open, .. } if open == prompt_id
-                    )
-                {
-                    self.pending_approval = None;
+                if let Some(prompt_id) = prompt_id {
+                    let matches_open = self.pending_approval.as_ref().is_some_and(|pending| {
+                        matches!(
+                            &pending.reply,
+                            ApprovalReply::Canonical { prompt_id: open, .. } if open == prompt_id
+                        )
+                    });
+                    if matches_open {
+                        self.clear_pending_approval_drop_draft();
+                    }
+                    self.approval_command_drafts
+                        .remove(&format!("approval:{prompt_id}"));
                 }
             }
             "clarify.request" => {
@@ -17524,6 +17820,86 @@ impl State {
         }
     }
 
+    /// A JSON-RPC server request was withdrawn/cancelled by the gateway (`request.cancel`).
+    /// Remove the matching card (active or queued) and its draft so it cannot be answered late.
+    fn on_request_cancel(&mut self, payload: &Value) {
+        let Some(raw_id) = payload.get("id") else {
+            return;
+        };
+        let id = match raw_id {
+            Value::String(value) => Value::String(value.trim().to_owned()),
+            Value::Number(_) => raw_id.clone(),
+            _ => return,
+        };
+        let id_text = match &id {
+            Value::String(value) => value.clone(),
+            other => other.to_string(),
+        };
+        let method = payload
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        let mut removed = false;
+
+        if (method.is_empty() || method == "approval")
+            && self.pending_approval.as_ref().is_some_and(|pending| {
+                matches!(&pending.reply, ApprovalReply::ServerRequest(open) if open == &id)
+            })
+        {
+            self.clear_pending_approval_drop_draft();
+            self.approval_command_drafts
+                .remove(&format!("approval:server:{}", request_id_key(&id)));
+            removed = true;
+        }
+
+        if method.is_empty() || method == "clarify" {
+            let matches_clarify = |pending: &PendingClarify| match &pending.reply {
+                ClarifyReply::ServerRequest { id: open } => open == &id,
+                _ => pending.prompt_id == id_text,
+            };
+            if self.pending_clarify.as_ref().is_some_and(matches_clarify) {
+                let done = self.pending_clarify.take();
+                if let Some(done) = done {
+                    self.drop_clarify_drafts(&done.prompt_id);
+                }
+                self.pending_clarify = self.pending_clarifies.pop_front();
+                removed = true;
+            } else if let Some(position) = self.pending_clarifies.iter().position(matches_clarify) {
+                let done = self.pending_clarifies.remove(position);
+                if let Some(done) = done {
+                    self.drop_clarify_drafts(&done.prompt_id);
+                }
+                removed = true;
+            }
+        }
+
+        if self
+            .pending_server_request
+            .as_ref()
+            .is_some_and(|open| open.id == id)
+        {
+            let key = request_id_key(&id);
+            self.pending_server_request = None;
+            self.drop_server_request_draft_key(&key);
+            self.advance_server_request_queue();
+            removed = true;
+        } else if let Some(position) = self
+            .queued_server_requests
+            .iter()
+            .position(|queued| queued.id == id)
+        {
+            self.queued_server_requests.remove(position);
+            let key = request_id_key(&id);
+            self.server_request_drafts.remove(&key);
+            self.server_request_choices.remove(&key);
+            removed = true;
+        }
+        if removed {
+            self.note = Some("Gateway withdrew an open request.".to_owned());
+        }
+    }
+
     fn on_canonical_approval_request(
         &mut self,
         event: &GatewayEvent,
@@ -17579,14 +17955,13 @@ impl State {
         match ApprovalRequest::from_params(&event.payload) {
             Ok(mut request) => {
                 request.request_id = prompt_id.clone();
-                self.pending_approval = Some(PendingApproval::new(
+                self.set_pending_approval(PendingApproval::new(
                     ApprovalReply::Canonical {
                         prompt_id,
                         execution_generation: generation,
                     },
                     request,
                 ));
-                self.approval_command_draft = None;
                 self.note = None;
             }
             Err(error) => {
@@ -17693,6 +18068,7 @@ impl State {
 
     fn settle_clarify(&mut self, prompt_id: &str) {
         self.settled_clarify_ids.insert(prompt_id.to_owned());
+        self.drop_clarify_drafts(prompt_id);
         if self
             .pending_clarify
             .as_ref()
@@ -17712,9 +18088,7 @@ impl State {
 
     fn advance_clarify_queue(&mut self) {
         if let Some(done) = self.pending_clarify.take() {
-            for question in &done.questions {
-                self.clarify_drafts.remove(&done.draft_key(&question.qid));
-            }
+            self.drop_clarify_drafts(&done.prompt_id);
         }
         self.pending_clarify = self.pending_clarifies.pop_front();
     }
@@ -17725,13 +18099,19 @@ impl State {
         self.queued_server_requests.clear();
         self.server_request_submitting = false;
         self.server_request_draft = TextEdit::new("");
+        self.server_request_choice = None;
+        self.server_request_drafts.clear();
+        self.server_request_choices.clear();
+        self.approval_command_draft = None;
+        self.approval_command_drafts.clear();
+        self.clarify_drafts.clear();
     }
 
-    /// Clear clarify cards only, preserving server-request cards and drafts across a reconnect.
+    /// Clear clarify cards only, preserving every request draft keyed by request id across a
+    /// reconnect; stale drafts are pruned once the resumed snapshot is reconciled.
     fn clear_clarify_prompts_keep_requests(&mut self) {
         self.pending_clarify = None;
         self.pending_clarifies.clear();
-        self.clarify_drafts.clear();
         self.settled_clarify_ids.clear();
         // A reconnect changes the socket; an in-flight answer from the old one is moot, while
         // the card and draft stay available for retry on the new connection.
@@ -18192,6 +18572,40 @@ fn parse_admission_rows(value: &Value) -> Option<Vec<AdmissionStatus>> {
         }
     }
     Some(parsed)
+}
+
+/// Stable private key for a generic server-request id (JSON strings and numbers never collide).
+fn request_id_key(id: &Value) -> String {
+    match id {
+        Value::String(value) => format!("s:{value}"),
+        other => format!("j:{other}"),
+    }
+}
+
+/// Draft key for an approval card: the approval gate's `request_id` is shared by its canonical
+/// prompt and legacy server-request representations; fall back to the transport request id.
+fn approval_draft_key(pending: &PendingApproval) -> String {
+    let request_id = pending.request.request_id.trim();
+    if !request_id.is_empty() {
+        return format!("approval:{request_id}");
+    }
+    match &pending.reply {
+        ApprovalReply::Canonical { prompt_id, .. } if !prompt_id.trim().is_empty() => {
+            format!("approval:{}", prompt_id.trim())
+        }
+        ApprovalReply::ServerRequest(id) => {
+            format!("approval:server:{}", request_id_key(id))
+        }
+        _ => "approval:demo".to_owned(),
+    }
+}
+
+fn fresh_server_request_draft(secret: bool) -> TextEdit {
+    if secret {
+        TextEdit::new("").secure()
+    } else {
+        TextEdit::new("")
+    }
 }
 
 fn pending_clarify_locks(
@@ -26186,6 +26600,475 @@ mod tests {
         assert_eq!(state.server_request_draft.text, "");
         assert!(!state.server_request_draft.is_secure());
         assert!(state.queued_server_requests.is_empty());
+    }
+
+    #[test]
+    fn request_drafts_and_choices_follow_request_id_through_queue_reorder() {
+        let mut state = State::demo_scene("empty");
+        state.runtime_session = Some("rt-1".to_owned());
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("s1"),
+            method: "secret".to_owned(),
+            params: json!({"session_id":"rt-1","env_var":"KEY","prompt":"Secret?"}),
+        });
+        state.server_request_draft = TextEdit::new("secret-draft").secure();
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("s2"),
+            method: "connection".to_owned(),
+            params: json!({"session_id":"rt-1","message":"Second"}),
+        });
+
+        // Reconnect snapshot reorders s2 ahead of s1 while prompts are absent.
+        let snapshot = SessionResumeResult {
+            session_id: "rt-1".to_owned(),
+            open_requests: vec![
+                OpenRequestEntry {
+                    id: "s2".to_owned(),
+                    method: "connection".to_owned(),
+                    params: json!({"session_id":"rt-1","message":"Second"}),
+                },
+                OpenRequestEntry {
+                    id: "s1".to_owned(),
+                    method: "secret".to_owned(),
+                    params: json!({"session_id":"rt-1","env_var":"KEY","prompt":"Secret?"}),
+                },
+            ],
+            ..SessionResumeResult::default()
+        };
+        state.apply_resumed_session(snapshot, "stored-1");
+        assert_eq!(
+            state.pending_server_request.as_ref().map(|p| p.id.clone()),
+            Some(json!("s2"))
+        );
+        assert_eq!(state.server_request_draft.text, "");
+        assert!(!state.server_request_draft.is_secure());
+        assert_eq!(state.queued_server_requests.len(), 1);
+        assert_eq!(state.queued_server_requests[0].id, json!("s1"));
+        let debug = format!(
+            "{:?} {:?}",
+            state.server_request_drafts,
+            state
+                .server_request_drafts
+                .get(&request_id_key(&json!("s1")))
+        );
+        assert!(
+            !debug.contains("secret-draft"),
+            "queued secure draft leaked in Debug: {debug}"
+        );
+
+        // Answering/skipping s2 promotes s1 with its own secure draft and choice state.
+        state.skip_server_request();
+        assert_eq!(
+            state.pending_server_request.as_ref().map(|p| p.id.clone()),
+            Some(json!("s1"))
+        );
+        assert_eq!(state.server_request_draft.text, "secret-draft");
+        assert!(state.server_request_draft.is_secure());
+        assert!(state.queued_server_requests.is_empty());
+        state.submit_server_request();
+        assert!(state.pending_server_request.is_none());
+        assert_eq!(state.server_request_draft.text, "");
+        assert!(!state.server_request_draft.is_secure());
+        assert!(state.server_request_drafts.is_empty());
+        assert!(state.server_request_choices.is_empty());
+
+        // Structured option choices are also retained by request id across reorder.
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("theme-1"),
+            method: "theme.pick".to_owned(),
+            params: json!({"session_id":"rt-1","picker":"layout"}),
+        });
+        state.select_server_request_option("terminal-deck");
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("theme-2"),
+            method: "theme.pick".to_owned(),
+            params: json!({"session_id":"rt-1","picker":"layout"}),
+        });
+        let snapshot = SessionResumeResult {
+            session_id: "rt-1".to_owned(),
+            open_requests: vec![
+                OpenRequestEntry {
+                    id: "theme-2".to_owned(),
+                    method: "theme.pick".to_owned(),
+                    params: json!({"session_id":"rt-1","picker":"layout"}),
+                },
+                OpenRequestEntry {
+                    id: "theme-1".to_owned(),
+                    method: "theme.pick".to_owned(),
+                    params: json!({"session_id":"rt-1","picker":"layout"}),
+                },
+            ],
+            ..SessionResumeResult::default()
+        };
+        state.apply_resumed_session(snapshot, "stored-1");
+        assert_eq!(
+            state.pending_server_request.as_ref().map(|p| p.id.clone()),
+            Some(json!("theme-2"))
+        );
+        assert!(state.server_request_choice.is_none());
+        state.skip_server_request();
+        assert_eq!(
+            state.pending_server_request.as_ref().map(|p| p.id.clone()),
+            Some(json!("theme-1"))
+        );
+        assert_eq!(
+            state.server_request_choice.as_deref(),
+            Some("terminal-deck")
+        );
+        state.skip_server_request();
+        assert!(state.server_request_drafts.is_empty());
+        assert!(state.server_request_choices.is_empty());
+
+        // A request resolved while offline has its stale draft pruned on reconnect.
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("s3"),
+            method: "secret".to_owned(),
+            params: json!({"session_id":"rt-1","env_var":"STALE","prompt":"Stale?"}),
+        });
+        state.server_request_draft = TextEdit::new("stale-secret").secure();
+        let snapshot = SessionResumeResult {
+            session_id: "rt-1".to_owned(),
+            open_requests: vec![OpenRequestEntry {
+                id: "s4".to_owned(),
+                method: "connection".to_owned(),
+                params: json!({"session_id":"rt-1","message":"Fresh"}),
+            }],
+            ..SessionResumeResult::default()
+        };
+        state.apply_resumed_session(snapshot, "stored-1");
+        assert_eq!(
+            state.pending_server_request.as_ref().map(|p| p.id.clone()),
+            Some(json!("s4"))
+        );
+        assert_eq!(state.server_request_draft.text, "");
+        assert!(state.server_request_drafts.is_empty());
+        state.skip_server_request();
+        assert!(state.pending_server_request.is_none());
+
+        // A changed secret flag discards the old draft instead of transferring it to a plain card.
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("s5"),
+            method: "secret".to_owned(),
+            params: json!({"session_id":"rt-1","env_var":"NEW","prompt":"New secret?"}),
+        });
+        state.server_request_draft = TextEdit::new("top-secret").secure();
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("s5"),
+            method: "connection".to_owned(),
+            params: json!({"session_id":"rt-1","message":"Now plain"}),
+        });
+        let open = state
+            .pending_server_request
+            .as_ref()
+            .expect("replaced card");
+        assert_eq!(open.method, "connection");
+        assert_eq!(state.server_request_draft.text, "");
+        assert!(!state.server_request_draft.is_secure());
+        assert!(
+            !state
+                .server_request_drafts
+                .contains_key(&request_id_key(&json!("s5")))
+        );
+    }
+
+    #[test]
+    fn reconnect_restores_approval_and_clarify_from_open_requests_with_drafts() {
+        // Legacy approval from open_requests when the snapshot has no prompts.
+        let mut state = State::demo_scene("empty");
+        state.runtime_session = Some("rt-1".to_owned());
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("srq-old"),
+            method: "approval".to_owned(),
+            params: json!({
+                "session_id": "rt-1",
+                "request_id": "appr-1",
+                "command": "rm -rf build",
+                "description": "Remove build output",
+                "choices": ["once", "deny"]
+            }),
+        });
+        state.approval_command_draft = Some(TextEdit::new("echo safe"));
+        let snapshot = SessionResumeResult {
+            session_id: "rt-1".to_owned(),
+            open_requests: vec![
+                OpenRequestEntry {
+                    id: "srq-new".to_owned(),
+                    method: "approval".to_owned(),
+                    params: json!({
+                        "session_id": "rt-1",
+                        "request_id": "appr-1",
+                        "command": "rm -rf build",
+                        "description": "Remove build output",
+                        "choices": ["once", "deny"]
+                    }),
+                },
+                OpenRequestEntry {
+                    id: "srq-second".to_owned(),
+                    method: "approval".to_owned(),
+                    params: json!({
+                        "session_id": "rt-1",
+                        "request_id": "appr-2",
+                        "command": "other",
+                        "description": "Second approval",
+                        "choices": ["once", "deny"]
+                    }),
+                },
+                OpenRequestEntry {
+                    id: "srq-wrong-session".to_owned(),
+                    method: "approval".to_owned(),
+                    params: json!({
+                        "session_id": "rt-9",
+                        "request_id": "appr-wrong",
+                        "command": "other",
+                        "choices": ["once", "deny"]
+                    }),
+                },
+            ],
+            ..SessionResumeResult::default()
+        };
+        state.apply_resumed_session(snapshot, "stored-1");
+        let pending = state.pending_approval.as_ref().expect("approval restored");
+        assert_eq!(pending.request.request_id, "appr-1");
+        assert_eq!(pending.request.command, "rm -rf build");
+        assert!(matches!(
+            &pending.reply,
+            ApprovalReply::ServerRequest(id) if id == &json!("srq-new")
+        ));
+        assert_eq!(
+            state
+                .approval_command_draft
+                .as_ref()
+                .map(|draft| draft.text.as_str()),
+            Some("echo safe"),
+            "approval draft follows request_id"
+        );
+        assert_eq!(state.approval_command_drafts.len(), 1);
+        state.respond_approval("once");
+        assert!(state.pending_approval.is_none());
+        assert!(state.approval_command_draft.is_none());
+        assert!(state.approval_command_drafts.is_empty());
+
+        // Legacy clarify from open_requests keeps its per-question draft and drops duplicates.
+        let mut state = State::demo_scene("empty");
+        state.runtime_session = Some("rt-1".to_owned());
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("srq-clarify"),
+            method: "clarify".to_owned(),
+            params: json!({
+                "session_id": "rt-1",
+                "questions": [{
+                    "qid": "q0",
+                    "question": "Proceed?",
+                    "choices": ["yes", "no"],
+                    "multi_select": false
+                }]
+            }),
+        });
+        state
+            .clarify_draft_mut("srq-clarify:q0")
+            .insert("typed note");
+        let clarify_params = json!({
+            "session_id": "rt-1",
+            "questions": [{
+                "qid": "q0",
+                "question": "Proceed?",
+                "choices": ["yes", "no"],
+                "multi_select": false
+            }]
+        });
+        let snapshot = SessionResumeResult {
+            session_id: "rt-1".to_owned(),
+            open_requests: vec![
+                OpenRequestEntry {
+                    id: "srq-clarify".to_owned(),
+                    method: "clarify".to_owned(),
+                    params: clarify_params.clone(),
+                },
+                OpenRequestEntry {
+                    id: "srq-clarify".to_owned(),
+                    method: "clarify".to_owned(),
+                    params: clarify_params,
+                },
+            ],
+            ..SessionResumeResult::default()
+        };
+        state.apply_resumed_session(snapshot, "stored-1");
+        let pending = state.pending_clarify.as_ref().expect("clarify restored");
+        assert_eq!(pending.prompt_id, "srq-clarify");
+        assert!(matches!(
+            &pending.reply,
+            ClarifyReply::ServerRequest { id } if id == &json!("srq-clarify")
+        ));
+        assert_eq!(pending.questions.len(), 1);
+        assert_eq!(
+            state
+                .clarify_draft("srq-clarify:q0")
+                .map(|draft| draft.text.as_str()),
+            Some("typed note")
+        );
+        assert!(state.pending_clarifies.is_empty());
+        state.submit_clarify();
+        assert!(state.pending_clarify.is_none());
+        assert!(state.clarify_draft("srq-clarify:q0").is_none());
+
+        // When prompts are returned, they win over legacy open_requests and drafts still survive.
+        let mut state = State::demo_scene("empty");
+        let snapshot = SessionResumeResult {
+            session_id: "rt-1".to_owned(),
+            execution_generation: Some(2),
+            prompts: vec![
+                json!({
+                    "kind": "clarify",
+                    "prompt_id": "prompt-c1",
+                    "execution_generation": 2,
+                    "question": "Which?",
+                    "choices": ["a", "b"]
+                }),
+                json!({
+                    "kind": "approval",
+                    "prompt_id": "prompt-a1",
+                    "execution_generation": 2,
+                    "command": "rm -rf build",
+                    "choices": ["once", "deny"]
+                }),
+            ],
+            open_requests: vec![
+                OpenRequestEntry {
+                    id: "srq-c1".to_owned(),
+                    method: "clarify".to_owned(),
+                    params: json!({
+                        "session_id": "rt-1",
+                        "questions": [{"qid": "q0", "question": "Legacy?", "choices": ["x"]}]
+                    }),
+                },
+                OpenRequestEntry {
+                    id: "srq-a1".to_owned(),
+                    method: "approval".to_owned(),
+                    params: json!({
+                        "session_id": "rt-1",
+                        "request_id": "appr-legacy",
+                        "command": "legacy",
+                        "choices": ["once", "deny"]
+                    }),
+                },
+            ],
+            ..SessionResumeResult::default()
+        };
+        state.apply_resumed_session(snapshot.clone(), "stored-1");
+        assert!(matches!(
+            state.pending_approval.as_ref().map(|pending| &pending.reply),
+            Some(ApprovalReply::Canonical { prompt_id, .. }) if prompt_id == "prompt-a1"
+        ));
+        let pending = state.pending_clarify.as_ref().expect("canonical clarify");
+        assert_eq!(pending.prompt_id, "prompt-c1");
+        assert!(state.pending_clarifies.is_empty());
+
+        state.approval_command_draft = Some(TextEdit::new("kept command"));
+        state
+            .clarify_draft_mut("prompt-c1:prompt-c1")
+            .insert("kept answer");
+        state.apply_resumed_session(snapshot, "stored-1");
+        assert_eq!(
+            state
+                .approval_command_draft
+                .as_ref()
+                .map(|draft| draft.text.as_str()),
+            Some("kept command")
+        );
+        assert_eq!(
+            state
+                .clarify_draft("prompt-c1:prompt-c1")
+                .map(|draft| draft.text.as_str()),
+            Some("kept answer")
+        );
+        assert!(state.pending_clarifies.is_empty());
+    }
+
+    #[test]
+    fn request_cancel_removes_matching_cards_and_their_drafts() {
+        let mut state = State::demo_scene("empty");
+        state.runtime_session = Some("rt-1".to_owned());
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("s1"),
+            method: "secret".to_owned(),
+            params: json!({"session_id":"rt-1","env_var":"A","prompt":"First"}),
+        });
+        state.server_request_draft = TextEdit::new("one-secret").secure();
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("s2"),
+            method: "connection".to_owned(),
+            params: json!({"session_id":"rt-1","message":"Second"}),
+        });
+        state.handle_event(GatewayEvent::new(
+            "request.cancel",
+            None,
+            json!({"id":"s1","method":"secret","reason":"timeout"}),
+        ));
+        assert_eq!(
+            state.pending_server_request.as_ref().map(|p| p.id.clone()),
+            Some(json!("s2"))
+        );
+        assert_eq!(state.server_request_draft.text, "");
+        assert!(
+            !state
+                .server_request_drafts
+                .contains_key(&request_id_key(&json!("s1")))
+        );
+        assert!(state.note.as_deref().unwrap_or("").contains("withdrew"));
+
+        state.server_request_draft = TextEdit::new("keep s2");
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("s3"),
+            method: "connection".to_owned(),
+            params: json!({"session_id":"rt-1","message":"Third"}),
+        });
+        state.handle_event(GatewayEvent::new(
+            "request.cancel",
+            None,
+            json!({"id":"s3","method":"connection","reason":"cancelled"}),
+        ));
+        assert!(state.queued_server_requests.is_empty());
+        assert_eq!(state.server_request_draft.text, "keep s2");
+
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("a1"),
+            method: "approval".to_owned(),
+            params: json!({
+                "session_id": "rt-1",
+                "request_id": "appr-x",
+                "command": "rm -rf build",
+                "description": "Remove",
+                "choices": ["once", "deny"]
+            }),
+        });
+        state.approval_command_draft = Some(TextEdit::new("edited command"));
+        state.handle_event(GatewayEvent::new(
+            "request.cancel",
+            None,
+            json!({"id":"a1","method":"approval","reason":"withdrawn"}),
+        ));
+        assert!(state.pending_approval.is_none());
+        assert!(state.approval_command_draft.is_none());
+        assert!(state.approval_command_drafts.is_empty());
+
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("c1"),
+            method: "clarify".to_owned(),
+            params: json!({
+                "session_id": "rt-1",
+                "questions": [{"qid":"q0","question":"Proceed?","choices":["yes","no"]}]
+            }),
+        });
+        state.clarify_draft_mut("c1:q0").insert("typed answer");
+        state.handle_event(GatewayEvent::new(
+            "request.cancel",
+            None,
+            json!({"id":"c1","method":"clarify","reason":"withdrawn"}),
+        ));
+        assert!(state.pending_clarify.is_none());
+        assert!(state.clarify_draft("c1:q0").is_none());
+        state.skip_server_request();
+        assert!(state.pending_server_request.is_none());
     }
 
     #[test]

@@ -1280,6 +1280,7 @@ fn server_request_card_renders_and_submits_from_the_ui() {
     click(&mut rt, "server-request-submit");
     assert!(rt.state.pending_server_request.is_none());
     assert!(rt.find("server-request-card").is_none());
+    assert!(rt.state.server_request_draft.text.is_empty());
     assert!(
         rt.state
             .note
@@ -1287,6 +1288,55 @@ fn server_request_card_renders_and_submits_from_the_ui() {
             .unwrap_or("")
             .contains("Demo: answered server request `plugin.request`")
     );
+}
+
+#[test]
+fn secret_server_request_draft_is_masked_and_cleared_after_submit() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.pending_server_request = Some(PendingServerRequest::new(
+        json!("secret-ui"),
+        "secret".to_owned(),
+        &json!({
+            "session_id": "demo-runtime",
+            "env_var": "API_KEY",
+            "prompt": "Paste your API key"
+        }),
+    ));
+    state.server_request_draft = rune::TextEdit::new("ui-secret-value").secure();
+    let mut rt = runtime(state, true);
+    assert!(rt.find("server-request-input").is_some());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("Paste your API key"), "{rendered}");
+    assert!(
+        !rendered.contains("ui-secret-value"),
+        "secure draft leaked into UI text: {rendered}"
+    );
+    click(&mut rt, "server-request-submit");
+    assert!(rt.state.pending_server_request.is_none());
+    assert!(rt.state.server_request_draft.text.is_empty());
+    assert!(!rt.state.server_request_draft.is_secure());
+}
+
+#[test]
+fn clarify_draft_is_cleared_after_answering_from_the_ui() {
+    let mut state = State::demo_scene("clarify");
+    let key = state
+        .pending_clarify
+        .as_ref()
+        .expect("clarify prompt")
+        .draft_key("demo-clarify");
+    state.clarify_draft_mut(&key).insert("typed answer");
+    let mut rt = runtime(state, true);
+    assert!(rt.state.clarify_draft(&key).is_some());
+    click(&mut rt, "clarify-submit");
+    assert!(rt.state.pending_clarify.is_none());
+    assert!(rt.state.clarify_draft(&key).is_none());
 }
 
 #[test]

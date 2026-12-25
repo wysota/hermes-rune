@@ -2681,6 +2681,42 @@ mod tests {
     }
 
     #[test]
+    fn resume_open_requests_keep_approval_and_clarify_params() {
+        let snapshot: SessionResumeResult = serde_json::from_value(json!({
+            "session_id": "rt-1",
+            "prompts": [],
+            "open_requests": [
+                {
+                    "id": "srq-approval",
+                    "method": "approval",
+                    "params": {
+                        "session_id": "rt-1",
+                        "request_id": "appr-1",
+                        "command": "rm -rf build",
+                        "choices": ["once", "deny"]
+                    }
+                },
+                {
+                    "id": "srq-clarify",
+                    "method": "clarify",
+                    "params": {
+                        "session_id": "rt-1",
+                        "questions": [{"qid": "q0", "question": "Proceed?", "choices": ["yes", "no"]}],
+                        "answers": {"q0": "yes"}
+                    }
+                }
+            ]
+        }))
+        .expect("snapshot with approval/clarify open_requests parses");
+        assert!(snapshot.prompts.is_empty());
+        assert_eq!(snapshot.open_requests.len(), 2);
+        assert_eq!(snapshot.open_requests[0].method, "approval");
+        assert_eq!(snapshot.open_requests[0].params["request_id"], "appr-1");
+        assert_eq!(snapshot.open_requests[1].method, "clarify");
+        assert_eq!(snapshot.open_requests[1].params["answers"]["q0"], "yes");
+    }
+
+    #[test]
     fn attached_image_result_keeps_the_staged_path_and_mime() {
         let attached: AttachedImageResult = serde_json::from_str(
             r#"{"attached":true,"name":"upload-1.png","path":"/cache/images/upload-1.png","mime":"image/png","count":1}"#,

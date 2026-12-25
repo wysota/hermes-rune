@@ -59,6 +59,19 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Server-request drafts and reconnect restoration by request id: generic server-request text drafts
+  and structured option choices are stored per request id and survive reconnect queue reordering,
+  approval command-editor drafts are keyed by approval request id (unifying canonical and legacy
+  representations), and clarify per-question drafts stay tied to the prompt/request id across
+  reconnects and profile workspaces; stale drafts are pruned after snapshot reconciliation and
+  drafts clear on successful answers or `request.cancel`. Secure drafts retain secure masking in
+  UI/Debug, are never persisted/logged, and a changed secret flag discards the old draft instead of
+  transferring it. Resume snapshots now restore approval/clarify cards from `open_requests` (legacy
+  `approval`/`clarify` entries) when `prompts` do not provide them, with prompts taking precedence,
+  duplicate prompt ids/entries deduped, wrong-session requests declined, and non-approval requests
+  still reconciled in snapshot order; `request.cancel` withdraws matching active/queued cards and
+  drafts. Includes protocol parsing, State reconnect/reorder/security and headless UI draft-masking
+  tests.
 - Right-sidebar project file browser (`Files` tab from the sidebar header): loads folders lazily
   through the authenticated profile-scoped `/api/fs/list` REST route (or loopback local gateway),
   shows a bounded sorted folder/file list (max 500 entries with truncation notice), breadcrumb/root,
