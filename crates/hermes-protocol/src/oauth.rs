@@ -594,6 +594,58 @@ fn http_client_with_headers(
     })
 }
 
+fn async_http_client_with_headers(
+    headers: &BTreeMap<String, String>,
+    action: &str,
+) -> Result<reqwest::Client, ProtocolError> {
+    let mut default_headers = reqwest::header::HeaderMap::new();
+    for (name, value) in headers {
+        let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+            .map_err(|_| ProtocolError::Config(format!("invalid request header `{name}`")))?;
+        let mut header_value = reqwest::header::HeaderValue::from_str(value).map_err(|_| {
+            ProtocolError::Config(format!("invalid value for request header `{name}`"))
+        })?;
+        header_value.set_sensitive(true);
+        default_headers.insert(header_name, header_value);
+    }
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(15))
+        .connect_timeout(Duration::from_secs(8))
+        .user_agent(format!("hermes-rune/{}", env!("CARGO_PKG_VERSION")));
+    if !default_headers.is_empty() {
+        builder = builder.default_headers(default_headers);
+    }
+    builder.build().map_err(|error| {
+        ProtocolError::Transport(format!(
+            "Could not initialize the HTTP client for {action}: {error}"
+        ))
+    })
+}
+
+async fn async_token_endpoint_body(response: reqwest::Response) -> String {
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return status
+            .canonical_reason()
+            .unwrap_or("request failed")
+            .to_owned();
+    }
+    serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .and_then(|value| {
+            value
+                .get("detail")
+                .or_else(|| value.get("error_description"))
+                .or_else(|| value.get("error"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| trimmed.chars().take(200).collect())
+}
+
 fn url_origin(url: &Url) -> (&str, Option<&str>, Option<u16>) {
     (url.scheme(), url.host_str(), url.port_or_known_default())
 }
@@ -712,6 +764,9 @@ fn resolve_native_authorize_url_inner(
                 .to_owned(),
         ));
     }
+    if let Some(cancel) = cancel {
+        return resolve_native_authorize_url_async(&gateway, &authorize, &headers, cancel);
+    }
     let client = http_client_with_headers(&headers, "browser sign-in preflight")?;
     let mut current = authorize.clone();
     for _ in 0..=NATIVE_AUTHORIZE_REDIRECT_LIMIT {
@@ -802,6 +857,132 @@ fn resolve_native_authorize_url_inner(
     Err(ProtocolError::Auth(format!(
         "Gateway browser sign-in redirected more than {NATIVE_AUTHORIZE_REDIRECT_LIMIT} times."
     )))
+}
+
+fn resolve_native_authorize_url_async(
+    gateway: &Url,
+    authorize: &Url,
+    headers: &BTreeMap<String, String>,
+    cancel: &AtomicBool,
+) -> Result<NativeAuthorizeLaunch, ProtocolError> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| {
+            ProtocolError::Transport(format!(
+                "Could not start browser sign-in preflight runtime: {error}"
+            ))
+        })?;
+    runtime.block_on(async {
+        let client = async_http_client_with_headers(headers, "browser sign-in preflight")?;
+        let mut current = authorize.clone();
+        for _ in 0..=NATIVE_AUTHORIZE_REDIRECT_LIMIT {
+            if cancel.load(Ordering::Acquire) {
+                return Err(ProtocolError::Rejected(
+                    "Browser sign-in cancelled.".to_owned(),
+                ));
+            }
+            let mut request = Box::pin(client.get(current.as_str()).send());
+            let response = loop {
+                tokio::select! {
+                    result = &mut request => {
+                        break result.map_err(|error| {
+                            ProtocolError::Transport(format!(
+                                "Could not prepare browser sign-in with connection headers: {error}"
+                            ))
+                        })?;
+                    }
+                    _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                        if cancel.load(Ordering::Acquire) {
+                            // Dropping `request` aborts the in-flight HTTP connection and ends the
+                            // preflight worker promptly instead of waiting for its timeout.
+                            return Err(ProtocolError::Rejected(
+                                "Browser sign-in cancelled.".to_owned(),
+                            ));
+                        }
+                    }
+                }
+            };
+            let status = response.status();
+            let code = status.as_u16();
+            if status.is_redirection() {
+                let location = response
+                    .headers()
+                    .get(reqwest::header::LOCATION)
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .ok_or_else(|| {
+                        ProtocolError::Auth(format!(
+                            "Gateway browser sign-in redirected without a Location header (HTTP {code})."
+                        ))
+                    })?;
+                let target = current.join(location).map_err(|error| {
+                    ProtocolError::Auth(format!(
+                        "Gateway browser sign-in returned an invalid redirect: {error}"
+                    ))
+                })?;
+                if !matches!(target.scheme(), "http" | "https") {
+                    return Err(ProtocolError::Auth(format!(
+                        "Gateway browser sign-in redirected to unsupported scheme `{}`.",
+                        target.scheme()
+                    )));
+                }
+                if !same_origin(gateway, &target) {
+                    return Ok(NativeAuthorizeLaunch {
+                        url: target.to_string(),
+                        resolved_redirect: true,
+                        browser_limitation: None,
+                    });
+                }
+                current = target;
+                continue;
+            }
+            if code == 401 || code == 403 {
+                return Err(ProtocolError::Auth(format!(
+                    "Gateway requires custom connection headers for browser sign-in (HTTP {code}), but \
+                     browsers cannot send them to the authorize page. Sign in with Hermes Desktop, use \
+                     password sign-in, or configure a static deployment token instead."
+                )));
+            }
+            if status.is_success() {
+                let authorize_for_probe = authorize.clone();
+                let public_page = tokio::task::spawn_blocking(move || {
+                    browser_can_open_authorize(&authorize_for_probe)
+                })
+                .await
+                .unwrap_or(false);
+                return Ok(NativeAuthorizeLaunch {
+                    url: authorize.to_string(),
+                    resolved_redirect: false,
+                    browser_limitation: if public_page {
+                        None
+                    } else {
+                        Some(
+                            "This gateway serves its browser sign-in page directly, and browsers \
+                             cannot attach custom connection headers to it. If the page is blocked, \
+                             sign in with Hermes Desktop, use password sign-in, or configure a static \
+                             deployment token."
+                                .to_owned(),
+                        )
+                    },
+                });
+            }
+            let message = async_token_endpoint_body(response).await;
+            return Err(if code >= 500 || code == 408 || code == 429 {
+                ProtocolError::Transport(format!(
+                    "Gateway is temporarily unavailable during browser sign-in preflight (HTTP {code}): {message}"
+                ))
+            } else {
+                ProtocolError::Auth(format!(
+                    "Gateway refused browser sign-in preflight (HTTP {code}): {message}"
+                ))
+            });
+        }
+        Err(ProtocolError::Auth(format!(
+            "Gateway browser sign-in redirected more than {NATIVE_AUTHORIZE_REDIRECT_LIMIT} times."
+        )))
+    })
 }
 
 fn browser_can_open_authorize(authorize_url: &Url) -> bool {

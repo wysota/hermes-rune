@@ -11,6 +11,9 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Fixed
 
+- Cancelling browser OAuth now aborts an in-flight authorize preflight request (async request
+  future dropped with its worker) instead of leaving the thread until the 15 s timeout, with the
+  slow-gateway cancellation test asserting a prompt return.
 - Browser OAuth launch failures now keep the sign-in card with a **Copy link** action and a
   readable fallback message (tested with an injected launcher error), so a missing `xdg-open` or
   broken browser integration never strands the user.
