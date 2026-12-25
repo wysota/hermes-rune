@@ -59,6 +59,13 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Settings → Operations now exposes module write actions through the guarded operational RPC
+  router: cron job add/edit/pause/resume/remove, webhook secret rotation and inbox delivery retry,
+  with required-field validation, redacted action responses and inline confirmation cards for
+  destructive actions (remove job, rotate webhook secret). Logs support page-size selection
+  (50/100/200), Previous/Next pagination via `logs.list` `limit`/`offset` with `has_more`/`total`
+  detection, and operational responses additionally mask credential/bearer/passphrase/access-key
+  fields; headless tests cover the controls, confirmation flow, validation errors and paging.
 - Configurable cloud-sign-in regions (`hermes-protocol::cloud_auth`): validated region endpoint URLs
   (HTTPS outside loopback, no credentials/query/fragment, errors never echoing rejected URLs), a
   `CloudRegionDirectory` built from built-ins + `HERMES_PORTAL_BASE_URL`/`NOUS_PORTAL_BASE_URL`

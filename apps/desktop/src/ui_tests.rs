@@ -520,6 +520,113 @@ fn settings_operations_view_lists_all_modules_and_states() {
 }
 
 #[test]
+fn operations_actions_confirm_feedback_and_logs_pagination_render() {
+    use hermes_protocol::OperationAction;
+
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.settings_section = crate::state::SettingsSection::Operations;
+    state.refresh_operations_module();
+    let mut rt = runtime(state, true);
+
+    assert!(rt.find("operations-actions").is_some());
+    for key in [
+        "operations-action-cron.add",
+        "operations-field-cron.add-schedule",
+        "operations-field-cron.add-prompt",
+        "operations-action-cron.edit",
+        "operations-action-cron.pause",
+        "operations-action-cron.resume",
+        "operations-action-cron.remove",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+
+    // Missing required fields show an inline error in the UI.
+    click(&mut rt, "operations-action-cron.add");
+    assert!(rt.find("operations-action-error").is_some());
+    rt.state
+        .operations_action_draft_mut(OperationAction::CronAdd, "schedule")
+        .text = "0 9 * * 1-5".to_owned();
+    rt.state
+        .operations_action_draft_mut(OperationAction::CronAdd, "prompt")
+        .text = "Summarize inbox".to_owned();
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "operations-action-cron.add");
+    assert!(rt.find("operations-action-error").is_none());
+    assert!(rt.find("operations-action-note").is_some());
+
+    // Destructive action opens an inline confirmation, cancel closes it, confirm runs it.
+    click(&mut rt, "operations-module-webhooks");
+    assert!(rt.find("operations-action-webhooks.rotate").is_some());
+    rt.state
+        .operations_action_draft_mut(OperationAction::WebhookRotate, "name")
+        .text = "github".to_owned();
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "operations-action-webhooks.rotate");
+    assert!(rt.find("operations-confirm-card").is_some());
+    assert_eq!(
+        rt.state.operations_action_confirm,
+        Some(OperationAction::WebhookRotate)
+    );
+    click(&mut rt, "operations-confirm-cancel");
+    assert!(rt.find("operations-confirm-card").is_none());
+    click(&mut rt, "operations-action-webhooks.rotate");
+    click(&mut rt, "operations-confirm-execute");
+    assert!(rt.find("operations-confirm-card").is_none());
+    assert!(
+        rt.state
+            .operations_action_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("Rotate secret skipped")
+    );
+
+    click(&mut rt, "operations-module-inbox");
+    assert!(rt.find("operations-action-inbox.retry").is_some());
+    rt.state
+        .operations_action_draft_mut(OperationAction::InboxRetry, "session_id")
+        .text = "sess-1".to_owned();
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "operations-action-inbox.retry");
+    assert!(rt.find("operations-confirm-card").is_none());
+    assert!(
+        rt.state
+            .operations_action_note
+            .as_deref()
+            .unwrap_or("")
+            .contains("Retry deliver skipped")
+    );
+
+    click(&mut rt, "operations-module-logs");
+    for key in [
+        "operations-logs-limit-50",
+        "operations-logs-limit-100",
+        "operations-logs-limit-200",
+        "operations-logs-prev",
+        "operations-logs-next",
+        "operations-logs-offset",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    click(&mut rt, "operations-logs-limit-100");
+    assert_eq!(rt.state.operations_logs_limit, 100);
+    rt.update(|state, tx| {
+        state.operations_data = Some(json!({
+            "entries": (0..100).collect::<Vec<_>>(),
+            "has_more": true
+        }));
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "operations-logs-next");
+    assert_eq!(rt.state.operations_logs_offset, 100);
+    assert_eq!(rt.state.operations_logs_limit, 100);
+    click(&mut rt, "operations-logs-prev");
+    assert_eq!(rt.state.operations_logs_offset, 0);
+}
+
+#[test]
 fn server_request_card_renders_and_submits_from_the_ui() {
     let mut state = State::demo_scene("empty");
     state.selected = Some("demo-rust".to_owned());

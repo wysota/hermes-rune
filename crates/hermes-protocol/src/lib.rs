@@ -92,8 +92,10 @@ pub use oauth::{
     resolve_native_authorize_url_with_cancel, start_native_login, wait_for_device_token,
 };
 pub use operations::{
-    OperationalModule, operational_module, operational_modules, request_operation,
-    request_operation_with_timeout, validate_operation_method,
+    OPERATION_LOGS_PAGE_SIZES, OperationAction, OperationField, OperationalModule,
+    logs_list_params, logs_response_has_more, normalize_logs_limit, operation_action,
+    operation_action_params, operation_actions, operational_module, operational_modules,
+    request_operation, request_operation_with_timeout, validate_operation_method,
 };
 pub use registry::{
     ConnectionInfo, ConnectionRegistry, ConnectionRoute, ConnectionStatus, RoutedNotice,

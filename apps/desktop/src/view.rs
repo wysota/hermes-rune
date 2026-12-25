@@ -13948,6 +13948,217 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                         .color(p.text_muted),
                     ),
             );
+            if let Some(action) = state.operations_action_confirm {
+                body = body.child(
+                    col()
+                        .key("operations-confirm-card")
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(5.0)
+                        .px(10.0)
+                        .py(8.0)
+                        .radius(8.0)
+                        .fill(p.danger_bg)
+                        .border(1.0, p.danger)
+                        .child(
+                            text(format!("Confirm {}?", action.title()))
+                                .w_full()
+                                .wrap()
+                                .font(SMALL_STRONG)
+                                .color(p.danger),
+                        )
+                        .child(
+                            text(
+                                action
+                                    .warning()
+                                    .unwrap_or(
+                                        "This action changes gateway state and cannot be undone.",
+                                    )
+                                    .to_owned(),
+                            )
+                            .w_full()
+                            .wrap()
+                            .font(SMALL)
+                            .color(p.danger),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(5.0)
+                                .child(
+                                    mini_action_button(
+                                        "operations-confirm-execute",
+                                        &format!("Confirm {}", action.title()),
+                                        p,
+                                    )
+                                    .on_press(|s: &mut State| s.confirm_operations_action()),
+                                )
+                                .child(
+                                    mini_action_button("operations-confirm-cancel", "Cancel", p)
+                                        .on_press(|s: &mut State| {
+                                            s.cancel_operations_action_confirm()
+                                        }),
+                                ),
+                        )
+                        .on_escape(|s: &mut State, _tx: &mut rune::Tx| {
+                            s.cancel_operations_action_confirm()
+                        }),
+                );
+            }
+            let actions = hermes_protocol::operation_actions(state.operations_module);
+            if !actions.is_empty() {
+                let empty_draft = TextEdit::new("");
+                let mut panel = col().key("operations-actions").w_full().gap(8.0);
+                for action in actions.iter().copied() {
+                    let mut card = col()
+                        .key(format!("operations-action-card-{}", action.id()))
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .px(12.0)
+                        .py(10.0)
+                        .radius(10.0)
+                        .fill(p.panel_alt)
+                        .border(1.0, p.border_soft)
+                        .child(
+                            text(action.title().to_owned())
+                                .font(SMALL_STRONG)
+                                .color(p.text),
+                        );
+                    if let Some(warning) = action.warning() {
+                        card = card.child(
+                            text(warning.to_owned())
+                                .w_full()
+                                .wrap()
+                                .font(SMALL)
+                                .color(p.danger),
+                        );
+                    }
+                    for field in action.fields() {
+                        let draft = state
+                            .operations_action_draft(action, field.key)
+                            .unwrap_or(&empty_draft);
+                        let mut input = text_input(draft, TextStyle::new(12.0, 400.0).lh(17.0))
+                            .key(format!("operations-field-{}-{}", action.id(), field.key))
+                            .label(field.label)
+                            .placeholder(field.placeholder, p.text_faint)
+                            .color(p.text)
+                            .selection_color(p.selection)
+                            .w_full()
+                            .h(if field.multiline { 64.0 } else { 32.0 })
+                            .px(8.0)
+                            .radius(8.0)
+                            .fill(p.panel)
+                            .border(1.0, p.border_soft)
+                            .focus_border(p.accent)
+                            .on_edit(move |s: &mut State| {
+                                s.operations_action_draft_mut(action, field.key)
+                            });
+                        if !field.multiline {
+                            input = input.single_line().on_submit(move |s: &mut State, _| {
+                                s.begin_operations_action(action)
+                            });
+                        }
+                        card = card
+                            .child(text(field.label.to_owned()).font(SMALL).color(p.text_muted))
+                            .child(input);
+                    }
+                    card = card.child(row().w_full().items_center().gap(6.0).child(
+                        agent_action_button(
+                            &format!("operations-action-{}", action.id()),
+                            action.title(),
+                            !state.operations_action_busy,
+                            p,
+                            move |s| s.begin_operations_action(action),
+                        ),
+                    ));
+                    panel = panel.child(card);
+                }
+                body = body.child(panel);
+            }
+            if let Some(error) = &state.operations_action_error {
+                body = body.child(
+                    text(error.clone())
+                        .key("operations-action-error")
+                        .role("alert")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.danger),
+                );
+            }
+            if let Some(note) = &state.operations_action_note {
+                body = body.child(
+                    text(note.clone())
+                        .key("operations-action-note")
+                        .role("status")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.success),
+                );
+            }
+            if let Some(result) = &state.operations_action_result {
+                let rendered =
+                    serde_json::to_string_pretty(result).unwrap_or_else(|_| result.to_string());
+                body = body.child(
+                    text(clip(&rendered, 3000))
+                        .key("operations-action-result")
+                        .w_full()
+                        .wrap()
+                        .selectable(true)
+                        .font(CODE)
+                        .color(p.text_muted),
+                );
+            }
+            if state.operations_module == hermes_protocol::OperationalModule::Logs {
+                let mut limits = row().w_full().items_center().flex_wrap().gap(6.0).child(
+                    text("Logs per page".to_owned())
+                        .font(SMALL)
+                        .color(p.text_muted),
+                );
+                for limit in hermes_protocol::OPERATION_LOGS_PAGE_SIZES {
+                    limits = limits.child(settings_choice_button(
+                        &format!("operations-logs-limit-{limit}"),
+                        &limit.to_string(),
+                        state.operations_logs_limit == limit,
+                        p,
+                        move |s: &mut State| s.set_operations_logs_limit(limit),
+                    ));
+                }
+                body = body.child(limits).child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .flex_wrap()
+                        .gap(6.0)
+                        .child(agent_action_button(
+                            "operations-logs-prev",
+                            "Previous",
+                            state.operations_has_prev_logs_page() && !state.operations_loading,
+                            p,
+                            |s| s.operations_logs_prev_page(),
+                        ))
+                        .child(agent_action_button(
+                            "operations-logs-next",
+                            "Next",
+                            state.operations_has_next_logs_page() && !state.operations_loading,
+                            p,
+                            |s| s.operations_logs_next_page(),
+                        ))
+                        .child(
+                            text(format!(
+                                "Page offset {} · page size {}",
+                                state.operations_logs_offset, state.operations_logs_limit
+                            ))
+                            .key("operations-logs-offset")
+                            .font(SMALL)
+                            .color(p.text_muted),
+                        ),
+                );
+            }
             if state.operations_loading {
                 body = body.child(
                     text("Loading operational data…")

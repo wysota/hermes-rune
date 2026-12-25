@@ -43,24 +43,25 @@ use hermes_protocol::{
     ConfigSetReceipt, ConnectionRegistry, ConnectionRoute, ContextBreakdownResult,
     DEFAULT_LOGIN_TIMEOUT, DetachedHold, Endpoint, Entry, FileAttachResult, GatewayClient,
     GatewayEvent, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
-    ModelOptionsResult, ModelProvider, Notice, OpenRequestEntry, OperationalModule,
-    PaginatedSessions, ProfileModelPin, ProfileRow, ProfilesConfigureResult, ProfilesCreateResult,
-    ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
-    PromptHistoryListResult, PromptReceiptResult, PromptRecheckDetachedHoldResult,
-    PromptSubmitResult, ProtocolError, RemoteAuthInfo, RollbackCheckpoint, RollbackDiffResult,
-    RollbackListResult, RollbackRestoreResult, RollbackSessionDiffResult, RoutedNotice,
-    ServerRequestCard, SessionAccountUsage, SessionActiveItem, SessionActiveListResult,
-    SessionCompressResult, SessionControlReadResult, SessionControlResult, SessionControlSnapshot,
-    SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult, SessionExportResult,
-    SessionInfoLite, SessionInfoResult, SessionListResult, SessionMessagesResult,
-    SessionResumeResult, SessionRow, SessionSearchHit, SessionSearchResult, SessionStats,
-    SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry, SlashExecResult,
-    SubagentInterruptResult, SubagentListResult, SubagentSteerResult, SubagentTailResult,
-    SupervisionPolicy, Timeline, ToolsetEntry, base64_data_url, decode_data_url, encode_base64,
-    encode_path_segment, flatten_project_sessions, import_hermes_session_with_headers,
-    is_supported_server_request, normalize_remote_headers, oauth_session_from_tokens_with_headers,
-    probe_remote_auth_with_headers, read_gateway_media_for, request_operation, resolve_target,
-    sign_in_remote_with_provider_with_headers, start_native_login,
+    ModelOptionsResult, ModelProvider, Notice, OpenRequestEntry, OperationAction,
+    OperationalModule, PaginatedSessions, ProfileModelPin, ProfileRow, ProfilesConfigureResult,
+    ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult,
+    ProfilesSetAssetResult, PromptHistoryListResult, PromptReceiptResult,
+    PromptRecheckDetachedHoldResult, PromptSubmitResult, ProtocolError, RemoteAuthInfo,
+    RollbackCheckpoint, RollbackDiffResult, RollbackListResult, RollbackRestoreResult,
+    RollbackSessionDiffResult, RoutedNotice, ServerRequestCard, SessionAccountUsage,
+    SessionActiveItem, SessionActiveListResult, SessionCompressResult, SessionControlReadResult,
+    SessionControlResult, SessionControlSnapshot, SessionCorrectionResult, SessionCreateResult,
+    SessionEventsSinceResult, SessionExportResult, SessionInfoLite, SessionInfoResult,
+    SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow, SessionSearchHit,
+    SessionSearchResult, SessionStats, SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry,
+    SlashExecResult, SubagentInterruptResult, SubagentListResult, SubagentSteerResult,
+    SubagentTailResult, SupervisionPolicy, Timeline, ToolsetEntry, base64_data_url,
+    decode_data_url, encode_base64, encode_path_segment, flatten_project_sessions,
+    import_hermes_session_with_headers, is_supported_server_request, normalize_remote_headers,
+    oauth_session_from_tokens_with_headers, probe_remote_auth_with_headers, read_gateway_media_for,
+    request_operation, resolve_target, sign_in_remote_with_provider_with_headers,
+    start_native_login,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -1406,6 +1407,15 @@ pub struct State {
     pub operations_error: Option<String>,
     pub operations_data: Option<Value>,
     operations_seq: u64,
+    pub operations_action_busy: bool,
+    pub operations_action_error: Option<String>,
+    pub operations_action_note: Option<String>,
+    pub operations_action_result: Option<Value>,
+    pub operations_action_confirm: Option<OperationAction>,
+    pub operations_action_drafts: BTreeMap<String, TextEdit>,
+    operations_action_seq: u64,
+    pub operations_logs_limit: usize,
+    pub operations_logs_offset: usize,
     demo_agent_souls: HashMap<String, String>,
     pub avatar_photos: crate::media::MediaStore,
     // ── model / provider picker ─────────────────────────────────────────────────────────────
@@ -1577,6 +1587,10 @@ fn redact_operation_value(value: &mut Value) {
                         "cookie",
                         "api_key",
                         "apikey",
+                        "credential",
+                        "bearer",
+                        "passphrase",
+                        "access_key",
                     ]
                     .iter()
                     .any(|needle| lower.contains(needle))
@@ -1893,6 +1907,15 @@ impl State {
             operations_error: None,
             operations_data: None,
             operations_seq: 0,
+            operations_action_busy: false,
+            operations_action_error: None,
+            operations_action_note: None,
+            operations_action_result: None,
+            operations_action_confirm: None,
+            operations_action_drafts: BTreeMap::new(),
+            operations_action_seq: 0,
+            operations_logs_limit: hermes_protocol::OPERATION_LOGS_PAGE_SIZES[0],
+            operations_logs_offset: 0,
             demo_agent_souls: HashMap::new(),
             avatar_photos: crate::media::MediaStore::default(),
             model_providers: Vec::new(),
@@ -2822,6 +2845,16 @@ impl State {
     /// Select an operational module in the Settings → Operations view and load its read model.
     pub fn select_operations_module(&mut self, module: OperationalModule) {
         self.operations_module = module;
+        self.operations_action_error = None;
+        self.operations_action_note = None;
+        self.operations_action_result = None;
+        self.operations_action_confirm = None;
+        self.operations_action_busy = false;
+        self.operations_action_seq = self.operations_action_seq.wrapping_add(1);
+        self.operations_action_drafts.clear();
+        if module == OperationalModule::Logs {
+            self.operations_logs_offset = 0;
+        }
         self.refresh_operations_module();
     }
 
@@ -2831,11 +2864,22 @@ impl State {
         if self.demo {
             self.operations_loading = false;
             self.operations_error = None;
-            self.operations_data = Some(json!({
-                "module": module.id(),
-                "demo": true,
-                "status": "fixture"
-            }));
+            self.operations_data = Some(if module == OperationalModule::Logs {
+                json!({
+                    "module": module.id(),
+                    "demo": true,
+                    "entries": [],
+                    "limit": self.operations_logs_limit,
+                    "offset": self.operations_logs_offset,
+                    "has_more": false
+                })
+            } else {
+                json!({
+                    "module": module.id(),
+                    "demo": true,
+                    "status": "fixture"
+                })
+            });
             return;
         }
         let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
@@ -2850,8 +2894,16 @@ impl State {
         self.operations_error = None;
         self.operations_data = None;
         let method = module.primary_method();
+        let params = if module == OperationalModule::Logs {
+            hermes_protocol::logs_list_params(
+                self.operations_logs_limit,
+                self.operations_logs_offset,
+            )
+        } else {
+            json!({})
+        };
         let _ = rune::task::spawn("hermes operational module", move || {
-            let result = request_operation(&client, module, method, json!({}));
+            let result = request_operation(&client, module, method, params);
             handle.update(move |s, tx| {
                 if s.connect_gen != generation || s.operations_seq != seq {
                     return;
@@ -2881,6 +2933,185 @@ impl State {
                 tx.instant();
             });
         });
+    }
+
+    /// Text draft for one field of an operational action.
+    pub fn operations_action_draft(
+        &self,
+        action: OperationAction,
+        field: &str,
+    ) -> Option<&TextEdit> {
+        self.operations_action_drafts
+            .get(&format!("{}:{field}", action.id()))
+    }
+
+    /// Mutable text draft for one field of an operational action.
+    pub fn operations_action_draft_mut(
+        &mut self,
+        action: OperationAction,
+        field: &'static str,
+    ) -> &mut TextEdit {
+        self.operations_action_drafts
+            .entry(format!("{}:{field}", action.id()))
+            .or_insert_with(|| TextEdit::new(""))
+    }
+
+    /// Start an action from the module panel: safe actions run immediately, destructive actions
+    /// open an inline confirmation first.
+    pub fn begin_operations_action(&mut self, action: OperationAction) {
+        if self.operations_action_busy || action.module() != self.operations_module {
+            return;
+        }
+        self.operations_action_error = None;
+        if action.destructive() {
+            self.operations_action_confirm = Some(action);
+            return;
+        }
+        self.operations_action_confirm = None;
+        self.run_operations_action(action);
+    }
+
+    pub fn cancel_operations_action_confirm(&mut self) {
+        self.operations_action_confirm = None;
+    }
+
+    pub fn confirm_operations_action(&mut self) {
+        let Some(action) = self.operations_action_confirm.take() else {
+            return;
+        };
+        self.run_operations_action(action);
+    }
+
+    fn clear_operations_action_drafts(&mut self, action: OperationAction) {
+        let prefix = format!("{}:", action.id());
+        self.operations_action_drafts
+            .retain(|key, _| !key.starts_with(&prefix));
+    }
+
+    fn run_operations_action(&mut self, action: OperationAction) {
+        if self.operations_action_busy || action.module() != self.operations_module {
+            return;
+        }
+        let mut values = BTreeMap::new();
+        for field in action.fields() {
+            if let Some(draft) = self.operations_action_draft(action, field.key)
+                && !draft.text.trim().is_empty()
+            {
+                values.insert(field.key.to_owned(), draft.text.clone());
+            }
+        }
+        let params = match hermes_protocol::operation_action_params(action, &values) {
+            Ok(params) => params,
+            Err(error) => {
+                self.operations_action_error =
+                    Some(format!("{}: {}", action.title(), friendly_error(&error)));
+                self.operations_action_note = None;
+                self.operations_action_result = None;
+                return;
+            }
+        };
+        if self.demo {
+            self.operations_action_note = Some(format!(
+                "Demo: {} skipped — no gateway write was sent.",
+                action.title()
+            ));
+            self.operations_action_error = None;
+            self.operations_action_result = None;
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            self.operations_action_error =
+                Some("Connect to a gateway to run operational actions.".to_owned());
+            self.operations_action_note = None;
+            return;
+        };
+        self.operations_action_seq = self.operations_action_seq.wrapping_add(1);
+        let seq = self.operations_action_seq;
+        let generation = self.connect_gen;
+        self.operations_action_busy = true;
+        self.operations_action_error = None;
+        self.operations_action_note = None;
+        self.operations_action_result = None;
+        let module = action.module();
+        let method = action.method();
+        let title = action.title();
+        let _ = rune::task::spawn("hermes operational action", move || {
+            let result = request_operation(&client, module, method, params);
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.operations_action_seq != seq {
+                    return;
+                }
+                s.operations_action_busy = false;
+                match result {
+                    Ok(mut value) => {
+                        redact_operation_value(&mut value);
+                        s.operations_action_result = Some(value);
+                        s.operations_action_note = Some(format!("{title} completed."));
+                        s.operations_action_error = None;
+                        s.clear_operations_action_drafts(action);
+                        s.refresh_operations_module();
+                    }
+                    Err(error) => {
+                        s.operations_action_error =
+                            Some(format!("{title} failed: {}", friendly_error(&error)));
+                        s.operations_action_note = None;
+                        s.operations_action_result = None;
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    /// True when logs pagination has a previous page.
+    pub fn operations_has_prev_logs_page(&self) -> bool {
+        self.operations_logs_offset > 0
+    }
+
+    /// True when the last `logs.list` answer reports another page.
+    pub fn operations_has_next_logs_page(&self) -> bool {
+        self.operations_data.as_ref().is_some_and(|data| {
+            hermes_protocol::logs_response_has_more(
+                data,
+                self.operations_logs_limit,
+                self.operations_logs_offset,
+            )
+        })
+    }
+
+    pub fn set_operations_logs_limit(&mut self, limit: usize) {
+        let limit = hermes_protocol::normalize_logs_limit(limit);
+        if self.operations_logs_limit == limit && self.operations_logs_offset == 0 {
+            return;
+        }
+        self.operations_logs_limit = limit;
+        self.operations_logs_offset = 0;
+        if self.operations_module == OperationalModule::Logs {
+            self.refresh_operations_module();
+        }
+    }
+
+    pub fn operations_logs_next_page(&mut self) {
+        if self.operations_module != OperationalModule::Logs
+            || self.operations_loading
+            || !self.operations_has_next_logs_page()
+        {
+            return;
+        }
+        self.operations_logs_offset = self
+            .operations_logs_offset
+            .saturating_add(self.operations_logs_limit);
+        self.refresh_operations_module();
+    }
+
+    pub fn operations_logs_prev_page(&mut self) {
+        if self.operations_module != OperationalModule::Logs || self.operations_loading {
+            return;
+        }
+        self.operations_logs_offset = self
+            .operations_logs_offset
+            .saturating_sub(self.operations_logs_limit);
+        self.refresh_operations_module();
     }
 
     pub fn set_settings_section(&mut self, section: SettingsSection) {
@@ -19019,18 +19250,167 @@ mod tests {
         assert!(state.operations_error.is_none());
 
         let mut value = json!({
-            "session": {"api_key": "secret-1", "title": "Visible"},
+            "session": {
+                "api_key": "secret-1",
+                "title": "Visible",
+                "bearer": "secret-bearer",
+                "credential": "secret-credential",
+                "access_key": "secret-access-key",
+                "passphrase": "secret-passphrase"
+            },
             "items": [{"refresh_token": "secret-2", "name": "cron"}],
             "safe": "ok"
         });
         super::redact_operation_value(&mut value);
         assert_eq!(value["session"]["api_key"], "••••");
+        assert_eq!(value["session"]["bearer"], "••••");
+        assert_eq!(value["session"]["credential"], "••••");
+        assert_eq!(value["session"]["access_key"], "••••");
+        assert_eq!(value["session"]["passphrase"], "••••");
         assert_eq!(value["items"][0]["refresh_token"], "••••");
         assert_eq!(value["session"]["title"], "Visible");
         assert_eq!(value["items"][0]["name"], "cron");
         assert_eq!(value["safe"], "ok");
-        assert!(!value.to_string().contains("secret-1"));
-        assert!(!value.to_string().contains("secret-2"));
+        let rendered = value.to_string();
+        for secret in [
+            "secret-1",
+            "secret-2",
+            "secret-bearer",
+            "secret-credential",
+            "secret-access-key",
+            "secret-passphrase",
+        ] {
+            assert!(!rendered.contains(secret), "leaked {secret}: {rendered}");
+        }
+    }
+
+    #[test]
+    fn operations_actions_validate_confirm_and_skip_writes_in_demo() {
+        let mut state = State::demo_scene("empty");
+        state.select_operations_module(OperationalModule::Cron);
+
+        // Missing required fields surface an inline validation error without a write.
+        state.begin_operations_action(OperationAction::CronAdd);
+        let error = state
+            .operations_action_error
+            .as_deref()
+            .expect("missing schedule error");
+        assert!(error.contains("Schedule"), "{error}");
+        assert!(state.operations_action_note.is_none());
+
+        let schedule = state.operations_action_draft_mut(OperationAction::CronAdd, "schedule");
+        schedule.text = "0 9 * * 1-5".to_owned();
+        let prompt = state.operations_action_draft_mut(OperationAction::CronAdd, "prompt");
+        prompt.text = "Summarize inbox".to_owned();
+        state.begin_operations_action(OperationAction::CronAdd);
+        assert!(state.operations_action_error.is_none());
+        assert!(
+            state
+                .operations_action_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Demo: Add job skipped")
+        );
+
+        // Destructive actions require explicit confirmation; cancel leaves state untouched.
+        let job_id = state.operations_action_draft_mut(OperationAction::CronRemove, "job_id");
+        job_id.text = "job-7".to_owned();
+        state.begin_operations_action(OperationAction::CronRemove);
+        assert_eq!(
+            state.operations_action_confirm,
+            Some(OperationAction::CronRemove)
+        );
+        assert!(
+            state
+                .operations_action_note
+                .as_deref()
+                .unwrap()
+                .contains("Add job")
+        );
+        state.cancel_operations_action_confirm();
+        assert!(state.operations_action_confirm.is_none());
+        state.begin_operations_action(OperationAction::CronRemove);
+        state.confirm_operations_action();
+        assert!(state.operations_action_confirm.is_none());
+        assert!(
+            state
+                .operations_action_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Demo: Remove job skipped")
+        );
+
+        state.select_operations_module(OperationalModule::Webhooks);
+        let route = state.operations_action_draft_mut(OperationAction::WebhookRotate, "name");
+        route.text = "github".to_owned();
+        state.begin_operations_action(OperationAction::WebhookRotate);
+        assert_eq!(
+            state.operations_action_confirm,
+            Some(OperationAction::WebhookRotate)
+        );
+        state.confirm_operations_action();
+        assert!(
+            state
+                .operations_action_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Demo: Rotate secret skipped")
+        );
+
+        // Safe actions run immediately (no confirmation gate).
+        state.select_operations_module(OperationalModule::Inbox);
+        let session = state.operations_action_draft_mut(OperationAction::InboxRetry, "session_id");
+        session.text = "sess-9".to_owned();
+        state.begin_operations_action(OperationAction::InboxRetry);
+        assert!(state.operations_action_confirm.is_none());
+        assert!(
+            state
+                .operations_action_note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Demo: Retry deliver skipped")
+        );
+        // Actions from another module are ignored even if called directly.
+        state.begin_operations_action(OperationAction::CronRemove);
+        assert!(state.operations_action_confirm.is_none());
+    }
+
+    #[test]
+    fn operations_logs_pagination_updates_limit_offset_and_next_state() {
+        let mut state = State::demo_scene("empty");
+        state.select_operations_module(OperationalModule::Logs);
+        assert_eq!(state.operations_logs_limit, 50);
+        assert_eq!(state.operations_logs_offset, 0);
+        assert!(!state.operations_has_prev_logs_page());
+        assert!(!state.operations_has_next_logs_page());
+
+        state.set_operations_logs_limit(100);
+        assert_eq!(state.operations_logs_limit, 100);
+        assert_eq!(state.operations_logs_offset, 0);
+        state.set_operations_logs_limit(999);
+        assert_eq!(state.operations_logs_limit, 200);
+        state.set_operations_logs_limit(100);
+        state.operations_data = Some(json!({
+            "entries": (0..100).collect::<Vec<_>>(),
+            "total": 250
+        }));
+        assert!(state.operations_has_next_logs_page());
+        state.operations_logs_next_page();
+        assert_eq!(state.operations_logs_offset, 100);
+        // Demo refresh returns a fixture page with no further pages; Previous is available.
+        assert!(state.operations_has_prev_logs_page());
+        assert!(!state.operations_has_next_logs_page());
+        state.operations_logs_prev_page();
+        assert_eq!(state.operations_logs_offset, 0);
+
+        // Changing page size resets paging.
+        state.operations_data =
+            Some(json!({"entries": (0..50).collect::<Vec<_>>(), "has_more": true}));
+        state.operations_logs_next_page();
+        assert_eq!(state.operations_logs_offset, 100);
+        state.set_operations_logs_limit(50);
+        assert_eq!(state.operations_logs_offset, 0);
+        assert_eq!(state.operations_logs_limit, 50);
     }
 
     #[test]
