@@ -214,6 +214,10 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     match &event.key {
+        Key::Escape if state.dismiss_confirmations() => {
+            tx.instant();
+            true
+        }
         Key::Command('=' | '+') => {
             state.zoom_in();
             tx.instant();

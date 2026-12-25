@@ -514,6 +514,21 @@ fn apply_profile(method: &str, params: Value, profile: Option<&str>) -> Value {
             | "prompt.resume_queue"
             | "prompt.resolve_unknown"
             | "prompt.recheck_detached_hold"
+            | "session.usage"
+            | "session.stats"
+            | "session.account_usage"
+            | "session.context_breakdown"
+            | "session.workspace.move"
+            | "rollback.list"
+            | "rollback.restore"
+            | "rollback.diff"
+            | "rollback.session_diff"
+            | "subagent.list"
+            | "subagent.tail"
+            | "subagent.steer"
+            | "subagent.interrupt"
+            | "session.control.read"
+            | "session.control"
             | "session.steer"
             | "session.redirect"
             | "session.interrupt"
@@ -993,6 +1008,21 @@ mod tests {
             "prompt.resume_queue",
             "prompt.resolve_unknown",
             "prompt.recheck_detached_hold",
+            "session.usage",
+            "session.stats",
+            "session.account_usage",
+            "session.context_breakdown",
+            "session.workspace.move",
+            "rollback.list",
+            "rollback.restore",
+            "rollback.diff",
+            "rollback.session_diff",
+            "subagent.list",
+            "subagent.tail",
+            "subagent.steer",
+            "subagent.interrupt",
+            "session.control.read",
+            "session.control",
         ] {
             assert_eq!(
                 apply_profile(method, json!({"session_id": "s"}), Some("karolina")),

@@ -25,31 +25,40 @@ use hermes_protocol::requests::{
     prompt_recheck_detached_hold_params, prompt_replace_queued_params,
     prompt_resolve_unknown_params, prompt_resume_queue_params, reasoning_mutate_params,
     reattach_session_params, rename_mutate_params, resume_session_params, rewind_mutate_params,
-    session_activate_params, session_active_list_params, session_delete_params,
-    session_detach_params, session_export_params, session_info_params, session_list_params,
-    session_search_params, show_reasoning_config_set_params, slash_exec_params, steer_params,
-    submit_prompt_params, submit_prompt_params_with_attachments,
+    rollback_diff_params, rollback_list_params, rollback_restore_params,
+    rollback_session_diff_params, session_account_usage_params, session_activate_params,
+    session_active_list_params, session_context_breakdown_params, session_control_params,
+    session_control_read_params, session_delete_params, session_detach_params,
+    session_export_params, session_info_params, session_list_params, session_search_params,
+    session_stats_params, session_usage_params, session_workspace_move_params,
+    show_reasoning_config_set_params, slash_exec_params, steer_params, subagent_interrupt_params,
+    subagent_list_params, subagent_steer_params, subagent_tail_params, submit_prompt_params,
+    submit_prompt_params_with_attachments,
 };
 use hermes_protocol::{
     AdmissionStatus, ApprovalRequest, AttachedImageResult, AuthProvider, ClarifyPrompt,
     ClarifyQuestion, ClientIdentity, CommandsCatalogResult, CompleteSlashResult, CompletionItem,
     CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse, ConfigSetReceipt, Connection,
-    DEFAULT_LOGIN_TIMEOUT, DetachedHold, Endpoint, Entry, FileAttachResult, GatewayClient,
-    GatewayEvent, LocalGatewayAccess, LoopbackError, McpServerEntry, ModelCapabilities,
-    ModelMutationReceipt, ModelOptionsResult, ModelProvider, Notice, ProfileModelPin, ProfileRow,
-    ProfilesConfigureResult, ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult,
-    ProfilesListResult, ProfilesSetAssetResult, PromptHistoryListResult, PromptReceiptResult,
-    PromptRecheckDetachedHoldResult, PromptSubmitResult, ProtocolError, RemoteAuthInfo,
-    SessionActiveItem, SessionActiveListResult, SessionCompressResult, SessionCorrectionResult,
-    SessionCreateResult, SessionEventsSinceResult, SessionExportResult, SessionInfoLite,
-    SessionInfoResult, SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow,
-    SessionSearchHit, SessionSearchResult, SkillEntry, SlashExecResult, Timeline, ToolsetEntry,
-    base64_data_url, decode_data_url, encode_base64, encode_path_segment, flatten_project_sessions,
-    import_hermes_session_with_headers, list_local_gateway_sessions,
-    list_remote_sessions_for_profile_with_headers, normalize_remote_headers,
-    oauth_session_from_tokens_with_headers, open_browser, probe_remote_auth_with_headers,
-    profile_rest_request, read_gateway_media_for, resolve_target, search_gateway_sessions,
-    sign_in_remote_with_provider_with_headers, start_native_login,
+    ContextBreakdownResult, DEFAULT_LOGIN_TIMEOUT, DetachedHold, Endpoint, Entry, FileAttachResult,
+    GatewayClient, GatewayEvent, LocalGatewayAccess, LoopbackError, McpServerEntry,
+    ModelCapabilities, ModelMutationReceipt, ModelOptionsResult, ModelProvider, Notice,
+    ProfileModelPin, ProfileRow, ProfilesConfigureResult, ProfilesCreateResult,
+    ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
+    PromptHistoryListResult, PromptReceiptResult, PromptRecheckDetachedHoldResult,
+    PromptSubmitResult, ProtocolError, RemoteAuthInfo, RollbackCheckpoint, RollbackDiffResult,
+    RollbackListResult, RollbackRestoreResult, RollbackSessionDiffResult, SessionAccountUsage,
+    SessionActiveItem, SessionActiveListResult, SessionCompressResult, SessionControlReadResult,
+    SessionControlResult, SessionControlSnapshot, SessionCorrectionResult, SessionCreateResult,
+    SessionEventsSinceResult, SessionExportResult, SessionInfoLite, SessionInfoResult,
+    SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow, SessionSearchHit,
+    SessionSearchResult, SessionStats, SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry,
+    SlashExecResult, SubagentInterruptResult, SubagentListResult, SubagentSteerResult,
+    SubagentTailResult, Timeline, ToolsetEntry, base64_data_url, decode_data_url, encode_base64,
+    encode_path_segment, flatten_project_sessions, import_hermes_session_with_headers,
+    list_local_gateway_sessions, list_remote_sessions_for_profile_with_headers,
+    normalize_remote_headers, oauth_session_from_tokens_with_headers, open_browser,
+    probe_remote_auth_with_headers, profile_rest_request, read_gateway_media_for, resolve_target,
+    search_gateway_sessions, sign_in_remote_with_provider_with_headers, start_native_login,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -955,6 +964,33 @@ pub struct State {
     /// Admission ids that recently left the queue; late receipts for them must not resurrect
     /// stale editable rows.
     retired_admission_ids: HashSet<String>,
+    // ── session insights / subagents / controls / rollback ──────────────────────────────
+    pub session_usage: Option<SessionUsageResult>,
+    pub session_stats: Option<SessionStats>,
+    pub session_account_usage: Option<SessionAccountUsage>,
+    pub session_context: Option<ContextBreakdownResult>,
+    pub session_insights_loading: bool,
+    pub session_insights_error: Option<String>,
+    session_insights_seq: u64,
+    pub subagents: Option<SubagentListResult>,
+    pub subagent_tail: Option<SubagentTailResult>,
+    pub subagent_error: Option<String>,
+    pub session_control: Option<SessionControlSnapshot>,
+    pub session_control_error: Option<String>,
+    pub rollbacks: Option<RollbackListResult>,
+    /// Checkpoint awaiting explicit confirmation before an irreversible restore RPC.
+    pub confirm_rollback: Option<RollbackCheckpoint>,
+    /// Destructive session control action (`goal.clear`, `loop.stop`, `heartbeat.clear`)
+    /// awaiting explicit confirmation before dispatch.
+    pub confirm_control: Option<String>,
+    pub rollback_restore: Option<RollbackRestoreResult>,
+    /// Set after a restore rewound history; refresh the checkpoint list once the fresh snapshot
+    /// has been applied.
+    rollback_refresh_after_resume: bool,
+    pub rollback_diff: Option<RollbackDiffResult>,
+    pub rollback_session_diff: Option<RollbackSessionDiffResult>,
+    pub rollback_error: Option<String>,
+    pub workspace_move: Option<SessionWorkspaceMoveResult>,
     pub pending_clarify: Option<PendingClarify>,
     pending_clarifies: VecDeque<PendingClarify>,
     clarify_drafts: HashMap<String, TextEdit>,
@@ -1257,6 +1293,27 @@ impl State {
             queue_fence: None,
             queue_edit: None,
             retired_admission_ids: HashSet::new(),
+            session_usage: None,
+            session_stats: None,
+            session_account_usage: None,
+            session_context: None,
+            session_insights_loading: false,
+            session_insights_error: None,
+            session_insights_seq: 0,
+            subagents: None,
+            subagent_tail: None,
+            subagent_error: None,
+            session_control: None,
+            session_control_error: None,
+            rollbacks: None,
+            confirm_rollback: None,
+            confirm_control: None,
+            rollback_restore: None,
+            rollback_refresh_after_resume: false,
+            rollback_diff: None,
+            rollback_session_diff: None,
+            rollback_error: None,
+            workspace_move: None,
             pending_clarify: None,
             pending_clarifies: VecDeque::new(),
             clarify_drafts: HashMap::new(),
@@ -1509,6 +1566,7 @@ impl State {
         self.pending_approval = None;
         self.clear_clarify_prompts();
         self.reset_queue_state();
+        self.reset_session_insights();
         self.pending_resume = false;
         self.busy = false;
         self.can_stop = false;
@@ -2027,6 +2085,9 @@ impl State {
             let last = self.right_sidebar_tabs.len().saturating_sub(1);
             if self.right_sidebar_active > last {
                 self.right_sidebar_active = 0;
+            }
+            if !self.demo {
+                self.refresh_session_insights();
             }
         }
         self.image_context_menu = None;
@@ -7353,6 +7414,12 @@ impl State {
         self.pending_approval = None;
         self.clear_clarify_prompts();
         self.reset_queue_state();
+        self.reset_session_insights();
+        let refresh_rollbacks_after_resume =
+            std::mem::take(&mut self.rollback_refresh_after_resume);
+        if refresh_rollbacks_after_resume {
+            self.refresh_rollbacks();
+        }
         if let Some(pending) = snapshot_pending {
             self.apply_pending_admissions(&pending, snapshot_queue_fence, snapshot_queue_held);
         } else if let Some(pending) = snapshot_info_pending {
@@ -7550,6 +7617,8 @@ impl State {
         self.pending_approval = None;
         self.clear_clarify_prompts();
         self.reset_queue_state();
+        self.reset_session_insights();
+        self.rollback_refresh_after_resume = false;
         self.replay_gap_refreshes = 0;
         self.close_transcript_search();
         self.pending_resume = false;
@@ -7704,6 +7773,7 @@ impl State {
         self.pending_approval = None;
         self.clear_clarify_prompts();
         self.reset_queue_state();
+        self.reset_session_insights();
         self.error = None;
         self.note = None;
         self.loading_history = false;
@@ -8055,6 +8125,7 @@ impl State {
         self.pending_approval = None;
         self.clear_clarify_prompts();
         self.reset_queue_state();
+        self.reset_session_insights();
         self.close_transcript_search();
         self.pending_resume = false;
         self.attachments.clear();
@@ -10564,6 +10635,820 @@ impl State {
         });
     }
 
+    fn reset_session_insights(&mut self) {
+        self.session_usage = None;
+        self.session_stats = None;
+        self.session_account_usage = None;
+        self.session_context = None;
+        self.session_insights_loading = false;
+        self.session_insights_error = None;
+        self.session_insights_seq = self.session_insights_seq.wrapping_add(1);
+        self.subagents = None;
+        self.subagent_tail = None;
+        self.subagent_error = None;
+        self.session_control = None;
+        self.session_control_error = None;
+        self.rollbacks = None;
+        self.confirm_rollback = None;
+        self.confirm_control = None;
+        self.rollback_restore = None;
+        self.rollback_diff = None;
+        self.rollback_session_diff = None;
+        self.rollback_error = None;
+        self.workspace_move = None;
+    }
+
+    fn session_action_context(&self) -> Option<(GatewayClient, AppHandle<State>, String)> {
+        let runtime = self.runtime_session.clone()?;
+        let client = self.client.clone()?;
+        let handle = self.handle.clone()?;
+        Some((client, handle, runtime))
+    }
+
+    /// Refresh the right-sidebar session insights: `session.usage`, `session.stats`,
+    /// `session.account_usage`, `session.context_breakdown`, `subagent.list`,
+    /// `session.control.read` and `rollback.list`. Each section degrades independently; missing
+    /// methods on older gateways are ignored while real errors are reported.
+    pub fn refresh_session_insights(&mut self) {
+        if self.demo {
+            return;
+        }
+        let Some((client, handle, runtime)) = self.session_action_context() else {
+            self.session_insights_error =
+                Some("Open a connected conversation to load session insights.".to_owned());
+            return;
+        };
+        self.session_insights_seq = self.session_insights_seq.wrapping_add(1);
+        let seq = self.session_insights_seq;
+        let generation = self.connect_gen;
+        self.session_insights_loading = true;
+        self.session_insights_error = None;
+        self.subagent_error = None;
+        self.session_control_error = None;
+        self.rollback_error = None;
+        let _ = rune::task::spawn("hermes session insights", move || {
+            fn section<T: DeserializeOwned>(
+                client: &GatewayClient,
+                method: &'static str,
+                params: Value,
+                errors: &mut Vec<String>,
+            ) -> Option<T> {
+                match client
+                    .request(method, params)
+                    .and_then(|value| parse_value::<T>(value, method))
+                {
+                    Ok(value) => Some(value),
+                    Err(error) if error.is_method_not_found() => None,
+                    Err(error) => {
+                        errors.push(format!("{method}: {}", friendly_error(&error)));
+                        None
+                    }
+                }
+            }
+            let mut errors = Vec::new();
+            let usage = section::<SessionUsageResult>(
+                &client,
+                "session.usage",
+                session_usage_params(&runtime),
+                &mut errors,
+            );
+            let stats = section::<SessionStats>(
+                &client,
+                "session.stats",
+                session_stats_params(&runtime),
+                &mut errors,
+            );
+            let account = section::<SessionAccountUsage>(
+                &client,
+                "session.account_usage",
+                session_account_usage_params(&runtime),
+                &mut errors,
+            );
+            let context = section::<ContextBreakdownResult>(
+                &client,
+                "session.context_breakdown",
+                session_context_breakdown_params(&runtime),
+                &mut errors,
+            );
+            let mut subagent_errors = Vec::new();
+            let subagents = section::<SubagentListResult>(
+                &client,
+                "subagent.list",
+                subagent_list_params(&runtime),
+                &mut subagent_errors,
+            );
+            let mut control_errors = Vec::new();
+            let control = section::<SessionControlReadResult>(
+                &client,
+                "session.control.read",
+                session_control_read_params(&runtime),
+                &mut control_errors,
+            );
+            let mut rollback_errors = Vec::new();
+            let rollbacks = section::<RollbackListResult>(
+                &client,
+                "rollback.list",
+                rollback_list_params(&runtime, None, None),
+                &mut rollback_errors,
+            );
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.session_insights_seq != seq {
+                    return;
+                }
+                s.session_insights_loading = false;
+                if let Some(usage) = usage {
+                    s.session_usage = Some(usage);
+                }
+                if let Some(stats) = stats {
+                    s.session_stats = Some(stats);
+                }
+                if let Some(account) = account {
+                    s.session_account_usage = Some(account);
+                }
+                if let Some(context) = context {
+                    s.session_context = Some(context);
+                }
+                if let Some(subagents) = subagents {
+                    s.subagents = Some(subagents);
+                }
+                s.subagent_error =
+                    (!subagent_errors.is_empty()).then(|| subagent_errors.join("\n"));
+                if let Some(control) = control {
+                    s.session_control = Some(control.control);
+                }
+                s.session_control_error =
+                    (!control_errors.is_empty()).then(|| control_errors.join("\n"));
+                if let Some(rollbacks) = rollbacks {
+                    s.rollbacks = Some(rollbacks);
+                }
+                s.rollback_error =
+                    (!rollback_errors.is_empty()).then(|| rollback_errors.join("\n"));
+                s.session_insights_error = (!errors.is_empty()).then(|| errors.join("\n"));
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn refresh_subagents(&mut self) {
+        if self.demo {
+            return;
+        }
+        let Some((client, handle, runtime)) = self.session_action_context() else {
+            self.subagent_error =
+                Some("Open a connected conversation to list subagents.".to_owned());
+            return;
+        };
+        let generation = self.connect_gen;
+        self.subagent_error = None;
+        let _ = rune::task::spawn("hermes subagent.list", move || {
+            let result = client
+                .request("subagent.list", subagent_list_params(&runtime))
+                .and_then(|value| parse_value::<SubagentListResult>(value, "subagent.list"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.runtime_session.as_deref() != Some(runtime.as_str())
+                {
+                    return;
+                }
+                match result {
+                    Ok(list) => {
+                        s.subagents = Some(list);
+                        s.subagent_error = None;
+                    }
+                    Err(error) if error.is_method_not_found() => {
+                        s.subagents = None;
+                        s.subagent_error = None;
+                    }
+                    Err(error) => {
+                        s.subagent_error = Some(format!(
+                            "Could not load subagents: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn load_subagent_tail(&mut self, subagent_id: &str) {
+        if subagent_id.trim().is_empty() {
+            return;
+        }
+        if self.demo {
+            self.note = Some("Demo: no live subagent transcript in demo mode.".to_owned());
+            return;
+        }
+        let Some((client, handle, runtime)) = self.session_action_context() else {
+            self.subagent_error =
+                Some("Open a connected conversation to inspect a subagent.".to_owned());
+            return;
+        };
+        let generation = self.connect_gen;
+        let id = subagent_id.to_owned();
+        let request_id = id.clone();
+        self.subagent_error = None;
+        let _ = rune::task::spawn("hermes subagent.tail", move || {
+            let result = client
+                .request("subagent.tail", subagent_tail_params(&runtime, &request_id))
+                .and_then(|value| parse_value::<SubagentTailResult>(value, "subagent.tail"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.runtime_session.as_deref() != Some(runtime.as_str())
+                {
+                    return;
+                }
+                match result {
+                    Ok(mut tail) => {
+                        if tail.subagent_id.trim().is_empty() {
+                            tail.subagent_id = id.clone();
+                        }
+                        s.subagent_tail = Some(tail);
+                        s.subagent_error = None;
+                    }
+                    Err(error) if error.is_method_not_found() => {
+                        s.subagent_tail = None;
+                        s.subagent_error =
+                            Some("This gateway does not support subagent transcripts.".to_owned());
+                    }
+                    Err(error) => {
+                        s.subagent_error = Some(format!(
+                            "Could not load subagent transcript: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn steer_subagent(&mut self, subagent_id: &str, text: &str) {
+        let text = text.trim();
+        if subagent_id.trim().is_empty() || text.is_empty() {
+            self.subagent_error = Some("Type a steer message for the subagent first.".to_owned());
+            return;
+        }
+        if self.demo {
+            self.note = Some(format!(
+                "Demo: steer queued for {} — {}",
+                subagent_id,
+                clip(text, 60)
+            ));
+            return;
+        }
+        let Some((client, handle, runtime)) = self.session_action_context() else {
+            self.subagent_error =
+                Some("Open a connected conversation to steer a subagent.".to_owned());
+            return;
+        };
+        let generation = self.connect_gen;
+        let id = subagent_id.to_owned();
+        let params = subagent_steer_params(&runtime, &id, text);
+        self.subagent_error = None;
+        let _ = rune::task::spawn("hermes subagent.steer", move || {
+            let result = client
+                .request("subagent.steer", params)
+                .and_then(|value| parse_value::<SubagentSteerResult>(value, "subagent.steer"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.runtime_session.as_deref() != Some(runtime.as_str())
+                {
+                    return;
+                }
+                match result {
+                    Ok(steer) => {
+                        s.note = Some(if steer.status == "queued" {
+                            "Steer message queued for the subagent.".to_owned()
+                        } else {
+                            "The subagent could not take that steer.".to_owned()
+                        });
+                        s.subagent_error = None;
+                    }
+                    Err(error) => {
+                        s.subagent_error = Some(format!(
+                            "Could not steer subagent: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn interrupt_subagent(&mut self, subagent_id: &str) {
+        if subagent_id.trim().is_empty() {
+            return;
+        }
+        if self.demo {
+            self.note = Some(format!("Demo: interrupted subagent {subagent_id}."));
+            return;
+        }
+        let Some((client, handle, runtime)) = self.session_action_context() else {
+            self.subagent_error =
+                Some("Open a connected conversation to interrupt a subagent.".to_owned());
+            return;
+        };
+        let generation = self.connect_gen;
+        let id = subagent_id.to_owned();
+        let params = subagent_interrupt_params(&runtime, &id);
+        self.subagent_error = None;
+        let _ = rune::task::spawn("hermes subagent.interrupt", move || {
+            let result = client
+                .request("subagent.interrupt", params)
+                .and_then(|value| {
+                    parse_value::<SubagentInterruptResult>(value, "subagent.interrupt")
+                });
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.runtime_session.as_deref() != Some(runtime.as_str())
+                {
+                    return;
+                }
+                match result {
+                    Ok(interrupt) => {
+                        s.note = Some(if interrupt.found {
+                            "Subagent interrupted.".to_owned()
+                        } else {
+                            "Subagent had already finished.".to_owned()
+                        });
+                        s.subagent_error = None;
+                        s.refresh_subagents();
+                    }
+                    Err(error) => {
+                        s.subagent_error = Some(format!(
+                            "Could not interrupt subagent: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn refresh_rollbacks(&mut self) {
+        if self.demo {
+            self.note = Some("Demo: no repository checkpoints in demo mode.".to_owned());
+            return;
+        }
+        let Some((client, handle, runtime)) = self.session_action_context() else {
+            self.rollback_error =
+                Some("Open a connected conversation to list checkpoints.".to_owned());
+            return;
+        };
+        let generation = self.connect_gen;
+        self.rollback_error = None;
+        let _ = rune::task::spawn("hermes rollback.list", move || {
+            let result = client
+                .request("rollback.list", rollback_list_params(&runtime, None, None))
+                .and_then(|value| parse_value::<RollbackListResult>(value, "rollback.list"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.runtime_session.as_deref() != Some(runtime.as_str())
+                {
+                    return;
+                }
+                match result {
+                    Ok(rollbacks) => {
+                        s.rollbacks = Some(rollbacks);
+                        s.rollback_error = None;
+                    }
+                    Err(error) if error.is_method_not_found() => {
+                        s.rollbacks = None;
+                        s.rollback_error = None;
+                    }
+                    Err(error) => {
+                        s.rollback_error = Some(format!(
+                            "Could not load checkpoints: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    /// Stage a checkpoint restore and show a confirmation card; no RPC is sent until
+    /// [`Self::confirm_rollback_restore`] runs.
+    pub fn request_rollback_restore(&mut self, checkpoint: RollbackCheckpoint) {
+        if checkpoint.hash.trim().is_empty() {
+            self.rollback_error = Some("Choose a checkpoint hash to restore.".to_owned());
+            return;
+        }
+        self.rollback_error = None;
+        self.confirm_control = None;
+        self.confirm_rollback = Some(checkpoint);
+    }
+
+    pub fn cancel_rollback_restore(&mut self) {
+        self.confirm_rollback = None;
+    }
+
+    pub fn confirm_rollback_restore(&mut self) {
+        let Some(checkpoint) = self.confirm_rollback.take() else {
+            return;
+        };
+        self.restore_rollback(&checkpoint.hash, None, None);
+    }
+
+    /// Run a session control action from the UI, requesting confirmation first for actions
+    /// that irreversibly discard gateway state.
+    pub fn request_session_control_action(&mut self, action: &str, args: Option<Value>) {
+        let action = action.trim();
+        if action.is_empty() {
+            return;
+        }
+        if matches!(action, "goal.clear" | "loop.stop" | "heartbeat.clear") {
+            self.session_control_error = None;
+            self.confirm_rollback = None;
+            self.confirm_control = Some(action.to_owned());
+            return;
+        }
+        self.run_session_control_action(action, args);
+    }
+
+    pub fn cancel_session_control_action(&mut self) {
+        self.confirm_control = None;
+    }
+
+    pub fn confirm_session_control_action(&mut self) {
+        let Some(action) = self.confirm_control.take() else {
+            return;
+        };
+        self.run_session_control_action(&action, None);
+    }
+
+    /// Close any open rollback/control confirmation without performing its action.
+    /// Returns true when a confirmation was dismissed.
+    pub fn dismiss_confirmations(&mut self) -> bool {
+        let rollback = self.confirm_rollback.take().is_some();
+        let control = self.confirm_control.take().is_some();
+        rollback || control
+    }
+
+    pub fn restore_rollback(&mut self, hash: &str, file_path: Option<&str>, all: Option<bool>) {
+        if hash.trim().is_empty() {
+            self.rollback_error = Some("Choose a checkpoint hash to restore.".to_owned());
+            return;
+        }
+        if self.demo {
+            self.note = Some(format!("Demo: restored checkpoint {hash}."));
+            return;
+        }
+        let Some((client, handle, runtime)) = self.session_action_context() else {
+            self.rollback_error =
+                Some("Open a connected conversation to restore a checkpoint.".to_owned());
+            return;
+        };
+        let generation = self.connect_gen;
+        let hash = hash.trim().to_owned();
+        let params = rollback_restore_params(&runtime, &hash, file_path, all);
+        let file_path_owned = file_path.map(str::to_owned);
+        self.rollback_error = None;
+        let _ = rune::task::spawn("hermes rollback.restore", move || {
+            let result = client
+                .request("rollback.restore", params)
+                .and_then(|value| parse_value::<RollbackRestoreResult>(value, "rollback.restore"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.runtime_session.as_deref() != Some(runtime.as_str())
+                {
+                    return;
+                }
+                s.apply_rollback_restore_outcome(&hash, file_path_owned.as_deref(), result);
+                tx.instant();
+            });
+        });
+    }
+
+    fn apply_rollback_restore_outcome(
+        &mut self,
+        hash: &str,
+        file_path: Option<&str>,
+        result: Result<RollbackRestoreResult, ProtocolError>,
+    ) {
+        match result {
+            Ok(restore) => {
+                let history_removed = restore.history_removed.unwrap_or(0);
+                if restore.success {
+                    self.note = Some(format!(
+                        "Restored {} checkpoint {}.",
+                        if file_path.is_some() {
+                            "file from"
+                        } else {
+                            "workspace to"
+                        },
+                        restore.restored_to.as_deref().unwrap_or(hash)
+                    ));
+                    self.rollback_error = None;
+                    self.rollback_restore = Some(restore);
+                    self.rollback_refresh_after_resume = history_removed > 0;
+                    self.refresh_rollbacks();
+                    if history_removed > 0 {
+                        self.resume_active_session();
+                    }
+                } else {
+                    self.rollback_error = Some(format!(
+                        "Could not restore checkpoint: {}",
+                        restore
+                            .error
+                            .clone()
+                            .or_else(|| restore.reason.clone())
+                            .unwrap_or_else(|| "unknown reason".to_owned())
+                    ));
+                    self.rollback_restore = Some(restore);
+                }
+            }
+            Err(error) => {
+                self.rollback_error = Some(format!(
+                    "Could not restore checkpoint: {}",
+                    friendly_error(&error)
+                ));
+            }
+        }
+    }
+
+    pub fn preview_rollback_diff(&mut self, hash: &str) {
+        if hash.trim().is_empty() {
+            self.rollback_error = Some("Choose a checkpoint hash to diff.".to_owned());
+            return;
+        }
+        if self.demo {
+            self.note = Some(format!("Demo: diff for checkpoint {hash}."));
+            return;
+        }
+        let Some((client, handle, runtime)) = self.session_action_context() else {
+            self.rollback_error =
+                Some("Open a connected conversation to diff a checkpoint.".to_owned());
+            return;
+        };
+        let generation = self.connect_gen;
+        let hash = hash.trim().to_owned();
+        let params = rollback_diff_params(&runtime, &hash);
+        self.rollback_error = None;
+        let _ = rune::task::spawn("hermes rollback.diff", move || {
+            let result = client
+                .request("rollback.diff", params)
+                .and_then(|value| parse_value::<RollbackDiffResult>(value, "rollback.diff"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.runtime_session.as_deref() != Some(runtime.as_str())
+                {
+                    return;
+                }
+                match result {
+                    Ok(diff) => {
+                        s.rollback_diff = Some(diff);
+                        s.rollback_error = None;
+                    }
+                    Err(error) => {
+                        s.rollback_error = Some(format!(
+                            "Could not diff checkpoint: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn refresh_rollback_session_diff(&mut self) {
+        if self.demo {
+            self.note = Some("Demo: no workspace diff in demo mode.".to_owned());
+            return;
+        }
+        let Some((client, handle, runtime)) = self.session_action_context() else {
+            self.rollback_error =
+                Some("Open a connected conversation to show the session diff.".to_owned());
+            return;
+        };
+        let generation = self.connect_gen;
+        self.rollback_error = None;
+        let _ = rune::task::spawn("hermes rollback.session_diff", move || {
+            let result = client
+                .request(
+                    "rollback.session_diff",
+                    rollback_session_diff_params(&runtime),
+                )
+                .and_then(|value| {
+                    parse_value::<RollbackSessionDiffResult>(value, "rollback.session_diff")
+                });
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.runtime_session.as_deref() != Some(runtime.as_str())
+                {
+                    return;
+                }
+                match result {
+                    Ok(diff) => {
+                        s.rollback_session_diff = Some(diff);
+                        s.rollback_error = None;
+                    }
+                    Err(error) if error.is_method_not_found() => {
+                        s.rollback_session_diff = None;
+                        s.rollback_error = None;
+                    }
+                    Err(error) => {
+                        s.rollback_error = Some(format!(
+                            "Could not load session diff: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn move_session_workspace(&mut self, cwd: &str) {
+        let cwd = cwd.trim();
+        if cwd.is_empty() {
+            self.error = Some("Enter a workspace directory first.".to_owned());
+            return;
+        }
+        if self.demo {
+            self.note = Some(format!("Demo: workspace moved to {cwd}."));
+            return;
+        }
+        let Some(session_key) = self.selected.clone() else {
+            self.error = Some("Select a stored conversation to move its workspace.".to_owned());
+            return;
+        };
+        let Some((client, handle, _runtime)) = self.session_action_context() else {
+            self.error = Some("Not connected to an active session.".to_owned());
+            return;
+        };
+        let generation = self.connect_gen;
+        let params = session_workspace_move_params(&session_key, cwd);
+        self.note = Some("Moving session workspace…".to_owned());
+        self.error = None;
+        let _ = rune::task::spawn("hermes session.workspace.move", move || {
+            let result = client
+                .request("session.workspace.move", params)
+                .and_then(|value| {
+                    parse_value::<SessionWorkspaceMoveResult>(value, "session.workspace.move")
+                });
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.selected.as_deref() != Some(session_key.as_str())
+                {
+                    return;
+                }
+                match result {
+                    Ok(moved) => {
+                        s.note = Some(format!("Workspace moved to {}.", moved.cwd));
+                        s.error = None;
+                        s.workspace_move = Some(moved);
+                    }
+                    Err(error) => {
+                        s.note = None;
+                        s.error = Some(format!(
+                            "Could not move workspace: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn refresh_session_control(&mut self) {
+        if self.demo {
+            return;
+        }
+        let Some((client, handle, runtime)) = self.session_action_context() else {
+            self.session_control_error =
+                Some("Open a connected conversation to read session controls.".to_owned());
+            return;
+        };
+        let generation = self.connect_gen;
+        self.session_control_error = None;
+        let _ = rune::task::spawn("hermes session.control.read", move || {
+            let result = client
+                .request(
+                    "session.control.read",
+                    session_control_read_params(&runtime),
+                )
+                .and_then(|value| {
+                    parse_value::<SessionControlReadResult>(value, "session.control.read")
+                });
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.runtime_session.as_deref() != Some(runtime.as_str())
+                {
+                    return;
+                }
+                match result {
+                    Ok(read) => {
+                        s.session_control = Some(read.control);
+                        s.session_control_error = None;
+                    }
+                    Err(error) if error.is_method_not_found() => {
+                        s.session_control = None;
+                        s.session_control_error = None;
+                    }
+                    Err(error) => {
+                        s.session_control_error = Some(format!(
+                            "Could not read session controls: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    /// Run one allowlisted `session.control` action (`goal.pause`, `loop.resume`, `subgoal.add`, ...).
+    /// `args` is the optional typed object (`session_control_args` helper); the returned snapshot
+    /// replaces the local one and envelope text is surfaced as the note.
+    pub fn run_session_control_action(&mut self, action: &str, args: Option<Value>) {
+        let action = action.trim();
+        if action.is_empty() {
+            return;
+        }
+        if self.demo {
+            let args = args.unwrap_or(Value::Null);
+            if args.is_null() {
+                self.note = Some(format!("Demo: control action {action}."));
+            } else {
+                self.note = Some(format!("Demo: control action {action} {}.", args));
+            }
+            return;
+        }
+        let Some((client, handle, runtime)) = self.session_action_context() else {
+            self.session_control_error =
+                Some("Open a connected conversation to change session controls.".to_owned());
+            return;
+        };
+        let generation = self.connect_gen;
+        let action_owned = action.to_owned();
+        let params = session_control_params(&runtime, &action_owned, args);
+        self.session_control_error = None;
+        self.note = Some(format!("Running session control {action_owned}…"));
+        let _ = rune::task::spawn("hermes session.control", move || {
+            let result = client
+                .request("session.control", params)
+                .and_then(|value| parse_value::<SessionControlResult>(value, "session.control"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.runtime_session.as_deref() != Some(runtime.as_str())
+                {
+                    return;
+                }
+                match result {
+                    Ok(result) => {
+                        s.session_control = Some(result.control);
+                        s.session_control_error = None;
+                        let message = result
+                            .dispatch
+                            .display
+                            .clone()
+                            .filter(|text| !text.trim().is_empty())
+                            .or_else(|| {
+                                result
+                                    .dispatch
+                                    .output
+                                    .clone()
+                                    .filter(|text| !text.trim().is_empty())
+                            })
+                            .or_else(|| {
+                                result
+                                    .dispatch
+                                    .message
+                                    .clone()
+                                    .filter(|text| !text.trim().is_empty())
+                            })
+                            .or_else(|| {
+                                result
+                                    .dispatch
+                                    .notice
+                                    .clone()
+                                    .filter(|text| !text.trim().is_empty())
+                            });
+                        s.note =
+                            Some(message.unwrap_or_else(|| {
+                                format!("Session control {action_owned} applied.")
+                            }));
+                    }
+                    Err(error) => {
+                        s.note = None;
+                        s.session_control_error = Some(format!(
+                            "Session control {action_owned} failed: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
     pub fn toggle_approval_job(&mut self, index: i64) {
         if let Some(pending) = self.pending_approval.as_mut() {
             pending.toggle_job(index);
@@ -11136,6 +12021,42 @@ impl State {
         let event_generation = event.execution_generation.or(payload_generation);
 
         match event.kind.as_str() {
+            "session.usage" => {
+                if event.session_id.as_deref() == self.runtime_session.as_deref()
+                    && event.session_id.is_some()
+                {
+                    let snapshot_payload = event
+                        .payload
+                        .get("usage")
+                        .filter(|usage| usage.is_object())
+                        .cloned()
+                        .or_else(|| {
+                            is_session_usage_snapshot(&event.payload).then(|| event.payload.clone())
+                        });
+                    if let Some(payload) = snapshot_payload {
+                        if let Ok(usage) = serde_json::from_value::<SessionUsageResult>(payload) {
+                            self.session_usage = Some(usage);
+                        }
+                    } else if let Some(existing) = self.session_usage.as_mut()
+                        && let Some(fields) = event.payload.as_object()
+                    {
+                        // Partial metadata frames (for example a cold prompt-cache marker or
+                        // compaction notice) carry no full usage counters. Merge their fields
+                        // without zeroing the counters/model already shown.
+                        if let Some(warm) = fields.get("prompt_cache_warm_until") {
+                            existing.prompt_cache_warm_until = warm.as_f64();
+                            existing
+                                .extra
+                                .insert("prompt_cache_warm_until".to_owned(), warm.clone());
+                        }
+                        for (key, value) in fields {
+                            if key != "usage" && key != "prompt_cache_warm_until" {
+                                existing.extra.insert(key.clone(), value.clone());
+                            }
+                        }
+                    }
+                }
+            }
             "approval.request" => {
                 self.on_canonical_approval_request(&event, event_generation);
             }
@@ -11971,6 +12892,43 @@ fn is_transcript_or_prompt_event(kind: &str) -> bool {
         ]
         .iter()
         .any(|prefix| kind.starts_with(prefix))
+}
+
+fn is_session_usage_snapshot(payload: &Value) -> bool {
+    let Some(fields) = payload.as_object() else {
+        return false;
+    };
+    [
+        "model",
+        "input",
+        "output",
+        "reasoning",
+        "prompt",
+        "completion",
+        "total",
+        "calls",
+        "compressions",
+        "context_used",
+        "context_max",
+        "context_percent",
+        "context_source",
+        "context_estimated",
+        "cache_hit_pct",
+        "cache_read",
+        "cache_write",
+        "avg_latency_s",
+        "avg_tps",
+        "active_subagents",
+        "dev_credits_spent_micros",
+        "cost_usd",
+        "cost_status",
+        "plan_gauge",
+        "credits_lines",
+        "credits_usage_window",
+        "nous_route",
+    ]
+    .iter()
+    .any(|key| fields.contains_key(*key))
 }
 
 /// Resolve a gateway export result, replacing a missing `session.export` method with the
@@ -16051,6 +17009,251 @@ mod tests {
     }
 
     #[test]
+    fn session_usage_events_update_the_active_session_snapshot() {
+        let mut state = live_state("rt-1", 2);
+        state.handle_event(GatewayEvent {
+            kind: "session.usage".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            payload: json!({
+                "model": "claude",
+                "input": 10,
+                "output": 20,
+                "total": 30,
+                "context_used": 1200,
+                "context_max": 200000,
+                "context_percent": 1,
+                "cost_usd": 0.25
+            }),
+            ..GatewayEvent::default()
+        });
+        let usage = state.session_usage.as_ref().expect("usage snapshot stored");
+        assert_eq!(usage.total, 30);
+        assert_eq!(usage.context_used, Some(1200));
+        assert_eq!(usage.cost_usd, Some(0.25));
+
+        // Older tickers nest the counters under `usage`; newer canonical frames put them at top level.
+        state.handle_event(GatewayEvent {
+            kind: "session.usage".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            payload: json!({"usage": {"input": 5, "total": 7, "model": "claude"}}),
+            ..GatewayEvent::default()
+        });
+        let usage = state.session_usage.as_ref().unwrap();
+        assert_eq!(usage.input, 5);
+        assert_eq!(usage.total, 7);
+
+        // Usage from another session must not overwrite the active snapshot.
+        state.handle_event(GatewayEvent {
+            kind: "session.usage".to_owned(),
+            session_id: Some("other".to_owned()),
+            payload: json!({"total": 999}),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(state.session_usage.as_ref().unwrap().total, 7);
+
+        // A partial frame without a `usage` object must not zero the counters or model; it
+        // updates only the metadata marker it carries.
+        let before = state.session_usage.as_ref().unwrap().clone();
+        state.handle_event(GatewayEvent {
+            kind: "session.usage".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            payload: json!({"prompt_cache_warm_until": 0.0}),
+            ..GatewayEvent::default()
+        });
+        let after = state.session_usage.as_ref().unwrap();
+        assert_eq!(after.model, before.model);
+        assert_eq!(after.input, before.input);
+        assert_eq!(after.output, before.output);
+        assert_eq!(after.total, before.total);
+        assert_eq!(after.prompt_cache_warm_until, Some(0.0));
+        assert_eq!(
+            after.extra.get("prompt_cache_warm_until"),
+            Some(&json!(0.0))
+        );
+    }
+
+    #[test]
+    fn demo_session_insight_actions_and_new_chat_reset() {
+        let mut state = State::demo_scene("empty");
+        state.refresh_session_insights();
+        state.resume_queued_prompts();
+        state.move_session_workspace(" /repo/app ");
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("workspace moved to /repo/app")
+        );
+
+        state.refresh_rollbacks();
+        assert!(state.note.as_deref().unwrap_or("").contains("checkpoints"));
+        state.restore_rollback("abc123", None, None);
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("restored checkpoint abc123")
+        );
+        state.preview_rollback_diff("abc123");
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("diff for checkpoint")
+        );
+        state.refresh_rollback_session_diff();
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("workspace diff")
+        );
+
+        state.load_subagent_tail("sa-1");
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("no live subagent")
+        );
+        state.steer_subagent("sa-1", "focus on tests");
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("steer queued for sa-1")
+        );
+        state.steer_subagent("sa-1", "   ");
+        assert!(
+            state
+                .subagent_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Type a steer")
+        );
+        state.subagent_error = None;
+        state.interrupt_subagent("sa-1");
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("interrupted subagent sa-1")
+        );
+
+        state.run_session_control_action("goal.pause", Some(json!({})));
+        assert!(state.note.as_deref().unwrap_or("").contains("goal.pause"));
+
+        // Switching chats clears per-session insight state.
+        state.session_usage = Some(serde_json::from_value(json!({"total": 1})).unwrap());
+        state.session_stats = Some(serde_json::from_value(json!({"total_tokens": 1})).unwrap());
+        state.session_context = Some(serde_json::from_value(json!({"context_used": 1})).unwrap());
+        state.subagents = Some(serde_json::from_value(json!({"subagents": []})).unwrap());
+        state.session_control = Some(serde_json::from_value(json!({"revision": "r"})).unwrap());
+        state.rollbacks = Some(serde_json::from_value(json!({"enabled": true})).unwrap());
+        state.new_chat();
+        assert!(state.session_usage.is_none());
+        assert!(state.session_stats.is_none());
+        assert!(state.session_context.is_none());
+        assert!(state.subagents.is_none());
+        assert!(state.session_control.is_none());
+        assert!(state.rollbacks.is_none());
+    }
+
+    #[test]
+    fn session_insight_requests_without_a_connection_report_errors() {
+        let mut state = State::new(Endpoint::default(), None);
+        state.refresh_session_insights();
+        assert!(
+            state
+                .session_insights_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Open a connected conversation")
+        );
+        state.refresh_subagents();
+        assert!(
+            state
+                .subagent_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Open a connected")
+        );
+        state.subagent_error = None;
+        state.load_subagent_tail("sa-1");
+        assert!(state.subagent_error.is_some());
+        state.subagent_error = None;
+        state.steer_subagent("sa-1", "go");
+        assert!(state.subagent_error.is_some());
+        state.subagent_error = None;
+        state.interrupt_subagent("sa-1");
+        assert!(state.subagent_error.is_some());
+        state.refresh_rollbacks();
+        assert!(
+            state
+                .rollback_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Open a connected")
+        );
+        state.rollback_error = None;
+        state.restore_rollback("abc", None, None);
+        assert!(state.rollback_error.is_some());
+        state.rollback_error = None;
+        state.preview_rollback_diff("abc");
+        assert!(state.rollback_error.is_some());
+        state.rollback_error = None;
+        state.refresh_rollback_session_diff();
+        assert!(state.rollback_error.is_some());
+        state.refresh_session_control();
+        assert!(
+            state
+                .session_control_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Open a connected")
+        );
+        state.session_control_error = None;
+        state.run_session_control_action("goal.pause", None);
+        assert!(state.session_control_error.is_some());
+
+        state.error = None;
+        state.move_session_workspace("   ");
+        assert!(
+            state
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Enter a workspace")
+        );
+        state.error = None;
+        state.move_session_workspace("/repo");
+        assert!(
+            state
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Select a stored")
+        );
+        state.error = None;
+        state.selected = Some("stored-1".to_owned());
+        state.move_session_workspace("/repo");
+        assert!(
+            state
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Not connected")
+        );
+    }
+
+    #[test]
     fn canonical_schedule_approval_restores_jobs_why_flags_and_edit_details() {
         let mut state = live_state("rt-1", 2);
         state.handle_event(GatewayEvent {
@@ -17512,6 +18715,46 @@ mod tests {
     }
 
     #[test]
+    fn successful_rollback_refreshes_list_and_reloads_rewound_history() {
+        let mut state = live_state("rt-1", 2);
+        state.phase = Phase::Ready;
+        state.selected = Some("stored-1".to_owned());
+
+        // Restore without history removal still refreshes checkpoints.
+        state.apply_rollback_restore_outcome(
+            "abc123",
+            None,
+            Ok(RollbackRestoreResult {
+                success: true,
+                restored_to: Some("abc123".to_owned()),
+                history_removed: Some(0),
+                ..RollbackRestoreResult::default()
+            }),
+        );
+        assert!(state.rollback_restore.is_some());
+        assert!(state.note.as_deref().unwrap_or("").contains("Restored"));
+        assert!(!state.rollback_refresh_after_resume);
+
+        // Rewound history schedules a fresh resume and a post-resume checkpoint refresh.
+        let before_seq = state.history_seq;
+        state.apply_rollback_restore_outcome(
+            "def456",
+            None,
+            Ok(RollbackRestoreResult {
+                success: true,
+                restored_to: Some("def456".to_owned()),
+                history_removed: Some(3),
+                ..RollbackRestoreResult::default()
+            }),
+        );
+        assert!(state.rollback_refresh_after_resume);
+        // Without a live client/handle resume_active_session cannot spawn, so the flag remains
+        // armed and the restore note survives.
+        assert_eq!(state.history_seq, before_seq);
+        assert!(state.note.as_deref().unwrap_or("").contains("def456"));
+    }
+
+    #[test]
     fn slash_results_do_not_overwrite_draft_changed_in_flight() {
         let mut state = State::demo_scene("empty");
         state.slash_expected_draft = String::new();
@@ -17581,7 +18824,6 @@ mod tests {
                 .contains("queued from slash")
         );
     }
-
 
     #[test]
     fn active_subscription_fallback_matches_the_exact_runtime_id() {
@@ -17732,5 +18974,4 @@ mod tests {
         assert_eq!(result.expect("resumed").session_id, "rt-2");
         assert_eq!(later_calls, ["session.resume"]);
     }
-
 }

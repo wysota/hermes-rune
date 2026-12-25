@@ -1956,6 +1956,546 @@ pub fn string_list(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }
 
+/// `session.usage`: token / context / cost counters for one session (the classic `/usage` row).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionUsageResult {
+    #[serde(default, deserialize_with = "string_default")]
+    pub model: String,
+    #[serde(default)]
+    pub input: i64,
+    #[serde(default)]
+    pub output: i64,
+    #[serde(default)]
+    pub reasoning: i64,
+    #[serde(default)]
+    pub prompt: i64,
+    #[serde(default)]
+    pub completion: i64,
+    #[serde(default)]
+    pub total: i64,
+    #[serde(default)]
+    pub calls: i64,
+    #[serde(default)]
+    pub compressions: Option<i64>,
+    #[serde(default)]
+    pub context_used: Option<i64>,
+    #[serde(default)]
+    pub context_max: Option<i64>,
+    #[serde(default)]
+    pub context_percent: Option<i64>,
+    #[serde(default)]
+    pub context_source: Option<String>,
+    #[serde(default)]
+    pub context_estimated: Option<bool>,
+    #[serde(default)]
+    pub cache_hit_pct: Option<i64>,
+    #[serde(default)]
+    pub cache_read: Option<i64>,
+    #[serde(default)]
+    pub cache_write: Option<i64>,
+    #[serde(default)]
+    pub prompt_cache_warm_until: Option<f64>,
+    #[serde(default)]
+    pub avg_latency_s: Option<f64>,
+    #[serde(default)]
+    pub avg_tps: Option<f64>,
+    #[serde(default)]
+    pub active_subagents: Option<i64>,
+    #[serde(default)]
+    pub dev_credits_spent_micros: Option<i64>,
+    #[serde(default)]
+    pub cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cost_status: Option<String>,
+    #[serde(default)]
+    pub plan_gauge: Option<Value>,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub credits_lines: Vec<String>,
+    #[serde(default)]
+    pub credits_usage_window: Option<bool>,
+    #[serde(default)]
+    pub nous_route: Option<bool>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `session.stats`: cumulative counters, context/compressor figures, latency/throughput and the
+/// live subagent count. Mirrors `gateway/session_usage.py::usage_stats`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionStats {
+    #[serde(default)]
+    pub input_tokens: i64,
+    #[serde(default)]
+    pub output_tokens: i64,
+    #[serde(default)]
+    pub cache_read_tokens: i64,
+    #[serde(default)]
+    pub cache_write_tokens: i64,
+    #[serde(default)]
+    pub prompt_tokens: i64,
+    #[serde(default)]
+    pub completion_tokens: i64,
+    #[serde(default)]
+    pub total_tokens: i64,
+    #[serde(default)]
+    pub reasoning_tokens: i64,
+    #[serde(default)]
+    pub api_calls: i64,
+    #[serde(default)]
+    pub last_prompt_tokens: i64,
+    #[serde(default)]
+    pub context_tokens: i64,
+    #[serde(default)]
+    pub context_length: Option<i64>,
+    #[serde(default)]
+    pub config_context_length: Option<i64>,
+    #[serde(default)]
+    pub context_source: Option<String>,
+    #[serde(default)]
+    pub compression_count: i64,
+    #[serde(default)]
+    pub avg_latency_s: Option<f64>,
+    #[serde(default)]
+    pub tokens_per_s: Option<f64>,
+    #[serde(default)]
+    pub last_turn_tokens: i64,
+    #[serde(default)]
+    pub rate_limit: Option<Value>,
+    #[serde(default)]
+    pub active_subagents: i64,
+    #[serde(default, deserialize_with = "string_default")]
+    pub model: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub provider: String,
+    #[serde(default)]
+    pub fallback_model: Option<String>,
+    #[serde(default)]
+    pub plan_gauge: Option<Value>,
+    #[serde(default)]
+    pub prompt_cache_warm_until: Option<f64>,
+    #[serde(default)]
+    pub prompt_cache_miss: Option<Value>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `session.account_usage`: provider plan lines and Nous balance blocks for the `/usage` view.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionAccountUsage {
+    #[serde(default, deserialize_with = "vec_default")]
+    pub lines: Vec<String>,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub nous_lines: Vec<String>,
+    #[serde(default)]
+    pub nous_route: bool,
+    #[serde(default)]
+    pub nous_usage: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct ContextCategory {
+    #[serde(default, deserialize_with = "string_default")]
+    pub color: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub label: String,
+    #[serde(default)]
+    pub tokens: i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct ContextFileSource {
+    #[serde(default, deserialize_with = "string_default")]
+    pub label: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub path: String,
+    #[serde(default)]
+    pub chars: i64,
+    #[serde(default)]
+    pub est_tokens: i64,
+    #[serde(default)]
+    pub loaded: bool,
+    #[serde(default, deserialize_with = "string_default")]
+    pub status: String,
+}
+
+/// `session.context_breakdown`: cursor-style split of the context window by category plus the
+/// per-file context manifest.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ContextBreakdownResult {
+    #[serde(default, deserialize_with = "vec_default")]
+    pub categories: Vec<ContextCategory>,
+    #[serde(default)]
+    pub context_max: i64,
+    #[serde(default)]
+    pub context_percent: i64,
+    #[serde(default)]
+    pub context_used: i64,
+    #[serde(default)]
+    pub estimated_total: i64,
+    #[serde(default)]
+    pub context_estimated: bool,
+    #[serde(default, deserialize_with = "string_default")]
+    pub context_source: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub model: String,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub context_files: Vec<ContextFileSource>,
+    #[serde(default)]
+    pub prompt_cache: Option<Value>,
+    #[serde(default)]
+    pub prompt_cache_miss: Option<Value>,
+}
+
+/// `session.workspace.move`: a stored session re-homed to a new workspace directory.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SessionWorkspaceMoveResult {
+    #[serde(default, deserialize_with = "string_default")]
+    pub cwd: String,
+    #[serde(default)]
+    pub branch: Option<String>,
+    #[serde(default)]
+    pub git_repo_root: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct RollbackCheckpoint {
+    #[serde(default, deserialize_with = "string_default")]
+    pub hash: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub timestamp: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub message: String,
+}
+
+/// `rollback.list`: the session cwd's checkpoints and an optional `/undo` hint.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RollbackListResult {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub checkpoints: Vec<RollbackCheckpoint>,
+    #[serde(default)]
+    pub undo_hint: Option<Value>,
+}
+
+/// `rollback.restore`: outcome of restoring the working tree (or one file) to a checkpoint.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RollbackRestoreResult {
+    #[serde(default)]
+    pub success: bool,
+    #[serde(default)]
+    pub restored_to: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub directory: Option<String>,
+    #[serde(default)]
+    pub file: Option<String>,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub restored_files: Vec<String>,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub skipped_user_edits: Vec<String>,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub skipped_oversize: Vec<String>,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub failed_deletes: Vec<String>,
+    #[serde(default)]
+    pub history_removed: Option<i64>,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub debug: Option<Value>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `rollback.diff`: diff between a checkpoint and the working tree.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct RollbackDiffResult {
+    #[serde(default, deserialize_with = "string_default")]
+    pub stat: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub diff: String,
+    #[serde(default)]
+    pub rendered: Option<String>,
+}
+
+/// `rollback.session_diff`: everything changed since the session's earliest retained checkpoint.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RollbackSessionDiffResult {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub success: bool,
+    #[serde(default, deserialize_with = "string_default")]
+    pub stat: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub diff: String,
+    #[serde(default)]
+    pub diff_lines: i64,
+    #[serde(default)]
+    pub empty: bool,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+/// One live delegated child from `subagent.list`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SubagentSnapshot {
+    #[serde(default, deserialize_with = "string_default")]
+    pub subagent_id: String,
+    #[serde(default)]
+    pub parent_id: Option<String>,
+    #[serde(default)]
+    pub depth: Option<i64>,
+    #[serde(default)]
+    pub goal: Option<String>,
+    #[serde(default)]
+    pub delegation_id: Option<String>,
+    #[serde(default)]
+    pub task_index: Option<i64>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub started_at: Option<f64>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub tool_count: Option<i64>,
+    #[serde(default)]
+    pub last_tool: Option<String>,
+    #[serde(default)]
+    pub accepting_steer: Option<bool>,
+    #[serde(default)]
+    pub child_session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FailedDelegation {
+    #[serde(default, deserialize_with = "string_default")]
+    pub delegation_id: String,
+    #[serde(default)]
+    pub task_index: i64,
+    #[serde(default, deserialize_with = "string_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub goal: String,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub dispatched_at: Option<f64>,
+    #[serde(default)]
+    pub completed_at: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct DelegationOutcome {
+    #[serde(default, deserialize_with = "string_default")]
+    pub delegation_id: String,
+    #[serde(default)]
+    pub task_index: i64,
+    #[serde(default, deserialize_with = "string_default")]
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SubagentListResult {
+    #[serde(default, deserialize_with = "vec_default")]
+    pub subagents: Vec<SubagentSnapshot>,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub delegations: Vec<FailedDelegation>,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub outcomes: Vec<DelegationOutcome>,
+}
+
+/// `subagent.tail`: last live transcript chunk of one owned child.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SubagentTailResult {
+    #[serde(default, deserialize_with = "string_default")]
+    pub subagent_id: String,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default, deserialize_with = "string_default")]
+    pub text: String,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SubagentSteerResult {
+    #[serde(default, deserialize_with = "string_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub subagent_id: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SubagentInterruptResult {
+    #[serde(default)]
+    pub found: bool,
+    #[serde(default, deserialize_with = "string_default")]
+    pub subagent_id: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SessionControlGoalContract {
+    #[serde(default, deserialize_with = "string_default")]
+    pub outcome: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub verification: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub constraints: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub boundaries: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub stop_when: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SessionControlGoalGate {
+    #[serde(default, deserialize_with = "string_default")]
+    pub command: String,
+    #[serde(default)]
+    pub timeout_seconds: i64,
+    #[serde(default)]
+    pub max_retries: i64,
+    #[serde(default)]
+    pub attempts: i64,
+    #[serde(default)]
+    pub last_exit_code: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionControlGoal {
+    #[serde(default, deserialize_with = "string_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub status: String,
+    #[serde(default)]
+    pub turns_used: i64,
+    #[serde(default)]
+    pub max_turns: i64,
+    #[serde(default)]
+    pub contract: SessionControlGoalContract,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub subgoals: Vec<String>,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub gates: Vec<SessionControlGoalGate>,
+    #[serde(default)]
+    pub created_at: Option<f64>,
+    #[serde(default)]
+    pub updated_at: Option<f64>,
+    #[serde(default)]
+    pub paused_reason: Option<String>,
+    #[serde(default)]
+    pub last_verdict: Option<String>,
+    #[serde(default)]
+    pub last_reason: Option<String>,
+    #[serde(default)]
+    pub wait_barrier: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionControlLoop {
+    #[serde(default, deserialize_with = "string_default")]
+    pub prompt: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub status: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub mode: String,
+    #[serde(default)]
+    pub interval_seconds: f64,
+    #[serde(default)]
+    pub current_delay: f64,
+    #[serde(default)]
+    pub times: i64,
+    #[serde(default, deserialize_with = "string_default")]
+    pub until: String,
+    #[serde(default)]
+    pub max_ticks: i64,
+    #[serde(default)]
+    pub ticks_fired: i64,
+    #[serde(default)]
+    pub created_at: f64,
+    #[serde(default)]
+    pub last_fired_at: f64,
+    #[serde(default)]
+    pub next_due_at: f64,
+    #[serde(default)]
+    pub awaiting_response: bool,
+    #[serde(default)]
+    pub deferred_by_goal: bool,
+    #[serde(default)]
+    pub paused_reason: Option<String>,
+    #[serde(default)]
+    pub last_stop_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct SessionControlHeartbeat {
+    #[serde(default, deserialize_with = "string_default")]
+    pub prompt: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub status: String,
+    #[serde(default)]
+    pub interval_seconds: i64,
+    #[serde(default)]
+    pub created_at: f64,
+    #[serde(default)]
+    pub last_fired_at: f64,
+    #[serde(default)]
+    pub fire_count: i64,
+}
+
+/// `session.control.read` / `session.control`: allowlisted goal, loop and heartbeat state.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionControlSnapshot {
+    #[serde(default)]
+    pub goal: Option<SessionControlGoal>,
+    #[serde(default, rename = "loop")]
+    pub loop_control: Option<SessionControlLoop>,
+    #[serde(default)]
+    pub heartbeat: Option<SessionControlHeartbeat>,
+    #[serde(default, deserialize_with = "string_default")]
+    pub revision: String,
+    #[serde(default)]
+    pub updated_at: f64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct SessionControlDispatch {
+    #[serde(default, rename = "type")]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub output: Option<String>,
+    #[serde(default)]
+    pub notice: Option<String>,
+    #[serde(default)]
+    pub message: Option<String>,
+    #[serde(default)]
+    pub display: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionControlReadResult {
+    #[serde(default)]
+    pub control: SessionControlSnapshot,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionControlResult {
+    #[serde(default)]
+    pub control: SessionControlSnapshot,
+    #[serde(default)]
+    pub dispatch: SessionControlDispatch,
+    #[serde(default)]
+    pub goal_resume: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2277,6 +2817,157 @@ mod tests {
         .expect("info pending parses");
         assert_eq!(info.pending_submissions.as_ref().map(Vec::len), Some(1));
         assert_eq!(info.queue_held, Some(false));
+    }
+
+    #[test]
+    fn session_usage_context_rollback_models_parse() {
+        let usage: SessionUsageResult = serde_json::from_str(
+            r#"{"model":"claude","input":10,"output":20,"reasoning":3,"prompt":7,"completion":9,
+                "total":30,"calls":2,"compressions":1,"context_used":1200,"context_max":200000,
+                "context_percent":1,"context_source":"reported","context_estimated":false,
+                "cache_hit_pct":80,"cache_read":50,"cache_write":5,"avg_latency_s":1.5,
+                "avg_tps":40.0,"active_subagents":1,"cost_usd":0.25,"cost_status":"estimated",
+                "credits_lines":["plan: 80%"],"credits_usage_window":true,"nous_route":true}"#,
+        )
+        .expect("usage parses");
+        assert_eq!(usage.total, 30);
+        assert_eq!(usage.context_used, Some(1200));
+        assert_eq!(usage.cache_hit_pct, Some(80));
+        assert_eq!(usage.cost_usd, Some(0.25));
+        assert_eq!(usage.credits_lines, ["plan: 80%"]);
+        assert_eq!(usage.nous_route, Some(true));
+
+        let stats: SessionStats = serde_json::from_str(
+            r#"{"input_tokens":100,"output_tokens":40,"cache_read_tokens":70,"total_tokens":140,
+                "reasoning_tokens":10,"api_calls":3,"last_prompt_tokens":90,"context_tokens":50000,
+                "context_length":200000,"context_source":"reported","compression_count":2,
+                "avg_latency_s":2.0,"tokens_per_s":30.5,"last_turn_tokens":55,"active_subagents":2,
+                "model":"m","provider":"p","rate_limit":{"remaining":3}}"#,
+        )
+        .expect("stats parse");
+        assert_eq!(stats.total_tokens, 140);
+        assert_eq!(stats.context_tokens, 50000);
+        assert_eq!(stats.active_subagents, 2);
+        assert_eq!(stats.avg_latency_s, Some(2.0));
+
+        let account: SessionAccountUsage = serde_json::from_str(
+            r#"{"lines":["five_hour: 12%"],"nous_lines":["balance $4"],"nous_route":true}"#,
+        )
+        .expect("account parse");
+        assert_eq!(account.lines, ["five_hour: 12%"]);
+        assert_eq!(account.nous_lines, ["balance $4"]);
+
+        let context: ContextBreakdownResult = serde_json::from_str(
+            r##"{"categories":[{"color":"#aaa","id":"system","label":"System","tokens":1000},
+                {"color":"#bbb","id":"tools","label":"Tools","tokens":500}],
+                "context_max":200000,"context_percent":1,"context_used":1500,"estimated_total":1400,
+                "context_estimated":true,"context_source":"estimated","model":"m",
+                "context_files":[{"label":"AGENTS.md","path":"/repo/AGENTS.md","chars":400,"est_tokens":100,"loaded":true,"status":"loaded"}]}"##,
+        )
+        .expect("context parses");
+        assert_eq!(context.categories.len(), 2);
+        assert_eq!(context.categories[0].label, "System");
+        assert_eq!(context.context_files[0].path, "/repo/AGENTS.md");
+        assert_eq!(context.context_used, 1500);
+
+        let workspace: SessionWorkspaceMoveResult = serde_json::from_str(
+            r#"{"cwd":"/repo/app","branch":"feature/x","git_repo_root":"/repo"}"#,
+        )
+        .expect("workspace move parses");
+        assert_eq!(workspace.cwd, "/repo/app");
+        assert_eq!(workspace.branch.as_deref(), Some("feature/x"));
+
+        let list: RollbackListResult = serde_json::from_str(
+            r#"{"enabled":true,"checkpoints":[{"hash":"abc","timestamp":"2026-01-01T00:00:00Z","message":"checkpoint"}],
+                "undo_hint":{"files":["a.rs"],"text":"changed a.rs"}}"#,
+        )
+        .expect("rollback list parses");
+        assert!(list.enabled);
+        assert_eq!(list.checkpoints[0].hash, "abc");
+        assert!(list.undo_hint.is_some());
+
+        let restore: RollbackRestoreResult = serde_json::from_str(
+            r#"{"success":true,"restored_to":"abc","restored_files":["a.rs"],"skipped_user_edits":["b.rs"],"history_removed":2}"#,
+        )
+        .expect("restore parses");
+        assert!(restore.success);
+        assert_eq!(restore.history_removed, Some(2));
+        let diff: RollbackDiffResult = serde_json::from_str(
+            r#"{"stat":"1 file changed","diff":"+x","rendered":"\u001b[32m+x"}"#,
+        )
+        .expect("diff parses");
+        assert_eq!(diff.stat, "1 file changed");
+        let session_diff: RollbackSessionDiffResult = serde_json::from_str(
+            r#"{"enabled":false,"success":false,"stat":"","diff":"","diff_lines":0,"empty":true}"#,
+        )
+        .expect("session diff parses");
+        assert!(!session_diff.enabled && session_diff.empty);
+    }
+
+    #[test]
+    fn subagent_and_session_control_models_parse() {
+        let list: SubagentListResult = serde_json::from_str(
+            r#"{"subagents":[{"subagent_id":"sa-1","goal":"Research","status":"running","task_index":0,
+                    "accepting_steer":true,"child_session_id":"child-1","tool_count":4}],
+                "delegations":[{"delegation_id":"d1","task_index":1,"status":"failed","goal":"x","error":"boom"}],
+                "outcomes":[{"delegation_id":"d1","task_index":0,"status":"completed"}]}"#,
+        )
+        .expect("subagent list parses");
+        assert_eq!(list.subagents[0].subagent_id, "sa-1");
+        assert_eq!(list.subagents[0].accepting_steer, Some(true));
+        assert_eq!(list.delegations[0].error.as_deref(), Some("boom"));
+        assert_eq!(list.outcomes[0].status, "completed");
+
+        let tail: SubagentTailResult = serde_json::from_str(
+            r#"{"subagent_id":"sa-1","available":true,"text":"working","truncated":false}"#,
+        )
+        .expect("tail parses");
+        assert!(tail.available && tail.text == "working");
+        let steer: SubagentSteerResult =
+            serde_json::from_str(r#"{"status":"queued","subagent_id":"sa-1","text":"focus"}"#)
+                .expect("steer parses");
+        assert_eq!(steer.status, "queued");
+        let interrupt: SubagentInterruptResult =
+            serde_json::from_str(r#"{"found":true,"subagent_id":"sa-1"}"#)
+                .expect("interrupt parses");
+        assert!(interrupt.found);
+
+        let read: SessionControlReadResult = serde_json::from_str(
+            r#"{"control":{"goal":{"title":"Ship","status":"active","turns_used":1,"max_turns":5,
+                    "contract":{"outcome":"done","verification":"tests","constraints":"","boundaries":"","stop_when":""},
+                    "subgoals":["a"],"gates":[{"command":"cargo test","timeout_seconds":60,"max_retries":1,"attempts":0}]},
+                "loop":{"prompt":"check","status":"active","mode":"interval","interval_seconds":30.0,
+                    "current_delay":30.0,"times":2,"until":"done","max_ticks":3,"ticks_fired":1,
+                    "created_at":1.0,"last_fired_at":2.0,"next_due_at":3.0,"awaiting_response":false,"deferred_by_goal":false},
+                "heartbeat":{"prompt":"ping","status":"paused","interval_seconds":60,"created_at":1.0,"last_fired_at":2.0,"fire_count":1},
+                "revision":"rev1","updated_at":5.0}}"#,
+        )
+        .expect("control read parses");
+        let control = read.control;
+        assert_eq!(
+            control.goal.as_ref().map(|g| g.title.as_str()),
+            Some("Ship")
+        );
+        assert_eq!(
+            control.goal.as_ref().map(|g| g.gates[0].command.as_str()),
+            Some("cargo test")
+        );
+        assert_eq!(
+            control.loop_control.as_ref().map(|l| l.mode.as_str()),
+            Some("interval")
+        );
+        assert_eq!(control.heartbeat.as_ref().map(|h| h.fire_count), Some(1));
+        assert_eq!(control.revision, "rev1");
+
+        let action: SessionControlResult = serde_json::from_str(
+            r#"{"control":{"goal":null,"loop":null,"heartbeat":null,"revision":"rev2","updated_at":6.0},
+                "dispatch":{"type":"exec","output":"ok","notice":null,"message":null,"display":"ok"},
+                "goal_resume":"continue"}"#,
+        )
+        .expect("control result parses");
+        assert_eq!(action.dispatch.kind.as_deref(), Some("exec"));
+        assert_eq!(action.goal_resume.as_deref(), Some("continue"));
+        assert!(action.control.goal.is_none());
     }
 
     #[test]

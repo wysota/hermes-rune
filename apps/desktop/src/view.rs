@@ -3,7 +3,8 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use hermes_protocol::{
-    Entry, EntryNotice, EntryRole, EntryStatus, ProfileRow, SessionRow, ToolGroup,
+    Entry, EntryNotice, EntryRole, EntryStatus, ProfileRow, RollbackCheckpoint, SessionRow,
+    ToolGroup,
 };
 use rune::{
     Align, Color, Cursor, Curve, Cx, Drag, Easing, El, FileDialogOptions, GridTrack, HasPopup,
@@ -128,6 +129,11 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(p.bg)
         .child(app);
+    if state.confirm_rollback.is_some() || state.confirm_control.is_some() {
+        root = root.on_escape(|s: &mut State, _tx: &mut rune::Tx| {
+            s.dismiss_confirmations();
+        });
+    }
     if state.model_picker_open {
         root = root.child(model_picker(state, &p));
     }
@@ -524,7 +530,1120 @@ fn right_sidebar_agent_view(state: &State, p: &Palette) -> El {
                 .pt(6.0),
         );
     }
+    body = body
+        .child(right_sidebar_insights_section(state, p))
+        .child(right_sidebar_usage_section(state, p))
+        .child(right_sidebar_context_section(state, p))
+        .child(right_sidebar_subagents_section(state, p))
+        .child(right_sidebar_control_section(state, p))
+        .child(right_sidebar_rollbacks_section(state, p));
     body
+}
+
+fn sidebar_section(key: &str, title: &str, p: &Palette) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .gap(6.0)
+        .pt(16.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
+        .child(
+            text(title.to_owned())
+                .w_full()
+                .font(SMALL_STRONG)
+                .color(p.text_muted),
+        )
+}
+
+fn sidebar_section_header(key: &str, title: &str, p: &Palette) -> El {
+    row()
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .child(
+            text(title.to_owned())
+                .grow(1.0)
+                .min_w(0.0)
+                .font(SMALL_STRONG)
+                .color(p.text_muted),
+        )
+        .key(key)
+}
+
+fn sidebar_card(key: impl Into<String>, p: &Palette) -> El {
+    let key: String = key.into();
+    col()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .px(8.0)
+        .py(6.0)
+        .radius(8.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+}
+
+fn format_count(value: i64) -> String {
+    let digits = value.unsigned_abs().to_string();
+    let mut out = String::new();
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if value < 0 { format!("-{out}") } else { out }
+}
+
+fn sidebar_status_color(status: Option<&str>, p: &Palette) -> Color {
+    match status.unwrap_or("").to_ascii_lowercase().as_str() {
+        "running" | "active" | "working" | "streaming" => p.accent,
+        "paused" | "waiting" | "blocked" | "pending" | "deferred" => p.warning,
+        "failed" | "error" | "stopped" | "interrupted" | "cancelled" => p.danger,
+        "completed" | "done" | "success" | "idle" | "ready" => p.success,
+        _ => p.text_muted,
+    }
+}
+
+fn right_sidebar_insights_section(state: &State, p: &Palette) -> El {
+    let header = sidebar_section_header("right-sidebar-insights-header", "Session", p).child(
+        mini_action_button("right-sidebar-refresh-insights", "Refresh", p)
+            .on_press(|s: &mut State| s.refresh_session_insights()),
+    );
+    let mut wrapper = col()
+        .key("right-sidebar-insights")
+        .w_full()
+        .gap(6.0)
+        .pt(16.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
+        .child(header);
+    if state.session_insights_loading {
+        wrapper = wrapper.child(
+            text("Loading session insights…")
+                .w_full()
+                .wrap()
+                .font(SMALL_REGULAR)
+                .color(p.text_muted),
+        );
+    }
+    if let Some(error) = state.session_insights_error.as_deref() {
+        wrapper = wrapper.child(
+            text(error.to_owned())
+                .key("right-sidebar-insights-error")
+                .w_full()
+                .wrap()
+                .font(SMALL_REGULAR)
+                .color(p.danger),
+        );
+    }
+    wrapper
+}
+
+fn right_sidebar_usage_section(state: &State, p: &Palette) -> El {
+    let mut section = sidebar_section("right-sidebar-usage", "Usage", p);
+    let usage = state.session_usage.as_ref();
+    let stats = state.session_stats.as_ref();
+    if usage.is_none() && stats.is_none() {
+        if !state.session_insights_loading {
+            section = section.child(
+                text("No usage data yet.")
+                    .w_full()
+                    .wrap()
+                    .font(SMALL_REGULAR)
+                    .color(p.text_faint),
+            );
+        }
+        return section;
+    }
+    let mut model_parts: Vec<String> = Vec::new();
+    if let Some(usage) = usage {
+        let model = usage.model.trim();
+        if !model.is_empty() {
+            model_parts.push(model.to_owned());
+        }
+    }
+    if let Some(stats) = stats {
+        let provider = stats.provider.trim();
+        if !provider.is_empty() {
+            if let Some(model) = model_parts.first_mut() {
+                *model = format!("{provider} · {model}");
+            } else {
+                model_parts.push(provider.to_owned());
+            }
+        } else if model_parts.is_empty() && !stats.model.trim().is_empty() {
+            model_parts.push(stats.model.trim().to_owned());
+        }
+    }
+    if let Some(model) = model_parts.first() {
+        section = section.child(
+            text(model.clone())
+                .key("right-sidebar-usage-model")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text),
+        );
+    }
+    if let Some(usage) = usage {
+        section = section.child(
+            text(format!(
+                "{} in · {} out · {} total · {} calls",
+                format_count(usage.input),
+                format_count(usage.output),
+                format_count(usage.total),
+                format_count(usage.calls)
+            ))
+            .key("right-sidebar-usage-tokens")
+            .w_full()
+            .wrap()
+            .font(SMALL_REGULAR)
+            .color(p.text_muted),
+        );
+        if let Some(used) = usage.context_used {
+            let max = usage.context_max.unwrap_or(0);
+            let percent = usage.context_percent.unwrap_or(0);
+            section = section.child(
+                text(format!(
+                    "Context {} / {} ({}%)",
+                    format_count(used),
+                    format_count(max),
+                    percent
+                ))
+                .key("right-sidebar-usage-context")
+                .w_full()
+                .wrap()
+                .font(SMALL_REGULAR)
+                .color(p.text_muted),
+            );
+        }
+        let mut extras: Vec<String> = Vec::new();
+        if let Some(cost) = usage.cost_usd {
+            extras.push(format!("${cost:.4}"));
+        }
+        if let Some(hit) = usage.cache_hit_pct {
+            extras.push(format!("cache hit {hit}%"));
+        }
+        if let Some(latency) = usage.avg_latency_s {
+            extras.push(format!("avg {latency:.2}s"));
+        }
+        if let Some(tps) = usage.avg_tps {
+            extras.push(format!("{tps:.1} tok/s"));
+        }
+        if !extras.is_empty() {
+            section = section.child(
+                text(extras.join(" · "))
+                    .key("right-sidebar-usage-cost")
+                    .w_full()
+                    .wrap()
+                    .font(SMALL_REGULAR)
+                    .color(p.text_muted),
+            );
+        }
+    }
+    if let Some(stats) = stats {
+        section = section.child(
+            text(format!(
+                "{} API calls · {} tokens",
+                format_count(stats.api_calls),
+                format_count(stats.total_tokens)
+            ))
+            .key("right-sidebar-usage-stats")
+            .w_full()
+            .wrap()
+            .font(SMALL_REGULAR)
+            .color(p.text_faint),
+        );
+    }
+    section
+}
+
+fn right_sidebar_context_section(state: &State, p: &Palette) -> El {
+    let mut section = sidebar_section("right-sidebar-context", "Context", p);
+    let Some(context) = state.session_context.as_ref() else {
+        return section.child(
+            text("No context breakdown yet.")
+                .w_full()
+                .wrap()
+                .font(SMALL_REGULAR)
+                .color(p.text_faint),
+        );
+    };
+    section = section.child(
+        text(format!(
+            "{} / {} ({}%)",
+            format_count(context.context_used),
+            format_count(context.context_max),
+            context.context_percent
+        ))
+        .key("right-sidebar-context-summary")
+        .w_full()
+        .wrap()
+        .font(SMALL)
+        .color(p.text),
+    );
+    let mut notes: Vec<String> = Vec::new();
+    if !context.context_source.trim().is_empty() {
+        notes.push(format!("source {}", context.context_source.trim()));
+    }
+    if context.context_estimated {
+        notes.push("estimated".to_owned());
+    }
+    if !notes.is_empty() {
+        section = section.child(
+            text(notes.join(" · "))
+                .key("right-sidebar-context-source")
+                .w_full()
+                .wrap()
+                .font(SMALL_REGULAR)
+                .color(p.text_muted),
+        );
+    }
+    for category in &context.categories {
+        let dot = rune::hex(category.color.trim()).unwrap_or(p.accent);
+        section = section.child(
+            row()
+                .key(format!("context-category-{}", category.id))
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .gap(6.0)
+                .child(el().size(8.0, 8.0).radius(4.0).fill(dot))
+                .child(
+                    text(if category.label.trim().is_empty() {
+                        category.id.clone()
+                    } else {
+                        category.label.clone()
+                    })
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap()
+                    .font(SMALL_REGULAR)
+                    .color(p.text_muted),
+                )
+                .child(
+                    text(format_count(category.tokens))
+                        .font(CODE_LABEL)
+                        .color(p.text_faint),
+                ),
+        );
+    }
+    let loaded_files: Vec<_> = context
+        .context_files
+        .iter()
+        .filter(|file| file.loaded)
+        .collect();
+    if !loaded_files.is_empty() {
+        let mut files_col = col().key("right-sidebar-context-files").w_full().gap(2.0);
+        for (index, file) in loaded_files.iter().take(4).enumerate() {
+            let label = if file.label.trim().is_empty() {
+                file.path.clone()
+            } else {
+                file.label.clone()
+            };
+            files_col = files_col.child(
+                text(format!("{label} · ~{} tok", format_count(file.est_tokens)))
+                    .key(format!("context-file-{index}"))
+                    .w_full()
+                    .wrap()
+                    .font(CODE_LABEL)
+                    .color(p.text_faint),
+            );
+        }
+        section = section.child(files_col);
+    }
+    section
+}
+
+fn right_sidebar_subagents_section(state: &State, p: &Palette) -> El {
+    let header = sidebar_section_header("right-sidebar-subagents-header", "Subagents", p).child(
+        mini_action_button("right-sidebar-refresh-subagents", "Refresh", p)
+            .on_press(|s: &mut State| s.refresh_subagents()),
+    );
+    let mut section = col()
+        .key("right-sidebar-subagents")
+        .w_full()
+        .gap(6.0)
+        .pt(16.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
+        .child(header);
+    if let Some(error) = state.subagent_error.as_deref() {
+        section = section.child(
+            text(error.to_owned())
+                .key("right-sidebar-subagent-error")
+                .w_full()
+                .wrap()
+                .font(SMALL_REGULAR)
+                .color(p.danger),
+        );
+    }
+    match state.subagents.as_ref() {
+        Some(list) if list.subagents.is_empty() && list.delegations.is_empty() => {
+            section = section.child(
+                text("No live subagents.")
+                    .w_full()
+                    .wrap()
+                    .font(SMALL_REGULAR)
+                    .color(p.text_faint),
+            );
+        }
+        Some(list) => {
+            for subagent in &list.subagents {
+                let id = subagent.subagent_id.clone();
+                let goal = subagent
+                    .goal
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|goal| !goal.is_empty())
+                    .unwrap_or("(untitled)");
+                let status = subagent.status.as_deref().unwrap_or("live");
+                let mut meta: Vec<String> = Vec::new();
+                if let Some(model) = subagent.model.as_deref().filter(|m| !m.trim().is_empty()) {
+                    meta.push(model.to_owned());
+                }
+                if let Some(count) = subagent.tool_count {
+                    meta.push(format!("{count} tools"));
+                }
+                if let Some(tool) = subagent
+                    .last_tool
+                    .as_deref()
+                    .filter(|t| !t.trim().is_empty())
+                {
+                    meta.push(tool.to_owned());
+                }
+                let tail_id = id.clone();
+                let interrupt_id = id.clone();
+                section = section.child(
+                    sidebar_card(format!("subagent-row-{id}"), p)
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .items_center()
+                                .gap(6.0)
+                                .child(
+                                    text(goal.to_owned())
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .wrap()
+                                        .font(SMALL_STRONG)
+                                        .color(p.text),
+                                )
+                                .child(
+                                    text(status.to_owned())
+                                        .font(CODE_LABEL)
+                                        .color(sidebar_status_color(subagent.status.as_deref(), p)),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(4.0)
+                                .child(
+                                    text(if meta.is_empty() {
+                                        id.clone()
+                                    } else {
+                                        meta.join(" · ")
+                                    })
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .wrap()
+                                    .font(CODE_LABEL)
+                                    .color(p.text_faint),
+                                )
+                                .child(
+                                    mini_action_button(&format!("subagent-tail-{id}"), "Tail", p)
+                                        .on_press(move |s: &mut State| {
+                                            s.load_subagent_tail(&tail_id)
+                                        }),
+                                )
+                                .child(
+                                    mini_action_button(
+                                        &format!("subagent-interrupt-{id}"),
+                                        "Interrupt",
+                                        p,
+                                    )
+                                    .on_press(
+                                        move |s: &mut State| s.interrupt_subagent(&interrupt_id),
+                                    ),
+                                ),
+                        ),
+                );
+            }
+            for delegation in &list.delegations {
+                let goal = delegation.goal.trim();
+                let detail = delegation
+                    .error
+                    .as_deref()
+                    .unwrap_or(status_text(&delegation.status));
+                section = section.child(
+                    text(format!(
+                        "Delegation {} · {} · {}",
+                        delegation.delegation_id,
+                        if goal.is_empty() { "(untitled)" } else { goal },
+                        detail.trim()
+                    ))
+                    .key(format!("subagent-delegation-{}", delegation.delegation_id))
+                    .w_full()
+                    .wrap()
+                    .font(CODE_LABEL)
+                    .color(p.warning),
+                );
+            }
+        }
+        None => {
+            section = section.child(
+                text("No live subagents.")
+                    .w_full()
+                    .wrap()
+                    .font(SMALL_REGULAR)
+                    .color(p.text_faint),
+            );
+        }
+    }
+    if let Some(tail) = state.subagent_tail.as_ref() {
+        if tail.available {
+            let mut tail_view = col()
+                .key("subagent-tail-view")
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(p.code_bg)
+                .border(1.0, p.border_soft)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            text(format!("Tail · {}", tail.subagent_id))
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .wrap()
+                                .font(CODE_LABEL)
+                                .color(p.text_muted),
+                        )
+                        .child(
+                            text(if tail.truncated { "truncated" } else { "" })
+                                .font(CODE_LABEL)
+                                .color(p.warning),
+                        ),
+                );
+            let tail_text = if tail.text.trim().is_empty() {
+                "(empty transcript)".to_owned()
+            } else {
+                clip(&tail.text, 6000)
+            };
+            tail_view = tail_view.child(
+                text(tail_text)
+                    .key("subagent-tail-text")
+                    .w_full()
+                    .wrap()
+                    .font(CODE)
+                    .color(p.text)
+                    .selectable(true),
+            );
+            section = section.child(tail_view);
+        } else {
+            section = section.child(
+                text(format!("No live transcript for {} yet.", tail.subagent_id))
+                    .key("subagent-tail-unavailable")
+                    .w_full()
+                    .wrap()
+                    .font(SMALL_REGULAR)
+                    .color(p.text_faint),
+            );
+        }
+    }
+    section
+}
+
+fn status_text(status: &str) -> &str {
+    let status = status.trim();
+    if status.is_empty() { "failed" } else { status }
+}
+
+fn right_sidebar_control_section(state: &State, p: &Palette) -> El {
+    let mut section = sidebar_section("right-sidebar-control", "Control", p);
+    if let Some(error) = state.session_control_error.as_deref() {
+        section = section.child(
+            text(error.to_owned())
+                .key("right-sidebar-control-error")
+                .w_full()
+                .wrap()
+                .font(SMALL_REGULAR)
+                .color(p.danger),
+        );
+    }
+    let Some(control) = state.session_control.as_ref() else {
+        return section.child(
+            text("No session controls yet.")
+                .w_full()
+                .wrap()
+                .font(SMALL_REGULAR)
+                .color(p.text_faint),
+        );
+    };
+    let mut any = false;
+    if let Some(goal) = control.goal.as_ref() {
+        any = true;
+        let title = if goal.title.trim().is_empty() {
+            "Goal"
+        } else {
+            goal.title.trim()
+        };
+        let mut goal_card = sidebar_card("control-goal", p)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        text(title.to_owned())
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap()
+                            .font(SMALL_STRONG)
+                            .color(p.text),
+                    )
+                    .child(
+                        text(goal.status.clone())
+                            .font(CODE_LABEL)
+                            .color(sidebar_status_color(Some(&goal.status), p)),
+                    ),
+            )
+            .child(
+                text(format!("{} / {} turns", goal.turns_used, goal.max_turns))
+                    .w_full()
+                    .wrap()
+                    .font(CODE_LABEL)
+                    .color(p.text_faint),
+            );
+        if !goal.subgoals.is_empty() {
+            goal_card = goal_card.child(
+                text(format!("Subgoals: {}", goal.subgoals.join(", ")))
+                    .key("control-goal-subgoals")
+                    .w_full()
+                    .wrap()
+                    .font(SMALL_REGULAR)
+                    .color(p.text_muted),
+            );
+        }
+        if let Some(reason) = goal
+            .paused_reason
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+        {
+            goal_card = goal_card.child(
+                text(format!("Paused: {reason}"))
+                    .w_full()
+                    .wrap()
+                    .font(SMALL_REGULAR)
+                    .color(p.warning),
+            );
+        }
+        goal_card = goal_card.child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap(4.0)
+                .child(
+                    mini_action_button("control-goal-pause", "Pause", p)
+                        .on_press(|s: &mut State| s.run_session_control_action("goal.pause", None)),
+                )
+                .child(
+                    mini_action_button("control-goal-resume", "Resume", p).on_press(
+                        |s: &mut State| s.run_session_control_action("goal.resume", None),
+                    ),
+                )
+                .child(
+                    mini_action_button("control-goal-clear", "Clear", p).on_press(
+                        |s: &mut State| s.request_session_control_action("goal.clear", None),
+                    ),
+                ),
+        );
+        if state.confirm_control.as_deref() == Some("goal.clear") {
+            goal_card = goal_card.child(control_confirm_card("goal.clear", p));
+        }
+        section = section.child(goal_card);
+    }
+    if let Some(loop_control) = control.loop_control.as_ref() {
+        any = true;
+        let mode = loop_control.mode.trim();
+        let title = if mode.is_empty() {
+            "Loop".to_owned()
+        } else {
+            format!("Loop · {mode}")
+        };
+        let mut loop_card = sidebar_card("control-loop", p)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        text(title)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap()
+                            .font(SMALL_STRONG)
+                            .color(p.text),
+                    )
+                    .child(
+                        text(loop_control.status.clone())
+                            .font(CODE_LABEL)
+                            .color(sidebar_status_color(Some(&loop_control.status), p)),
+                    ),
+            )
+            .child(
+                text(format!(
+                    "{} ticks · every {}s",
+                    loop_control.ticks_fired, loop_control.interval_seconds
+                ))
+                .w_full()
+                .wrap()
+                .font(CODE_LABEL)
+                .color(p.text_faint),
+            );
+        if !loop_control.prompt.trim().is_empty() {
+            loop_card = loop_card.child(
+                text(clip(&loop_control.prompt, 120))
+                    .w_full()
+                    .wrap()
+                    .font(SMALL_REGULAR)
+                    .color(p.text_muted),
+            );
+        }
+        loop_card = loop_card.child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap(4.0)
+                .child(
+                    mini_action_button("control-loop-pause", "Pause", p)
+                        .on_press(|s: &mut State| s.run_session_control_action("loop.pause", None)),
+                )
+                .child(
+                    mini_action_button("control-loop-resume", "Resume", p).on_press(
+                        |s: &mut State| s.run_session_control_action("loop.resume", None),
+                    ),
+                )
+                .child(
+                    mini_action_button("control-loop-stop", "Stop", p).on_press(|s: &mut State| {
+                        s.request_session_control_action("loop.stop", None)
+                    }),
+                ),
+        );
+        if state.confirm_control.as_deref() == Some("loop.stop") {
+            loop_card = loop_card.child(control_confirm_card("loop.stop", p));
+        }
+        section = section.child(loop_card);
+    }
+    if let Some(heartbeat) = control.heartbeat.as_ref() {
+        any = true;
+        let mut heartbeat_card = sidebar_card("control-heartbeat", p)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        text("Heartbeat".to_owned())
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap()
+                            .font(SMALL_STRONG)
+                            .color(p.text),
+                    )
+                    .child(
+                        text(heartbeat.status.clone())
+                            .font(CODE_LABEL)
+                            .color(sidebar_status_color(Some(&heartbeat.status), p)),
+                    ),
+            )
+            .child(
+                text(format!(
+                    "every {}s · fired {}×",
+                    heartbeat.interval_seconds, heartbeat.fire_count
+                ))
+                .w_full()
+                .wrap()
+                .font(CODE_LABEL)
+                .color(p.text_faint),
+            );
+        if !heartbeat.prompt.trim().is_empty() {
+            heartbeat_card = heartbeat_card.child(
+                text(clip(&heartbeat.prompt, 120))
+                    .w_full()
+                    .wrap()
+                    .font(SMALL_REGULAR)
+                    .color(p.text_muted),
+            );
+        }
+        heartbeat_card = heartbeat_card.child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap(4.0)
+                .child(
+                    mini_action_button("control-heartbeat-pause", "Pause", p).on_press(
+                        |s: &mut State| s.run_session_control_action("heartbeat.pause", None),
+                    ),
+                )
+                .child(
+                    mini_action_button("control-heartbeat-resume", "Resume", p).on_press(
+                        |s: &mut State| s.run_session_control_action("heartbeat.resume", None),
+                    ),
+                )
+                .child(
+                    mini_action_button("control-heartbeat-clear", "Clear", p).on_press(
+                        |s: &mut State| s.request_session_control_action("heartbeat.clear", None),
+                    ),
+                ),
+        );
+        if state.confirm_control.as_deref() == Some("heartbeat.clear") {
+            heartbeat_card = heartbeat_card.child(control_confirm_card("heartbeat.clear", p));
+        }
+        section = section.child(heartbeat_card);
+    }
+    if !any {
+        section = section.child(
+            text("No active controls.")
+                .w_full()
+                .wrap()
+                .font(SMALL_REGULAR)
+                .color(p.text_faint),
+        );
+    }
+    section
+}
+
+fn right_sidebar_rollbacks_section(state: &State, p: &Palette) -> El {
+    let header = sidebar_section_header("right-sidebar-rollbacks-header", "Rollbacks", p).child(
+        mini_action_button("right-sidebar-refresh-rollbacks", "Refresh", p)
+            .on_press(|s: &mut State| s.refresh_rollbacks()),
+    );
+    let mut section = col()
+        .key("right-sidebar-rollbacks")
+        .w_full()
+        .gap(6.0)
+        .pt(16.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
+        .child(header);
+    if let Some(error) = state.rollback_error.as_deref() {
+        section = section.child(
+            text(error.to_owned())
+                .key("right-sidebar-rollback-error")
+                .w_full()
+                .wrap()
+                .font(SMALL_REGULAR)
+                .color(p.danger),
+        );
+    }
+    match state.rollbacks.as_ref() {
+        Some(rollbacks) => {
+            if !rollbacks.enabled {
+                section = section.child(
+                    text("Checkpoints are disabled for this workspace.")
+                        .key("rollback-disabled")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL_REGULAR)
+                        .color(p.text_muted),
+                );
+            }
+            if rollbacks.checkpoints.is_empty() {
+                section = section.child(
+                    text("No checkpoints yet.")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL_REGULAR)
+                        .color(p.text_faint),
+                );
+            }
+            for checkpoint in &rollbacks.checkpoints {
+                let hash = checkpoint.hash.clone();
+                let diff_hash = hash.clone();
+                let restore_checkpoint = checkpoint.clone();
+                let message = checkpoint.message.trim();
+                section = section.child(
+                    sidebar_card(format!("rollback-row-{hash}"), p)
+                        .child(
+                            row()
+                                .w_full()
+                                .min_w(0.0)
+                                .items_center()
+                                .gap(6.0)
+                                .child(
+                                    text(hash.clone())
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .wrap()
+                                        .font(CODE_LABEL)
+                                        .color(p.text),
+                                )
+                                .child(
+                                    text(checkpoint.timestamp.clone())
+                                        .font(CODE_LABEL)
+                                        .color(p.text_faint),
+                                ),
+                        )
+                        .child(
+                            text(if message.is_empty() {
+                                "(no message)".to_owned()
+                            } else {
+                                message.to_owned()
+                            })
+                            .w_full()
+                            .wrap()
+                            .font(SMALL_REGULAR)
+                            .color(p.text_muted),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .flex_wrap()
+                                .items_center()
+                                .gap(4.0)
+                                .child(
+                                    mini_action_button(&format!("rollback-diff-{hash}"), "Diff", p)
+                                        .on_press(move |s: &mut State| {
+                                            s.preview_rollback_diff(&diff_hash)
+                                        }),
+                                )
+                                .child(
+                                    mini_action_button(
+                                        &format!("rollback-restore-{hash}"),
+                                        "Restore",
+                                        p,
+                                    )
+                                    .on_press(
+                                        move |s: &mut State| {
+                                            s.request_rollback_restore(restore_checkpoint.clone())
+                                        },
+                                    ),
+                                ),
+                        ),
+                );
+                if state
+                    .confirm_rollback
+                    .as_ref()
+                    .is_some_and(|pending| pending.hash == checkpoint.hash)
+                {
+                    section = section.child(rollback_confirm_card(checkpoint, p));
+                }
+            }
+        }
+        None => {
+            section = section.child(
+                text("No checkpoints loaded yet.")
+                    .w_full()
+                    .wrap()
+                    .font(SMALL_REGULAR)
+                    .color(p.text_faint),
+            );
+        }
+    }
+    if let Some(diff) = state.rollback_diff.as_ref() {
+        let mut diff_view = col()
+            .key("rollback-diff-view")
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .px(8.0)
+            .py(6.0)
+            .radius(8.0)
+            .fill(p.code_bg)
+            .border(1.0, p.border_soft);
+        if !diff.stat.trim().is_empty() {
+            diff_view = diff_view.child(
+                text(clip(&diff.stat, 1200))
+                    .w_full()
+                    .wrap()
+                    .font(CODE)
+                    .color(p.text_muted)
+                    .selectable(true),
+            );
+        }
+        let diff_text = if diff.diff.trim().is_empty() {
+            "(no diff)".to_owned()
+        } else {
+            clip(&diff.diff, 8000)
+        };
+        diff_view = diff_view.child(
+            text(diff_text)
+                .key("rollback-diff-text")
+                .w_full()
+                .wrap()
+                .font(CODE)
+                .color(p.text)
+                .selectable(true),
+        );
+        section = section.child(diff_view);
+    }
+    if let Some(restore) = state.rollback_restore.as_ref() {
+        let (message, color) = if restore.success {
+            (
+                format!(
+                    "Restored to {}.",
+                    restore.restored_to.as_deref().unwrap_or("checkpoint")
+                ),
+                p.success,
+            )
+        } else {
+            let reason = restore
+                .error
+                .clone()
+                .or_else(|| restore.reason.clone())
+                .unwrap_or_else(|| "unknown reason".to_owned());
+            (format!("Restore failed: {reason}"), p.danger)
+        };
+        section = section.child(
+            text(message)
+                .key("rollback-restore-result")
+                .w_full()
+                .wrap()
+                .font(SMALL_REGULAR)
+                .color(color),
+        );
+    }
+    section
+}
+
+fn rollback_confirm_card(checkpoint: &RollbackCheckpoint, p: &Palette) -> El {
+    let short: String = checkpoint.hash.chars().take(7).collect();
+    let message = checkpoint.message.trim();
+    col()
+        .key("rollback-confirm-card")
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .px(8.0)
+        .py(6.0)
+        .radius(8.0)
+        .fill(p.danger_bg)
+        .border(1.0, p.danger)
+        .child(
+            text(format!("Restore checkpoint {short}?"))
+                .w_full()
+                .wrap()
+                .font(SMALL_STRONG)
+                .color(p.danger),
+        )
+        .child(
+            text(format!(
+                "{} · {}",
+                checkpoint.timestamp.trim(),
+                if message.is_empty() {
+                    "(no message)"
+                } else {
+                    message
+                }
+            ))
+            .w_full()
+            .wrap()
+            .font(CODE_LABEL)
+            .color(p.text_muted),
+        )
+        .child(
+            text("Restoring rewinds workspace files and may remove later chat history. This cannot be undone.")
+                .w_full()
+                .wrap()
+                .font(SMALL_REGULAR)
+                .color(p.danger),
+        )
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap(5.0)
+                .child(
+                    mini_action_button("rollback-confirm-restore", "Restore", p)
+                        .on_press(|s: &mut State| s.confirm_rollback_restore()),
+                )
+                .child(
+                    mini_action_button("rollback-confirm-cancel", "Cancel", p)
+                        .on_press(|s: &mut State| s.cancel_rollback_restore()),
+                ),
+        )
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.cancel_rollback_restore())
+}
+
+fn control_confirm_card(action: &str, p: &Palette) -> El {
+    let (title, confirm_label, warning) = match action {
+        "goal.clear" => (
+            "Clear this goal?",
+            "Clear goal",
+            "Clearing removes the goal, its contract, subgoals and gates. This cannot be undone.",
+        ),
+        "loop.stop" => (
+            "Stop this loop?",
+            "Stop loop",
+            "Stopping the loop cannot be undone from the client.",
+        ),
+        "heartbeat.clear" => (
+            "Clear this heartbeat?",
+            "Clear heartbeat",
+            "Clearing the heartbeat cannot be undone from the client.",
+        ),
+        _ => (
+            "Confirm this control action?",
+            "Confirm",
+            "This action cannot be undone from the client.",
+        ),
+    };
+    col()
+        .key("control-confirm-card")
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .px(8.0)
+        .py(6.0)
+        .radius(8.0)
+        .fill(p.danger_bg)
+        .border(1.0, p.danger)
+        .child(
+            text(title.to_owned())
+                .w_full()
+                .wrap()
+                .font(SMALL_STRONG)
+                .color(p.danger),
+        )
+        .child(
+            text(warning.to_owned())
+                .w_full()
+                .wrap()
+                .font(SMALL_REGULAR)
+                .color(p.danger),
+        )
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap(5.0)
+                .child(
+                    mini_action_button("control-confirm-yes", confirm_label, p)
+                        .on_press(|s: &mut State| s.confirm_session_control_action()),
+                )
+                .child(
+                    mini_action_button("control-confirm-no", "Cancel", p)
+                        .on_press(|s: &mut State| s.cancel_session_control_action()),
+                ),
+        )
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.cancel_session_control_action())
 }
 
 fn right_sidebar_image_view(

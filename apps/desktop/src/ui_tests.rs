@@ -4168,6 +4168,350 @@ fn sidebars_collapse_and_the_right_sidebar_shows_default_agent_info() {
 }
 
 #[test]
+fn right_sidebar_shows_session_usage_and_context() {
+    let mut state = State::demo_scene("empty");
+    state.session_usage = Some(
+        serde_json::from_value(json!({
+            "model": "hermes-demo",
+            "input": 1200,
+            "output": 345,
+            "total": 1545,
+            "calls": 7,
+            "context_used": 1900,
+            "context_max": 8000,
+            "context_percent": 24,
+            "cost_usd": 0.0123,
+            "cache_hit_pct": 42,
+            "avg_latency_s": 1.25
+        }))
+        .unwrap(),
+    );
+    state.session_stats = Some(
+        serde_json::from_value(json!({
+            "input_tokens": 1200,
+            "output_tokens": 345,
+            "total_tokens": 1545,
+            "api_calls": 7,
+            "model": "hermes-demo",
+            "provider": "demo-provider"
+        }))
+        .unwrap(),
+    );
+    state.session_context = Some(
+        serde_json::from_value(json!({
+            "categories": [
+                {"color": "#ffbf00", "id": "system", "label": "System", "tokens": 500},
+                {"color": "#6fcf8b", "id": "messages", "label": "Messages", "tokens": 1100}
+            ],
+            "context_max": 8000,
+            "context_percent": 24,
+            "context_used": 1900,
+            "estimated_total": 1600,
+            "context_estimated": true,
+            "context_source": "gateway",
+            "model": "hermes-demo",
+            "context_files": [
+                {"label": "README.md", "path": "README.md", "chars": 400, "est_tokens": 100, "loaded": true, "status": "loaded"}
+            ]
+        }))
+        .unwrap(),
+    );
+    state.toggle_right_sidebar();
+    let mut rt = runtime(state, true);
+    for key in [
+        "right-sidebar-insights",
+        "right-sidebar-refresh-insights",
+        "right-sidebar-usage",
+        "right-sidebar-usage-tokens",
+        "right-sidebar-context",
+        "context-category-system",
+        "context-category-messages",
+        "context-file-0",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    click(&mut rt, "right-sidebar-refresh-insights");
+    assert!(rt.find("right-sidebar-insights").is_some());
+    assert!(rt.find("right-sidebar-usage").is_some());
+    assert!(rt.find("right-sidebar-context").is_some());
+}
+
+#[test]
+fn right_sidebar_shows_subagents_controls_and_rollbacks() {
+    let mut state = State::demo_scene("empty");
+    state.subagents = Some(
+        serde_json::from_value(json!({
+            "subagents": [
+                {
+                    "subagent_id": "sa-1",
+                    "goal": "Research",
+                    "status": "running",
+                    "model": "hermes-demo",
+                    "tool_count": 2,
+                    "accepting_steer": true
+                }
+            ],
+            "delegations": [],
+            "outcomes": []
+        }))
+        .unwrap(),
+    );
+    state.session_control = Some(
+        serde_json::from_value(json!({
+            "goal": {
+                "title": "Ship HER-90",
+                "status": "active",
+                "turns_used": 2,
+                "max_turns": 10,
+                "subgoals": ["tests pass"]
+            },
+            "loop": {
+                "prompt": "Check the build",
+                "status": "running",
+                "mode": "fixed",
+                "interval_seconds": 30,
+                "ticks_fired": 3,
+                "max_ticks": 5
+            },
+            "heartbeat": {
+                "prompt": "Ping",
+                "status": "active",
+                "interval_seconds": 60,
+                "fire_count": 1
+            },
+            "revision": "r1",
+            "updated_at": 0.0
+        }))
+        .unwrap(),
+    );
+    state.rollbacks = Some(
+        serde_json::from_value(json!({
+            "enabled": true,
+            "checkpoints": [
+                {"hash": "abc123", "timestamp": "2026-12-25T10:00:00Z", "message": "before edit"}
+            ]
+        }))
+        .unwrap(),
+    );
+    state.toggle_right_sidebar();
+    let mut rt = runtime(state, true);
+    for key in [
+        "right-sidebar-subagents",
+        "right-sidebar-refresh-subagents",
+        "subagent-row-sa-1",
+        "subagent-tail-sa-1",
+        "subagent-interrupt-sa-1",
+        "right-sidebar-control",
+        "control-goal-pause",
+        "control-loop-pause",
+        "control-heartbeat-pause",
+        "right-sidebar-rollbacks",
+        "rollback-row-abc123",
+        "rollback-diff-abc123",
+        "rollback-restore-abc123",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+
+    scroll_right_sidebar_to(&mut rt, "subagent-tail-sa-1");
+    click(&mut rt, "subagent-tail-sa-1");
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("no live subagent"))
+    );
+
+    scroll_right_sidebar_to(&mut rt, "subagent-interrupt-sa-1");
+    click(&mut rt, "subagent-interrupt-sa-1");
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("interrupted subagent"))
+    );
+
+    scroll_right_sidebar_to(&mut rt, "control-goal-pause");
+    click(&mut rt, "control-goal-pause");
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("goal.pause"))
+    );
+
+    scroll_right_sidebar_to(&mut rt, "rollback-diff-abc123");
+    click(&mut rt, "rollback-diff-abc123");
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("diff for checkpoint"))
+    );
+
+    scroll_right_sidebar_to(&mut rt, "rollback-restore-abc123");
+    click(&mut rt, "rollback-restore-abc123");
+    assert!(
+        rt.state.confirm_rollback.is_some(),
+        "Restore must ask for confirmation first"
+    );
+    assert!(rt.find("rollback-confirm-card").is_some());
+    assert!(
+        !rt.state
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("restored checkpoint")),
+        "clicking Restore must not restore before confirmation"
+    );
+    scroll_right_sidebar_to(&mut rt, "rollback-confirm-restore");
+    click(&mut rt, "rollback-confirm-restore");
+    assert!(rt.state.confirm_rollback.is_none());
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("restored checkpoint"))
+    );
+}
+
+#[test]
+fn rollback_cancel_escape_and_control_clear_require_confirmation() {
+    let mut state = State::demo_scene("empty");
+    state.session_control = Some(
+        serde_json::from_value(json!({
+            "goal": {
+                "title": "Ship HER-94",
+                "status": "active",
+                "turns_used": 2,
+                "max_turns": 10,
+                "subgoals": ["tests pass"]
+            },
+            "loop": {
+                "prompt": "Check the build",
+                "status": "running",
+                "mode": "fixed",
+                "interval_seconds": 30,
+                "ticks_fired": 3,
+                "max_ticks": 5
+            },
+            "heartbeat": {
+                "prompt": "Ping",
+                "status": "active",
+                "interval_seconds": 60,
+                "fire_count": 1
+            },
+            "revision": "r1",
+            "updated_at": 0.0
+        }))
+        .unwrap(),
+    );
+    state.rollbacks = Some(
+        serde_json::from_value(json!({
+            "enabled": true,
+            "checkpoints": [
+                {"hash": "abc123def456", "timestamp": "2026-12-25T10:00:00Z", "message": "before edit"}
+            ]
+        }))
+        .unwrap(),
+    );
+    state.toggle_right_sidebar();
+    let mut rt = runtime(state, true);
+
+    // Restore opens a card; Cancel and Escape close it without any action.
+    scroll_right_sidebar_to(&mut rt, "rollback-restore-abc123def456");
+    click(&mut rt, "rollback-restore-abc123def456");
+    assert!(rt.state.confirm_rollback.is_some());
+    assert!(rt.find("rollback-confirm-card").is_some());
+    assert!(rt.state.note.is_none());
+    scroll_right_sidebar_to(&mut rt, "rollback-confirm-cancel");
+    click(&mut rt, "rollback-confirm-cancel");
+    assert!(rt.state.confirm_rollback.is_none());
+    assert!(rt.state.note.is_none(), "Cancel must not restore");
+
+    click(&mut rt, "rollback-restore-abc123def456");
+    assert!(rt.state.confirm_rollback.is_some());
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.confirm_rollback.is_none());
+    assert!(rt.state.note.is_none(), "Escape must not restore");
+
+    // Destructive control actions are gated the same way.
+    scroll_right_sidebar_to(&mut rt, "control-goal-clear");
+    click(&mut rt, "control-goal-clear");
+    assert_eq!(rt.state.confirm_control.as_deref(), Some("goal.clear"));
+    assert!(
+        rt.state.note.is_none(),
+        "Clear must not run before confirmation"
+    );
+    click(&mut rt, "control-confirm-no");
+    assert!(rt.state.confirm_control.is_none());
+    assert!(rt.state.note.is_none(), "Cancel must not clear the goal");
+
+    click(&mut rt, "control-goal-clear");
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.confirm_control.is_none());
+    assert!(rt.state.note.is_none(), "Escape must not clear the goal");
+
+    scroll_right_sidebar_to(&mut rt, "control-goal-clear");
+    click(&mut rt, "control-goal-clear");
+    scroll_right_sidebar_to(&mut rt, "control-confirm-yes");
+    click(&mut rt, "control-confirm-yes");
+    assert!(rt.state.confirm_control.is_none());
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("goal.clear"))
+    );
+
+    for (key, action) in [
+        ("control-loop-stop", "loop.stop"),
+        ("control-heartbeat-clear", "heartbeat.clear"),
+    ] {
+        rt.state.note = None;
+        scroll_right_sidebar_to(&mut rt, key);
+        click(&mut rt, key);
+        assert_eq!(rt.state.confirm_control.as_deref(), Some(action));
+        assert!(
+            rt.state.note.is_none(),
+            "clicking {key} must not run before confirmation"
+        );
+        scroll_right_sidebar_to(&mut rt, "control-confirm-no");
+        click(&mut rt, "control-confirm-no");
+        assert!(rt.state.confirm_control.is_none());
+        assert!(
+            rt.state.note.is_none(),
+            "cancelling {key} must not run the action"
+        );
+    }
+}
+
+fn scroll_right_sidebar_to(rt: &mut Runtime<State>, key: &str) {
+    for _ in 0..80 {
+        let Some((_, y)) = rt.find(key) else {
+            panic!("element `{key}` was not found");
+        };
+        if (100.0..=780.0).contains(&y) {
+            return;
+        }
+        let delta = if y > 780.0 { -180.0 } else { 180.0 };
+        rt.wheel(1100.0, 420.0, delta);
+        for _ in 0..3 {
+            rt.frame(1.0 / 60.0);
+        }
+    }
+    let found = rt.find(key);
+    panic!("could not scroll `{key}` into view; center at {found:?}");
+}
+
+#[test]
 fn chat_image_context_menu_adds_and_closes_sidebar_image_tab() {
     let mut rt = runtime(State::demo_scene("media"), true);
     let entry_id = rt.state.timeline.entries()[1].id.clone();

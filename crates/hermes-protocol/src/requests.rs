@@ -590,6 +590,118 @@ pub fn prompt_recheck_detached_hold_params(
     })
 }
 
+/// Session-scoped params for the read-only session insight methods.
+pub fn session_usage_params(runtime_session_id: &str) -> Value {
+    json!({"session_id": runtime_session_id})
+}
+
+pub fn session_stats_params(runtime_session_id: &str) -> Value {
+    json!({"session_id": runtime_session_id})
+}
+
+pub fn session_account_usage_params(runtime_session_id: &str) -> Value {
+    json!({"session_id": runtime_session_id})
+}
+
+pub fn session_context_breakdown_params(runtime_session_id: &str) -> Value {
+    json!({"session_id": runtime_session_id})
+}
+
+/// `session.workspace.move`: re-home a stored session (`session_key`) to `cwd`.
+pub fn session_workspace_move_params(session_key: &str, cwd: &str) -> Value {
+    json!({"session_key": session_key, "cwd": cwd})
+}
+
+/// `rollback.list`: checkpoints for the session cwd; optional `/undo` span bounds.
+pub fn rollback_list_params(
+    runtime_session_id: &str,
+    undo_since: Option<f64>,
+    undo_message_id: Option<i64>,
+) -> Value {
+    let mut params = json!({"session_id": runtime_session_id});
+    if let Some(undo_since) = undo_since {
+        params["undo_since"] = json!(undo_since);
+    }
+    if let Some(undo_message_id) = undo_message_id {
+        params["undo_message_id"] = json!(undo_message_id);
+    }
+    params
+}
+
+/// `rollback.restore`: restore the working tree (or one file) to a checkpoint hash.
+pub fn rollback_restore_params(
+    runtime_session_id: &str,
+    hash: &str,
+    file_path: Option<&str>,
+    all: Option<bool>,
+) -> Value {
+    let mut params = json!({"session_id": runtime_session_id, "hash": hash});
+    if let Some(file_path) = file_path.map(str::trim).filter(|path| !path.is_empty()) {
+        params["file_path"] = json!(file_path);
+    }
+    if let Some(all) = all {
+        params["all"] = json!(all);
+    }
+    params
+}
+
+pub fn rollback_diff_params(runtime_session_id: &str, hash: &str) -> Value {
+    json!({"session_id": runtime_session_id, "hash": hash})
+}
+
+pub fn rollback_session_diff_params(runtime_session_id: &str) -> Value {
+    json!({"session_id": runtime_session_id})
+}
+
+/// `subagent.list`: live children owned by the runtime session.
+pub fn subagent_list_params(runtime_session_id: &str) -> Value {
+    json!({"session_id": runtime_session_id})
+}
+
+pub fn subagent_tail_params(runtime_session_id: &str, subagent_id: &str) -> Value {
+    json!({"session_id": runtime_session_id, "subagent_id": subagent_id})
+}
+
+pub fn subagent_steer_params(runtime_session_id: &str, subagent_id: &str, text: &str) -> Value {
+    json!({"session_id": runtime_session_id, "subagent_id": subagent_id, "text": text})
+}
+
+pub fn subagent_interrupt_params(runtime_session_id: &str, subagent_id: &str) -> Value {
+    json!({"session_id": runtime_session_id, "subagent_id": subagent_id})
+}
+
+pub fn session_control_read_params(runtime_session_id: &str) -> Value {
+    json!({"session_id": runtime_session_id})
+}
+
+/// `session.control` allowlisted action with optional args (`text`, `index`). The wire always
+/// carries an object for `args`, matching Desktop.
+pub fn session_control_params(
+    runtime_session_id: &str,
+    action: &str,
+    args: Option<Value>,
+) -> Value {
+    let args = match args {
+        Some(Value::Object(map)) => Value::Object(map),
+        Some(Value::Null) | None => json!({}),
+        Some(other) => other,
+    };
+    json!({"session_id": runtime_session_id, "action": action, "args": args})
+}
+
+/// Typed args for a `session.control` action; omitted fields stay absent. The gateway contract
+/// (`SessionControlArgs`, `extra="forbid"`) only defines `text` and `index`.
+pub fn session_control_args(text: Option<&str>, index: Option<i64>) -> Value {
+    let mut args = serde_json::Map::new();
+    if let Some(text) = text {
+        args.insert("text".to_owned(), json!(text));
+    }
+    if let Some(index) = index {
+        args.insert("index".to_owned(), json!(index));
+    }
+    Value::Object(args)
+}
+
 /// `approval.respond` for a canonical `approval.request` event: the prompt id, the generation the
 /// prompt belongs to, and the choice. This is an RPC, not a reply to a server request.
 pub fn approval_respond_params(
@@ -1335,6 +1447,81 @@ mod tests {
                 "operation": "delete",
                 "payload": {}
             })
+        );
+    }
+    #[test]
+    fn insight_rollback_subagent_and_control_params_match_the_contract() {
+        assert_eq!(session_usage_params("rt-1"), json!({"session_id": "rt-1"}));
+        assert_eq!(session_stats_params("rt-1"), json!({"session_id": "rt-1"}));
+        assert_eq!(
+            session_account_usage_params("rt-1"),
+            json!({"session_id": "rt-1"})
+        );
+        assert_eq!(
+            session_context_breakdown_params("rt-1"),
+            json!({"session_id": "rt-1"})
+        );
+        assert_eq!(
+            session_workspace_move_params("stored-1", "/repo"),
+            json!({"session_key": "stored-1", "cwd": "/repo"})
+        );
+        assert_eq!(
+            rollback_list_params("rt-1", None, None),
+            json!({"session_id": "rt-1"})
+        );
+        assert_eq!(
+            rollback_list_params("rt-1", Some(10.0), Some(4)),
+            json!({"session_id": "rt-1", "undo_since": 10.0, "undo_message_id": 4})
+        );
+        assert_eq!(
+            rollback_restore_params("rt-1", "abc", None, None),
+            json!({"session_id": "rt-1", "hash": "abc"})
+        );
+        assert_eq!(
+            rollback_restore_params("rt-1", "abc", Some("src/main.rs"), Some(true)),
+            json!({"session_id": "rt-1", "hash": "abc", "file_path": "src/main.rs", "all": true})
+        );
+        assert_eq!(
+            rollback_diff_params("rt-1", "abc"),
+            json!({"session_id": "rt-1", "hash": "abc"})
+        );
+        assert_eq!(
+            rollback_session_diff_params("rt-1"),
+            json!({"session_id": "rt-1"})
+        );
+        assert_eq!(subagent_list_params("rt-1"), json!({"session_id": "rt-1"}));
+        assert_eq!(
+            subagent_tail_params("rt-1", "sa-1"),
+            json!({"session_id": "rt-1", "subagent_id": "sa-1"})
+        );
+        assert_eq!(
+            subagent_steer_params("rt-1", "sa-1", "focus"),
+            json!({"session_id": "rt-1", "subagent_id": "sa-1", "text": "focus"})
+        );
+        assert_eq!(
+            subagent_interrupt_params("rt-1", "sa-1"),
+            json!({"session_id": "rt-1", "subagent_id": "sa-1"})
+        );
+        assert_eq!(
+            session_control_read_params("rt-1"),
+            json!({"session_id": "rt-1"})
+        );
+        assert_eq!(
+            session_control_params("rt-1", "goal.pause", None),
+            json!({"session_id": "rt-1", "action": "goal.pause", "args": {}})
+        );
+        let args = session_control_args(Some("new goal"), Some(2));
+        assert_eq!(args, json!({"text": "new goal", "index": 2}));
+        assert!(!args.as_object().unwrap().contains_key("expected_title"));
+        assert!(
+            !args
+                .as_object()
+                .unwrap()
+                .contains_key("expected_created_at")
+        );
+        assert_eq!(
+            session_control_params("rt-1", "goal.edit", Some(args)),
+            json!({"session_id": "rt-1", "action": "goal.edit", "args": {"text": "new goal", "index": 2}})
         );
     }
 }

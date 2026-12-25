@@ -1012,7 +1012,6 @@ fn profile_config_rest_reads_and_writes_scoped_partial_documents() {
     assert_eq!(requests.lock().expect("lock").len(), 2);
 }
 
-
 #[test]
 fn header_protected_password_login_renews_expired_cookie_and_mints_ticket() {
     use std::sync::atomic::{AtomicUsize, Ordering};
