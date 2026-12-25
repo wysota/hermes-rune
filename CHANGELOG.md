@@ -70,7 +70,9 @@ GitHub and shown inside the app are extracted from the matching version section.
   definition blocks, literal-safe HTML text and native Mermaid diagrams via `rune-mermaid`
   (17 diagram types; real arrows/routing, node shapes, `-- text -->`/`-->|text|` edge labels,
   `<br/>` breaks, `&` chains, nested subgraphs, light/dark theming and streaming with fallback to
-  source code for unsupported/invalid diagrams). Added explicit deny-all HTML tag/attribute
+  source code for unsupported/invalid diagrams). Tall/wide diagrams scale down to fit the
+  transcript panel width (`min_scale(0.0)`, max width 680 pt) instead of clipping at the card
+  edges. Added explicit deny-all HTML tag/attribute
   policy with XSS/link sanitization tests.
 - Connection registry entries now store credential-free profile metadata (REST origin, local
   HTTP access and an in-memory remote-session reference redacted in `Debug`) and route session

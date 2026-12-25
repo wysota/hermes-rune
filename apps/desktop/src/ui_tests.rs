@@ -5876,3 +5876,25 @@ fn keybinding_editor_captures_live_shortcuts_and_exposes_error_aria() {
         "cmd+alt+k"
     );
 }
+
+#[test]
+fn mermaid_style_always_fits_wide_diagrams_inside_the_panel_width() {
+    let source = "flowchart LR\n    A[\"Wejście z czujnika temperatury zewnętrznej\"] --> B[\"Odczyt bieżącej temperatury i nastawy\"]\n    B --> C[\"Sprawdzenie histerezy i okna czasowego\"]\n    C --> D[\"Decyzja o załączeniu przekaźnika pieca\"]\n    D --> E[\"Zapis stanu i wysłanie zdarzenia do panelu\"]\n    E --> F[\"Kolejny tick harmonogramu po 30 sekundach\"]\n    F --> G[\"Kontrola diagnostyki i watchdog\"]";
+    for dark in [true, false] {
+        let mut palette = crate::theme::palette(dark);
+        palette.max_diagram_width = 500.0;
+        let style = crate::view::mermaid_style(dark, &palette);
+        let svg = rune_mermaid::try_render_svg(source, &style).expect("wide diagram renders");
+        let width = svg
+            .split("width=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('\"').next())
+            .and_then(|value| value.parse::<f32>().ok())
+            .expect("svg width");
+        assert!(
+            width <= style.max_width + 0.1,
+            "diagram width {width} must fit panel width {} in dark={dark}",
+            style.max_width
+        );
+    }
+}

@@ -76,7 +76,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     let (window_w, window_h) = cx.window_size();
     let reduced_motion = cx.is_reduced_motion();
     let dark = state.appearance.unwrap_or_else(|| cx.system_dark());
-    let p = palette(dark);
+    let mut p = palette(dark);
     let [top, right, bottom, left] = cx.safe_area();
     let full_page_open = state.agents_open || state.settings_open;
     // Keep the chat subtree mounted while a full-window page is open, so going back reuses its
@@ -114,6 +114,12 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     } else {
         0.0
     };
+    let mut chat_width = (available_width - left_width).max(0.0);
+    if state.right_sidebar_open() {
+        let right_width = state.right_sidebar_width().min(chat_width);
+        chat_width = (chat_width - right_width).max(0.0);
+    }
+    p.max_diagram_width = (chat_width.min(880.0) - 96.0).clamp(260.0, 840.0);
     let max_right_sidebar_width = (available_width - left_width - MIN_MAIN_CHAT_WIDTH).max(0.0);
     if state.left_sidebar_open() {
         app = app.child(sidebar_shell(state, &p, dark));
@@ -7427,8 +7433,8 @@ pub(crate) fn mermaid_style(dark: bool, p: &Palette) -> rune_mermaid::DiagramSty
     style.note_fill = p.panel_alt;
     style.note_border = p.border;
     style.font = TextStyle::new(12.5, 400.0).lh(17.0);
-    style.max_width = 760.0;
-    style
+    style.max_width = p.max_diagram_width.clamp(260.0, 920.0);
+    style.min_scale(0.0)
 }
 
 fn code_block(key: &str, lang: &str, code: &str, p: &Palette, streaming: bool) -> El {
