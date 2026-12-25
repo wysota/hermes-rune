@@ -1554,6 +1554,34 @@ pub fn operations_log_metadata_display(metadata: &str, expanded: bool) -> String
     }
 }
 
+/// Which host capture mode the user requested.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ScreenshotMode {
+    /// Capture the whole Hermes window.
+    Window,
+    /// Capture a rectangle in window points (`[x, y, width, height]`).
+    Area([f32; 4]),
+}
+
+/// Outcome of a screenshot capture attempt. `Cancelled` and every error variant leave the
+/// composer attachment list untouched and offer the image-file fallback in the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ScreenshotOutcome {
+    Captured {
+        png: Vec<u8>,
+        width: u32,
+        height: u32,
+    },
+    Cancelled,
+    PermissionDenied(String),
+    Unsupported(String),
+    Failed(String),
+}
+
+/// Injectable capturer used by deterministic state/UI tests (and future hosts without Rune frame
+/// capture). In the real app the View calls `Tx::capture_frame*` through `State` methods instead.
+pub type ScreenshotCapturer = Arc<dyn Fn(ScreenshotMode) -> ScreenshotOutcome + Send + Sync>;
+
 pub struct State {
     pub endpoint: Endpoint,
     pub demo: bool,
@@ -1927,6 +1955,21 @@ pub struct State {
     pub editing: Option<EditingMessage>,
     /// True while a file drag hovers the window.
     pub drop_hover: bool,
+    /// Composer screenshot capture menu / area selection / feedback state (memory only).
+    pub screenshot_menu_open: bool,
+    pub screenshot_busy: bool,
+    pub screenshot_busy_text: String,
+    /// True while a real Rune frame capture is pending for the next rendered frame. The busy
+    /// feedback is hidden during that frame so the captured window does not contain its own
+    /// capture status.
+    pub screenshot_capture_pending: bool,
+    pub screenshot_area_selecting: bool,
+    pub screenshot_area_rect: Option<[f32; 4]>,
+    pub screenshot_error: Option<String>,
+    pub screenshot_notice: Option<String>,
+    pub screenshot_offer_file: bool,
+    screenshot_request_seq: u64,
+    screenshot_capturer: Option<ScreenshotCapturer>,
     /// Source path and matched-motion id of the image open in the full-window preview overlay.
     pub image_viewer: Option<ImageViewer>,
     pub diagram_viewer: Option<DiagramViewer>,
@@ -2574,6 +2617,25 @@ fn default_backup_path() -> String {
         .unwrap_or_else(|| "hermes-rune-backup.hrb".to_owned())
 }
 
+fn normalize_screenshot_rect(rect: [f32; 4]) -> [f32; 4] {
+    let [x, y, width, height] = rect;
+    if !x.is_finite() || !y.is_finite() {
+        return [0.0, 0.0, 0.0, 0.0];
+    }
+    let width = if width.is_finite() { width } else { 0.0 };
+    let height = if height.is_finite() { height } else { 0.0 };
+    let left = if width < 0.0 { x + width } else { x };
+    let top = if height < 0.0 { y + height } else { y };
+    let width = width.abs();
+    let height = height.abs();
+    [
+        left.round().max(0.0),
+        top.round().max(0.0),
+        width.round().max(0.0),
+        height.round().max(0.0),
+    ]
+}
+
 impl State {
     pub fn new(endpoint: Endpoint, handle: Option<AppHandle<State>>) -> Self {
         let mut connections = ConnectionRegistry::new();
@@ -2860,6 +2922,17 @@ impl State {
             attachments: Vec::new(),
             editing: None,
             drop_hover: false,
+            screenshot_menu_open: false,
+            screenshot_busy: false,
+            screenshot_busy_text: String::new(),
+            screenshot_capture_pending: false,
+            screenshot_area_selecting: false,
+            screenshot_area_rect: None,
+            screenshot_error: None,
+            screenshot_notice: None,
+            screenshot_offer_file: false,
+            screenshot_request_seq: 0,
+            screenshot_capturer: None,
             image_viewer: None,
             diagram_viewer: None,
             last_event_seq: None,
@@ -2981,6 +3054,7 @@ impl State {
         if self.profile_picker_open {
             self.model_picker_open = false;
             self.model_options_open = false;
+            self.close_screenshot_menu();
         }
     }
 
@@ -3447,6 +3521,7 @@ impl State {
         self.replay_gap_refresh_in_flight = false;
         self.deferred_media_sync = false;
         self.reset_files_for_workspace_change();
+        self.reset_screenshot_state();
         self.profile = name.to_owned();
         self.profile_picker_open = false;
         self.selected = None;
@@ -3845,6 +3920,7 @@ impl State {
             self.model_picker_open = false;
             self.model_options_open = false;
             self.session_menu_open = false;
+            self.close_screenshot_menu();
             self.agents_open = false;
             self.settings_section = SettingsSection::default();
             self.settings_search = TextEdit::new("");
@@ -5300,6 +5376,7 @@ impl State {
         self.model_options_open = false;
         self.profile_picker_open = false;
         self.session_menu_open = false;
+        self.close_screenshot_menu();
     }
 
     pub fn open_diagram_context_menu(
@@ -5316,6 +5393,7 @@ impl State {
         self.model_options_open = false;
         self.profile_picker_open = false;
         self.session_menu_open = false;
+        self.close_screenshot_menu();
     }
 
     pub fn close_image_context_menu(&mut self) {
@@ -6547,6 +6625,7 @@ impl State {
         self.settings_open = false;
         self.model_picker_open = false;
         self.model_options_open = false;
+        self.close_screenshot_menu();
         self.rename_open = false;
         self.confirm_delete = None;
         let target = if self.profiles.iter().any(|row| row.name == self.profile) {
@@ -8898,6 +8977,490 @@ impl State {
         }
     }
 
+    /// Install a deterministic fake capturer for tests/demos.
+    pub fn set_screenshot_capturer<F>(&mut self, capturer: F)
+    where
+        F: Fn(ScreenshotMode) -> ScreenshotOutcome + Send + Sync + 'static,
+    {
+        self.screenshot_capturer = Some(Arc::new(capturer));
+    }
+
+    pub fn can_take_screenshot(&self) -> bool {
+        !self.busy
+            && self.editing.is_none()
+            && (self.phase == Phase::Ready || self.demo)
+            && !self.screenshot_busy
+            && !self.screenshot_area_selecting
+    }
+
+    pub fn toggle_screenshot_menu(&mut self) {
+        if self.screenshot_busy {
+            return;
+        }
+        if !self.screenshot_menu_open && !self.can_take_screenshot() {
+            return;
+        }
+        self.screenshot_menu_open = !self.screenshot_menu_open;
+        if self.screenshot_menu_open {
+            self.model_picker_open = false;
+            self.model_options_open = false;
+            self.profile_picker_open = false;
+            self.session_menu_open = false;
+            self.close_completions();
+            self.screenshot_notice = None;
+        }
+    }
+
+    pub fn close_screenshot_menu(&mut self) {
+        self.screenshot_menu_open = false;
+    }
+
+    fn next_screenshot_request(&mut self) -> u64 {
+        self.screenshot_request_seq = self.screenshot_request_seq.wrapping_add(1);
+        self.screenshot_request_seq
+    }
+
+    fn reset_screenshot_state(&mut self) {
+        self.screenshot_request_seq = self.screenshot_request_seq.wrapping_add(1);
+        self.screenshot_menu_open = false;
+        self.screenshot_busy = false;
+        self.screenshot_busy_text.clear();
+        self.screenshot_capture_pending = false;
+        self.screenshot_area_selecting = false;
+        self.screenshot_area_rect = None;
+        self.screenshot_error = None;
+        self.screenshot_notice = None;
+        self.screenshot_offer_file = false;
+    }
+
+    /// Cancel any pending capture / area selection / image read. In-flight callbacks are
+    /// invalidated by the request sequence and can never add an attachment afterwards.
+    pub fn cancel_screenshot(&mut self) {
+        let had_work = self.screenshot_busy
+            || self.screenshot_area_selecting
+            || self.screenshot_menu_open
+            || self.screenshot_error.is_some();
+        self.screenshot_request_seq = self.screenshot_request_seq.wrapping_add(1);
+        self.screenshot_busy = false;
+        self.screenshot_busy_text.clear();
+        self.screenshot_capture_pending = false;
+        self.screenshot_area_selecting = false;
+        self.screenshot_area_rect = None;
+        self.screenshot_menu_open = false;
+        self.screenshot_offer_file = false;
+        self.screenshot_error = None;
+        self.screenshot_notice = if had_work {
+            Some("Screenshot cancelled.".to_owned())
+        } else {
+            self.screenshot_notice.clone()
+        };
+    }
+
+    pub fn begin_screenshot_area_selection(&mut self) {
+        if !self.can_take_screenshot() {
+            return;
+        }
+        self.screenshot_menu_open = false;
+        self.close_completions();
+        self.screenshot_area_selecting = true;
+        self.screenshot_area_rect = None;
+        self.screenshot_error = None;
+        self.screenshot_offer_file = false;
+        self.screenshot_notice =
+            Some("Drag over the window to select an area. Press Esc to cancel.".to_owned());
+    }
+
+    pub fn update_screenshot_area_selection(&mut self, rect: [f32; 4]) {
+        if self.screenshot_area_selecting {
+            self.screenshot_area_rect = Some(normalize_screenshot_rect(rect));
+        }
+    }
+
+    pub fn cancel_screenshot_area_selection(&mut self) {
+        if !self.screenshot_area_selecting {
+            return;
+        }
+        self.screenshot_area_selecting = false;
+        self.screenshot_area_rect = None;
+        self.screenshot_notice = Some("Screenshot cancelled.".to_owned());
+    }
+
+    pub fn complete_screenshot_area_selection(&mut self, rect: [f32; 4], tx: &mut rune::Tx) {
+        if !self.screenshot_area_selecting {
+            return;
+        }
+        let rect = normalize_screenshot_rect(rect);
+        self.screenshot_area_selecting = false;
+        self.screenshot_area_rect = None;
+        if !rect.iter().all(|value| value.is_finite()) || rect[2] < 8.0 || rect[3] < 8.0 {
+            self.screenshot_notice =
+                Some("Screenshot cancelled: the area was too small.".to_owned());
+            tx.instant();
+            return;
+        }
+        self.begin_screenshot_capture(ScreenshotMode::Area(rect), tx);
+    }
+
+    /// Start a capture using the real Rune frame capture callback (or the injected fake capturer).
+    pub fn begin_screenshot_capture(&mut self, mode: ScreenshotMode, tx: &mut rune::Tx) {
+        if !self.can_take_screenshot() {
+            return;
+        }
+        self.screenshot_menu_open = false;
+        self.close_completions();
+        self.screenshot_area_selecting = false;
+        self.screenshot_area_rect = None;
+        self.screenshot_error = None;
+        self.screenshot_notice = None;
+        self.screenshot_offer_file = false;
+        let seq = self.next_screenshot_request();
+        self.screenshot_busy = true;
+        self.screenshot_busy_text = "Capturing screenshot…".to_owned();
+        if let Some(capturer) = self.screenshot_capturer.clone() {
+            let outcome = capturer(mode);
+            self.apply_screenshot_outcome(seq, mode, outcome);
+            tx.instant();
+            return;
+        }
+        let status = rune::privacy::status(rune::privacy::Permission::ScreenRecording);
+        match status {
+            rune::privacy::PermissionStatus::Denied
+            | rune::privacy::PermissionStatus::Restricted => {
+                let reason = if status == rune::privacy::PermissionStatus::Restricted {
+                    "screen recording is restricted by system policy"
+                } else {
+                    "screen recording permission was denied"
+                };
+                self.apply_screenshot_outcome(
+                    seq,
+                    mode,
+                    ScreenshotOutcome::PermissionDenied(reason.to_owned()),
+                );
+                tx.instant();
+            }
+            rune::privacy::PermissionStatus::NotDetermined => {
+                self.screenshot_busy_text = "Waiting for screen recording permission…".to_owned();
+                if let Some(handle) = self.handle.clone() {
+                    rune::privacy::request(
+                        rune::privacy::Permission::ScreenRecording,
+                        move |status| {
+                            handle.update(move |s, tx| {
+                                if s.screenshot_request_seq != seq || !s.screenshot_busy {
+                                    return;
+                                }
+                                if status == rune::privacy::PermissionStatus::Granted {
+                                    s.queue_rune_screenshot(seq, mode, tx);
+                                } else {
+                                    let reason = match status {
+                                        rune::privacy::PermissionStatus::Restricted => {
+                                            "screen recording is restricted by system policy"
+                                        }
+                                        _ => "screen recording permission was denied",
+                                    };
+                                    s.apply_screenshot_outcome(
+                                        seq,
+                                        mode,
+                                        ScreenshotOutcome::PermissionDenied(reason.to_owned()),
+                                    );
+                                }
+                                tx.instant();
+                            });
+                        },
+                    );
+                    tx.instant();
+                } else {
+                    self.apply_screenshot_outcome(
+                        seq,
+                        mode,
+                        ScreenshotOutcome::PermissionDenied(
+                            "screen recording permission was not granted".to_owned(),
+                        ),
+                    );
+                    tx.instant();
+                }
+            }
+            _ => {
+                // Granted, or a host where the OS permission query is unsupported (own-window
+                // frame capture still works on Linux/headless). Any renderer refusal is mapped
+                // to `ScreenshotOutcome::Unsupported` by the capture callback.
+                self.queue_rune_screenshot(seq, mode, tx);
+                tx.instant();
+            }
+        }
+    }
+
+    fn queue_rune_screenshot(&mut self, seq: u64, mode: ScreenshotMode, tx: &mut rune::Tx) {
+        self.screenshot_busy_text = "Capturing screenshot…".to_owned();
+        self.screenshot_capture_pending = true;
+        match mode {
+            ScreenshotMode::Window => {
+                tx.capture_frame(move |s: &mut State, result, tx| {
+                    s.finish_rune_screenshot(seq, mode, result);
+                    tx.instant();
+                });
+            }
+            ScreenshotMode::Area(rect) => {
+                tx.capture_frame_rect(rect, move |s: &mut State, result, tx| {
+                    s.finish_rune_screenshot(seq, mode, result);
+                    tx.instant();
+                });
+            }
+        }
+    }
+
+    fn finish_rune_screenshot(
+        &mut self,
+        seq: u64,
+        mode: ScreenshotMode,
+        result: Result<rune::FramePixels, rune::CaptureError>,
+    ) {
+        if self.screenshot_request_seq != seq {
+            return;
+        }
+        self.screenshot_capture_pending = false;
+        let outcome = match result {
+            Ok(pixels) => match pixels.to_png() {
+                Some(png) => ScreenshotOutcome::Captured {
+                    png,
+                    width: pixels.width,
+                    height: pixels.height,
+                },
+                None => ScreenshotOutcome::Failed(
+                    "frame pixels could not be encoded as a PNG image".to_owned(),
+                ),
+            },
+            Err(rune::CaptureError::UnsupportedSurface)
+            | Err(rune::CaptureError::UnsupportedFormat) => ScreenshotOutcome::Unsupported(
+                "this window renderer cannot capture frames".to_owned(),
+            ),
+            Err(rune::CaptureError::EmptyRect) => ScreenshotOutcome::Failed(
+                "the selected screenshot area is empty or outside the window".to_owned(),
+            ),
+            Err(rune::CaptureError::WindowClosed) => ScreenshotOutcome::Cancelled,
+            Err(error) => ScreenshotOutcome::Failed(error.to_string()),
+        };
+        self.apply_screenshot_outcome(seq, mode, outcome);
+    }
+
+    fn apply_screenshot_outcome(
+        &mut self,
+        seq: u64,
+        _mode: ScreenshotMode,
+        outcome: ScreenshotOutcome,
+    ) {
+        if self.screenshot_request_seq != seq {
+            return;
+        }
+        self.screenshot_busy = false;
+        self.screenshot_busy_text.clear();
+        self.screenshot_capture_pending = false;
+        self.screenshot_area_selecting = false;
+        self.screenshot_area_rect = None;
+        self.screenshot_menu_open = false;
+        match outcome {
+            ScreenshotOutcome::Captured { png, width, height } => {
+                let next = self.next_attachment_id + 1;
+                let name = format!("screenshot-{next}.png");
+                match self.attach_screenshot_bytes(name, png) {
+                    Ok(_) => {
+                        self.screenshot_error = None;
+                        self.screenshot_offer_file = false;
+                        self.screenshot_notice = Some(format!(
+                            "Screenshot attached ({}×{}) — ready to send.",
+                            width.max(1),
+                            height.max(1)
+                        ));
+                    }
+                    Err(error) => {
+                        self.screenshot_error = Some(format!(
+                            "Could not attach screenshot: {error}. Choose an image file instead."
+                        ));
+                        self.screenshot_offer_file = true;
+                        self.screenshot_notice = None;
+                    }
+                }
+            }
+            ScreenshotOutcome::Cancelled => {
+                self.screenshot_error = None;
+                self.screenshot_offer_file = false;
+                self.screenshot_notice = Some("Screenshot cancelled.".to_owned());
+            }
+            ScreenshotOutcome::PermissionDenied(reason) => {
+                self.screenshot_error = Some(format!(
+                    "Screenshot permission denied: {reason}. Choose an image file instead."
+                ));
+                self.screenshot_offer_file = true;
+                self.screenshot_notice = None;
+            }
+            ScreenshotOutcome::Unsupported(reason) => {
+                self.screenshot_error = Some(format!(
+                    "Screenshot capture is not supported on this host: {reason}. Choose an image file instead."
+                ));
+                self.screenshot_offer_file = true;
+                self.screenshot_notice = None;
+            }
+            ScreenshotOutcome::Failed(reason) => {
+                self.screenshot_error = Some(format!(
+                    "Screenshot failed: {reason}. Choose an image file instead."
+                ));
+                self.screenshot_offer_file = true;
+                self.screenshot_notice = None;
+            }
+        }
+    }
+
+    fn attach_screenshot_bytes(&mut self, name: String, bytes: Vec<u8>) -> Result<u64, String> {
+        if bytes.is_empty() {
+            return Err("image data is empty".to_owned());
+        }
+        if !crate::media::is_supported_image_bytes(&bytes) {
+            return Err("image format is not supported".to_owned());
+        }
+        let policy = crate::media::AttachmentPolicy {
+            max_bytes: MAX_ATTACHMENT_BYTES,
+            profile: Some(self.profile.clone()),
+            ..crate::media::AttachmentPolicy::default()
+        };
+        policy
+            .validate(&name, bytes.len(), Some(&self.profile))
+            .map_err(|error| error.to_string())?;
+        self.next_attachment_id += 1;
+        let id = self.next_attachment_id;
+        let preview_key = format!("attachment:{id}");
+        let bytes: Arc<[u8]> = bytes.into();
+        self.media.insert_ready(&preview_key, bytes.clone());
+        self.attachments.push(ComposerAttachment {
+            id,
+            name,
+            kind: AttachmentKind::Image,
+            bytes: Some(bytes),
+            loading: false,
+            error: None,
+        });
+        Ok(id)
+    }
+
+    /// Fallback after denied/unsupported capture: attach one chosen local image after validating
+    /// type and size (bytes stay in memory; nothing is written to disk).
+    pub fn add_screenshot_file_paths(&mut self, paths: &[PathBuf]) -> bool {
+        if self.busy || self.editing.is_some() {
+            self.note = Some("Finish the current turn before attaching files.".to_owned());
+            return false;
+        }
+        self.screenshot_menu_open = false;
+        let Some(path) = paths.first().cloned() else {
+            self.screenshot_notice = Some("No image was selected.".to_owned());
+            return false;
+        };
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        if name.trim().is_empty() {
+            self.screenshot_notice = Some("No image was selected.".to_owned());
+            return false;
+        }
+        let metadata = match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => {
+                self.screenshot_error =
+                    Some("Could not attach image: the selected path is not a file.".to_owned());
+                self.screenshot_offer_file = true;
+                return false;
+            }
+            Err(error) => {
+                self.screenshot_error = Some(format!(
+                    "Could not read {name}: {error}. Choose another image file."
+                ));
+                self.screenshot_offer_file = true;
+                return false;
+            }
+        };
+        let policy = crate::media::AttachmentPolicy {
+            max_bytes: MAX_ATTACHMENT_BYTES,
+            profile: Some(self.profile.clone()),
+            ..crate::media::AttachmentPolicy::default()
+        };
+        if let Err(error) = policy.validate(&name, metadata.len() as usize, Some(&self.profile)) {
+            self.screenshot_error = Some(format!(
+                "Could not attach image: {error}. Choose another image file."
+            ));
+            self.screenshot_offer_file = true;
+            return false;
+        }
+        self.screenshot_error = None;
+        self.screenshot_offer_file = false;
+        self.screenshot_notice = None;
+        let seq = self.next_screenshot_request();
+        if let Some(handle) = self.handle.clone() {
+            self.screenshot_busy = true;
+            self.screenshot_busy_text = "Reading image…".to_owned();
+            let profile = self.profile.clone();
+            let name_for_ui = name.clone();
+            let _ = rune::task::spawn("hermes screenshot file", move || {
+                let result =
+                    std::fs::read(&path).map_err(|error| format!("Could not read {name}: {error}"));
+                handle.update(move |s, tx| {
+                    if s.screenshot_request_seq != seq {
+                        return;
+                    }
+                    s.screenshot_busy = false;
+                    s.screenshot_busy_text.clear();
+                    if s.profile != profile {
+                        return;
+                    }
+                    match result {
+                        Ok(bytes) => match s.attach_screenshot_bytes(name_for_ui.clone(), bytes) {
+                            Ok(_) => {
+                                s.screenshot_error = None;
+                                s.screenshot_offer_file = false;
+                                s.screenshot_notice =
+                                    Some("Image attached — ready to send.".to_owned());
+                            }
+                            Err(error) => {
+                                s.screenshot_error = Some(format!(
+                                    "Could not attach image: {error}. Choose another image file."
+                                ));
+                                s.screenshot_offer_file = true;
+                            }
+                        },
+                        Err(error) => {
+                            s.screenshot_error =
+                                Some(format!("{error}. Choose another image file."));
+                            s.screenshot_offer_file = true;
+                        }
+                    }
+                    tx.instant();
+                });
+            });
+            return true;
+        }
+        match std::fs::read(&path) {
+            Ok(bytes) => match self.attach_screenshot_bytes(name, bytes) {
+                Ok(_) => {
+                    self.screenshot_error = None;
+                    self.screenshot_offer_file = false;
+                    self.screenshot_notice = Some("Image attached — ready to send.".to_owned());
+                    true
+                }
+                Err(error) => {
+                    self.screenshot_error = Some(format!(
+                        "Could not attach image: {error}. Choose another image file."
+                    ));
+                    self.screenshot_offer_file = true;
+                    false
+                }
+            },
+            Err(error) => {
+                self.screenshot_error = Some(format!(
+                    "Could not read image: {error}. Choose another image file."
+                ));
+                self.screenshot_offer_file = true;
+                false
+            }
+        }
+    }
+
     pub fn attachments_ready(&self) -> bool {
         self.attachments
             .iter()
@@ -9099,6 +9662,9 @@ impl State {
             self.media.remove(&preview_key);
         }
         self.attachments.retain(|attachment| attachment.id != id);
+        if self.screenshot_notice.is_some() {
+            self.screenshot_notice = None;
+        }
     }
 
     fn upload_attachments(&self) -> Vec<AttachmentUpload> {
@@ -10458,6 +11024,7 @@ impl State {
         self.connection_instance = None;
         self.clear_session_bulk_state();
         self.reset_files_for_workspace_change();
+        self.reset_screenshot_state();
         self.phase = Phase::Connecting;
         self.host = "Connecting…".to_owned();
         self.error = None;
@@ -10938,6 +11505,7 @@ impl State {
         }
         self.model_picker_open = true;
         self.model_options_open = false;
+        self.close_screenshot_menu();
         self.model_search.clear();
         if !self.demo && self.model_providers.is_empty() {
             self.fetch_model_defaults(false);
@@ -10991,6 +11559,7 @@ impl State {
         self.model_options_open = !self.model_options_open;
         if self.model_options_open {
             self.model_picker_open = false;
+            self.close_screenshot_menu();
             self.model_search.clear();
         }
     }
@@ -12740,6 +13309,7 @@ impl State {
         self.can_stop = false;
         self.clear_session_bulk_selection();
         self.reset_files_for_workspace_change();
+        self.reset_screenshot_state();
         self.close_completions();
         self.pending_approval = None;
         self.clear_clarify_prompts();
@@ -12875,6 +13445,7 @@ impl State {
         self.session_archive_view = false;
         self.clear_session_bulk_state();
         self.reset_files_for_workspace_change();
+        self.reset_screenshot_state();
         self.confirm_restore_session = None;
         self.pending_branch_message = None;
         self.branch_busy = false;
@@ -12935,6 +13506,7 @@ impl State {
             self.profile_picker_open = false;
             self.model_picker_open = false;
             self.model_options_open = false;
+            self.close_screenshot_menu();
             self.rename_open = false;
             self.confirm_delete = None;
         }
@@ -15317,6 +15889,7 @@ impl State {
 
     pub fn send(&mut self) {
         self.close_completions();
+        self.reset_screenshot_state();
         if self.editing.is_some() {
             self.send_edit();
             return;
@@ -15678,6 +16251,7 @@ impl State {
         if self.busy {
             return;
         }
+        self.reset_screenshot_state();
         if self.demo {
             self.timeline.truncate_from(target_index);
             self.reset_transcript_render_window();
@@ -19509,6 +20083,24 @@ impl State {
             state.set_settings_section(SettingsSection::Operations);
             state.select_operations_module(OperationalModule::Logs);
         }
+        if name == "screenshot" {
+            state.selected = Some("demo-rust".to_owned());
+            state.title = "Screenshot attachment demo".to_owned();
+            state.timeline = demo_timeline();
+            state.draft = TextEdit::new("What does this screenshot show?");
+            state.add_attachment_bytes(
+                "screenshot-1.png".to_owned(),
+                include_bytes!("../../../fixtures/demo-cat.png").to_vec(),
+            );
+            state.screenshot_notice =
+                Some("Screenshot attached (120×80) — ready to send.".to_owned());
+            state.screenshot_menu_open = true;
+            state.set_screenshot_capturer(|_| ScreenshotOutcome::Captured {
+                png: include_bytes!("../../../fixtures/demo-cat.png").to_vec(),
+                width: 120,
+                height: 80,
+            });
+        }
         if name == "palette" || name == "palette-light" {
             state.selected = Some("demo-rust".to_owned());
             state.title = "Command palette demo".to_owned();
@@ -21530,6 +22122,231 @@ mod tests {
         let mut state = State::demo_scene("streaming");
         state.toggle_model_options();
         assert!(!state.model_options_open);
+    }
+
+    #[test]
+    fn screenshot_outcomes_validate_attach_and_cancel_cleanly() {
+        let png = include_bytes!("../../../fixtures/demo-cat.png").to_vec();
+        let mut state = State::demo_scene("empty");
+        assert_eq!(
+            normalize_screenshot_rect([50.0, 60.0, -20.0, -30.0]),
+            [30.0, 30.0, 20.0, 30.0]
+        );
+        assert_eq!(
+            normalize_screenshot_rect([f32::NAN, 1.0, 2.0, 3.0]),
+            [0.0, 0.0, 0.0, 0.0]
+        );
+
+        state.screenshot_request_seq = 7;
+        state.screenshot_busy = true;
+        state.apply_screenshot_outcome(
+            7,
+            ScreenshotMode::Window,
+            ScreenshotOutcome::Captured {
+                png: png.clone(),
+                width: 120,
+                height: 80,
+            },
+        );
+        assert!(!state.screenshot_busy);
+        assert_eq!(state.attachments.len(), 1);
+        let attachment = &state.attachments[0];
+        assert_eq!(attachment.kind, AttachmentKind::Image);
+        assert_eq!(attachment.name, "screenshot-1.png");
+        assert!(!attachment.loading && attachment.error.is_none());
+        assert!(
+            attachment
+                .bytes
+                .as_ref()
+                .is_some_and(|bytes| !bytes.is_empty())
+        );
+        assert!(state.media_entry(&attachment.preview_key()).is_some());
+        assert!(
+            state
+                .screenshot_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("120×80") && notice.contains("ready to send"))
+        );
+        assert!(state.screenshot_error.is_none());
+        assert!(!state.screenshot_offer_file);
+
+        // Cancelling or a stale late callback never adds/removes attachments.
+        state.screenshot_request_seq = 8;
+        state.screenshot_busy = true;
+        state.screenshot_menu_open = true;
+        state.apply_screenshot_outcome(8, ScreenshotMode::Window, ScreenshotOutcome::Cancelled);
+        assert_eq!(state.attachments.len(), 1);
+        assert!(!state.screenshot_busy && !state.screenshot_menu_open);
+        assert!(
+            state
+                .screenshot_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("cancelled"))
+        );
+        state.screenshot_request_seq = 9;
+        state.screenshot_busy = true;
+        state.apply_screenshot_outcome(
+            8,
+            ScreenshotMode::Window,
+            ScreenshotOutcome::Captured {
+                png: png.clone(),
+                width: 20,
+                height: 20,
+            },
+        );
+        assert_eq!(state.attachments.len(), 1);
+        assert!(state.screenshot_busy);
+
+        // Invalid/unsupported bytes are rejected and offer the file fallback.
+        state.screenshot_request_seq = 10;
+        state.apply_screenshot_outcome(
+            10,
+            ScreenshotMode::Window,
+            ScreenshotOutcome::Captured {
+                png: b"not an image".to_vec(),
+                width: 10,
+                height: 10,
+            },
+        );
+        assert_eq!(state.attachments.len(), 1);
+        assert!(
+            state
+                .screenshot_error
+                .as_deref()
+                .is_some_and(|error| error.contains("not supported"))
+        );
+        assert!(state.screenshot_offer_file);
+
+        for (outcome, expected) in [
+            (
+                ScreenshotOutcome::PermissionDenied("screen recording denied".to_owned()),
+                "permission denied",
+            ),
+            (
+                ScreenshotOutcome::Unsupported("no capture backend".to_owned()),
+                "not supported",
+            ),
+            (
+                ScreenshotOutcome::Failed("renderer lost".to_owned()),
+                "renderer lost",
+            ),
+        ] {
+            state.screenshot_request_seq = state.screenshot_request_seq.wrapping_add(1);
+            let seq = state.screenshot_request_seq;
+            state.screenshot_busy = true;
+            state.apply_screenshot_outcome(seq, ScreenshotMode::Window, outcome);
+            assert_eq!(state.attachments.len(), 1);
+            assert!(!state.screenshot_busy);
+            assert!(state.screenshot_error.as_deref().is_some_and(
+                |error| error.contains(expected) && error.contains("Choose an image file")
+            ));
+            assert!(state.screenshot_offer_file);
+        }
+
+        // Explicit cancellation invalidates pending callbacks and clears UI state.
+        state.screenshot_busy = true;
+        state.screenshot_area_selecting = true;
+        state.screenshot_menu_open = true;
+        state.screenshot_offer_file = true;
+        state.screenshot_error = Some("pending".to_owned());
+        let stale_seq = state.screenshot_request_seq;
+        state.cancel_screenshot();
+        assert!(!state.screenshot_busy && !state.screenshot_area_selecting);
+        assert!(!state.screenshot_menu_open && !state.screenshot_offer_file);
+        assert!(state.screenshot_error.is_none());
+        state.apply_screenshot_outcome(
+            stale_seq,
+            ScreenshotMode::Window,
+            ScreenshotOutcome::Captured {
+                png: png.clone(),
+                width: 20,
+                height: 20,
+            },
+        );
+        assert_eq!(state.attachments.len(), 1);
+        assert!(
+            state
+                .media_entry(&state.attachments[0].preview_key())
+                .is_some()
+        );
+        state.cancel_screenshot();
+        assert_eq!(
+            state.attachments.len(),
+            1,
+            "cancelling never deletes sent/kept attachments"
+        );
+    }
+
+    #[test]
+    fn screenshot_file_fallback_validates_image_type_and_size() {
+        let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/demo-cat.png");
+        let mut state = State::demo_scene("empty");
+        assert!(state.add_screenshot_file_paths(std::slice::from_ref(&fixture)));
+        assert_eq!(state.attachments.len(), 1);
+        assert_eq!(state.attachments[0].kind, AttachmentKind::Image);
+        assert_eq!(state.attachments[0].name, "demo-cat.png");
+        assert!(
+            state
+                .media_entry(&state.attachments[0].preview_key())
+                .is_some()
+        );
+        assert!(
+            state
+                .screenshot_notice
+                .as_deref()
+                .is_some_and(|notice| notice.contains("ready to send"))
+        );
+
+        let dir = std::env::temp_dir();
+        let invalid = dir.join(format!(
+            "hermes-screenshot-invalid-{}.txt",
+            std::process::id()
+        ));
+        std::fs::write(&invalid, b"this is not an image").unwrap();
+        assert!(!state.add_screenshot_file_paths(std::slice::from_ref(&invalid)));
+        assert_eq!(state.attachments.len(), 1);
+        assert!(
+            state
+                .screenshot_error
+                .as_deref()
+                .is_some_and(|error| error.contains("not supported"))
+        );
+        assert!(state.screenshot_offer_file);
+        let _ = std::fs::remove_file(&invalid);
+
+        let sparse = dir.join(format!(
+            "hermes-screenshot-large-{}.png",
+            std::process::id()
+        ));
+        let file = std::fs::File::create(&sparse).unwrap();
+        file.set_len((MAX_ATTACHMENT_BYTES as u64) + 1).unwrap();
+        drop(file);
+        assert!(!state.add_screenshot_file_paths(std::slice::from_ref(&sparse)));
+        assert_eq!(state.attachments.len(), 1);
+        assert!(
+            state
+                .screenshot_error
+                .as_deref()
+                .is_some_and(|error| error.contains("too large")),
+            "unexpected error: {:?}",
+            state.screenshot_error
+        );
+        assert!(state.screenshot_offer_file);
+        let _ = std::fs::remove_file(&sparse);
+
+        assert!(!state.add_screenshot_file_paths(&[PathBuf::from("/no/such/screenshot.png")]));
+        assert_eq!(state.attachments.len(), 1);
+        assert!(state.screenshot_error.is_some());
+
+        state.busy = true;
+        assert!(!state.add_screenshot_file_paths(&[fixture]));
+        assert_eq!(state.attachments.len(), 1);
+        assert!(
+            state
+                .note
+                .as_deref()
+                .is_some_and(|note| note.contains("Finish the current turn"))
+        );
     }
 
     #[test]

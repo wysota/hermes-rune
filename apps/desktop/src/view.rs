@@ -143,9 +143,24 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if state.confirm_rollback.is_some()
         || state.confirm_control.is_some()
         || state.pending_branch_message.is_some()
+        || state.screenshot_area_selecting
+        || state.screenshot_menu_open
+        || state.screenshot_busy
     {
-        root = root.on_escape(|s: &mut State, _tx: &mut rune::Tx| {
-            s.dismiss_confirmations();
+        root = root.on_escape(|s: &mut State, tx: &mut rune::Tx| {
+            if s.confirm_rollback.is_some()
+                || s.confirm_control.is_some()
+                || s.pending_branch_message.is_some()
+            {
+                s.dismiss_confirmations();
+            } else if s.screenshot_area_selecting {
+                s.cancel_screenshot_area_selection();
+            } else if s.screenshot_menu_open {
+                s.close_screenshot_menu();
+            } else {
+                s.cancel_screenshot();
+            }
+            tx.instant();
         });
     }
     if state.model_picker_open {
@@ -153,6 +168,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     if state.model_options_open {
         root = root.child(model_options_popup(state, &p));
+    }
+    if state.screenshot_menu_open {
+        root = root.child(screenshot_menu(state, &p));
     }
     if state.completion.open
         && let Some(popup) = completion_popover(state, &p)
@@ -216,6 +234,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         );
     }
     root = root.child(full_page);
+    if state.screenshot_area_selecting {
+        root = root.child(screenshot_area_overlay(state, &p));
+    }
     if state.command_palette_open {
         root = root.child(command_palette_overlay(state, &p));
     }
@@ -10112,6 +10133,370 @@ fn attach_button(state: &State, p: &Palette) -> El {
     button
 }
 
+fn screenshot_button(state: &State, p: &Palette) -> El {
+    let enabled = state.can_take_screenshot();
+    let mut button = row()
+        .key("attach-screenshot")
+        .role("button")
+        .label("Take screenshot")
+        .focusable(enabled)
+        .press_on_return()
+        .h(28.0)
+        .px(9.0)
+        .items_center()
+        .radius(8.0)
+        .fill(Color::TRANSPARENT)
+        .border(1.0, Color::TRANSPARENT)
+        .child(text("Screenshot").font(SMALL_STRONG).color(if enabled {
+            p.text
+        } else {
+            p.text_faint
+        }));
+    if enabled {
+        button = button.hover_fill(p.hover).press_fill(p.selected).on_press(
+            |s: &mut State, tx: &mut rune::Tx| {
+                s.toggle_screenshot_menu();
+                tx.instant();
+            },
+        );
+    } else {
+        button = button.disabled(true);
+    }
+    button
+}
+
+fn screenshot_action_button(
+    key: &str,
+    label: &str,
+    enabled: bool,
+    p: &Palette,
+    on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
+) -> El {
+    let mut button = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(enabled)
+        .press_on_return()
+        .w_full()
+        .h(34.0)
+        .px(10.0)
+        .items_center()
+        .radius(8.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .child(
+            text(label)
+                .font(SMALL_STRONG)
+                .color(if enabled { p.text } else { p.text_faint }),
+        );
+    if enabled {
+        button = button
+            .hover_fill(p.hover)
+            .press_fill(p.selected)
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| on_press(s, tx));
+    } else {
+        button = button.disabled(true);
+    }
+    button
+}
+
+fn open_screenshot_file_dialog(tx: &mut rune::Tx) {
+    let options = FileDialogOptions {
+        title: "Choose screenshot image".into(),
+        confirm_label: Some("Attach".into()),
+        add_to_recent: false,
+        ..Default::default()
+    }
+    .filter("Images", &["png", "jpg", "jpeg", "gif", "webp", "bmp"]);
+    tx.open_files(
+        options,
+        |s: &mut State, result, tx: &mut rune::Tx| match result {
+            Ok(Some(paths)) => {
+                s.add_screenshot_file_paths(&paths);
+                tx.instant();
+            }
+            Ok(None) => {
+                s.screenshot_notice = Some("Image selection cancelled.".to_owned());
+                tx.instant();
+            }
+            Err(error) => {
+                s.screenshot_error = Some(format!(
+                    "File dialog unavailable: {error}. Choose another image source or paste an image."
+                ));
+                s.screenshot_offer_file = true;
+                tx.instant();
+            }
+        },
+    );
+}
+
+fn screenshot_menu(state: &State, p: &Palette) -> El {
+    let can = state.can_take_screenshot();
+    col()
+        .key("screenshot-menu")
+        .role("dialog")
+        .labelled_by("screenshot-menu-title")
+        .w(292.0)
+        .padding(10.0)
+        .gap(6.0)
+        .radius(13.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .shadow(
+            16.0,
+            30.0,
+            Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.42,
+            },
+        )
+        .anchored("composer-shell", Side::Top, Align::Start, 8.0)
+        .on_escape(|s: &mut State, tx: &mut rune::Tx| {
+            s.close_screenshot_menu();
+            tx.instant();
+        })
+        .focus_return("attach-screenshot")
+        .child(
+            text("Screenshot".to_owned())
+                .key("screenshot-menu-title")
+                .font(SMALL_STRONG)
+                .color(p.text),
+        )
+        .child(
+            text("Capture this Hermes window or drag an area. Screenshots stay in memory as a composer attachment until sent or removed.")
+                .key("screenshot-menu-hint")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        )
+        .child(screenshot_action_button(
+            "screenshot-capture-window",
+            "Capture window",
+            can,
+            p,
+            |s, tx| s.begin_screenshot_capture(crate::state::ScreenshotMode::Window, tx),
+        ))
+        .child(screenshot_action_button(
+            "screenshot-capture-area",
+            "Capture area…",
+            can,
+            p,
+            |s, tx| {
+                s.begin_screenshot_area_selection();
+                tx.instant();
+            },
+        ))
+        .child(screenshot_action_button(
+            "screenshot-menu-choose-file",
+            "Choose image file…",
+            !state.busy && state.editing.is_none(),
+            p,
+            |s, tx| {
+                s.close_screenshot_menu();
+                s.screenshot_error = None;
+                s.screenshot_offer_file = false;
+                open_screenshot_file_dialog(tx);
+                tx.instant();
+            },
+        ))
+        .child(
+            row()
+                .w_full()
+                .justify_end()
+                .child(
+                    mini_action_button("screenshot-menu-cancel", "Cancel", p).on_press(
+                        |s: &mut State, tx: &mut rune::Tx| {
+                            s.close_screenshot_menu();
+                            tx.instant();
+                        },
+                    ),
+                ),
+        )
+}
+
+fn screenshot_feedback(state: &State, p: &Palette) -> Option<El> {
+    let has_error = state.screenshot_error.is_some();
+    let has_busy = state.screenshot_busy && !state.screenshot_capture_pending;
+    let has_notice = state.screenshot_notice.is_some();
+    if !has_busy && !has_error && !has_notice {
+        return None;
+    }
+    let mut card = col()
+        .key("screenshot-feedback")
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .px(8.0)
+        .py(6.0)
+        .radius(9.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft);
+    if has_busy {
+        card = card.child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    text(state.screenshot_busy_text.clone())
+                        .key("screenshot-busy")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text_muted),
+                )
+                .child(
+                    mini_action_button("screenshot-cancel", "Cancel", p).on_press(
+                        |s: &mut State, tx: &mut rune::Tx| {
+                            s.cancel_screenshot();
+                            tx.instant();
+                        },
+                    ),
+                ),
+        );
+    }
+    if let Some(error) = &state.screenshot_error {
+        card = card.child(
+            text(error.clone())
+                .key("screenshot-error")
+                .role("alert")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.danger),
+        );
+        if state.screenshot_offer_file {
+            card = card.child(
+                screenshot_action_button(
+                    "screenshot-choose-file",
+                    "Choose image file…",
+                    !state.busy && state.editing.is_none(),
+                    p,
+                    |s, tx| {
+                        s.screenshot_error = None;
+                        s.screenshot_offer_file = false;
+                        open_screenshot_file_dialog(tx);
+                        tx.instant();
+                    },
+                )
+                .h(30.0),
+            );
+        }
+    }
+    if let Some(notice) = &state.screenshot_notice {
+        card = card.child(
+            text(notice.clone())
+                .key("screenshot-notice")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.success),
+        );
+    }
+    Some(card)
+}
+
+fn screenshot_area_overlay(state: &State, p: &Palette) -> El {
+    let mut overlay = el()
+        .key("screenshot-area-overlay")
+        .role("dialog")
+        .label("Select screenshot area")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(Color {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.24,
+        })
+        .hit()
+        .on_drag(
+            |s: &mut State, drag: &mut Drag, tx: &mut rune::Tx| match drag.phase {
+                DragPhase::Down => {
+                    s.update_screenshot_area_selection([drag.start_x, drag.start_y, 0.0, 0.0]);
+                    tx.instant();
+                }
+                DragPhase::Move => {
+                    let rect = [
+                        drag.start_x.min(drag.x),
+                        drag.start_y.min(drag.y),
+                        (drag.x - drag.start_x).abs(),
+                        (drag.y - drag.start_y).abs(),
+                    ];
+                    s.update_screenshot_area_selection(rect);
+                    tx.instant();
+                }
+                DragPhase::Up if drag.cancelled() => {
+                    s.cancel_screenshot_area_selection();
+                    tx.instant();
+                }
+                DragPhase::Up => {
+                    let rect = [
+                        drag.start_x.min(drag.x),
+                        drag.start_y.min(drag.y),
+                        (drag.x - drag.start_x).abs(),
+                        (drag.y - drag.start_y).abs(),
+                    ];
+                    s.complete_screenshot_area_selection(rect, tx);
+                    tx.instant();
+                }
+            },
+        )
+        .on_escape(|s: &mut State, tx: &mut rune::Tx| {
+            s.cancel_screenshot_area_selection();
+            tx.instant();
+        });
+    if let Some(rect) = state.screenshot_area_rect {
+        overlay = overlay.child(
+            el().key("screenshot-area-selection")
+                .absolute(rect[0], rect[1])
+                .w(rect[2].max(2.0))
+                .h(rect[3].max(2.0))
+                .border(2.0, p.accent)
+                .fill(p.accent_soft),
+        );
+    }
+    overlay.child(
+        col()
+            .absolute(0.0, 0.0)
+            .w_full()
+            .items_center()
+            .pt(22.0)
+            .child(
+                row()
+                    .key("screenshot-area-hint")
+                    .items_center()
+                    .gap(10.0)
+                    .px(12.0)
+                    .py(8.0)
+                    .radius(10.0)
+                    .fill(p.panel)
+                    .border(1.0, p.border)
+                    .child(
+                        text("Drag to select an area to capture".to_owned())
+                            .key("screenshot-area-instruction")
+                            .font(SMALL_STRONG)
+                            .color(p.text),
+                    )
+                    .child(
+                        mini_action_button("screenshot-area-cancel", "Cancel", p).on_press(
+                            |s: &mut State, tx: &mut rune::Tx| {
+                                s.cancel_screenshot_area_selection();
+                                tx.instant();
+                            },
+                        ),
+                    ),
+            ),
+    )
+}
+
 fn format_bytes(bytes: usize) -> String {
     if bytes >= 1024 * 1024 {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
@@ -10136,7 +10521,8 @@ fn attachment_chip(attachment: &ComposerAttachment, state: &State, p: &Palette) 
         None
     };
     let thumb = if let Some(image) = image_preview {
-        el().size(30.0, 30.0)
+        el().key(format!("attachment-{}-preview", attachment.id))
+            .size(30.0, 30.0)
             .radius(7.0)
             .clip_rounded(7.0)
             .pixels_fit(image.pixels(), SurfaceFit::Fill)
@@ -16698,6 +17084,10 @@ fn composer(state: &State, p: &Palette) -> El {
         shell = shell.child(banner);
     }
 
+    if let Some(feedback) = screenshot_feedback(state, p) {
+        shell = shell.child(feedback);
+    }
+
     if !state.attachments.is_empty() {
         let mut strip = row()
             .key("composer-attachments")
@@ -16730,6 +17120,7 @@ fn composer(state: &State, p: &Palette) -> El {
                 .px(2.0)
                 .pt(2.0)
                 .child(attach_button(state, p))
+                .child(screenshot_button(state, p))
                 .child(model_pill(state, p))
                 .child(options_pill(state, p))
                 .child(el().grow(1.0))

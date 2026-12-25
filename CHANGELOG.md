@@ -59,6 +59,18 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Composer screenshot attachment flow: a **Screenshot** button in the composer controls opens a menu
+  with **Capture window**, **Capture area…** (drag rectangle overlay with preview and Esc/Cancel)
+  and **Choose image file…** fallback (image-filtered picker). Real host capture uses Rune
+  `Tx::capture_frame` / `Tx::capture_frame_rect` and `FramePixels::to_png` in memory; Screen
+  Recording permission denied/restricted shows a clear error with the file fallback, not-determined
+  requests permission, and host/renderer unsupported or failed captures map to explicit errors with
+  the same fallback. Captured/chosen bytes are validated as a supported image within the 16 MB
+  composer cap and profile policy, attached as a removable preview chip ready to send, and never
+  written to disk; cancellation, invalid/oversized files and stale late callbacks leave the
+  existing attachments untouched (request sequence cancellation on cancel/session/profile/new
+  chat). Includes deterministic fake-capturer state/UI tests, file fallback validation tests,
+  headless attachment preview coverage and a `screenshot` demo scene/render.
 - Deferred background workspace resume work: events routed to inactive profiles remain
   side-effect free but now record pending media/attachment preview sync
   (`deferred_media_sync`) alongside any replay-gap snapshot need; returning to the profile runs

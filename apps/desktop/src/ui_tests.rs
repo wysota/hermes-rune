@@ -2690,6 +2690,209 @@ fn sent_image_attachment_renders_a_decoded_preview_in_the_user_bubble() {
 }
 
 #[test]
+fn screenshot_menu_fake_capture_attaches_preview_and_cancel_leaves_no_residue() {
+    use crate::state::{ScreenshotMode, ScreenshotOutcome};
+
+    let mut state = State::demo_scene("empty");
+    state.set_screenshot_capturer(|mode| match mode {
+        ScreenshotMode::Window | ScreenshotMode::Area(_) => ScreenshotOutcome::Captured {
+            png: include_bytes!("../../../fixtures/demo-cat.png").to_vec(),
+            width: 120,
+            height: 80,
+        },
+    });
+    let mut rt = runtime(state, true);
+    assert!(rt.find("attach-screenshot").is_some());
+    click(&mut rt, "attach-screenshot");
+    for key in [
+        "screenshot-menu",
+        "screenshot-menu-title",
+        "screenshot-menu-hint",
+        "screenshot-capture-window",
+        "screenshot-capture-area",
+        "screenshot-menu-choose-file",
+        "screenshot-menu-cancel",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    click(&mut rt, "screenshot-capture-window");
+    assert!(rt.find("screenshot-menu").is_none());
+    assert_eq!(rt.state.attachments.len(), 1);
+    let attachment = &rt.state.attachments[0];
+    assert_eq!(attachment.kind, crate::state::AttachmentKind::Image);
+    assert!(attachment.name.starts_with("screenshot-"));
+    assert!(attachment.name.ends_with(".png"));
+    assert!(attachment.bytes.is_some() && !attachment.loading);
+    let preview_key = attachment.preview_key();
+    assert!(rt.state.media_entry(&preview_key).is_some());
+    for key in ["attachment-1", "attachment-1-preview", "screenshot-notice"] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("ready to send"), "{rendered}");
+    assert!(rendered.contains("120×80"), "{rendered}");
+
+    click(&mut rt, "attachment-remove-1");
+    assert!(rt.state.attachments.is_empty());
+    assert!(rt.state.media_entry(&preview_key).is_none());
+
+    rt.update(|s, tx| {
+        s.set_screenshot_capturer(|_| ScreenshotOutcome::Cancelled);
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "attach-screenshot");
+    click(&mut rt, "screenshot-capture-window");
+    assert!(rt.state.attachments.is_empty());
+    assert!(rt.state.screenshot_error.is_none());
+    assert!(
+        rt.state
+            .screenshot_notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("cancelled"))
+    );
+    assert!(rt.find("screenshot-notice").is_some());
+
+    // Busy state is explicit and can be cancelled without leftovers.
+    rt.update(|s, tx| {
+        s.screenshot_busy = true;
+        s.screenshot_busy_text = "Capturing screenshot…".to_owned();
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("screenshot-busy").is_some());
+    click(&mut rt, "screenshot-cancel");
+    assert!(!rt.state.screenshot_busy);
+    assert!(rt.state.attachments.is_empty());
+}
+
+#[test]
+fn screenshot_permission_errors_offer_file_fallback() {
+    use crate::state::ScreenshotOutcome;
+
+    for (outcome, expected) in [
+        (
+            ScreenshotOutcome::PermissionDenied("screen recording denied".to_owned()),
+            "permission denied",
+        ),
+        (
+            ScreenshotOutcome::Unsupported("no capture backend".to_owned()),
+            "not supported",
+        ),
+        (
+            ScreenshotOutcome::Failed("renderer lost".to_owned()),
+            "renderer lost",
+        ),
+    ] {
+        let mut state = State::demo_scene("empty");
+        state.set_screenshot_capturer(move |_| outcome.clone());
+        let mut rt = runtime(state, true);
+        click(&mut rt, "attach-screenshot");
+        click(&mut rt, "screenshot-capture-window");
+        assert!(rt.state.attachments.is_empty());
+        assert!(rt.find("screenshot-error").is_some());
+        assert!(rt.find("screenshot-choose-file").is_some());
+        let rendered = rt
+            .elements()
+            .iter()
+            .filter_map(|element| element.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(rendered.contains(expected), "{rendered}");
+        assert!(rendered.contains("Choose an image file"), "{rendered}");
+        assert!(
+            rt.state
+                .screenshot_error
+                .as_deref()
+                .is_some_and(|error| error.contains("Choose an image file"))
+        );
+        assert!(rt.state.screenshot_offer_file);
+    }
+}
+
+#[test]
+fn screenshot_area_selection_captures_rect_and_cancel_clears_overlay() {
+    use crate::state::{ScreenshotMode, ScreenshotOutcome};
+    use std::sync::{Arc, Mutex};
+
+    let captured = Arc::new(Mutex::new(Vec::<ScreenshotMode>::new()));
+    let captured_for_capturer = captured.clone();
+    let mut state = State::demo_scene("empty");
+    state.set_screenshot_capturer(move |mode| {
+        captured_for_capturer.lock().unwrap().push(mode);
+        ScreenshotOutcome::Captured {
+            png: include_bytes!("../../../fixtures/demo-cat.png").to_vec(),
+            width: 200,
+            height: 120,
+        }
+    });
+    let mut rt = runtime(state, true);
+    click(&mut rt, "attach-screenshot");
+    click(&mut rt, "screenshot-capture-area");
+    for key in [
+        "screenshot-area-overlay",
+        "screenshot-area-hint",
+        "screenshot-area-instruction",
+        "screenshot-area-cancel",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    rt.update(|s, tx| {
+        s.update_screenshot_area_selection([20.0, 30.0, 200.0, 120.0]);
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("screenshot-area-selection").is_some());
+    rt.update(|s, tx| {
+        s.complete_screenshot_area_selection([20.0, 30.0, 200.0, 120.0], tx);
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("screenshot-area-overlay").is_none());
+    assert_eq!(rt.state.attachments.len(), 1);
+    assert_eq!(
+        captured.lock().unwrap().as_slice(),
+        &[ScreenshotMode::Area([20.0, 30.0, 200.0, 120.0])]
+    );
+
+    // Cancel via the overlay button leaves attachments untouched and no overlay behind.
+    click(&mut rt, "attach-screenshot");
+    click(&mut rt, "screenshot-capture-area");
+    assert!(rt.find("screenshot-area-overlay").is_some());
+    click(&mut rt, "screenshot-area-cancel");
+    assert!(rt.find("screenshot-area-overlay").is_none());
+    assert_eq!(rt.state.attachments.len(), 1);
+    assert!(
+        rt.state
+            .screenshot_notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("cancelled"))
+    );
+
+    // A too-small drag cancels instead of capturing an empty rectangle.
+    click(&mut rt, "attach-screenshot");
+    click(&mut rt, "screenshot-capture-area");
+    rt.update(|s, tx| {
+        s.complete_screenshot_area_selection([10.0, 10.0, 2.0, 2.0], tx);
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("screenshot-area-overlay").is_none());
+    assert_eq!(rt.state.attachments.len(), 1);
+    assert!(
+        rt.state
+            .screenshot_notice
+            .as_deref()
+            .is_some_and(|notice| notice.contains("too small"))
+    );
+}
+
+#[test]
 fn composer_renders_attachment_chips_and_removes_them() {
     let mut state = State::demo_scene("empty");
     state.add_attachment_bytes("notes.txt".to_owned(), b"hello world".to_vec());
