@@ -8529,22 +8529,32 @@ impl State {
         }
     }
 
+    /// Validation for the New/Duplicate agent name, shared by the form (live hint and
+    /// disabled submit) and `submit_agent_create`. `None` means the name can be submitted.
+    pub fn agent_create_name_error(&self) -> Option<String> {
+        let name = self.agent_dialog_name.text.trim();
+        if !is_valid_profile_name(name) {
+            return Some(
+                "Use 1-64 lowercase letters, digits, `_` or `-`, starting with a letter or digit."
+                    .to_owned(),
+            );
+        }
+        if name == "default" || self.profiles.iter().any(|row| row.name == name) {
+            return Some(format!("An agent named `{name}` already exists."));
+        }
+        None
+    }
+
     fn submit_agent_create(&mut self) {
         if self.agent_manage_busy {
             return;
         }
+        if self.agent_create_name_error().is_some() {
+            // The reason is already shown inline next to the NAME field; keep the banner for
+            // gateway errors only so it does not duplicate the message or go stale.
+            return;
+        }
         let name = self.agent_dialog_name.text.trim().to_owned();
-        if !is_valid_profile_name(&name) {
-            self.agent_error = Some(
-                "Use 1-64 lowercase letters, digits, `_` or `-`, starting with a letter or digit."
-                    .to_owned(),
-            );
-            return;
-        }
-        if name == "default" || self.profiles.iter().any(|row| row.name == name) {
-            self.agent_error = Some(format!("An agent named `{name}` already exists."));
-            return;
-        }
         let clone_from = self.agent_dialog_clone_from.clone();
         let soul = self.agent_dialog_soul.text.trim().to_owned();
         let soul_opt = (!soul.is_empty()).then_some(soul.clone());
@@ -29355,19 +29365,27 @@ mod tests {
         state.open_create_agent_dialog(None);
         assert_eq!(state.agent_dialog, AgentDialog::Create);
         assert_eq!(state.agent_dialog_clone_from.as_deref(), Some("default"));
+        // Name rules are reported inline by the form; submitting an invalid name is a no-op.
         state.agent_dialog_name = TextEdit::new("Invalid Name");
-        state.submit_agent_dialog();
-        assert_eq!(state.agent_dialog, AgentDialog::Create);
-        assert!(state.agent_error.is_some());
-        state.agent_dialog_name = TextEdit::new("research");
-        state.submit_agent_dialog();
         assert!(
             state
-                .agent_error
-                .as_deref()
-                .unwrap_or("")
+                .agent_create_name_error()
+                .unwrap_or_default()
+                .contains("lowercase")
+        );
+        state.submit_agent_dialog();
+        assert_eq!(state.agent_dialog, AgentDialog::Create);
+        assert!(state.agent_error.is_none());
+        state.agent_dialog_name = TextEdit::new("research");
+        assert!(
+            state
+                .agent_create_name_error()
+                .unwrap_or_default()
                 .contains("already exists")
         );
+        state.submit_agent_dialog();
+        assert_eq!(state.agent_dialog, AgentDialog::Create);
+        assert!(state.agent_error.is_none());
         state.select_agent_clone_source(None);
         state.agent_dialog_name = TextEdit::new("scout");
         state.agent_dialog_soul = TextEdit::new("You are Scout.");

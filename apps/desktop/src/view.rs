@@ -13936,6 +13936,14 @@ fn agent_create_dialog(state: &State, p: &Palette) -> El {
     } else {
         "Give the agent a canonical name and optionally start from another agent's profile."
     };
+    // Show the reason only once something was typed; the submit button stays disabled while
+    // the name is empty or invalid.
+    let name_error = if state.agent_dialog_name.text.trim().is_empty() {
+        None
+    } else {
+        state.agent_create_name_error()
+    };
+    let can_submit = !busy && state.agent_create_name_error().is_none();
     let mut choices = row()
         .key("agent-clone-sources")
         .w_full()
@@ -13998,7 +14006,16 @@ fn agent_create_dialog(state: &State, p: &Palette) -> El {
                         .wrap()
                         .font(SMALL)
                         .color(p.text_faint),
-                ),
+                )
+                .children(name_error.map(|message| {
+                    text(message)
+                        .key("agent-create-name-error")
+                        .role("alert")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.danger)
+                })),
         )
         .child(
             col()
@@ -14080,7 +14097,7 @@ fn agent_create_dialog(state: &State, p: &Palette) -> El {
                     },
                     p,
                     ButtonKind::Primary,
-                    !busy,
+                    can_submit,
                     |s| s.submit_agent_dialog(),
                 ))
                 .child(button(
@@ -14115,6 +14132,12 @@ fn agent_rename_dialog(state: &State, p: &Palette) -> El {
         format!(
             "This moves {current}'s profile folder to the new canonical name. Sessions and the current selection follow the rename."
         )
+    };
+    let typed = state.agent_dialog_name.text.trim();
+    let rename_name_ok = if is_default {
+        !typed.is_empty()
+    } else {
+        crate::state::is_valid_profile_name(typed)
     };
     agent_dialog_card("agent-rename-dialog", title, &subtitle, p)
         .child(
@@ -14171,7 +14194,8 @@ fn agent_rename_dialog(state: &State, p: &Palette) -> El {
                     if busy { "Saving…" } else { "Save name" },
                     p,
                     ButtonKind::Primary,
-                    !busy,
+                    // Disabled for an empty or invalid name, with the same rules as submit.
+                    !busy && rename_name_ok,
                     |s| s.submit_agent_dialog(),
                 ))
                 .child(button(

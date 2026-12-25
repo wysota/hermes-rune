@@ -38,6 +38,23 @@ fn runtime_with_size(state: State, dark: bool, size: (f32, f32)) -> Runtime<Stat
     rt
 }
 
+fn element_disabled(rt: &Runtime<State>, key: &str) -> bool {
+    rt.elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("element `{key}` was not found"))
+        .disabled
+}
+
+fn element_text(rt: &Runtime<State>, key: &str) -> String {
+    rt.elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("element `{key}` was not found"))
+        .text
+        .unwrap_or_default()
+}
+
 fn click(rt: &mut Runtime<State>, key: &str) {
     let (x, y) = rt
         .find(key)
@@ -5075,22 +5092,44 @@ fn agent_dialogs_create_duplicate_rename_and_delete_in_demo() {
     click(&mut rt, "agent-tab-instructions");
     assert_eq!(rt.state.agent_soul_draft.text, "You are Scout.");
 
-    // Invalid/duplicate names stay in the dialog with a readable error.
+    // Empty, invalid and duplicate names disable the submit button and show a live reason.
     click(&mut rt, "agent-create");
+    assert!(
+        element_disabled(&rt, "agent-create-submit"),
+        "an empty name must disable Create agent"
+    );
+    assert!(rt.find("agent-create-name-error").is_none());
     rt.update(|state, tx| {
         state.agent_dialog_name = rune::TextEdit::new("Bad Name");
         tx.instant();
     });
     rt.frame(1.0 / 60.0);
+    assert!(element_disabled(&rt, "agent-create-submit"));
+    assert!(
+        element_text(&rt, "agent-create-name-error").contains("lowercase"),
+        "an invalid name should explain the rule next to the field"
+    );
+    // Clicking a disabled button must not submit or set the banner.
     click(&mut rt, "agent-create-submit");
     assert!(rt.find("agent-create-dialog").is_some());
+    assert!(rt.state.agent_error.is_none());
+    rt.update(|state, tx| {
+        state.agent_dialog_name = rune::TextEdit::new("research");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(element_disabled(&rt, "agent-create-submit"));
     assert!(
-        rt.state
-            .agent_error
-            .as_deref()
-            .unwrap_or("")
-            .contains("lowercase")
+        element_text(&rt, "agent-create-name-error").contains("already exists"),
+        "a taken name should be reported as already existing"
     );
+    rt.update(|state, tx| {
+        state.agent_dialog_name = rune::TextEdit::new("scout-two");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!element_disabled(&rt, "agent-create-submit"));
+    assert!(rt.find("agent-create-name-error").is_none());
     click(&mut rt, "agent-create-cancel");
     assert!(rt.find("agent-create-dialog").is_none());
 
@@ -5126,11 +5165,24 @@ fn agent_dialogs_create_duplicate_rename_and_delete_in_demo() {
     click(&mut rt, "agent-tab-general");
     click(&mut rt, "agent-rename");
     assert!(rt.find("agent-rename-dialog").is_some());
+    for invalid in ["", "Bad Name"] {
+        let owned = invalid.to_owned();
+        rt.update(move |state, tx| {
+            state.agent_dialog_name = rune::TextEdit::new(owned.clone());
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            element_disabled(&rt, "agent-rename-submit"),
+            "rename must be disabled for `{invalid}`"
+        );
+    }
     rt.update(|state, tx| {
         state.agent_dialog_name = rune::TextEdit::new("research-2");
         tx.instant();
     });
     rt.frame(1.0 / 60.0);
+    assert!(!element_disabled(&rt, "agent-rename-submit"));
     click(&mut rt, "agent-rename-submit");
     assert!(
         rt.state
