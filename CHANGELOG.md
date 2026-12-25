@@ -18,7 +18,10 @@ GitHub and shown inside the app are extracted from the matching version section.
   source advisory plus gateway-provided child title; cancel/new-chat/session switches clear the
   title draft. Protocol/state/headless coverage includes scope counts and previews, custom/empty
   titles, validation, and demo/local dispatch.
-
+- The `@` list offers the context references the Hermes gateway expands itself: `@diff`, `@staged`
+  and `@git:N` (last N commits with patches). A `@git:` count outside 1 to 10 is refused before
+  sending, and the draft is kept. Other `@` sources are not added: the gateway contract has no
+  clipboard or artifact reference.
 ### Fixed
 
 - Agent configuration sidebar now scrolls the active section tab (including Skills, Toolsets and

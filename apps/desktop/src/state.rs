@@ -1040,6 +1040,58 @@ fn demo_at_items(query: &str) -> Vec<CompletionItem> {
         .collect()
 }
 
+/// Context references the Hermes gateway expands itself (`agent/context_references.py`), offered
+/// as starters in the `@` list whatever the path completer returns.
+const CONTRACT_AT_STARTERS: &[(&str, &str)] = &[
+    ("@diff", "Working tree diff"),
+    ("@staged", "Staged changes"),
+    ("@git:", "Last commits with patches: @git:N, N from 1 to 10"),
+];
+
+/// Prepends the contract starters that match `query` and drops gateway items they repeat.
+fn merge_at_starters(query: &str, items: Vec<CompletionItem>) -> Vec<CompletionItem> {
+    let needle = query.to_ascii_lowercase();
+    let mut merged: Vec<CompletionItem> = CONTRACT_AT_STARTERS
+        .iter()
+        .filter(|(text, _)| text.starts_with(&needle))
+        .map(|(text, meta)| CompletionItem {
+            text: (*text).to_owned(),
+            display: (*text).to_owned(),
+            meta: (*meta).to_owned(),
+            kind: None,
+        })
+        .collect();
+    for item in items {
+        if !merged
+            .iter()
+            .any(|existing| existing.text.eq_ignore_ascii_case(&item.text))
+        {
+            merged.push(item);
+        }
+    }
+    merged
+}
+
+/// Rejects `@git:` references whose count the gateway would silently clamp. The check runs before
+/// the draft is cleared, so the user keeps their text and sees the reason.
+fn invalid_context_reference(prompt: &str) -> Option<String> {
+    for token in prompt.split_whitespace() {
+        let Some(count) = token.strip_prefix("@git:") else {
+            continue;
+        };
+        let count = count.trim_end_matches([',', '.', ';', '!', '?']);
+        match count.parse::<u32>() {
+            Ok(n) if (1..=10).contains(&n) => {}
+            _ => {
+                return Some(format!(
+                    "{token} needs a commit count from 1 to 10, for example @git:3"
+                ));
+            }
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone)]
 struct ActiveSessionEntry {
     runtime_id: String,
@@ -18516,6 +18568,11 @@ impl State {
                 }
                 match result {
                     Ok((items, replace_from)) => {
+                        let items = if trigger == CompletionTrigger::At {
+                            merge_at_starters(&query, items)
+                        } else {
+                            items
+                        };
                         s.apply_completion_result(items, replace_from, None);
                     }
                     Err(error) if error.is_method_not_found() => {
@@ -19102,6 +19159,10 @@ impl State {
             return;
         }
         let prompt = self.draft.text.trim().to_owned();
+        if let Some(message) = invalid_context_reference(&prompt) {
+            self.error = Some(message);
+            return;
+        }
         let attachment_names: Vec<String> = self
             .attachments
             .iter()
@@ -19235,6 +19296,10 @@ impl State {
             return;
         }
         let text = self.draft.text.trim().to_owned();
+        if let Some(message) = invalid_context_reference(&text) {
+            self.error = Some(message);
+            return;
+        }
         self.draft.clear();
         self.error = None;
         if self.demo {
@@ -39216,5 +39281,62 @@ mod tests {
         assert_eq!(state.selected_group_room.as_ref(), Some(&binding));
         let _ = GroupSendJournal::journal_key(&binding);
         let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(test)]
+mod at_source_tests {
+    use super::*;
+
+    fn gateway_item(text: &str) -> CompletionItem {
+        CompletionItem {
+            text: text.to_owned(),
+            display: text.to_owned(),
+            meta: "gateway".to_owned(),
+            kind: None,
+        }
+    }
+
+    #[test]
+    fn contract_starters_are_offered_and_do_not_duplicate_gateway_rows() {
+        let merged = merge_at_starters(
+            "@",
+            vec![gateway_item("@file:src/main.rs"), gateway_item("@diff")],
+        );
+        let texts: Vec<&str> = merged.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(texts, ["@diff", "@staged", "@git:", "@file:src/main.rs"]);
+
+        let git = merge_at_starters("@g", Vec::new());
+        assert_eq!(git.len(), 1);
+        assert_eq!(git[0].text, "@git:");
+        assert!(git[0].meta.contains("1 to 10"));
+    }
+
+    #[test]
+    fn git_counts_outside_the_contract_range_are_refused_before_sending() {
+        assert_eq!(invalid_context_reference("see @git:3, then"), None);
+        assert_eq!(invalid_context_reference("@git:10."), None);
+        assert_eq!(invalid_context_reference("@diff and @staged"), None);
+        for bad in ["@git:0", "@git:11", "@git:", "@git:x", "@git:-1"] {
+            assert!(
+                invalid_context_reference(&format!("look {bad}")).is_some(),
+                "{bad} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn sending_an_invalid_git_reference_keeps_the_draft() {
+        let mut state = State::demo_scene("empty");
+        state.draft = TextEdit::new("look at @git:12");
+        state.send();
+        assert_eq!(state.draft.text, "look at @git:12");
+        assert!(
+            state
+                .error
+                .as_deref()
+                .is_some_and(|error| error.contains("@git:12"))
+        );
+        assert!(!state.busy, "a refused prompt must not start a turn");
     }
 }
