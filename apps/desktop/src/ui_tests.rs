@@ -1,11 +1,11 @@
 //! Headless Rune interaction tests. They run the real layout and hit-testing path with no window.
 
-use hermes_protocol::{ApprovalRequest, Endpoint, GatewayEvent};
+use hermes_protocol::{ApprovalRequest, DetachedHold, Endpoint, GatewayEvent};
 use rune::{Cursor, Env, Key, KeyEvent, Mods, Runtime};
 use serde_json::json;
 
 use crate::preferences::ToolActionPreview;
-use crate::state::{ApprovalReply, PendingApproval, State};
+use crate::state::{ApprovalReply, PendingApproval, QueuedAdmission, State};
 use crate::view::view;
 
 fn runtime(state: State, dark: bool) -> Runtime<State> {
@@ -4751,4 +4751,146 @@ fn session_menu_exposes_export_and_copy_transcript_actions() {
     click(&mut rt, "session-menu-copy-transcript");
     assert!(rt.find("session-menu-popup").is_none());
     assert!(rt.state.selected.is_some());
+}
+
+fn queued_test_admission(
+    admission_id: &str,
+    text: &str,
+    status: &str,
+    controls: Vec<&str>,
+) -> QueuedAdmission {
+    QueuedAdmission {
+        admission_id: admission_id.to_owned(),
+        input_id: format!("input-{admission_id}"),
+        text: text.to_owned(),
+        status: status.to_owned(),
+        execution_generation: (status == "unknown").then_some(4),
+        sequence: Some(1),
+        controls: controls.into_iter().map(str::to_owned).collect(),
+        steering: false,
+        automation: false,
+        detached_hold: None,
+        display_kind: None,
+    }
+}
+
+#[test]
+fn queue_panel_renders_rows_and_actions() {
+    let mut state = State::demo_scene("empty");
+    state.queue_held = true;
+    let mut unknown = queued_test_admission("u1", "Lost words", "unknown", vec![]);
+    unknown.detached_hold = Some(DetachedHold {
+        first_detected_at: 1.0,
+        check_deadline_at: 2.0,
+        remaining_s: 5.0,
+    });
+    state.queued_admissions = vec![
+        queued_test_admission("q1", "First follow-up", "queued", vec!["replace"]),
+        unknown,
+    ];
+    let mut rt = runtime(state, true);
+    for key in [
+        "queue-panel",
+        "queue-count",
+        "queue-paused",
+        "queue-resume",
+        "queue-row-q1",
+        "queue-row-u1",
+        "queue-edit-q1",
+        "queue-delete-q1",
+        "queue-recover-q1",
+        "queue-refresh-q1",
+        "queue-lost-u1",
+        "queue-hold-u1",
+        "queue-delete-u1",
+        "queue-recheck-u1",
+        "queue-recover-u1",
+        "queue-refresh-u1",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+
+    click(&mut rt, "queue-recover-u1");
+    assert_eq!(rt.state.draft.text, "Lost words");
+
+    click(&mut rt, "queue-recheck-u1");
+    assert!(rt.state.note.as_deref().unwrap_or("").contains("alive"));
+    assert!(rt.find("queue-row-u1").is_some());
+
+    click(&mut rt, "queue-resume");
+    assert!(!rt.state.queue_held);
+
+    click(&mut rt, "queue-delete-q1");
+    assert!(rt.state.queued_admission("q1").is_none());
+    assert!(rt.find("queue-row-q1").is_none());
+    assert!(rt.find("queue-row-u1").is_some());
+
+    click(&mut rt, "queue-delete-u1");
+    assert!(rt.state.queued_admission("u1").is_none());
+    assert!(rt.find("queue-row-u1").is_none());
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("acknowledged")
+    );
+    assert!(rt.find("queue-panel").is_none());
+}
+
+#[test]
+fn queue_edit_save_and_cancel() {
+    let mut state = State::demo_scene("empty");
+    state.queued_admissions = vec![queued_test_admission(
+        "q1",
+        "Original",
+        "queued",
+        vec!["replace"],
+    )];
+    let mut rt = runtime(state, true);
+    click(&mut rt, "queue-edit-q1");
+    for key in [
+        "queue-editor",
+        "queue-edit-banner",
+        "queue-edit-input",
+        "queue-edit-save",
+        "queue-edit-cancel",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    assert!(rt.state.queue_edit.is_some());
+
+    click(&mut rt, "queue-edit-input");
+    rt.key(KeyEvent {
+        key: Key::Text("!".to_owned()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state
+            .queue_edit
+            .as_ref()
+            .unwrap()
+            .draft
+            .text
+            .contains('!')
+    );
+
+    rt.state.queue_edit.as_mut().unwrap().draft = rune::TextEdit::new("Edited queued");
+    click(&mut rt, "queue-edit-save");
+    assert!(rt.state.queue_edit.is_none());
+    assert_eq!(
+        rt.state.queued_admission("q1").unwrap().text,
+        "Edited queued"
+    );
+    assert!(rt.state.note.as_deref().unwrap_or("").contains("updated"));
+    assert!(rt.find("queue-editor").is_none());
+
+    click(&mut rt, "queue-edit-q1");
+    assert!(rt.state.queue_edit.is_some());
+    assert!(rt.find("queue-editor").is_some());
+    click(&mut rt, "queue-edit-cancel");
+    assert!(rt.state.queue_edit.is_none());
+    assert!(rt.find("queue-editor").is_none());
+    assert!(rt.find("queue-row-q1").is_some());
 }

@@ -508,6 +508,12 @@ fn apply_profile(method: &str, params: Value, profile: Option<&str>) -> Value {
             | "session.archive"
             | "session.mutate"
             | "prompt.submit"
+            | "prompt.receipt"
+            | "prompt.cancel"
+            | "prompt.replace_queued"
+            | "prompt.resume_queue"
+            | "prompt.resolve_unknown"
+            | "prompt.recheck_detached_hold"
             | "session.steer"
             | "session.redirect"
             | "session.interrupt"
@@ -980,6 +986,20 @@ mod tests {
             apply_profile("prompt.history.list", json!({}), Some("karolina")),
             json!({"profile": "karolina"})
         );
+        for method in [
+            "prompt.receipt",
+            "prompt.cancel",
+            "prompt.replace_queued",
+            "prompt.resume_queue",
+            "prompt.resolve_unknown",
+            "prompt.recheck_detached_hold",
+        ] {
+            assert_eq!(
+                apply_profile(method, json!({"session_id": "s"}), Some("karolina")),
+                json!({"session_id": "s", "profile": "karolina"}),
+                "profile missing for {method}"
+            );
+        }
         assert_eq!(
             apply_profile("session.list", json!({"limit": 5}), None),
             json!({"limit": 5})

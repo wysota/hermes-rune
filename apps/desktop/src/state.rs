@@ -21,7 +21,9 @@ use hermes_protocol::requests::{
     profile_create_params, profile_describe_params, profile_description_params,
     profile_get_asset_params, profile_mcp_servers_params, profile_model_params,
     profile_set_asset_params, profile_skills_params, profile_soul_params, profile_toolsets_params,
-    profiles_list_params, prompt_history_list_params, reasoning_mutate_params,
+    profiles_list_params, prompt_cancel_params, prompt_history_list_params, prompt_receipt_params,
+    prompt_recheck_detached_hold_params, prompt_replace_queued_params,
+    prompt_resolve_unknown_params, prompt_resume_queue_params, reasoning_mutate_params,
     reattach_session_params, rename_mutate_params, resume_session_params, rewind_mutate_params,
     session_activate_params, session_active_list_params, session_delete_params,
     session_detach_params, session_export_params, session_info_params, session_list_params,
@@ -29,24 +31,25 @@ use hermes_protocol::requests::{
     submit_prompt_params, submit_prompt_params_with_attachments,
 };
 use hermes_protocol::{
-    ApprovalRequest, AttachedImageResult, AuthProvider, ClarifyPrompt, ClarifyQuestion,
-    ClientIdentity, CommandsCatalogResult, CompleteSlashResult, CompletionItem,
+    AdmissionStatus, ApprovalRequest, AttachedImageResult, AuthProvider, ClarifyPrompt,
+    ClarifyQuestion, ClientIdentity, CommandsCatalogResult, CompleteSlashResult, CompletionItem,
     CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse, ConfigSetReceipt, Connection,
-    DEFAULT_LOGIN_TIMEOUT, Endpoint, Entry, FileAttachResult, GatewayClient, GatewayEvent,
-    LocalGatewayAccess, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
-    ModelOptionsResult, ModelProvider, Notice, ProfileModelPin, ProfileRow,
+    DEFAULT_LOGIN_TIMEOUT, DetachedHold, Endpoint, Entry, FileAttachResult, GatewayClient,
+    GatewayEvent, LocalGatewayAccess, LoopbackError, McpServerEntry, ModelCapabilities,
+    ModelMutationReceipt, ModelOptionsResult, ModelProvider, Notice, ProfileModelPin, ProfileRow,
     ProfilesConfigureResult, ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult,
-    ProfilesListResult, ProfilesSetAssetResult, PromptHistoryListResult, PromptSubmitResult,
-    ProtocolError, RemoteAuthInfo, SessionActiveItem, SessionActiveListResult,
-    SessionCompressResult, SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult,
-    SessionExportResult, SessionInfoLite, SessionInfoResult, SessionListResult,
-    SessionMessagesResult, SessionResumeResult, SessionRow, SessionSearchHit, SessionSearchResult,
-    SkillEntry, SlashExecResult, Timeline, ToolsetEntry, base64_data_url, decode_data_url,
-    encode_base64, encode_path_segment, flatten_project_sessions, import_hermes_session_with_headers,
-    list_local_gateway_sessions, list_remote_sessions_for_profile_with_headers,
-    normalize_remote_headers, oauth_session_from_tokens_with_headers, open_browser,
-    probe_remote_auth_with_headers, profile_rest_request, read_gateway_media_for, resolve_target,
-    search_gateway_sessions, sign_in_remote_with_provider_with_headers, start_native_login,
+    ProfilesListResult, ProfilesSetAssetResult, PromptHistoryListResult, PromptReceiptResult,
+    PromptRecheckDetachedHoldResult, PromptSubmitResult, ProtocolError, RemoteAuthInfo,
+    SessionActiveItem, SessionActiveListResult, SessionCompressResult, SessionCorrectionResult,
+    SessionCreateResult, SessionEventsSinceResult, SessionExportResult, SessionInfoLite,
+    SessionInfoResult, SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow,
+    SessionSearchHit, SessionSearchResult, SkillEntry, SlashExecResult, Timeline, ToolsetEntry,
+    base64_data_url, decode_data_url, encode_base64, encode_path_segment, flatten_project_sessions,
+    import_hermes_session_with_headers, list_local_gateway_sessions,
+    list_remote_sessions_for_profile_with_headers, normalize_remote_headers,
+    oauth_session_from_tokens_with_headers, open_browser, probe_remote_auth_with_headers,
+    profile_rest_request, read_gateway_media_for, resolve_target, search_gateway_sessions,
+    sign_in_remote_with_provider_with_headers, start_native_login,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -191,6 +194,91 @@ impl PendingApproval {
         }
         Ok(Some(include))
     }
+}
+
+/// One pending admission from the canonical queue (`session.resume` `pending`, `session.info`
+/// `pending_submissions` / `pending`, or a `prompt.*` receipt).
+#[derive(Debug, Clone, PartialEq)]
+pub struct QueuedAdmission {
+    pub admission_id: String,
+    pub input_id: String,
+    pub text: String,
+    pub status: String,
+    pub execution_generation: Option<i64>,
+    pub sequence: Option<i64>,
+    pub controls: Vec<String>,
+    pub steering: bool,
+    pub automation: bool,
+    pub detached_hold: Option<DetachedHold>,
+    pub display_kind: Option<String>,
+}
+
+impl QueuedAdmission {
+    fn from_status(status: &AdmissionStatus) -> Option<Self> {
+        let admission_id = status.admission_id.trim();
+        if admission_id.is_empty() || !status.is_pending() {
+            return None;
+        }
+        Some(Self {
+            admission_id: admission_id.to_owned(),
+            input_id: status.input_id.trim().to_owned(),
+            text: status.display_text().to_owned(),
+            status: status.status.trim().to_owned(),
+            execution_generation: status.execution_generation,
+            sequence: status.sequence,
+            controls: status
+                .controls
+                .iter()
+                .map(|control| control.trim().to_owned())
+                .filter(|control| !control.is_empty())
+                .collect(),
+            steering: status.steering.unwrap_or(false),
+            automation: status.automation.unwrap_or(false),
+            detached_hold: status.detached_hold.clone(),
+            display_kind: status.display_kind.clone(),
+        })
+    }
+
+    pub fn is_unknown(&self) -> bool {
+        self.status == "unknown"
+    }
+
+    pub fn is_visible_in_queue(&self) -> bool {
+        matches!(self.status.as_str(), "queued" | "unknown")
+    }
+
+    pub fn can_replace(&self) -> bool {
+        self.status == "queued"
+            && (self.controls.is_empty() || self.controls.iter().any(|c| c == "replace"))
+    }
+}
+
+fn queue_status_rank(status: &str) -> u8 {
+    match status {
+        "queued" => 0,
+        "started" => 1,
+        "unknown" => 2,
+        "terminal" => 3,
+        _ => 0,
+    }
+}
+
+/// Ordering fence for queue snapshots: replay epoch and last sequence. Sequences compare only
+/// within one epoch; a new epoch is a later owner numbering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueFence {
+    pub epoch: String,
+    pub sequence: i64,
+}
+
+/// Inline editor for one server-queued admission. `submission_id` is minted once and reused on a
+/// retry so `prompt.replace_queued` stays idempotent.
+#[derive(Debug, Clone)]
+pub struct QueueEditState {
+    pub admission_id: String,
+    pub submission_id: String,
+    pub original_text: String,
+    pub draft: TextEdit,
 }
 
 #[derive(Debug, Clone)]
@@ -857,6 +945,16 @@ pub struct State {
     /// Inline command editor for the open approval card (local copy; the gateway still executes
     /// the original command, so the edited text is for copying into the composer).
     pub approval_command_draft: Option<TextEdit>,
+    /// Server-owned pending admissions for the active session, in owner FIFO order.
+    pub queued_admissions: Vec<QueuedAdmission>,
+    /// True while a person's Stop holds the owner's queue until `prompt.resume_queue`.
+    pub queue_held: bool,
+    queue_fence: Option<QueueFence>,
+    /// Inline edit of one queued admission (`prompt.replace_queued`).
+    pub queue_edit: Option<QueueEditState>,
+    /// Admission ids that recently left the queue; late receipts for them must not resurrect
+    /// stale editable rows.
+    retired_admission_ids: HashSet<String>,
     pub pending_clarify: Option<PendingClarify>,
     pending_clarifies: VecDeque<PendingClarify>,
     clarify_drafts: HashMap<String, TextEdit>,
@@ -1154,6 +1252,11 @@ impl State {
             loading_initial_chat: false,
             pending_approval: None,
             approval_command_draft: None,
+            queued_admissions: Vec::new(),
+            queue_held: false,
+            queue_fence: None,
+            queue_edit: None,
+            retired_admission_ids: HashSet::new(),
             pending_clarify: None,
             pending_clarifies: VecDeque::new(),
             clarify_drafts: HashMap::new(),
@@ -1405,6 +1508,7 @@ impl State {
         self.image_viewer = None;
         self.pending_approval = None;
         self.clear_clarify_prompts();
+        self.reset_queue_state();
         self.pending_resume = false;
         self.busy = false;
         self.can_stop = false;
@@ -5604,6 +5708,7 @@ impl State {
         self.loading_more_sessions = false;
         self.pending_approval = None;
         self.clear_clarify_prompts();
+        self.reset_queue_state();
         self.close_completions();
         self.active_sessions.clear();
         self.current_active = None;
@@ -5806,6 +5911,7 @@ impl State {
                                 s.loading_more_sessions = false;
                                 s.auto_reconnect = false;
                                 s.reconnect_attempt = 0;
+                                s.reset_queue_state();
                                 s.timeline.finalize_streaming();
                             }
                         } else {
@@ -5920,6 +6026,7 @@ impl State {
     /// selected conversation and its transcript, show the sign-in card in re-auth mode, and mark
     /// the session for a fresh reattach after the user signs in again.
     fn enter_reauth_required(&mut self, url: String, info: RemoteAuthInfo, message: String) {
+        self.reset_queue_state();
         let Some(provider) = info
             .password_provider()
             .or_else(|| info.oauth_provider())
@@ -5980,6 +6087,7 @@ impl State {
         self.loading_more_sessions = false;
         self.pending_approval = None;
         self.clear_clarify_prompts();
+        self.reset_queue_state();
         self.buffering_events = false;
         self.buffered_events.clear();
         self.replay_gap_pending = false;
@@ -7150,6 +7258,22 @@ impl State {
     fn apply_resumed_session(&mut self, snapshot: SessionResumeResult, requested: &str) {
         let snapshot_session_key = snapshot.session_key.clone();
         let snapshot_subscription = snapshot.subscription_id.clone();
+        let snapshot_pending = snapshot.pending.clone();
+        let snapshot_queue_held = snapshot.queue_held;
+        let snapshot_info_pending = snapshot
+            .info
+            .as_ref()
+            .and_then(|info| info.pending_submissions.clone());
+        let snapshot_queue_fence = snapshot
+            .replay_epoch
+            .as_deref()
+            .map(str::trim)
+            .filter(|epoch| !epoch.is_empty())
+            .zip(snapshot.last_sequence)
+            .map(|(epoch, sequence)| QueueFence {
+                epoch: epoch.to_owned(),
+                sequence,
+            });
         let SessionResumeResult {
             session_id,
             stored_session_id,
@@ -7228,6 +7352,18 @@ impl State {
         self.can_stop = running && self.execution_generation.is_some();
         self.pending_approval = None;
         self.clear_clarify_prompts();
+        self.reset_queue_state();
+        if let Some(pending) = snapshot_pending {
+            self.apply_pending_admissions(&pending, snapshot_queue_fence, snapshot_queue_held);
+        } else if let Some(pending) = snapshot_info_pending {
+            self.apply_partial_pending_admissions(
+                &pending,
+                snapshot_queue_fence,
+                snapshot_queue_held,
+            );
+        } else if let Some(held) = snapshot_queue_held {
+            self.queue_held = held;
+        }
         self.replay_gap_pending = false;
         // Outstanding prompts arrive inside the snapshot on canonical owners; feed them through
         // the same handler as live events so approval and clarify cards are restored.
@@ -7413,6 +7549,7 @@ impl State {
         self.close_completions();
         self.pending_approval = None;
         self.clear_clarify_prompts();
+        self.reset_queue_state();
         self.replay_gap_refreshes = 0;
         self.close_transcript_search();
         self.pending_resume = false;
@@ -7566,6 +7703,7 @@ impl State {
         self.close_transcript_search();
         self.pending_approval = None;
         self.clear_clarify_prompts();
+        self.reset_queue_state();
         self.error = None;
         self.note = None;
         self.loading_history = false;
@@ -7916,6 +8054,7 @@ impl State {
         self.image_viewer = None;
         self.pending_approval = None;
         self.clear_clarify_prompts();
+        self.reset_queue_state();
         self.close_transcript_search();
         self.pending_resume = false;
         self.attachments.clear();
@@ -9319,6 +9458,9 @@ impl State {
                 match outcome {
                     Ok(receipt) => {
                         s.note_generation(receipt.generation);
+                        if let Some(admission) = receipt.admission.as_ref() {
+                            s.apply_admission_status(admission, Some(&prompt_for_ui));
+                        }
                         if let Some(row_id) = receipt.user_row_id {
                             s.timeline
                                 .set_entry_row_id(&user_entry_for_ui, Some(row_id));
@@ -9388,6 +9530,9 @@ impl State {
                 match result {
                     Ok(receipt) => {
                         s.note_generation(receipt.execution_generation);
+                        if let Some(admission) = receipt.queued_admission(&text) {
+                            s.apply_admission_status(&admission, Some(&text));
+                        }
                         s.note = Some("Queued for the next turn.".to_owned());
                         s.error = None;
                     }
@@ -9431,38 +9576,41 @@ impl State {
         };
         let generation = self.connect_gen;
         let view_seq = self.history_seq;
+        let text_for_ui = text.clone();
         self.note = Some("Steering the running turn…".to_owned());
         let _ = rune::task::spawn("hermes steer turn", move || {
-            let outcome = (|| -> Result<(bool, Option<i64>), ProtocolError> {
-                let value = client.request("session.steer", steer_params(&runtime, &text))?;
-                let correction: SessionCorrectionResult = parse_value(value, "session.steer")?;
-                if matches!(correction.status.as_str(), "queued" | "redirected") {
-                    return Ok((true, None));
-                }
-                // `rejected` means the agent cannot take a live steer (or is idle): queue the
-                // same text as the next normal prompt.
-                let value = client.request(
-                    "prompt.submit",
-                    submit_prompt_params(&runtime, &text, &fresh_id("sub")),
-                )?;
-                let receipt: PromptSubmitResult = parse_value(value, "prompt.submit")?;
-                Ok((false, receipt.execution_generation))
-            })();
+            let outcome =
+                (|| -> Result<(bool, Option<i64>, Option<AdmissionStatus>), ProtocolError> {
+                    let value = client.request("session.steer", steer_params(&runtime, &text))?;
+                    let correction: SessionCorrectionResult = parse_value(value, "session.steer")?;
+                    if matches!(correction.status.as_str(), "queued" | "redirected") {
+                        return Ok((true, None, None));
+                    }
+                    // `rejected` means the agent cannot take a live steer (or is idle): queue the
+                    // same text as the next normal prompt.
+                    let value = client.request(
+                        "prompt.submit",
+                        submit_prompt_params(&runtime, &text, &fresh_id("sub")),
+                    )?;
+                    let receipt: PromptSubmitResult = parse_value(value, "prompt.submit")?;
+                    let admission = receipt.queued_admission(&text);
+                    Ok((false, receipt.execution_generation, admission))
+                })();
             handle.update(move |s, tx| {
                 if s.connect_gen != generation || s.history_seq != view_seq {
                     return;
                 }
                 match outcome {
-                    Ok((steered, generation)) => {
+                    Ok((steered, generation, admission)) => {
                         s.note_generation(generation);
-                        s.note = Some(
-                            if steered {
-                                "Steered the running turn."
-                            } else {
-                                "Queued for the next turn."
-                            }
-                            .to_owned(),
-                        );
+                        if let Some(admission) = admission.as_ref() {
+                            s.apply_admission_status(admission, Some(&text_for_ui));
+                        }
+                        s.note = Some(if steered {
+                            "Steered the running turn.".to_owned()
+                        } else {
+                            "Queued for the next turn.".to_owned()
+                        });
                         s.error = None;
                     }
                     Err(error) => {
@@ -9709,6 +9857,706 @@ impl State {
                     Err(error) => {
                         s.note = None;
                         s.error = Some(format!("Stop failed: {}", friendly_error(&error)));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    fn reset_queue_state(&mut self) {
+        self.queued_admissions.clear();
+        self.queue_held = false;
+        self.queue_fence = None;
+        self.queue_edit = None;
+        self.retired_admission_ids.clear();
+    }
+
+    pub fn visible_queued_admissions(&self) -> Vec<&QueuedAdmission> {
+        self.queued_admissions
+            .iter()
+            .filter(|entry| entry.is_visible_in_queue())
+            .collect()
+    }
+
+    pub fn queued_admission(&self, admission_id: &str) -> Option<&QueuedAdmission> {
+        self.queued_admissions
+            .iter()
+            .find(|entry| entry.admission_id == admission_id)
+    }
+
+    /// Merge one admission update (receipt, cancel/replace/resolve result) into the active queue.
+    /// Status only moves forward (`queued` < `started` < `unknown` < `terminal`); a terminal or
+    /// non-pending update retires the row.
+    fn apply_admission_status(&mut self, status: &AdmissionStatus, fallback_text: Option<&str>) {
+        self.apply_admission_status_gated(status, fallback_text, true);
+    }
+
+    fn apply_admission_status_gated(
+        &mut self,
+        status: &AdmissionStatus,
+        fallback_text: Option<&str>,
+        reject_stale_receipts: bool,
+    ) {
+        let id = status.admission_id.trim();
+        if id.is_empty() {
+            return;
+        }
+        if !status.is_pending() {
+            self.retired_admission_ids.insert(id.to_owned());
+            self.queued_admissions
+                .retain(|entry| entry.admission_id != id);
+            if self
+                .queue_edit
+                .as_ref()
+                .is_some_and(|edit| edit.admission_id == id)
+            {
+                self.queue_edit = None;
+            }
+            return;
+        }
+        let existing = self
+            .queued_admissions
+            .iter()
+            .any(|entry| entry.admission_id == id);
+        if !existing && reject_stale_receipts {
+            if self.retired_admission_ids.contains(id) {
+                return;
+            }
+            if let Some(fence) = &self.queue_fence
+                && let Some(sequence) = status.sequence
+                && sequence <= fence.sequence
+            {
+                return;
+            }
+        }
+        let mut incoming = match QueuedAdmission::from_status(status) {
+            Some(entry) => entry,
+            None => return,
+        };
+        if incoming.text.is_empty()
+            && let Some(text) = fallback_text
+        {
+            incoming.text = text.trim().to_owned();
+        }
+        if let Some(existing) = self
+            .queued_admissions
+            .iter_mut()
+            .find(|entry| entry.admission_id == id)
+        {
+            if incoming.text.is_empty() {
+                incoming.text = existing.text.clone();
+            }
+            if incoming.controls.is_empty() {
+                incoming.controls = existing.controls.clone();
+            }
+            if queue_status_rank(&existing.status) > queue_status_rank(&incoming.status) {
+                // A delayed receipt must not regress a stronger observed state (or its generation).
+                incoming.status = existing.status.clone();
+                incoming.execution_generation = existing.execution_generation;
+            } else if incoming.execution_generation.is_none() {
+                incoming.execution_generation = existing.execution_generation;
+            }
+            if incoming.input_id.is_empty() {
+                incoming.input_id = existing.input_id.clone();
+            }
+            if incoming.sequence.is_none() {
+                incoming.sequence = existing.sequence;
+            }
+            if incoming.detached_hold.is_none() {
+                incoming.detached_hold = existing.detached_hold.clone();
+            }
+            *existing = incoming;
+        } else {
+            self.retired_admission_ids.remove(id);
+            self.queued_admissions.push(incoming);
+        }
+    }
+
+    /// Reconcile a complete pending snapshot from `session.resume` or `session.info`/`updated`.
+    /// `fence` orders snapshots; an older sequence within the same epoch is ignored. Rows absent
+    /// from a newer snapshot have left the owner's pending set. Status never regresses.
+    fn apply_pending_admissions(
+        &mut self,
+        rows: &[AdmissionStatus],
+        fence: Option<QueueFence>,
+        queue_held: Option<bool>,
+    ) {
+        if let (Some(current), Some(incoming)) = (&self.queue_fence, &fence)
+            && current.epoch == incoming.epoch
+            && incoming.sequence < current.sequence
+        {
+            return;
+        }
+        if let Some(fence) = fence {
+            self.queue_fence = Some(fence);
+        }
+        if let Some(held) = queue_held {
+            self.queue_held = held;
+        }
+        let mut next: Vec<QueuedAdmission> = Vec::new();
+        for row in rows {
+            let Some(mut incoming) = QueuedAdmission::from_status(row) else {
+                continue;
+            };
+            if next
+                .iter()
+                .any(|entry| entry.admission_id == incoming.admission_id)
+            {
+                continue;
+            }
+            if let Some(existing) = self
+                .queued_admissions
+                .iter()
+                .find(|entry| entry.admission_id == incoming.admission_id)
+            {
+                if incoming.text.is_empty() {
+                    incoming.text = existing.text.clone();
+                }
+                if incoming.controls.is_empty() {
+                    incoming.controls = existing.controls.clone();
+                }
+                if incoming.execution_generation.is_none() {
+                    incoming.execution_generation = existing.execution_generation;
+                }
+                if incoming.input_id.is_empty() {
+                    incoming.input_id = existing.input_id.clone();
+                }
+                if incoming.sequence.is_none() {
+                    incoming.sequence = existing.sequence;
+                }
+                if queue_status_rank(&existing.status) > queue_status_rank(&incoming.status) {
+                    incoming.status = existing.status.clone();
+                    if existing.execution_generation.is_some() {
+                        incoming.execution_generation = existing.execution_generation;
+                    }
+                }
+            }
+            next.push(incoming);
+        }
+        if let Some(edit) = &self.queue_edit
+            && !next
+                .iter()
+                .any(|entry| entry.admission_id == edit.admission_id)
+        {
+            self.queue_edit = None;
+        }
+        for entry in &self.queued_admissions {
+            if !next
+                .iter()
+                .any(|row| row.admission_id == entry.admission_id)
+            {
+                self.retired_admission_ids
+                    .insert(entry.admission_id.clone());
+            }
+        }
+        for entry in &next {
+            self.retired_admission_ids.remove(&entry.admission_id);
+        }
+        self.queued_admissions = next;
+    }
+
+    fn apply_partial_pending_admissions(
+        &mut self,
+        rows: &[AdmissionStatus],
+        fence: Option<QueueFence>,
+        queue_held: Option<bool>,
+    ) {
+        if let (Some(current), Some(incoming)) = (&self.queue_fence, &fence)
+            && current.epoch == incoming.epoch
+            && incoming.sequence < current.sequence
+        {
+            return;
+        }
+        if let Some(fence) = fence {
+            self.queue_fence = Some(fence);
+        }
+        if let Some(held) = queue_held {
+            self.queue_held = held;
+        }
+        for row in rows {
+            self.apply_admission_status_gated(row, None, false);
+        }
+    }
+
+    /// Start editing one still-queued admission. The stable `submission_id` is minted once and
+    /// reused across retries so `prompt.replace_queued` is idempotent.
+    pub fn begin_queue_edit(&mut self, admission_id: &str) {
+        let Some(entry) = self.queued_admission(admission_id).cloned() else {
+            return;
+        };
+        if !entry.can_replace() {
+            self.error =
+                Some("This queued message can no longer be edited on the gateway.".to_owned());
+            return;
+        }
+        self.queue_edit = Some(QueueEditState {
+            admission_id: entry.admission_id.clone(),
+            submission_id: fresh_id("sub-edit"),
+            original_text: entry.text.clone(),
+            draft: TextEdit::new(entry.text),
+        });
+        self.note =
+            Some("Editing queued message — Save moves it to the back of the queue.".to_owned());
+        self.error = None;
+    }
+
+    pub fn cancel_queue_edit(&mut self) {
+        if self.queue_edit.take().is_some() {
+            self.note = None;
+            self.error = None;
+        }
+    }
+
+    /// Save the queued edit with `prompt.replace_queued`: the gateway cancels the old admission
+    /// and admits the edited text at the back of the FIFO in one write. On failure the editor and
+    /// words stay put for a retry with the same `submission_id`.
+    pub fn save_queue_edit(&mut self) {
+        let Some(edit) = self.queue_edit.clone() else {
+            return;
+        };
+        let text = edit.draft.text.trim().to_owned();
+        if text.is_empty() {
+            self.error = Some("Queued message cannot be empty.".to_owned());
+            return;
+        }
+        if self.demo {
+            if let Some(entry) = self
+                .queued_admissions
+                .iter_mut()
+                .find(|entry| entry.admission_id == edit.admission_id)
+            {
+                entry.text = text;
+            }
+            self.queue_edit = None;
+            self.note = Some("Demo: queued message updated.".to_owned());
+            self.error = None;
+            return;
+        }
+        let (Some(client), Some(handle), Some(runtime)) = (
+            self.client.clone(),
+            self.handle.clone(),
+            self.runtime_session.clone(),
+        ) else {
+            self.error = Some("Not connected to an active session.".to_owned());
+            return;
+        };
+        let generation = self.connect_gen;
+        let admission_id = edit.admission_id.clone();
+        let submission_id = edit.submission_id.clone();
+        let params = prompt_replace_queued_params(&runtime, &admission_id, &submission_id, &text);
+        self.note = Some("Updating queued message…".to_owned());
+        self.error = None;
+        let _ = rune::task::spawn("hermes prompt.replace_queued", move || {
+            let result = client
+                .request("prompt.replace_queued", params)
+                .and_then(|value| parse_value::<AdmissionStatus>(value, "prompt.replace_queued"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.runtime_session.as_deref() != Some(runtime.as_str())
+                {
+                    return;
+                }
+                s.apply_queue_edit_outcome(&admission_id, &submission_id, &text, result);
+                tx.instant();
+            });
+        });
+    }
+
+    fn apply_queue_edit_outcome(
+        &mut self,
+        admission_id: &str,
+        submission_id: &str,
+        text: &str,
+        result: Result<AdmissionStatus, ProtocolError>,
+    ) {
+        match result {
+            Ok(mut status) => {
+                let old_controls = self
+                    .queued_admission(admission_id)
+                    .map(|entry| entry.controls.clone())
+                    .unwrap_or_default();
+                self.retired_admission_ids.insert(admission_id.to_owned());
+                self.queued_admissions
+                    .retain(|entry| entry.admission_id != admission_id);
+                if status.is_pending() {
+                    if status.text.trim().is_empty() && status.user.trim().is_empty() {
+                        status.text = text.to_owned();
+                    }
+                    if status.controls.is_empty() {
+                        status.controls = old_controls;
+                    }
+                    self.apply_admission_status(&status, Some(text));
+                }
+                if self
+                    .queue_edit
+                    .as_ref()
+                    .is_some_and(|current| current.submission_id == submission_id)
+                {
+                    self.queue_edit = None;
+                }
+                self.note = Some("Queued message updated.".to_owned());
+                self.error = None;
+            }
+            Err(error) => {
+                self.note = None;
+                self.error = Some(format!(
+                    "Could not update queued message: {}",
+                    friendly_error(&error)
+                ));
+            }
+        }
+    }
+
+    /// Remove one queued admission: `prompt.cancel` for a queued row, `prompt.resolve_unknown`
+    /// for a turn lost across an owner restart (fenced by its stored execution generation).
+    pub fn delete_queued_admission(&mut self, admission_id: &str) {
+        let Some(entry) = self.queued_admission(admission_id).cloned() else {
+            return;
+        };
+        if entry.is_unknown() {
+            self.resolve_unknown_admission(admission_id);
+        } else if entry.status == "queued" {
+            self.cancel_queued_admission(admission_id);
+        }
+    }
+
+    pub fn resolve_unknown_admission(&mut self, admission_id: &str) {
+        let Some(entry) = self.queued_admission(admission_id).cloned() else {
+            return;
+        };
+        let Some(execution_generation) = entry.execution_generation else {
+            self.error = Some(
+                "That lost turn has no execution generation; reopen the conversation before discarding it."
+                    .to_owned(),
+            );
+            return;
+        };
+        if self.demo {
+            self.remove_local_queued_admission(admission_id);
+            self.note = Some(
+                "Demo: lost turn acknowledged; later queued messages can continue.".to_owned(),
+            );
+            self.error = None;
+            return;
+        }
+        self.run_queue_removal(
+            "prompt.resolve_unknown",
+            admission_id,
+            Some(execution_generation),
+            true,
+        );
+    }
+
+    pub fn cancel_queued_admission(&mut self, admission_id: &str) {
+        if self.demo {
+            self.remove_local_queued_admission(admission_id);
+            self.note = Some("Demo: queued message removed.".to_owned());
+            self.error = None;
+            return;
+        }
+        self.run_queue_removal("prompt.cancel", admission_id, None, false);
+    }
+
+    fn remove_local_queued_admission(&mut self, admission_id: &str) {
+        self.retired_admission_ids.insert(admission_id.to_owned());
+        self.queued_admissions
+            .retain(|entry| entry.admission_id != admission_id);
+        if self
+            .queue_edit
+            .as_ref()
+            .is_some_and(|edit| edit.admission_id == admission_id)
+        {
+            self.queue_edit = None;
+        }
+    }
+
+    fn run_queue_removal(
+        &mut self,
+        method: &'static str,
+        admission_id: &str,
+        execution_generation: Option<i64>,
+        lost_unknown: bool,
+    ) {
+        let (Some(client), Some(handle), Some(runtime)) = (
+            self.client.clone(),
+            self.handle.clone(),
+            self.runtime_session.clone(),
+        ) else {
+            self.error = Some("Not connected to an active session.".to_owned());
+            return;
+        };
+        let generation = self.connect_gen;
+        let params = if let Some(execution_generation) = execution_generation {
+            prompt_resolve_unknown_params(&runtime, admission_id, execution_generation)
+        } else {
+            prompt_cancel_params(&runtime, admission_id)
+        };
+        let admission_id = admission_id.to_owned();
+        self.note = Some(
+            if lost_unknown {
+                "Acknowledging lost turn…"
+            } else {
+                "Removing queued message…"
+            }
+            .to_owned(),
+        );
+        self.error = None;
+        let _ = rune::task::spawn("hermes queue removal", move || {
+            let result = client
+                .request(method, params)
+                .and_then(|value| parse_value::<AdmissionStatus>(value, method));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.runtime_session.as_deref() != Some(runtime.as_str())
+                {
+                    return;
+                }
+                match result {
+                    Ok(status) => {
+                        s.retired_admission_ids.insert(admission_id.clone());
+                        s.queued_admissions
+                            .retain(|entry| entry.admission_id != admission_id);
+                        for input_id in &status.terminal_input_ids {
+                            s.queued_admissions.retain(|entry| {
+                                entry.input_id.is_empty() || entry.input_id != *input_id
+                            });
+                        }
+                        if s.queue_edit
+                            .as_ref()
+                            .is_some_and(|edit| edit.admission_id == admission_id)
+                        {
+                            s.queue_edit = None;
+                        }
+                        s.note = Some(
+                            if lost_unknown {
+                                "Lost turn discarded; later queued messages can continue."
+                            } else {
+                                "Queued message removed."
+                            }
+                            .to_owned(),
+                        );
+                        s.error = None;
+                    }
+                    Err(error) => {
+                        s.note = None;
+                        s.error = Some(format!(
+                            "Could not remove queued message: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    /// Copy a queued/lost admission's words back into the composer so the user can review or
+    /// resend them without losing the text.
+    pub fn recover_queued_admission_text(&mut self, admission_id: &str) {
+        let Some(entry) = self.queued_admission(admission_id).cloned() else {
+            return;
+        };
+        if entry.text.trim().is_empty() {
+            self.error = Some("That queued message has no text to recover.".to_owned());
+            return;
+        }
+        self.draft = TextEdit::new(entry.text);
+        let end = self.draft.text.len();
+        self.draft.set_caret(end);
+        self.error = None;
+        self.note =
+            Some("Queued message copied back to the composer — review before sending.".to_owned());
+    }
+
+    /// Release queued input a Stop held (`prompt.resume_queue`).
+    pub fn resume_queued_prompts(&mut self) {
+        if !self.queue_held {
+            return;
+        }
+        if self.demo {
+            self.queue_held = false;
+            self.note = Some("Demo: queued messages resumed.".to_owned());
+            return;
+        }
+        let (Some(client), Some(handle), Some(runtime)) = (
+            self.client.clone(),
+            self.handle.clone(),
+            self.runtime_session.clone(),
+        ) else {
+            self.error = Some("Not connected to an active session.".to_owned());
+            return;
+        };
+        let generation = self.connect_gen;
+        let params = prompt_resume_queue_params(&runtime);
+        self.note = Some("Resuming queued messages…".to_owned());
+        self.error = None;
+        let _ = rune::task::spawn("hermes prompt.resume_queue", move || {
+            let result = client.request("prompt.resume_queue", params).map(|_| ());
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.runtime_session.as_deref() != Some(runtime.as_str())
+                {
+                    return;
+                }
+                match result {
+                    Ok(()) => {
+                        s.queue_held = false;
+                        s.note = Some("Queued messages resumed.".to_owned());
+                        s.error = None;
+                    }
+                    Err(error) => {
+                        s.note = None;
+                        s.error = Some(format!(
+                            "Could not resume queued messages: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    /// Check a detached worker hold again (`prompt.recheck_detached_hold`). Never discards or
+    /// retries the held input; the owner's fanout publishes any state change.
+    pub fn recheck_detached_hold(&mut self, admission_id: &str) {
+        let Some(entry) = self.queued_admission(admission_id).cloned() else {
+            return;
+        };
+        let Some(execution_generation) = entry.execution_generation else {
+            self.error = Some(
+                "That held turn has no execution generation; reopen the conversation before checking it."
+                    .to_owned(),
+            );
+            return;
+        };
+        if self.demo {
+            self.note = Some("Demo: held turn check: alive.".to_owned());
+            self.error = None;
+            return;
+        }
+        let (Some(client), Some(handle), Some(runtime)) = (
+            self.client.clone(),
+            self.handle.clone(),
+            self.runtime_session.clone(),
+        ) else {
+            self.error = Some("Not connected to an active session.".to_owned());
+            return;
+        };
+        let generation = self.connect_gen;
+        let params =
+            prompt_recheck_detached_hold_params(&runtime, admission_id, execution_generation);
+        self.note = Some("Checking held turn…".to_owned());
+        self.error = None;
+        let _ = rune::task::spawn("hermes prompt.recheck_detached_hold", move || {
+            let result = client
+                .request("prompt.recheck_detached_hold", params)
+                .and_then(|value| {
+                    parse_value::<PromptRecheckDetachedHoldResult>(
+                        value,
+                        "prompt.recheck_detached_hold",
+                    )
+                });
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.runtime_session.as_deref() != Some(runtime.as_str())
+                {
+                    return;
+                }
+                match result {
+                    Ok(result) => {
+                        s.note = Some(
+                            match result.status.as_str() {
+                                "alive" => "The held turn is still alive; wait for it to report.",
+                                "dead" => {
+                                    "The held turn is no longer running; discard it to resume the queue."
+                                }
+                                _ => "Could not verify the held turn yet; check again shortly.",
+                            }
+                            .to_owned(),
+                        );
+                        s.error = None;
+                    }
+                    Err(error) => {
+                        s.note = None;
+                        s.error = Some(format!(
+                            "Could not check held turn: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    /// Ask the owner for one admission's current receipt (`prompt.receipt`) and reconcile it:
+    /// terminal removes the row, `steer_evidence` is reported, pending statuses move forward only.
+    pub fn refresh_queue_admission(&mut self, admission_id: &str) {
+        let Some(entry) = self.queued_admission(admission_id).cloned() else {
+            return;
+        };
+        if self.demo {
+            self.note = Some(format!(
+                "Demo: receipt for queued message is still {}.",
+                entry.status
+            ));
+            self.error = None;
+            return;
+        }
+        let (Some(client), Some(handle), Some(runtime)) = (
+            self.client.clone(),
+            self.handle.clone(),
+            self.runtime_session.clone(),
+        ) else {
+            self.error = Some("Not connected to an active session.".to_owned());
+            return;
+        };
+        let generation = self.connect_gen;
+        let params = prompt_receipt_params(&runtime, admission_id, None);
+        let admission_id = admission_id.to_owned();
+        let fallback_text = entry.text.clone();
+        self.error = None;
+        let _ = rune::task::spawn("hermes prompt.receipt", move || {
+            let result = client
+                .request("prompt.receipt", params)
+                .and_then(|value| parse_value::<PromptReceiptResult>(value, "prompt.receipt"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.runtime_session.as_deref() != Some(runtime.as_str())
+                {
+                    return;
+                }
+                match result {
+                    Ok(mut receipt) => {
+                        if receipt.admission.admission_id.trim().is_empty() {
+                            receipt.admission.admission_id = admission_id.clone();
+                        }
+                        let terminal = !receipt.admission.is_pending();
+                        s.apply_admission_status(&receipt.admission, Some(&fallback_text));
+                        if let Some(evidence) = receipt.steer_evidence.as_deref() {
+                            s.note = Some(format!(
+                                "Queued steer evidence: {evidence} ({}).",
+                                if terminal { "settled" } else { "still pending" }
+                            ));
+                        } else if terminal {
+                            let outcome = receipt.admission.outcome.as_deref().unwrap_or("settled");
+                            s.note = Some(format!("Queued message settled ({outcome})."));
+                        } else {
+                            s.note = Some(format!(
+                                "Queued message is still {}.",
+                                receipt.admission.status.trim()
+                            ));
+                        }
+                        s.error = None;
+                    }
+                    Err(error) => {
+                        s.note = None;
+                        s.error = Some(format!(
+                            "Could not refresh queued message: {}",
+                            friendly_error(&error)
+                        ));
                     }
                 }
                 tx.instant();
@@ -10329,6 +11177,19 @@ impl State {
                             .filter(|value| !value.is_empty())
                             .map(str::to_owned)
                     };
+                    let pending_full = event.payload.get("pending");
+                    let pending_partial = event.payload.get("pending_submissions");
+                    let queue_held = event.payload.get("queue_held").and_then(Value::as_bool);
+                    let queue_fence = event
+                        .replay_epoch
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|epoch| !epoch.is_empty())
+                        .zip(event.seq)
+                        .map(|(epoch, sequence)| QueueFence {
+                            epoch: epoch.to_owned(),
+                            sequence: sequence as i64,
+                        });
                     let info = SessionInfoLite {
                         model: text("model"),
                         provider: text("provider"),
@@ -10336,6 +11197,7 @@ impl State {
                         reasoning_effort_wire: text("reasoning_effort_wire"),
                         fast: event.payload.get("fast").and_then(Value::as_bool),
                         service_tier: text("service_tier"),
+                        ..SessionInfoLite::default()
                     };
                     if info.model.is_some()
                         || info.provider.is_some()
@@ -10345,6 +11207,25 @@ impl State {
                         || info.service_tier.is_some()
                     {
                         self.apply_session_info(&info);
+                    }
+                    if let Some(value) = pending_full {
+                        if let Some(pending) = parse_admission_rows(value) {
+                            self.apply_pending_admissions(&pending, queue_fence, queue_held);
+                        } else if let Some(held) = queue_held {
+                            self.queue_held = held;
+                        }
+                    } else if let Some(value) = pending_partial {
+                        if let Some(pending) = parse_admission_rows(value) {
+                            self.apply_partial_pending_admissions(
+                                &pending,
+                                queue_fence,
+                                queue_held,
+                            );
+                        } else if let Some(held) = queue_held {
+                            self.queue_held = held;
+                        }
+                    } else if let Some(held) = queue_held {
+                        self.queue_held = held;
                     }
                 }
             }
@@ -11025,16 +11906,6 @@ fn oauth_attempt_current(state: &State, generation: u64, cancel: &Arc<AtomicBool
             .and_then(|sign_in| sign_in.oauth_cancel.as_ref())
             .is_some_and(|current| Arc::ptr_eq(current, cancel))
 }
-fn pending_clarify_locks(
-    answers: &[(String, Option<String>)],
-    locked_qids: &HashSet<String>,
-) -> Vec<(String, Option<String>)> {
-    answers
-        .iter()
-        .filter(|(qid, _)| !locked_qids.contains(qid))
-        .cloned()
-        .collect()
-}
 /// Open one stored session using `session.activate`, falling back to `session.resume` with
 /// reattach params when an older gateway answers -32601. Returns the snapshot and whether
 /// activate is known to be unavailable for this connection.
@@ -11060,6 +11931,32 @@ fn request_session_snapshot(
         }
         Err(error) => (Err(error), false),
     }
+}
+
+fn parse_admission_rows(value: &Value) -> Option<Vec<AdmissionStatus>> {
+    let rows = value.as_array()?;
+    let mut parsed = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        match serde_json::from_value::<AdmissionStatus>(row.clone()) {
+            Ok(status) => parsed.push(status),
+            Err(_) => {
+                #[cfg(debug_assertions)]
+                eprintln!("hermes-rune: skipped malformed pending admission row {index}");
+            }
+        }
+    }
+    Some(parsed)
+}
+
+fn pending_clarify_locks(
+    answers: &[(String, Option<String>)],
+    locked_qids: &HashSet<String>,
+) -> Vec<(String, Option<String>)> {
+    answers
+        .iter()
+        .filter(|(qid, _)| !locked_qids.contains(qid))
+        .cloned()
+        .collect()
 }
 
 fn is_transcript_or_prompt_event(kind: &str) -> bool {
@@ -11475,6 +12372,7 @@ struct TurnRequest {
 struct TurnReceipt {
     generation: Option<i64>,
     user_row_id: Option<i64>,
+    admission: Option<AdmissionStatus>,
 }
 
 /// Ensure a live runtime session exists and submit the prompt. Publishes the runtime id to state
@@ -11655,6 +12553,7 @@ fn submit_turn(
     Ok(TurnReceipt {
         generation: receipt.execution_generation.or(session_generation),
         user_row_id: receipt.user_row_id,
+        admission: receipt.queued_admission(prompt),
     })
 }
 
@@ -12627,6 +13526,7 @@ mod tests {
             reasoning_effort_wire: Some("high".to_owned()),
             fast: Some(true),
             service_tier: Some("priority".to_owned()),
+            ..hermes_protocol::SessionInfoLite::default()
         });
         assert_eq!(state.reasoning_effort, "high");
         assert_eq!(state.reasoning_effort_wire, "high");
@@ -14695,6 +15595,462 @@ mod tests {
     }
 
     #[test]
+    fn pending_queue_reconciles_fifo_fences_and_monotonic_status() {
+        let mut state = State::new(Endpoint::default(), None);
+        let rows: Vec<AdmissionStatus> = serde_json::from_value(json!([
+            {"admission_id":"adm-1","status":"queued","text":"first","controls":["steer","replace"],"input_id":"in-1"},
+            {"admission_id":"adm-2","status":"started","text":"running now","steering":true},
+            {"admission_id":"adm-3","status":"unknown","text":"lost","execution_generation":4,
+             "detached_hold":{"first_detected_at":10.0,"check_deadline_at":20.0,"remaining_s":4.5}}
+        ]))
+        .unwrap();
+        state.apply_pending_admissions(
+            &rows,
+            Some(QueueFence {
+                epoch: "e1".to_owned(),
+                sequence: 5,
+            }),
+            Some(true),
+        );
+        assert!(state.queue_held);
+        assert_eq!(state.queued_admissions.len(), 3, "started rows are tracked");
+        let visible = state.visible_queued_admissions();
+        assert_eq!(
+            visible
+                .iter()
+                .map(|e| e.admission_id.as_str())
+                .collect::<Vec<_>>(),
+            ["adm-1", "adm-3"],
+            "started row is not shown in the queue panel"
+        );
+        assert_eq!(visible[0].text, "first");
+        assert!(visible[0].can_replace());
+        assert_eq!(visible[0].controls, ["steer", "replace"]);
+        assert!(visible[1].is_unknown());
+        assert_eq!(
+            visible[1]
+                .detached_hold
+                .as_ref()
+                .map(|hold| hold.remaining_s),
+            Some(4.5)
+        );
+
+        // A delayed snapshot from the same epoch is ignored, including its queue_held.
+        state.apply_pending_admissions(
+            &[],
+            Some(QueueFence {
+                epoch: "e1".to_owned(),
+                sequence: 4,
+            }),
+            Some(false),
+        );
+        assert!(state.queue_held);
+        assert_eq!(state.visible_queued_admissions().len(), 2);
+
+        // A newer snapshot drops absent rows, adds a new row and never regresses unknown to queued.
+        let newer: Vec<AdmissionStatus> = serde_json::from_value(json!([
+            {"admission_id":"adm-1","status":"started","text":"first","input_id":"in-1"},
+            {"admission_id":"adm-3","status":"queued","text":"lost","execution_generation":4},
+            {"admission_id":"adm-4","status":"queued","text":"third","controls":["replace"]}
+        ]))
+        .unwrap();
+        state.apply_pending_admissions(
+            &newer,
+            Some(QueueFence {
+                epoch: "e1".to_owned(),
+                sequence: 6,
+            }),
+            Some(false),
+        );
+        assert!(!state.queue_held);
+        assert!(state.queued_admission("adm-2").is_none());
+        assert_eq!(state.queued_admission("adm-1").unwrap().status, "started");
+        assert_eq!(state.queued_admission("adm-3").unwrap().status, "unknown");
+        assert_eq!(
+            state
+                .visible_queued_admissions()
+                .iter()
+                .map(|e| e.admission_id.as_str())
+                .collect::<Vec<_>>(),
+            ["adm-3", "adm-4"]
+        );
+
+        // A different epoch is a later owner numbering even with a lower sequence.
+        state.apply_pending_admissions(
+            &[],
+            Some(QueueFence {
+                epoch: "e2".to_owned(),
+                sequence: 1,
+            }),
+            None,
+        );
+        assert!(state.queued_admissions.is_empty());
+    }
+
+    #[test]
+    fn late_queue_receipt_does_not_resurrect_removed_admission() {
+        let mut state = State::new(Endpoint::default(), None);
+        let initial: Vec<AdmissionStatus> = serde_json::from_value(json!([
+            {"admission_id":"adm-old","status":"queued","text":"old","sequence":7}
+        ]))
+        .unwrap();
+        state.apply_pending_admissions(
+            &initial,
+            Some(QueueFence {
+                epoch: "e1".to_owned(),
+                sequence: 7,
+            }),
+            Some(false),
+        );
+        assert!(state.queued_admission("adm-old").is_some());
+
+        // A newer snapshot removes the admission.
+        state.apply_pending_admissions(
+            &[],
+            Some(QueueFence {
+                epoch: "e1".to_owned(),
+                sequence: 8,
+            }),
+            Some(false),
+        );
+        assert!(state.queued_admission("adm-old").is_none());
+
+        // The late prompt.submit receipt (older sequence, retired id) must not resurrect it.
+        let late: AdmissionStatus = serde_json::from_value(json!({
+            "admission_id": "adm-old",
+            "status": "queued",
+            "text": "old",
+            "sequence": 7
+        }))
+        .unwrap();
+        state.apply_admission_status(&late, Some("old"));
+        assert!(state.queued_admission("adm-old").is_none());
+
+        // A different id with an older/equal sequence is also ignored while the fence is newer.
+        let stale_other: AdmissionStatus = serde_json::from_value(json!({
+            "admission_id": "adm-ghost",
+            "status": "queued",
+            "text": "ghost",
+            "sequence": 8
+        }))
+        .unwrap();
+        state.apply_admission_status(&stale_other, Some("ghost"));
+        assert!(state.queued_admission("adm-ghost").is_none());
+
+        // A genuinely newer receipt is accepted.
+        let fresh: AdmissionStatus = serde_json::from_value(json!({
+            "admission_id": "adm-fresh",
+            "status": "queued",
+            "text": "fresh",
+            "sequence": 9
+        }))
+        .unwrap();
+        state.apply_admission_status(&fresh, Some("fresh"));
+        assert!(state.queued_admission("adm-fresh").is_some());
+    }
+
+    #[test]
+    fn partial_pending_submissions_merge_without_dropping_rows_and_skip_bad_rows() {
+        let mut state = live_state("rt-1", 2);
+        let initial: Vec<AdmissionStatus> = serde_json::from_value(json!([
+            {"admission_id":"q1","status":"queued","text":"first"},
+            {"admission_id":"q2","status":"queued","text":"second"}
+        ]))
+        .unwrap();
+        state.apply_pending_admissions(
+            &initial,
+            Some(QueueFence {
+                epoch: "e1".to_owned(),
+                sequence: 5,
+            }),
+            Some(false),
+        );
+
+        // pending_submissions is a partial forwarded-owner list: q3 is added, q1/q2 stay, and
+        // one malformed row is skipped without losing the whole array.
+        state.handle_event(GatewayEvent {
+            kind: "session.info".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            replay_epoch: Some("e1".to_owned()),
+            seq: Some(6),
+            payload: json!({
+                "pending_submissions": [
+                    {"admission_id":"q3","status":"queued","text":"third","sequence":6},
+                    "malformed-row"
+                ],
+                "queue_held": false
+            }),
+            ..GatewayEvent::default()
+        });
+        assert!(state.queued_admission("q1").is_some());
+        assert!(state.queued_admission("q2").is_some());
+        assert_eq!(
+            state
+                .queued_admission("q3")
+                .map(|entry| entry.text.as_str()),
+            Some("third")
+        );
+
+        // A full `pending` list still reconciles completely (absent rows leave the queue).
+        state.handle_event(GatewayEvent {
+            kind: "session.info".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            replay_epoch: Some("e1".to_owned()),
+            seq: Some(7),
+            payload: json!({"pending": [{"admission_id":"q3","status":"started","text":"third","sequence":7}]}),
+            ..GatewayEvent::default()
+        });
+        assert!(state.queued_admission("q1").is_none());
+        assert!(state.queued_admission("q2").is_none());
+        assert_eq!(
+            state
+                .queued_admission("q3")
+                .map(|entry| entry.status.as_str()),
+            Some("started")
+        );
+    }
+
+    #[test]
+    fn queue_receipts_merge_monotonically_and_terminal_retires() {
+        let mut state = State::new(Endpoint::default(), None);
+        let receipt: PromptSubmitResult = serde_json::from_value(json!({
+            "admission_id":"adm-r","ref":{"session_id":"s"},"sequence":2,
+            "status":"queued","execution_generation":3
+        }))
+        .unwrap();
+        let admission = receipt
+            .queued_admission("hello queue")
+            .expect("queued admission");
+        state.apply_admission_status(&admission, Some("hello queue"));
+        assert_eq!(state.visible_queued_admissions().len(), 1);
+        assert_eq!(state.queued_admission("adm-r").unwrap().text, "hello queue");
+
+        state.begin_queue_edit("adm-r");
+        assert!(state.queue_edit.is_some());
+        let submission_id = state.queue_edit.as_ref().unwrap().submission_id.clone();
+
+        // An unknown snapshot elevates the status; a late queued receipt cannot regress it.
+        let unknown: Vec<AdmissionStatus> = serde_json::from_value(json!([
+            {"admission_id":"adm-r","status":"unknown","text":"hello queue","execution_generation":5}
+        ]))
+        .unwrap();
+        state.apply_pending_admissions(&unknown, None, None);
+        state.apply_admission_status(&admission, Some("hello queue"));
+        let entry = state.queued_admission("adm-r").unwrap();
+        assert_eq!(entry.status, "unknown");
+        assert_eq!(entry.execution_generation, Some(5));
+        assert!(
+            state
+                .queue_edit
+                .as_ref()
+                .is_some_and(|e| e.submission_id == submission_id)
+        );
+
+        // A terminal receipt retires the row and closes its editor.
+        let terminal: AdmissionStatus = serde_json::from_value(json!({
+            "admission_id":"adm-r","status":"terminal","outcome":"completed"
+        }))
+        .unwrap();
+        state.apply_admission_status(&terminal, Some("hello queue"));
+        assert!(state.queued_admission("adm-r").is_none());
+        assert!(state.queue_edit.is_none());
+    }
+
+    #[test]
+    fn queue_edit_response_applies_after_editor_is_closed() {
+        let mut state = State::new(Endpoint::default(), None);
+        let old: AdmissionStatus = serde_json::from_value(json!({
+            "admission_id": "old-admission",
+            "status": "queued",
+            "text": "old words",
+            "controls": ["replace"],
+            "execution_generation": 3
+        }))
+        .unwrap();
+        state.apply_admission_status(&old, Some("old words"));
+        state.begin_queue_edit("old-admission");
+        let edit = state.queue_edit.clone().expect("queue edit open");
+        state.queue_edit.as_mut().unwrap().draft = TextEdit::new("edited words");
+        // Simulate the user cancelling (or a snapshot closing) the editor before the RPC reply.
+        state.cancel_queue_edit();
+        assert!(state.queue_edit.is_none());
+
+        let fresh: AdmissionStatus = serde_json::from_value(json!({
+            "admission_id": "new-admission",
+            "status": "queued",
+            "text": "edited words",
+            "controls": ["replace"],
+            "execution_generation": 3
+        }))
+        .unwrap();
+        state.apply_queue_edit_outcome(
+            &edit.admission_id,
+            &edit.submission_id,
+            "edited words",
+            Ok(fresh),
+        );
+
+        assert!(state.queued_admission("old-admission").is_none());
+        let new = state
+            .queued_admission("new-admission")
+            .expect("replacement admission recorded");
+        assert_eq!(new.text, "edited words");
+        assert_eq!(new.status, "queued");
+        assert!(state.queue_edit.is_none());
+    }
+
+    #[test]
+    fn resumed_session_and_info_event_restore_and_clear_queue() {
+        let mut state = live_state("rt-1", 2);
+        state.selected = Some("stored-1".to_owned());
+        let snapshot: SessionResumeResult = serde_json::from_value(json!({
+            "session_id":"rt-1",
+            "stored_session_id":"stored-1",
+            "messages":[],
+            "running":true,
+            "execution_generation":2,
+            "revision":1,
+            "replay_epoch":"e1",
+            "last_sequence":7,
+            "queue_held":true,
+            "pending":[
+                {"admission_id":"q1","status":"queued","text":"first follow-up",
+                 "controls":["steer","replace"],"execution_generation":2},
+                {"admission_id":"u1","status":"unknown","text":"lost turn",
+                 "execution_generation":1,
+                 "detached_hold":{"first_detected_at":10.0,"check_deadline_at":20.0,"remaining_s":5.0}}
+            ]
+        }))
+        .unwrap();
+        state.apply_resumed_session(snapshot, "stored-1");
+        assert!(state.queue_held);
+        assert_eq!(
+            state
+                .visible_queued_admissions()
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect::<Vec<_>>(),
+            ["first follow-up", "lost turn"]
+        );
+        assert_eq!(
+            state.queued_admission("q1").unwrap().controls,
+            ["steer", "replace"]
+        );
+
+        // A newer canonical session.info replaces the pending list and releases the hold.
+        state.handle_event(GatewayEvent {
+            kind: "session.info".to_owned(),
+            session_id: Some("rt-1".to_owned()),
+            replay_epoch: Some("e1".to_owned()),
+            seq: Some(8),
+            payload: json!({"pending": [], "queue_held": false}),
+            ..GatewayEvent::default()
+        });
+        assert!(!state.queue_held);
+        assert!(state.queued_admissions.is_empty());
+    }
+
+    #[test]
+    fn queue_edit_cancel_delete_recover_and_hold_actions_in_demo() {
+        let mut state = State::demo_scene("empty");
+        let rows: Vec<AdmissionStatus> = serde_json::from_value(json!([
+            {"admission_id":"q1","status":"queued","text":"first queued","input_id":"in-1",
+             "controls":["replace","steer"]},
+            {"admission_id":"q2","status":"queued","text":"second queued","controls":["replace"]},
+            {"admission_id":"u1","status":"unknown","text":"lost words","execution_generation":4,
+             "detached_hold":{"first_detected_at":1.0,"check_deadline_at":2.0,"remaining_s":3.0}}
+        ]))
+        .unwrap();
+        state.apply_pending_admissions(
+            &rows,
+            Some(QueueFence {
+                epoch: "e".to_owned(),
+                sequence: 1,
+            }),
+            Some(true),
+        );
+        assert!(state.queue_held);
+        assert_eq!(state.visible_queued_admissions().len(), 3);
+
+        // Lost words can be recovered into the composer without discarding the card.
+        state.recover_queued_admission_text("u1");
+        assert_eq!(state.draft.text, "lost words");
+        assert!(state.queued_admission("u1").is_some());
+
+        // Editing a queued row uses a stable submission id; demo save updates the text.
+        state.begin_queue_edit("q1");
+        let edit = state.queue_edit.as_ref().expect("edit open");
+        assert_eq!(edit.admission_id, "q1");
+        assert_eq!(edit.original_text, "first queued");
+        assert_eq!(edit.draft.text, "first queued");
+        assert!(!edit.submission_id.is_empty());
+        state.queue_edit.as_mut().unwrap().draft = TextEdit::new("edited queued");
+        state.save_queue_edit();
+        assert!(state.queue_edit.is_none());
+        assert_eq!(state.queued_admission("q1").unwrap().text, "edited queued");
+        assert!(state.note.as_deref().unwrap_or("").contains("updated"));
+
+        // Empty edits stay in the editor with an error; cancel closes it.
+        state.begin_queue_edit("q2");
+        state.queue_edit.as_mut().unwrap().draft = TextEdit::new("   ");
+        state.save_queue_edit();
+        assert!(state.queue_edit.is_some());
+        assert!(
+            state
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("cannot be empty")
+        );
+        state.cancel_queue_edit();
+        assert!(state.queue_edit.is_none());
+
+        // Unknown rows cannot be replaced; they can be checked, refreshed and discarded.
+        state.begin_queue_edit("u1");
+        assert!(state.queue_edit.is_none());
+        assert!(
+            state
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("no longer be edited")
+        );
+        state.recheck_detached_hold("u1");
+        assert!(state.note.as_deref().unwrap_or("").contains("alive"));
+        state.refresh_queue_admission("q2");
+        assert!(state.note.as_deref().unwrap_or("").contains("still queued"));
+        state.resume_queued_prompts();
+        assert!(!state.queue_held);
+        assert!(state.note.as_deref().unwrap_or("").contains("resumed"));
+
+        state.delete_queued_admission("q2");
+        assert!(state.queued_admission("q2").is_none());
+        state.begin_queue_edit("q1");
+        state.delete_queued_admission("q1");
+        assert!(state.queued_admission("q1").is_none());
+        assert!(state.queue_edit.is_none());
+        state.delete_queued_admission("u1");
+        assert!(state.queued_admission("u1").is_none());
+        assert!(state.note.as_deref().unwrap_or("").contains("acknowledged"));
+
+        // An unknown row without a generation cannot be acknowledged (needs a reopen).
+        let missing: Vec<AdmissionStatus> = serde_json::from_value(json!([
+            {"admission_id":"u2","status":"unknown","text":"no generation"}
+        ]))
+        .unwrap();
+        state.apply_pending_admissions(&missing, None, None);
+        state.delete_queued_admission("u2");
+        assert!(state.queued_admission("u2").is_some());
+        assert!(
+            state
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("no execution generation")
+        );
+    }
+
+    #[test]
     fn canonical_schedule_approval_restores_jobs_why_flags_and_edit_details() {
         let mut state = live_state("rt-1", 2);
         state.handle_event(GatewayEvent {
@@ -14974,6 +16330,56 @@ mod tests {
             "different client seeds must not redial in lockstep"
         );
         assert_ne!(fresh_reconnect_seed(), fresh_reconnect_seed());
+    }
+
+    #[test]
+    fn reconnect_and_reauth_clear_stale_pending_queue() {
+        let rows: Vec<AdmissionStatus> = serde_json::from_value(json!([
+            {"admission_id":"q1","status":"queued","text":"stale","controls":["replace"]},
+            {"admission_id":"q2","status":"unknown","text":"lost","execution_generation":2}
+        ]))
+        .unwrap();
+
+        // Disconnect / failed reconnect clears queue rows and the paused flag.
+        let mut state = live_state("rt-1", 2);
+        state.phase = Phase::Ready;
+        state.selected = Some("stored-1".to_owned());
+        state.apply_pending_admissions(&rows, None, Some(true));
+        state.begin_queue_edit("q1");
+        assert!(!state.queued_admissions.is_empty());
+        assert!(state.queue_held);
+        assert!(state.queue_edit.is_some());
+        state.handle = None;
+        state.handle_notice(Notice::Closed {
+            reason: "socket dropped".to_owned(),
+            code: None,
+        });
+        assert!(state.queued_admissions.is_empty());
+        assert!(!state.queue_held);
+        assert!(state.queue_fence.is_none());
+        assert!(state.queue_edit.is_none());
+
+        // Reauth also drops stale queue state from the expired connection.
+        let mut reauth = State::new(Endpoint::default(), None);
+        reauth.phase = Phase::Ready;
+        reauth.selected = Some("stored-1".to_owned());
+        reauth.apply_pending_admissions(&rows, None, Some(true));
+        assert!(!reauth.queued_admissions.is_empty());
+        let info = RemoteAuthInfo {
+            base_url: "https://gw.example".to_owned(),
+            display_host: "gw.example".to_owned(),
+            auth_required: true,
+            auth_flows: Vec::new(),
+            providers: Vec::new(),
+        };
+        reauth.enter_reauth_required(
+            "https://gw.example".to_owned(),
+            info,
+            "sign-in expired".to_owned(),
+        );
+        assert!(reauth.queued_admissions.is_empty());
+        assert!(!reauth.queue_held);
+        assert!(reauth.queue_edit.is_none());
     }
 
     #[test]

@@ -49,6 +49,14 @@ where
     Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn opt_vec_default<'de, D, T>(deserializer: D) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<Vec<T>>::deserialize(deserializer)
+}
+
 /// Events arrive as a JSON-RPC notification whose params carry this envelope.
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct GatewayEvent {
@@ -908,6 +916,16 @@ pub struct SessionInfoLite {
     pub fast: Option<bool>,
     #[serde(default)]
     pub service_tier: Option<String>,
+    /// Forwarded-owner partial list of pending admissions (canonical snapshots carry `pending`).
+    #[serde(default, deserialize_with = "opt_vec_default")]
+    pub pending_submissions: Option<Vec<AdmissionStatus>>,
+    /// True while a person's Stop holds the queued input until `prompt.resume_queue`.
+    #[serde(default)]
+    pub queue_held: Option<bool>,
+    #[serde(default)]
+    pub replay_epoch: Option<String>,
+    #[serde(default)]
+    pub last_sequence: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -924,6 +942,12 @@ pub struct SessionResumeResult {
     pub messages_omitted: Option<bool>,
     #[serde(default)]
     pub pending_approval: Option<Value>,
+    /// Canonical snapshot's queue of pending admissions in owner FIFO order.
+    #[serde(default, deserialize_with = "opt_vec_default")]
+    pub pending: Option<Vec<AdmissionStatus>>,
+    /// True while a person's Stop holds the queue until `prompt.resume_queue`.
+    #[serde(default)]
+    pub queue_held: Option<bool>,
     #[serde(default)]
     pub execution_generation: Option<i64>,
     /// Canonical snapshots include outstanding approval/clarify prompts and the replay watermark.
@@ -1067,6 +1091,7 @@ impl SessionInfoResult {
             reasoning_effort_wire: self.reasoning_effort_wire.clone(),
             fast: self.fast,
             service_tier: self.service_tier.clone(),
+            ..SessionInfoLite::default()
         };
         (info.model.is_some()
             || info.provider.is_some()
@@ -1200,7 +1225,112 @@ pub struct StoredTranscriptResult {
     pub child_session_id: Option<String>,
 }
 
-/// Result of `prompt.submit`; only the fields Phase 0 acts on are typed.
+/// Session reference carried by canonical admission receipts (`ref` on the wire).
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct AdmissionRef {
+    #[serde(default, deserialize_with = "string_default")]
+    pub profile_id: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub session_id: String,
+}
+
+/// Detached-worker check window on a held/unknown admission: epoch seconds and time left, on the
+/// owner clock. Expiry ends automatic checks, never the hold itself.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq)]
+pub struct DetachedHold {
+    #[serde(default)]
+    pub first_detected_at: f64,
+    #[serde(default)]
+    pub check_deadline_at: f64,
+    #[serde(default)]
+    pub remaining_s: f64,
+}
+
+/// One admission receipt (`prompt.submit`, `prompt.receipt`, `prompt.cancel`,
+/// `prompt.replace_queued`, `prompt.resolve_unknown`) or one pending row from a canonical snapshot
+/// (`session.resume` `pending`, `session.info` `pending_submissions`). Pending rows carry `text`
+/// or `user`, `controls` (`steer`, `replace`), `steering` and an optional `detached_hold`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AdmissionStatus {
+    #[serde(default, deserialize_with = "string_default")]
+    pub admission_id: String,
+    #[serde(default, rename = "ref")]
+    pub session_ref: Option<AdmissionRef>,
+    #[serde(default)]
+    pub sequence: Option<i64>,
+    #[serde(default, deserialize_with = "string_default")]
+    pub status: String,
+    #[serde(default)]
+    pub outcome: Option<String>,
+    #[serde(default)]
+    pub authority_epoch: Option<i64>,
+    #[serde(default)]
+    pub execution_generation: Option<i64>,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub cancelled_input_ids: Vec<String>,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub terminal_input_ids: Vec<String>,
+    /// Pending-row fields.
+    #[serde(default, deserialize_with = "string_default")]
+    pub input_id: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub text: String,
+    /// Forwarded-owner pending projection names the text `user`.
+    #[serde(default, deserialize_with = "string_default")]
+    pub user: String,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub controls: Vec<String>,
+    #[serde(default)]
+    pub steering: Option<bool>,
+    #[serde(default)]
+    pub detached_hold: Option<DetachedHold>,
+    #[serde(default)]
+    pub automation: Option<bool>,
+    #[serde(default)]
+    pub display_kind: Option<String>,
+}
+
+impl AdmissionStatus {
+    pub fn display_text(&self) -> &str {
+        if !self.text.trim().is_empty() {
+            self.text.trim()
+        } else {
+            self.user.trim()
+        }
+    }
+
+    pub fn is_pending(&self) -> bool {
+        matches!(self.status.as_str(), "queued" | "started" | "unknown")
+    }
+
+    pub fn supports_control(&self, control: &str) -> bool {
+        self.controls.iter().any(|item| item == control)
+    }
+}
+
+/// `prompt.receipt`: an `AdmissionStatus` plus optional settled result/usage and steer evidence.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PromptReceiptResult {
+    #[serde(flatten)]
+    pub admission: AdmissionStatus,
+    #[serde(default)]
+    pub result: Option<Value>,
+    #[serde(default)]
+    pub usage: Option<Value>,
+    #[serde(default)]
+    pub steer_evidence: Option<String>,
+}
+
+/// `prompt.recheck_detached_hold`: whether a held execution still looks alive (`alive`, `dead`,
+/// or `unverified`). Never discards or re-runs its input.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PromptRecheckDetachedHoldResult {
+    #[serde(default, deserialize_with = "string_default")]
+    pub status: String,
+}
+
+/// Result of `prompt.submit`: the canonical admission receipt plus the legacy fields older
+/// gateways use (`user_row_id`, `queued`).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct PromptSubmitResult {
     #[serde(default)]
@@ -1209,10 +1339,66 @@ pub struct PromptSubmitResult {
     pub user_row_id: Option<i64>,
     #[serde(default)]
     pub queued: Option<bool>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "string_default_option")]
     pub admission_id: Option<String>,
     #[serde(default)]
     pub execution_generation: Option<i64>,
+    #[serde(default, rename = "ref")]
+    pub session_ref: Option<AdmissionRef>,
+    #[serde(default)]
+    pub sequence: Option<i64>,
+    #[serde(default)]
+    pub outcome: Option<String>,
+    #[serde(default)]
+    pub authority_epoch: Option<i64>,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub cancelled_input_ids: Vec<String>,
+    #[serde(default, deserialize_with = "vec_default")]
+    pub terminal_input_ids: Vec<String>,
+}
+
+fn string_default_option<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::<String>::deserialize(deserializer)?.filter(|value| !value.trim().is_empty()))
+}
+
+impl PromptSubmitResult {
+    /// Canonical pending admission carried by this receipt, when the response names one and its
+    /// status is still pending (`queued`, `started`, `unknown`).
+    pub fn queued_admission(&self, fallback_text: &str) -> Option<AdmissionStatus> {
+        let admission_id = self.admission_id.clone()?;
+        let status = self
+            .status
+            .as_deref()
+            .map(str::trim)
+            .filter(|status| matches!(*status, "queued" | "started" | "unknown"))
+            .unwrap_or_else(|| {
+                if self.queued == Some(true) {
+                    "queued"
+                } else {
+                    ""
+                }
+            });
+        if status.is_empty() {
+            return None;
+        }
+        Some(AdmissionStatus {
+            admission_id,
+            session_ref: self.session_ref.clone(),
+            sequence: self.sequence,
+            status: status.to_owned(),
+            outcome: self.outcome.clone(),
+            authority_epoch: self.authority_epoch,
+            execution_generation: self.execution_generation,
+            cancelled_input_ids: self.cancelled_input_ids.clone(),
+            terminal_input_ids: self.terminal_input_ids.clone(),
+            text: fallback_text.to_owned(),
+            user: fallback_text.to_owned(),
+            ..AdmissionStatus::default()
+        })
+    }
 }
 
 /// One job of a batched scheduled-jobs approval card. `index` is the 1-based number named by the
@@ -1991,6 +2177,106 @@ mod tests {
         request.allow_session = Some(true);
         request.allow_permanent = Some(true);
         assert_eq!(request.offered_choices(), ["once", "deny"]);
+    }
+
+    #[test]
+    fn admission_receipts_and_pending_snapshots_parse() {
+        let status: AdmissionStatus = serde_json::from_str(
+            r#"{"admission_id":"adm-1","ref":{"session_id":"rt-1","profile_id":"/profiles/alpha"},
+                "sequence":4,"status":"unknown","outcome":null,"authority_epoch":2,
+                "execution_generation":7,"input_id":"sub-1","text":"queued words",
+                "controls":["steer","replace"],"detached_hold":{"first_detected_at":10.0,"check_deadline_at":20.0,"remaining_s":5.5}}"#,
+        )
+        .expect("pending admission parses");
+        assert_eq!(status.admission_id, "adm-1");
+        assert_eq!(
+            status.session_ref.as_ref().map(|r| r.session_id.as_str()),
+            Some("rt-1")
+        );
+        assert_eq!(status.sequence, Some(4));
+        assert_eq!(status.execution_generation, Some(7));
+        assert!(status.is_pending());
+        assert!(status.supports_control("replace"));
+        assert_eq!(status.display_text(), "queued words");
+        assert_eq!(
+            status.detached_hold.as_ref().map(|h| h.remaining_s),
+            Some(5.5)
+        );
+
+        let forwarded: AdmissionStatus = serde_json::from_str(
+            r#"{"admission_id":"adm-2","status":"queued","user":"from proxy","input_id":"in-2"}"#,
+        )
+        .expect("forwarded pending row parses");
+        assert_eq!(forwarded.text, "");
+        assert_eq!(forwarded.display_text(), "from proxy");
+
+        let receipt: PromptReceiptResult = serde_json::from_str(
+            r#"{"admission_id":"adm-1","ref":{"session_id":"rt-1"},"sequence":4,"status":"terminal",
+                "outcome":"interrupted","authority_epoch":2,"execution_generation":7,
+                "steer_evidence":"consumed","result":{"text":"done"},"usage":{"input":12}}"#,
+        )
+        .expect("receipt parses");
+        assert_eq!(receipt.admission.status, "terminal");
+        assert_eq!(receipt.admission.outcome.as_deref(), Some("interrupted"));
+        assert_eq!(receipt.steer_evidence.as_deref(), Some("consumed"));
+        assert_eq!(receipt.admission.cancelled_input_ids, Vec::<String>::new());
+
+        let recheck: PromptRecheckDetachedHoldResult =
+            serde_json::from_str(r#"{"status":"alive"}"#).expect("recheck parses");
+        assert_eq!(recheck.status, "alive");
+    }
+
+    #[test]
+    fn prompt_submit_receipt_carries_canonical_admission_and_snapshot_pending() {
+        let result: PromptSubmitResult = serde_json::from_str(
+            r#"{"admission_id":"adm-3","ref":{"session_id":"rt-1","profile_id":"alpha"},
+                "sequence":9,"status":"queued","outcome":null,"authority_epoch":1,
+                "execution_generation":4}"#,
+        )
+        .expect("submit receipt parses");
+        assert_eq!(result.execution_generation, Some(4));
+        let pending = result
+            .queued_admission("queued prompt")
+            .expect("canonical pending admission");
+        assert_eq!(pending.admission_id, "adm-3");
+        assert_eq!(pending.status, "queued");
+        assert_eq!(pending.sequence, Some(9));
+        assert_eq!(pending.display_text(), "queued prompt");
+
+        let terminal: PromptSubmitResult = serde_json::from_str(
+            r#"{"admission_id":"adm-3","status":"terminal","outcome":"completed","ref":{"session_id":"rt-1"}}"#,
+        )
+        .expect("terminal receipt parses");
+        assert!(terminal.queued_admission("x").is_none());
+
+        let legacy: PromptSubmitResult =
+            serde_json::from_str(r#"{"queued":true,"user_row_id":12}"#).expect("legacy parses");
+        assert_eq!(legacy.queued, Some(true));
+        assert!(legacy.queued_admission("x").is_none());
+
+        let snapshot: SessionResumeResult = serde_json::from_str(
+            r#"{"session_id":"rt-1","stored_session_id":"stored-1","messages":[],
+                "running":true,"execution_generation":7,"last_sequence":11,"replay_epoch":"e1",
+                "queue_held":true,"pending":[{"admission_id":"adm-4","status":"queued","text":"later"},
+                {"admission_id":"adm-5","status":"unknown","text":"lost","execution_generation":3}]}"#,
+        )
+        .expect("snapshot pending parses");
+        assert_eq!(snapshot.queue_held, Some(true));
+        let pending = snapshot.pending.expect("pending present");
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].display_text(), "later");
+        assert_eq!(pending[1].execution_generation, Some(3));
+
+        let legacy_snapshot: SessionResumeResult =
+            serde_json::from_str(r#"{"session_id":"rt-1","messages":[]}"#)
+                .expect("legacy snapshot");
+        assert!(legacy_snapshot.pending.is_none());
+        let info: SessionInfoLite = serde_json::from_str(
+            r#"{"model":"m","pending_submissions":[{"admission_id":"a","status":"queued","user":"u"}],"queue_held":false}"#,
+        )
+        .expect("info pending parses");
+        assert_eq!(info.pending_submissions.as_ref().map(Vec::len), Some(1));
+        assert_eq!(info.queue_held, Some(false));
     }
 
     #[test]

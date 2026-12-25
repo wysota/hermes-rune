@@ -515,6 +515,81 @@ pub fn interrupt_params(runtime_session_id: &str, execution_generation: Option<i
     params
 }
 
+/// `prompt.receipt`: current receipt/status of one admission the caller submitted or controls.
+/// `include_result` is omitted when `None` (the canonical optional field).
+pub fn prompt_receipt_params(
+    runtime_session_id: &str,
+    admission_id: &str,
+    include_result: Option<bool>,
+) -> Value {
+    let mut params = json!({
+        "session_id": runtime_session_id,
+        "admission_id": admission_id,
+    });
+    if let Some(include_result) = include_result {
+        params["include_result"] = json!(include_result);
+    }
+    params
+}
+
+/// `prompt.cancel`: retire a queued admission (a started one is interrupted in the same call).
+pub fn prompt_cancel_params(runtime_session_id: &str, admission_id: &str) -> Value {
+    json!({
+        "session_id": runtime_session_id,
+        "admission_id": admission_id,
+    })
+}
+
+/// `prompt.replace_queued`: cancel a still-queued admission and admit the edited prompt as a new
+/// admission at the back of the FIFO, in one write bound to the replaced admission. `submission_id`
+/// is the edit's stable idempotency identity across retries.
+pub fn prompt_replace_queued_params(
+    runtime_session_id: &str,
+    admission_id: &str,
+    submission_id: &str,
+    text: &str,
+) -> Value {
+    json!({
+        "session_id": runtime_session_id,
+        "admission_id": admission_id,
+        "submission_id": submission_id,
+        "text": text,
+    })
+}
+
+/// `prompt.resume_queue`: release queued input a Stop held (`session.interrupt hold_queue`).
+pub fn prompt_resume_queue_params(runtime_session_id: &str) -> Value {
+    json!({"session_id": runtime_session_id})
+}
+
+/// `prompt.resolve_unknown`: acknowledge a turn lost across an owner restart; the FIFO behind it
+/// resumes. Fenced by the unknown admission's execution generation; never requeues its input.
+pub fn prompt_resolve_unknown_params(
+    runtime_session_id: &str,
+    admission_id: &str,
+    execution_generation: i64,
+) -> Value {
+    json!({
+        "session_id": runtime_session_id,
+        "admission_id": admission_id,
+        "execution_generation": execution_generation,
+    })
+}
+
+/// `prompt.recheck_detached_hold`: check a held execution after automatic checks end. Same
+/// generation fence as `prompt.resolve_unknown`; never discards or retries input.
+pub fn prompt_recheck_detached_hold_params(
+    runtime_session_id: &str,
+    admission_id: &str,
+    execution_generation: i64,
+) -> Value {
+    json!({
+        "session_id": runtime_session_id,
+        "admission_id": admission_id,
+        "execution_generation": execution_generation,
+    })
+}
+
 /// `approval.respond` for a canonical `approval.request` event: the prompt id, the generation the
 /// prompt belongs to, and the choice. This is an RPC, not a reply to a server request.
 pub fn approval_respond_params(
@@ -1036,6 +1111,38 @@ mod tests {
         let answered = approval_server_answer("once", Some(&[1, 3]), None);
         assert_eq!(answered, json!({"choice": "once"}));
         assert!(!answered.as_object().unwrap().contains_key("include"));
+    }
+
+    #[test]
+    fn pending_queue_params_match_the_canonical_contract() {
+        assert_eq!(
+            prompt_receipt_params("rt-1", "adm-1", None),
+            json!({"session_id": "rt-1", "admission_id": "adm-1"})
+        );
+        assert_eq!(
+            prompt_receipt_params("rt-1", "adm-1", Some(true)),
+            json!({"session_id": "rt-1", "admission_id": "adm-1", "include_result": true})
+        );
+        assert_eq!(
+            prompt_cancel_params("rt-1", "adm-1"),
+            json!({"session_id": "rt-1", "admission_id": "adm-1"})
+        );
+        assert_eq!(
+            prompt_replace_queued_params("rt-1", "adm-1", "sub-edit", "edited words"),
+            json!({"session_id": "rt-1", "admission_id": "adm-1", "submission_id": "sub-edit", "text": "edited words"})
+        );
+        assert_eq!(
+            prompt_resume_queue_params("rt-1"),
+            json!({"session_id": "rt-1"})
+        );
+        assert_eq!(
+            prompt_resolve_unknown_params("rt-1", "lost", 4),
+            json!({"session_id": "rt-1", "admission_id": "lost", "execution_generation": 4})
+        );
+        assert_eq!(
+            prompt_recheck_detached_hold_params("rt-1", "held", 4),
+            json!({"session_id": "rt-1", "admission_id": "held", "execution_generation": 4})
+        );
         let clarify = clarify_skip_params("rt-1", 3, "prompt-10");
         assert_eq!(
             clarify,

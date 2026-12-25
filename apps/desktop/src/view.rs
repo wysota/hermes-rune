@@ -11297,8 +11297,12 @@ fn composer(state: &State, p: &Palette) -> El {
     if let Some(banner) = whats_new_banner(state, p) {
         column = column.child(banner);
     }
+    if let Some(panel) = queue_panel(state, p) {
+        column = column.child(panel);
+    }
     col()
         .key("composer-area")
+        .instant_changes()
         .w_full()
         .items_center()
         .px(24.0)
@@ -11307,6 +11311,278 @@ fn composer(state: &State, p: &Palette) -> El {
         .fill(p.bg)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
         .child(column.child(shell))
+}
+
+#[derive(Clone, Copy)]
+enum QueueButtonKind {
+    Primary,
+    Secondary,
+    Danger,
+}
+
+fn queue_button(
+    key: String,
+    label: &str,
+    p: &Palette,
+    kind: QueueButtonKind,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let (fill, hover, fg, border) = match kind {
+        QueueButtonKind::Primary => (p.accent, p.accent, p.accent_text, p.accent),
+        QueueButtonKind::Secondary => (p.panel, p.hover, p.text, p.border_soft),
+        QueueButtonKind::Danger => (p.danger_bg, p.danger_bg, p.danger, p.danger),
+    };
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .press_on_return()
+        .h(26.0)
+        .px(9.0)
+        .center()
+        .radius(7.0)
+        .fill(fill)
+        .border(1.0, border)
+        .hover_fill(hover)
+        .press_fill(p.selected)
+        .on_press(move |s: &mut State| on_press(s))
+        .child(text(label).font(SMALL_STRONG).color(fg))
+}
+
+fn queue_panel(state: &State, p: &Palette) -> Option<El> {
+    let visible = state.visible_queued_admissions();
+    if visible.is_empty() && !state.queue_held && state.queue_edit.is_none() {
+        return None;
+    }
+    let has_unknown = visible.iter().any(|entry| entry.is_unknown());
+    let paused = state.queue_held || has_unknown;
+    let count = visible.len();
+    let mut panel = col()
+        .key("queue-panel")
+        .instant_changes()
+        .role("region")
+        .label("Queued messages")
+        .w_full()
+        .gap(6.0)
+        .px(10.0)
+        .py(8.0)
+        .radius(12.0)
+        .fill(p.panel)
+        .border(1.0, if paused { p.warning } else { p.border_soft });
+
+    let mut header = row()
+        .key("queue-header")
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .child(
+            text(if paused {
+                format!("Queue paused ({count})")
+            } else {
+                format!("Queued ({count})")
+            })
+            .key("queue-count")
+            .font(SMALL_STRONG)
+            .color(if paused { p.warning } else { p.text_muted }),
+        );
+    if state.queue_held {
+        header = header.child(queue_button(
+            "queue-resume".to_owned(),
+            "Resume queue",
+            p,
+            QueueButtonKind::Primary,
+            |s: &mut State| s.resume_queued_prompts(),
+        ));
+    }
+    panel = panel.child(header);
+
+    if paused {
+        panel = panel.child(
+            text("Queue paused until you resume or discard the lost turn.")
+                .key("queue-paused")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.warning),
+        );
+    }
+
+    for entry in &visible {
+        let id = entry.admission_id.as_str();
+        let unknown = entry.is_unknown();
+        let preview = if entry.text.trim().is_empty() {
+            "(no text)".to_owned()
+        } else {
+            entry.text.trim().to_owned()
+        };
+        let mut info = row().w_full().items_center().gap(6.0);
+        if unknown {
+            info = info.child(
+                text("Lost turn")
+                    .key(format!("queue-lost-{id}"))
+                    .font(SMALL_STRONG)
+                    .color(p.warning),
+            );
+        }
+        info = info.child(
+            text(preview)
+                .grow(1.0)
+                .min_w(0.0)
+                .truncate()
+                .font(SMALL)
+                .color(if unknown { p.text_muted } else { p.text }),
+        );
+        if let Some(hold) = &entry.detached_hold {
+            info = info.child(
+                text(format!(
+                    "Held execution check in {:.0}s",
+                    hold.remaining_s.max(0.0)
+                ))
+                .key(format!("queue-hold-{id}"))
+                .font(SMALL_REGULAR)
+                .color(p.warning),
+            );
+        }
+        if entry.automation {
+            info = info.child(
+                text("automatic")
+                    .key(format!("queue-auto-{id}"))
+                    .font(CODE_LABEL)
+                    .color(p.text_faint),
+            );
+        }
+
+        let mut actions = row().w_full().items_center().gap(6.0);
+        if unknown && entry.detached_hold.is_some() {
+            let check_id = id.to_owned();
+            actions = actions.child(queue_button(
+                format!("queue-recheck-{id}"),
+                "Check",
+                p,
+                QueueButtonKind::Secondary,
+                move |s: &mut State| s.recheck_detached_hold(&check_id),
+            ));
+        }
+        let recover_id = id.to_owned();
+        actions = actions.child(queue_button(
+            format!("queue-recover-{id}"),
+            "Use text",
+            p,
+            QueueButtonKind::Secondary,
+            move |s: &mut State| s.recover_queued_admission_text(&recover_id),
+        ));
+        let refresh_id = id.to_owned();
+        actions = actions.child(queue_button(
+            format!("queue-refresh-{id}"),
+            "Refresh",
+            p,
+            QueueButtonKind::Secondary,
+            move |s: &mut State| s.refresh_queue_admission(&refresh_id),
+        ));
+        if entry.can_replace() {
+            let edit_id = id.to_owned();
+            actions = actions.child(queue_button(
+                format!("queue-edit-{id}"),
+                "Edit",
+                p,
+                QueueButtonKind::Secondary,
+                move |s: &mut State| s.begin_queue_edit(&edit_id),
+            ));
+        }
+        let delete_id = id.to_owned();
+        actions = actions.child(queue_button(
+            format!("queue-delete-{id}"),
+            if unknown { "Discard" } else { "Delete" },
+            p,
+            if unknown {
+                QueueButtonKind::Danger
+            } else {
+                QueueButtonKind::Secondary
+            },
+            move |s: &mut State| s.delete_queued_admission(&delete_id),
+        ));
+
+        panel = panel.child(
+            col()
+                .key(format!("queue-row-{id}"))
+                .role("listitem")
+                .w_full()
+                .gap(4.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(p.panel_alt)
+                .border(1.0, if unknown { p.warning } else { p.border_soft })
+                .child(info)
+                .child(actions),
+        );
+    }
+
+    if let Some(edit) = state.queue_edit.as_ref() {
+        let editor = col()
+            .key("queue-editor")
+            .w_full()
+            .gap(6.0)
+            .px(8.0)
+            .py(7.0)
+            .radius(8.0)
+            .fill(p.accent_soft)
+            .border(1.0, p.accent)
+            .child(
+                text("Editing queued message — Save moves it to the back of the queue.")
+                    .key("queue-edit-banner")
+                    .w_full()
+                    .wrap()
+                    .font(SMALL_STRONG)
+                    .color(p.accent),
+            )
+            .child(
+                text_input(&edit.draft, TextStyle::new(13.0, 400.0).lh(19.0))
+                    .key("queue-edit-input")
+                    .label("Edit queued message")
+                    .placeholder("Queued message", p.text_faint)
+                    .color(p.text)
+                    .selection_color(p.selection)
+                    .w_full()
+                    .h(38.0)
+                    .px(9.0)
+                    .py(6.0)
+                    .radius(8.0)
+                    .fill(p.panel)
+                    .border(1.0, p.border_soft)
+                    .focus_border(p.accent)
+                    .on_edit(|s: &mut State| {
+                        &mut s
+                            .queue_edit
+                            .as_mut()
+                            .expect("queue editor input only exists while editing a queued message")
+                            .draft
+                    }),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(6.0)
+                    .child(queue_button(
+                        "queue-edit-save".to_owned(),
+                        "Save",
+                        p,
+                        QueueButtonKind::Primary,
+                        |s: &mut State| s.save_queue_edit(),
+                    ))
+                    .child(queue_button(
+                        "queue-edit-cancel".to_owned(),
+                        "Cancel",
+                        p,
+                        QueueButtonKind::Secondary,
+                        |s: &mut State| s.cancel_queue_edit(),
+                    )),
+            );
+        panel = panel.child(editor);
+    }
+    Some(panel)
 }
 
 fn update_banner(state: &State, p: &Palette) -> Option<El> {
