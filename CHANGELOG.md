@@ -11,6 +11,8 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Fixed
 
+- Right-sidebar UI test helper scrolls against the actual `right-sidebar-content` viewport
+  rectangle instead of fixed y bounds, making deterministic interaction checks reliable.
 - Release workflow caches Rust build artifacts (`Swatinem/rust-cache`), disables incremental
   compilation and runs the workspace tests in one locked invocation to shorten setup/test time.
 - Client-owned slash aliases (`/compress`, `/title`, `/fork`, `/new`, `/reset`) now route to the

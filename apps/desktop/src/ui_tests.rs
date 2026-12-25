@@ -4584,22 +4584,49 @@ fn rollback_cancel_escape_and_control_clear_require_confirmation() {
 
 fn scroll_right_sidebar_to(rt: &mut Runtime<State>, key: &str) {
     let mut last_y: Option<i32> = None;
+    let mut stable_inside = 0u8;
     for _ in 0..80 {
-        let Some((_, y)) = rt.find(key) else {
-            panic!("element `{key}` was not found");
-        };
-        if (100.0..=650.0).contains(&y) {
-            return;
+        let elements = rt.elements();
+        let viewport = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some("right-sidebar-content"))
+            .map(|element| element.rect)
+            .unwrap_or([926.0, 92.0, 314.0, 708.0]);
+        let target = elements
+            .iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .map(|element| element.rect)
+            .unwrap_or_else(|| panic!("element `{key}` was not found"));
+        let center_y = target[1] + target[3] * 0.5;
+        let top = viewport[1] + 24.0;
+        let bottom = viewport[1] + viewport[3] - 24.0;
+        let sample = (center_y * 10.0).round() as i32;
+        if center_y >= top && center_y <= bottom {
+            if last_y == Some(sample) {
+                stable_inside += 1;
+                if stable_inside >= 2 {
+                    return;
+                }
+            } else {
+                stable_inside = 0;
+            }
+            last_y = Some(sample);
+            for _ in 0..2 {
+                rt.frame(1.0 / 60.0);
+            }
+            continue;
         }
-        let sample = (y * 10.0).round() as i32;
         if last_y == Some(sample) {
-            // The scroll reached an edge and the element remains visible at the viewport bottom.
+            // The scroll reached its edge; keep the rendered element for the caller's click.
+            for _ in 0..6 {
+                rt.frame(1.0 / 60.0);
+            }
             return;
         }
         last_y = Some(sample);
-        let delta = if y > 650.0 { -180.0 } else { 180.0 };
+        let delta = if center_y > bottom { -180.0 } else { 180.0 };
         rt.wheel(1100.0, 420.0, delta);
-        for _ in 0..3 {
+        for _ in 0..8 {
             rt.frame(1.0 / 60.0);
         }
     }
