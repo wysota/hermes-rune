@@ -20,6 +20,8 @@ GitHub and shown inside the app are extracted from the matching version section.
 - Approval cards render backtick code spans in the description, risk and why lines as inline code
   instead of showing raw backticks. Other text, including links, @-mentions and markup, is shown
   exactly as sent and stays inert.
+- The profile picker sizes its list for the tallest profile row, so the model line of the last
+  profile is no longer cut off; longer lists still scroll.
 - Connection supervision now has one owner per active profile: the desktop app registers its active
   connection with registry supervision explicitly disabled (`register_with_policy` /
   `set_auto_reconnect`), so State's backoff/retry loop and the registry supervisor cannot dial

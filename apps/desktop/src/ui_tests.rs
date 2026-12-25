@@ -8467,3 +8467,53 @@ fn approval_text_renders_inline_code_and_keeps_markup_inert() {
         "approval text must not expose links"
     );
 }
+
+#[test]
+fn profile_picker_rows_fit_inside_the_list_without_clipping() {
+    let rt = runtime_with_size(State::demo_scene("profiles"), true, (1240.0, 800.0));
+    let first = |key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element `{key}`"))
+            .rect
+    };
+    let list = first("profile-list-scroll");
+    let list_bottom = list[1] + list[3];
+    let count = rt.state.profiles.len().min(3);
+    assert!(
+        count >= 3,
+        "the profiles scene should list at least three profiles"
+    );
+    for index in 0..count {
+        let row = first(&format!("profile-option-{index}"));
+        assert!(
+            row[1] >= list[1] - 1.0 && row[1] + row[3] <= list_bottom + 1.0,
+            "profile row {index} is clipped by the picker list: row={row:?} list={list:?}"
+        );
+    }
+}
+
+#[test]
+fn session_menu_stays_inside_the_window_and_flips_when_short() {
+    for (size, label) in [
+        ((1240.0_f32, 800.0_f32), "tall"),
+        ((1024.0, 600.0), "short"),
+    ] {
+        let rt = runtime_with_size(State::demo_scene("session-menu"), true, size);
+        let popup = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("session-menu-popup"))
+            .unwrap_or_else(|| panic!("{label}: session menu is not open"))
+            .rect;
+        assert!(
+            popup[1] >= -1.0,
+            "{label}: menu starts above the window: {popup:?}"
+        );
+        assert!(
+            popup[1] + popup[3] <= size.1 + 1.0,
+            "{label}: menu runs past the window bottom: {popup:?} window={size:?}"
+        );
+    }
+}

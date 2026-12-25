@@ -11518,7 +11518,9 @@ fn profile_picker(state: &State, p: &Palette) -> El {
             });
         rows = rows.child(option);
     }
-    let list_height = ((state.profiles.len().max(1) as f32) * 68.0).clamp(74.0, 360.0);
+    // A profile row is 69-74 px tall (the model line is optional) with 3 px between rows.
+    // Size the list for the tallest row so the last row is not cut off; longer lists scroll.
+    let list_height = ((state.profiles.len().max(1) as f32) * 77.0 - 3.0).clamp(74.0, 360.0);
     col()
         .key("profile-picker")
         .role("dialog")
