@@ -13695,6 +13695,240 @@ fn operations_usage_billing_panel(
     panel
 }
 
+fn log_level_color(level: &str, p: &Palette) -> Color {
+    match level {
+        "debug" => p.text_faint,
+        "warn" => p.warning,
+        "error" => p.danger,
+        "other" => p.text_muted,
+        _ => p.accent,
+    }
+}
+
+fn operations_logs_panel(state: &State, p: &Palette) -> El {
+    let all = state.operations_logs_entries();
+    let filtered = state.visible_operations_logs();
+    let display_limit = if state.operations_logs_show_all {
+        filtered.len()
+    } else {
+        filtered
+            .len()
+            .min(crate::state::OPERATIONS_LOGS_DISPLAY_LIMIT)
+    };
+    let count_text = if filtered.len() != all.len() {
+        if display_limit < filtered.len() {
+            format!(
+                "Showing {} of {} matching entries ({} total)",
+                display_limit,
+                filtered.len(),
+                all.len()
+            )
+        } else {
+            format!("Showing {} of {} entries", filtered.len(), all.len())
+        }
+    } else if display_limit < all.len() {
+        format!("Showing {} of {} entries", display_limit, all.len())
+    } else {
+        format!("{} entries", all.len())
+    };
+    let mut panel = col()
+        .key("operations-logs-panel")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .px(12.0)
+        .py(10.0)
+        .radius(10.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(text("Logs".to_owned()).font(SMALL_STRONG).color(p.text))
+                .child(
+                    text(count_text)
+                        .key("operations-logs-count")
+                        .font(SMALL)
+                        .color(p.text_muted),
+                ),
+        );
+    let mut filters = row()
+        .key("operations-logs-filters")
+        .w_full()
+        .items_center()
+        .flex_wrap()
+        .gap(5.0)
+        .child(text("Level".to_owned()).font(SMALL).color(p.text_muted));
+    for (id, label) in [
+        ("all", "All"),
+        ("debug", "Debug"),
+        ("info", "Info"),
+        ("warn", "Warn"),
+        ("error", "Error"),
+    ] {
+        filters = filters.child(settings_choice_button(
+            &format!("operations-logs-level-{id}"),
+            label,
+            state.operations_logs_level == id,
+            p,
+            move |s| s.set_operations_logs_level(id),
+        ));
+    }
+    let has_filters =
+        state.operations_logs_level != "all" || !state.operations_logs_query.text.trim().is_empty();
+    filters = filters.child(agent_action_button(
+        "operations-logs-clear-filters",
+        "Clear filters",
+        has_filters,
+        p,
+        |s| s.clear_operations_logs_filters(),
+    ));
+    panel = panel.child(filters).child(
+        text_input(
+            &state.operations_logs_query,
+            TextStyle::new(12.0, 400.0).lh(17.0),
+        )
+        .key("operations-logs-filter")
+        .label("Filter logs")
+        .placeholder("Filter by message, source, metadata or time", p.text_faint)
+        .single_line()
+        .color(p.text)
+        .selection_color(p.selection)
+        .w_full()
+        .h(32.0)
+        .px(8.0)
+        .radius(8.0)
+        .fill(p.panel)
+        .border(1.0, p.border_soft)
+        .focus_border(p.accent)
+        .on_edit(|s: &mut State| s.operations_logs_query_mut()),
+    );
+    if all.is_empty() {
+        return panel.child(
+            text("No log entries reported by this gateway.".to_owned())
+                .key("operations-logs-empty")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+    }
+    if filtered.is_empty() {
+        return panel.child(
+            text("No log entries match the current filters.".to_owned())
+                .key("operations-logs-no-match")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        );
+    }
+    let show_all = state.operations_logs_show_all;
+    if filtered.len() > crate::state::OPERATIONS_LOGS_DISPLAY_LIMIT {
+        panel = panel.child(if show_all {
+            agent_action_button(
+                "operations-logs-show-less",
+                "Show fewer entries",
+                true,
+                p,
+                |s| s.set_operations_logs_show_all(false),
+            )
+        } else {
+            agent_action_button(
+                "operations-logs-show-all",
+                &format!("Show all {} entries", filtered.len()),
+                true,
+                p,
+                |s| s.set_operations_logs_show_all(true),
+            )
+        });
+    }
+    for entry in filtered.iter().take(display_limit) {
+        let index = entry.index;
+        let expanded = state.operations_logs_expanded.contains(&index);
+        let level_color = log_level_color(&entry.level, p);
+        let long_message = crate::state::operations_log_message_is_long(&entry.message);
+        let message = crate::state::operations_log_message_display(&entry.message, expanded);
+        let mut header = row()
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .flex_wrap()
+            .gap(7.0)
+            .child(
+                text(entry.level_label.clone())
+                    .key(format!("operations-logs-entry-{index}-level"))
+                    .px(5.0)
+                    .py(1.0)
+                    .radius(4.0)
+                    .fill(p.panel)
+                    .font(CODE_LABEL)
+                    .color(level_color),
+            )
+            .child(
+                text(entry.timestamp.clone().unwrap_or_else(|| "—".to_owned()))
+                    .key(format!("operations-logs-entry-{index}-time"))
+                    .font(CODE_LABEL)
+                    .color(p.text_muted),
+            )
+            .child(
+                text(entry.source.clone().unwrap_or_else(|| "—".to_owned()))
+                    .key(format!("operations-logs-entry-{index}-source"))
+                    .font(SMALL)
+                    .color(p.text_muted),
+            );
+        if long_message {
+            header = header.child(agent_action_button(
+                &format!("operations-logs-expand-{index}"),
+                if expanded { "Show less" } else { "Show more" },
+                true,
+                p,
+                move |s| s.toggle_operations_logs_expanded(index),
+            ));
+        }
+        let mut card = col()
+            .key(format!("operations-logs-entry-{index}"))
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .px(9.0)
+            .py(7.0)
+            .radius(8.0)
+            .fill(p.panel)
+            .border(1.0, p.border_soft)
+            .child(header)
+            .child(
+                text(message)
+                    .key(format!("operations-logs-entry-{index}-message"))
+                    .w_full()
+                    .wrap()
+                    .font(CODE)
+                    .color(p.text)
+                    .selectable(true)
+                    .selection_color(p.selection),
+            );
+        if let Some(metadata) = entry.metadata.as_deref() {
+            card = card.child(
+                text(format!(
+                    "metadata: {}",
+                    crate::state::operations_log_metadata_display(metadata, expanded)
+                ))
+                .key(format!("operations-logs-entry-{index}-metadata"))
+                .w_full()
+                .wrap()
+                .font(CODE_LABEL)
+                .color(p.text_muted)
+                .selectable(true)
+                .selection_color(p.selection),
+            );
+        }
+        panel = panel.child(card);
+    }
+    panel
+}
+
 fn settings_choice_button(
     key: &str,
     label: &str,
@@ -15838,6 +16072,9 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                         crate::state::UsageBillingSections::from_operations_value(data)
                     });
                     body = body.child(operations_usage_billing_panel(&sections, p));
+                }
+                if state.operations_module == hermes_protocol::OperationalModule::Logs {
+                    body = body.child(operations_logs_panel(state, p));
                 }
                 let rendered =
                     serde_json::to_string_pretty(data).unwrap_or_else(|_| data.to_string());

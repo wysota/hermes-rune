@@ -59,6 +59,17 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Dedicated read-only Operations **Logs & maintenance** panel for the `logs` module
+  (`logs.list` via the guarded `request_operation` namespace): normalized log rows with timestamp,
+  color-coded level label, source/logger, message and optional metadata (defensive aliases and
+  plain-string entries), level filters (All/Debug/Info/Warn/Error) plus case-insensitive text
+  filtering over message/source/metadata/time on the displayed page, filtered count, Clear filters,
+  explicit empty/no-match/loading/error states and Refresh. Row display is capped at 25 with
+  Show all/Show fewer, long messages collapse to 220 chars/4 lines and metadata to 600 chars with
+  per-entry Show more/Show less (expanded messages capped at 12,000 chars), and credential-like
+  fields are redacted before display. Includes parser/formatting/filter/redaction tests, demo
+  fixture, `operations-logs` render scene and headless UI tests; existing page-size/Previous/Next
+  pagination is unchanged and the panel performs no writes or maintenance actions.
 - Dedicated Operations **Usage & billing** panel for the `usage_billing` module, sharing the
   Billing & usage fixture and guarded `usage.summary` / `billing.status` / `subscription.status`
   collection (only through `request_operation`): summary cards for input/output/total tokens,

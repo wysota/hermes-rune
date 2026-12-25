@@ -1280,6 +1280,276 @@ pub struct UsageBillingSummary {
     pub subscription_status: Option<String>,
 }
 
+/// Maximum number of log rows shown before the explicit "Show all" expansion.
+pub const OPERATIONS_LOGS_DISPLAY_LIMIT: usize = 25;
+/// Collapsed message preview limits (characters and source lines).
+pub const OPERATIONS_LOGS_PREVIEW_CHARS: usize = 220;
+pub const OPERATIONS_LOGS_PREVIEW_LINES: usize = 4;
+/// Expanded message cap so an unexpectedly huge payload cannot stall the UI.
+pub const OPERATIONS_LOGS_EXPANDED_CHARS: usize = 12_000;
+pub const OPERATIONS_LOGS_METADATA_COLLAPSED_CHARS: usize = 600;
+pub const OPERATIONS_LOGS_METADATA_EXPANDED_CHARS: usize = 2_000;
+/// Safety cap for parsing one `logs.list` answer (the page size itself is already bounded).
+pub const OPERATIONS_LOGS_PARSE_LIMIT: usize = 500;
+
+/// One normalized row of the Operations → Logs panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationsLogEntry {
+    pub index: usize,
+    pub id: Option<String>,
+    pub timestamp: Option<String>,
+    /// Canonical filter class: `debug`, `info`, `warn`, `error` or `other`.
+    pub level: String,
+    /// Display label (uppercase canonical level, or the server's raw level for `other`).
+    pub level_label: String,
+    pub source: Option<String>,
+    pub message: String,
+    pub metadata: Option<String>,
+}
+
+fn log_scalar_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+        Value::Number(number) => Some(number.to_string()),
+        Value::Bool(value) => Some(value.to_string()),
+        Value::Object(map) => {
+            for key in ["display", "iso", "utc", "local", "value", "text", "time"] {
+                if let Some(found) = map.get(key).and_then(log_scalar_text) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn log_field(value: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(found) = value.get(*key)
+            && let Some(text) = log_scalar_text(found)
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
+pub fn normalize_operations_log_level(raw: &str) -> (&'static str, String) {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "" | "info" | "information" | "notice" | "ok" => ("info", "INFO".to_owned()),
+        "debug" | "trace" | "verbose" => ("debug", "DEBUG".to_owned()),
+        "warn" | "warning" => ("warn", "WARN".to_owned()),
+        "error" | "err" | "fatal" | "critical" | "crit" | "panic" => ("error", "ERROR".to_owned()),
+        _ => ("other", trimmed.to_ascii_uppercase()),
+    }
+}
+
+/// Parse `logs.list` payloads defensively into normalized rows. Entries may be objects using
+/// common field aliases (`timestamp`/`time`/`ts`, `level`/`severity`, `source`/`logger`/
+/// `component`, `message`/`msg`/`text`, `metadata`/`meta`/`fields`/`context`) or plain strings.
+pub fn parse_operations_logs(data: &Value) -> Vec<OperationsLogEntry> {
+    let entries = data
+        .get("entries")
+        .or_else(|| data.get("logs"))
+        .or_else(|| data.get("items"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let mut parsed = Vec::new();
+    for (index, item) in entries.iter().take(OPERATIONS_LOGS_PARSE_LIMIT).enumerate() {
+        let entry = match item {
+            Value::String(message) => OperationsLogEntry {
+                index,
+                id: None,
+                timestamp: None,
+                level: "info".to_owned(),
+                level_label: "INFO".to_owned(),
+                source: None,
+                message: message.clone(),
+                metadata: None,
+            },
+            Value::Object(_) => {
+                let raw_level = log_field(item, &["level", "severity", "loglevel", "priority"])
+                    .unwrap_or_default();
+                let (level, level_label) = normalize_operations_log_level(&raw_level);
+                let metadata = ["metadata", "meta", "extra", "fields", "context", "attrs"]
+                    .iter()
+                    .find_map(|key| item.get(*key))
+                    .and_then(|value| match value {
+                        Value::Null => None,
+                        Value::String(text) if text.trim().is_empty() => None,
+                        Value::String(text) => Some(text.trim().to_owned()),
+                        Value::Object(map) if map.is_empty() => None,
+                        Value::Array(items) if items.is_empty() => None,
+                        other => Some(other.to_string()),
+                    });
+                let message = log_field(
+                    item,
+                    &["message", "msg", "text", "event", "detail", "summary"],
+                )
+                .unwrap_or_else(|| {
+                    let compact = item.to_string();
+                    if compact.is_empty() {
+                        "(no message)".to_owned()
+                    } else {
+                        compact
+                    }
+                });
+                OperationsLogEntry {
+                    index,
+                    id: log_field(item, &["id", "entry_id", "log_id"]),
+                    timestamp: log_field(
+                        item,
+                        &[
+                            "timestamp",
+                            "time",
+                            "ts",
+                            "created_at",
+                            "at",
+                            "date",
+                            "time_display",
+                        ],
+                    ),
+                    level: level.to_owned(),
+                    level_label,
+                    source: log_field(
+                        item,
+                        &[
+                            "source",
+                            "logger",
+                            "component",
+                            "channel",
+                            "module",
+                            "name",
+                            "category",
+                        ],
+                    ),
+                    message,
+                    metadata,
+                }
+            }
+            Value::Null => continue,
+            other => OperationsLogEntry {
+                index,
+                id: None,
+                timestamp: None,
+                level: "info".to_owned(),
+                level_label: "INFO".to_owned(),
+                source: None,
+                message: other.to_string(),
+                metadata: None,
+            },
+        };
+        parsed.push(entry);
+    }
+    parsed
+}
+
+/// Filter already-parsed rows by level class (`all`/empty matches everything) and a
+/// case-insensitive text query over message, source, level, timestamp and metadata.
+pub fn filter_operations_logs<'a>(
+    entries: &'a [OperationsLogEntry],
+    level: &str,
+    query: &str,
+) -> Vec<&'a OperationsLogEntry> {
+    let level = level.trim().to_ascii_lowercase();
+    let query = query.trim().to_lowercase();
+    entries
+        .iter()
+        .filter(|entry| {
+            if !level.is_empty() && level != "all" && entry.level != level {
+                return false;
+            }
+            if query.is_empty() {
+                return true;
+            }
+            entry.message.to_lowercase().contains(&query)
+                || entry
+                    .source
+                    .as_deref()
+                    .is_some_and(|source| source.to_lowercase().contains(&query))
+                || entry.level_label.to_lowercase().contains(&query)
+                || entry
+                    .metadata
+                    .as_deref()
+                    .is_some_and(|metadata| metadata.to_lowercase().contains(&query))
+                || entry
+                    .timestamp
+                    .as_deref()
+                    .is_some_and(|timestamp| timestamp.to_lowercase().contains(&query))
+        })
+        .collect()
+}
+
+pub fn operations_log_message_is_long(message: &str) -> bool {
+    message.chars().count() > OPERATIONS_LOGS_PREVIEW_CHARS
+        || message.lines().count() > OPERATIONS_LOGS_PREVIEW_LINES
+}
+
+pub fn operations_log_message_display(message: &str, expanded: bool) -> String {
+    let limit = if expanded {
+        OPERATIONS_LOGS_EXPANDED_CHARS
+    } else {
+        OPERATIONS_LOGS_PREVIEW_CHARS
+    };
+    let mut out = String::new();
+    let mut chars = 0usize;
+    let mut truncated = false;
+    for (line_index, line) in message.lines().enumerate() {
+        if !expanded && line_index >= OPERATIONS_LOGS_PREVIEW_LINES {
+            truncated = true;
+            break;
+        }
+        if line_index > 0 {
+            if chars >= limit {
+                truncated = true;
+                break;
+            }
+            out.push('\n');
+            chars += 1;
+        }
+        for ch in line.chars() {
+            if chars >= limit {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            chars += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if message.is_empty() {
+        return String::new();
+    }
+    if message.starts_with('\n') && !out.starts_with('\n') {
+        out.insert(0, '\n');
+    }
+    if truncated {
+        out.push('…');
+    }
+    out
+}
+
+pub fn operations_log_metadata_display(metadata: &str, expanded: bool) -> String {
+    let limit = if expanded {
+        OPERATIONS_LOGS_METADATA_EXPANDED_CHARS
+    } else {
+        OPERATIONS_LOGS_METADATA_COLLAPSED_CHARS
+    };
+    if metadata.chars().count() <= limit {
+        metadata.to_owned()
+    } else {
+        let mut out: String = metadata.chars().take(limit).collect();
+        out.push('…');
+        out
+    }
+}
+
 pub struct State {
     pub endpoint: Endpoint,
     pub demo: bool,
@@ -1609,6 +1879,11 @@ pub struct State {
     operations_action_seq: u64,
     pub operations_logs_limit: usize,
     pub operations_logs_offset: usize,
+    /// Logs panel filters/expansion (stored in state so re-renders keep user choices).
+    pub operations_logs_level: String,
+    pub operations_logs_query: TextEdit,
+    pub operations_logs_expanded: HashSet<usize>,
+    pub operations_logs_show_all: bool,
     demo_agent_souls: HashMap<String, String>,
     pub avatar_photos: crate::media::MediaStore,
     // ── model / provider picker ─────────────────────────────────────────────────────────────
@@ -2548,6 +2823,10 @@ impl State {
             operations_action_seq: 0,
             operations_logs_limit: hermes_protocol::OPERATION_LOGS_PAGE_SIZES[0],
             operations_logs_offset: 0,
+            operations_logs_level: "all".to_owned(),
+            operations_logs_query: TextEdit::new(""),
+            operations_logs_expanded: HashSet::new(),
+            operations_logs_show_all: false,
             demo_agent_souls: HashMap::new(),
             avatar_photos: crate::media::MediaStore::default(),
             model_providers: Vec::new(),
@@ -3514,6 +3793,7 @@ impl State {
         self.usage_billing = None;
         if module == OperationalModule::Logs {
             self.operations_logs_offset = 0;
+            self.reset_operations_logs_view();
         }
         self.refresh_operations_module();
     }
@@ -3526,6 +3806,10 @@ impl State {
             return;
         }
         self.usage_billing = None;
+        if module == OperationalModule::Logs {
+            self.operations_logs_expanded.clear();
+            self.operations_logs_show_all = false;
+        }
         if self.demo {
             self.operations_loading = false;
             self.operations_error = None;
@@ -3533,9 +3817,42 @@ impl State {
                 OperationalModule::Logs => json!({
                     "module": module.id(),
                     "demo": true,
-                    "entries": [],
+                    "entries": [
+                        {
+                            "id": "log-1",
+                            "timestamp": "2026-12-25T09:00:00Z",
+                            "level": "info",
+                            "logger": "gateway",
+                            "message": "Gateway ready on 127.0.0.1:9119",
+                            "metadata": {"request_id": "req-101", "api_key": "demo-secret-log-key"}
+                        },
+                        {
+                            "id": "log-2",
+                            "timestamp": "2026-12-25T09:00:05Z",
+                            "level": "warning",
+                            "source": "scheduler",
+                            "message": "Slow job tick took 2.4 s",
+                            "metadata": {"job_id": "job-morning", "attempt": 1}
+                        },
+                        {
+                            "id": "log-3",
+                            "timestamp": "2026-12-25T09:00:10Z",
+                            "level": "error",
+                            "component": "worker",
+                            "message": "Task failed after retry: Remote gateway closed the task socket while flushing the final response; verify network reachability and retry the request from the session panel to continue the pending operation without losing the queued prompt.",
+                            "metadata": {"task": "deliver", "session_token": "demo-secret-log-session"}
+                        },
+                        {
+                            "id": "log-4",
+                            "timestamp": "2026-12-25T09:00:12Z",
+                            "level": "debug",
+                            "logger": "approval",
+                            "message": "Policy cache refreshed"
+                        }
+                    ],
                     "limit": self.operations_logs_limit,
                     "offset": self.operations_logs_offset,
+                    "total": 4,
                     "has_more": false
                 }),
                 OperationalModule::Cron => json!({
@@ -3773,6 +4090,69 @@ impl State {
                 self.operations_logs_offset,
             )
         })
+    }
+
+    fn reset_operations_logs_view(&mut self) {
+        self.operations_logs_level = "all".to_owned();
+        self.operations_logs_query = TextEdit::new("");
+        self.operations_logs_expanded.clear();
+        self.operations_logs_show_all = false;
+    }
+
+    /// Normalized log rows currently returned by the module (before panel filters).
+    pub fn operations_logs_entries(&self) -> Vec<OperationsLogEntry> {
+        self.operations_data
+            .as_ref()
+            .map(parse_operations_logs)
+            .unwrap_or_default()
+    }
+
+    /// Filtered log rows for the current level/text filters.
+    pub fn visible_operations_logs(&self) -> Vec<OperationsLogEntry> {
+        let entries = self.operations_logs_entries();
+        filter_operations_logs(
+            &entries,
+            &self.operations_logs_level,
+            &self.operations_logs_query.text,
+        )
+        .into_iter()
+        .cloned()
+        .collect()
+    }
+
+    pub fn set_operations_logs_level(&mut self, level: &str) {
+        let normalized = match level.trim().to_ascii_lowercase().as_str() {
+            "debug" => "debug",
+            "info" => "info",
+            "warn" | "warning" => "warn",
+            "error" => "error",
+            _ => "all",
+        };
+        self.operations_logs_level = normalized.to_owned();
+        self.operations_logs_expanded.clear();
+        self.operations_logs_show_all = false;
+    }
+
+    pub fn operations_logs_query_mut(&mut self) -> &mut TextEdit {
+        self.operations_logs_show_all = false;
+        &mut self.operations_logs_query
+    }
+
+    pub fn clear_operations_logs_filters(&mut self) {
+        self.operations_logs_level = "all".to_owned();
+        self.operations_logs_query = TextEdit::new("");
+        self.operations_logs_expanded.clear();
+        self.operations_logs_show_all = false;
+    }
+
+    pub fn toggle_operations_logs_expanded(&mut self, index: usize) {
+        if !self.operations_logs_expanded.insert(index) {
+            self.operations_logs_expanded.remove(&index);
+        }
+    }
+
+    pub fn set_operations_logs_show_all(&mut self, show: bool) {
+        self.operations_logs_show_all = show;
     }
 
     pub fn set_operations_logs_limit(&mut self, limit: usize) {
@@ -18963,6 +19343,15 @@ impl State {
             state.set_settings_section(SettingsSection::Operations);
             state.select_operations_module(OperationalModule::UsageBilling);
         }
+        if name == "operations-logs" {
+            state.selected = Some("demo-rust".to_owned());
+            state.title = "Logs & maintenance operations demo".to_owned();
+            state.timeline = demo_timeline();
+            state.draft = TextEdit::new("Explain the approval bridge");
+            state.settings_open = true;
+            state.set_settings_section(SettingsSection::Operations);
+            state.select_operations_module(OperationalModule::Logs);
+        }
         if name == "palette" || name == "palette-light" {
             state.selected = Some("demo-rust".to_owned());
             state.title = "Command palette demo".to_owned();
@@ -22283,6 +22672,150 @@ mod tests {
         assert_eq!(jobs[1]["state"], "paused");
         let rendered = data.to_string();
         assert!(!rendered.contains("demo-secret"), "{rendered}");
+    }
+
+    #[test]
+    fn operations_logs_parser_formats_levels_filters_and_expands_messages() {
+        let data = json!({
+            "entries": [
+                {
+                    "id": "1",
+                    "timestamp": "2026-12-25T09:00:00Z",
+                    "severity": "warning",
+                    "logger": "scheduler",
+                    "message": "Slow tick",
+                    "metadata": {"job": "j1", "attempt": 2}
+                },
+                "plain log line",
+                {
+                    "time": {"display": "09:00:10"},
+                    "level": "ERROR",
+                    "component": "worker",
+                    "msg": "line one\nline two\nline three\nline four\nline five",
+                    "context": {"task": "deliver"}
+                },
+                {
+                    "severity": "trace",
+                    "source": "core",
+                    "text": "debug detail"
+                },
+                {
+                    "level": "notice",
+                    "message": "notice text"
+                }
+            ]
+        });
+        let entries = parse_operations_logs(&data);
+        assert_eq!(entries.len(), 5);
+        assert_eq!(entries[0].level, "warn");
+        assert_eq!(entries[0].level_label, "WARN");
+        assert_eq!(
+            entries[0].timestamp.as_deref(),
+            Some("2026-12-25T09:00:00Z")
+        );
+        assert_eq!(entries[0].source.as_deref(), Some("scheduler"));
+        assert_eq!(entries[0].message, "Slow tick");
+        assert!(
+            entries[0]
+                .metadata
+                .as_deref()
+                .is_some_and(|meta| meta.contains("j1"))
+        );
+        assert_eq!(entries[1].message, "plain log line");
+        assert_eq!(entries[1].level, "info");
+        assert_eq!(entries[2].level, "error");
+        assert_eq!(entries[2].level_label, "ERROR");
+        assert_eq!(entries[2].timestamp.as_deref(), Some("09:00:10"));
+        assert_eq!(entries[2].source.as_deref(), Some("worker"));
+        assert!(operations_log_message_is_long(&entries[2].message));
+        let collapsed = operations_log_message_display(&entries[2].message, false);
+        assert!(collapsed.contains("line one"), "{collapsed}");
+        assert!(!collapsed.contains("line five"), "{collapsed}");
+        assert!(collapsed.ends_with('…'), "{collapsed}");
+        let expanded = operations_log_message_display(&entries[2].message, true);
+        assert!(expanded.contains("line five"), "{expanded}");
+        assert!(!expanded.ends_with('…'), "{expanded}");
+        assert_eq!(entries[3].level, "debug");
+        assert_eq!(entries[4].level, "info");
+        assert_eq!(
+            normalize_operations_log_level("custom"),
+            ("other", "CUSTOM".to_owned())
+        );
+
+        assert_eq!(filter_operations_logs(&entries, "warn", "").len(), 1);
+        assert_eq!(filter_operations_logs(&entries, "error", "").len(), 1);
+        assert_eq!(filter_operations_logs(&entries, "all", "slow").len(), 1);
+        assert_eq!(
+            filter_operations_logs(&entries, "all", "SCHEDULER").len(),
+            1
+        );
+        assert_eq!(filter_operations_logs(&entries, "all", "j1").len(), 1);
+        assert_eq!(
+            filter_operations_logs(&entries, "all", "line five").len(),
+            1
+        );
+        assert!(filter_operations_logs(&entries, "all", "no-match").is_empty());
+        let long_meta = "m".repeat(OPERATIONS_LOGS_METADATA_COLLAPSED_CHARS + 50);
+        assert!(
+            operations_log_metadata_display(&long_meta, false)
+                .chars()
+                .count()
+                <= OPERATIONS_LOGS_METADATA_COLLAPSED_CHARS + 1
+        );
+        assert_eq!(operations_log_metadata_display(&long_meta, true), long_meta);
+    }
+
+    #[test]
+    fn operations_logs_demo_fixture_redacts_filters_and_resets_expansion() {
+        let mut state = State::demo_scene("empty");
+        state.select_operations_module(OperationalModule::Logs);
+        assert!(!state.operations_loading);
+        assert!(state.operations_error.is_none());
+        let entries = state.operations_logs_entries();
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].level, "info");
+        assert_eq!(entries[1].level, "warn");
+        assert_eq!(entries[2].level, "error");
+        assert_eq!(entries[3].level, "debug");
+        assert!(
+            entries[0]
+                .metadata
+                .as_deref()
+                .is_some_and(|meta| meta.contains("••••"))
+        );
+        assert!(
+            entries[2]
+                .metadata
+                .as_deref()
+                .is_some_and(|meta| meta.contains("••••"))
+        );
+        let rendered = state.operations_data.as_ref().unwrap().to_string();
+        assert!(!rendered.contains("demo-secret"), "{rendered}");
+        assert_eq!(state.visible_operations_logs().len(), 4);
+
+        state.set_operations_logs_level("error");
+        let filtered = state.visible_operations_logs();
+        assert_eq!(filtered.len(), 1);
+        assert!(filtered[0].message.contains("Task failed"));
+        state.set_operations_logs_level("all");
+        state.operations_logs_query_mut().insert("scheduler");
+        let filtered = state.visible_operations_logs();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].source.as_deref(), Some("scheduler"));
+        state.clear_operations_logs_filters();
+        assert_eq!(state.operations_logs_level, "all");
+        assert!(state.operations_logs_query.text.is_empty());
+        assert_eq!(state.visible_operations_logs().len(), 4);
+
+        state.toggle_operations_logs_expanded(2);
+        assert!(state.operations_logs_expanded.contains(&2));
+        state.toggle_operations_logs_expanded(2);
+        assert!(!state.operations_logs_expanded.contains(&2));
+        state.toggle_operations_logs_expanded(2);
+        state.set_operations_logs_show_all(true);
+        state.refresh_operations_module();
+        assert!(state.operations_logs_expanded.is_empty());
+        assert!(!state.operations_logs_show_all);
     }
 
     #[test]

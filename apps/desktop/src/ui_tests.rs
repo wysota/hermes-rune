@@ -1066,6 +1066,215 @@ fn operations_cron_panel_renders_schedule_jobs_and_empty_state() {
 }
 
 #[test]
+fn operations_logs_panel_renders_filters_entries_expansion_and_states() {
+    use crate::state::SettingsSection;
+    use hermes_protocol::OperationalModule;
+
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.set_settings_section(SettingsSection::Operations);
+    state.select_operations_module(OperationalModule::Logs);
+    let mut rt = runtime_with_size(state, true, (1240.0, 2600.0));
+    for key in [
+        "operations-module-logs",
+        "operations-refresh",
+        "operations-logs-panel",
+        "operations-logs-count",
+        "operations-logs-filters",
+        "operations-logs-level-all",
+        "operations-logs-level-debug",
+        "operations-logs-level-info",
+        "operations-logs-level-warn",
+        "operations-logs-level-error",
+        "operations-logs-filter",
+        "operations-logs-clear-filters",
+        "operations-logs-entry-0",
+        "operations-logs-entry-0-level",
+        "operations-logs-entry-0-time",
+        "operations-logs-entry-0-source",
+        "operations-logs-entry-0-message",
+        "operations-logs-entry-0-metadata",
+        "operations-logs-entry-1",
+        "operations-logs-entry-2",
+        "operations-logs-entry-2-level",
+        "operations-logs-entry-2-message",
+        "operations-logs-entry-2-metadata",
+        "operations-logs-expand-2",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    let texts = |rt: &Runtime<State>| {
+        rt.elements()
+            .iter()
+            .filter_map(|element| element.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let message_text = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .iter()
+            .filter(|element| element.key.as_deref() == Some(key))
+            .find_map(|element| element.text.clone())
+            .unwrap_or_default()
+    };
+    let rendered = texts(&rt);
+    assert!(rendered.contains("4 entries"), "{rendered}");
+    assert!(rendered.contains("2026-12-25T09:00:00Z"), "{rendered}");
+    assert!(rendered.contains("scheduler"), "{rendered}");
+    assert!(rendered.contains("Slow job tick took 2.4 s"), "{rendered}");
+    assert!(rendered.contains("WARN"), "{rendered}");
+    assert!(rendered.contains("ERROR"), "{rendered}");
+    assert!(rendered.contains("••••"), "{rendered}");
+    assert!(rendered.contains("Task failed after retry"), "{rendered}");
+    assert!(
+        !rendered.contains("demo-secret"),
+        "logs panel leaked redacted fields: {rendered}"
+    );
+    assert!(!message_text(&rt, "operations-logs-entry-2-message").contains("queued prompt."));
+    click(&mut rt, "operations-logs-expand-2");
+    assert!(rt.state.operations_logs_expanded.contains(&2));
+    assert!(message_text(&rt, "operations-logs-entry-2-message").contains("queued prompt."));
+    assert!(rt.find("operations-logs-expand-2").is_some());
+    click(&mut rt, "operations-logs-expand-2");
+    assert!(!rt.state.operations_logs_expanded.contains(&2));
+    assert!(!message_text(&rt, "operations-logs-entry-2-message").contains("queued prompt."));
+
+    click(&mut rt, "operations-logs-level-error");
+    assert_eq!(rt.state.operations_logs_level, "error");
+    let filtered = texts(&rt);
+    assert!(filtered.contains("Showing 1 of 4 entries"), "{filtered}");
+    assert!(rt.find("operations-logs-entry-2").is_some());
+    assert!(rt.find("operations-logs-entry-1").is_none());
+    assert!(rt.find("operations-logs-entry-0").is_none());
+
+    click(&mut rt, "operations-logs-level-all");
+    rt.update(|s, tx| {
+        s.operations_logs_query = rune::TextEdit::new("scheduler");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    let query = texts(&rt);
+    assert!(query.contains("Showing 1 of 4 entries"), "{query}");
+    assert!(rt.find("operations-logs-entry-1").is_some());
+    assert!(rt.find("operations-logs-entry-0").is_none());
+    assert!(message_text(&rt, "operations-logs-entry-1-message").contains("Slow job tick"));
+    click(&mut rt, "operations-logs-clear-filters");
+    assert_eq!(rt.state.operations_logs_level, "all");
+    assert!(rt.state.operations_logs_query.text.is_empty());
+    assert!(texts(&rt).contains("4 entries"));
+    assert!(rt.find("operations-logs-entry-0").is_some());
+
+    rt.update(|s, tx| {
+        s.operations_logs_query = rune::TextEdit::new("no-such-log-entry");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("operations-logs-no-match").is_some());
+
+    rt.update(|s, tx| {
+        s.operations_data = Some(json!({"entries": []}));
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("operations-logs-empty").is_some());
+
+    let mut loading = State::demo_scene("empty");
+    loading.settings_open = true;
+    loading.settings_section = SettingsSection::Operations;
+    loading.operations_module = OperationalModule::Logs;
+    loading.operations_loading = true;
+    let rt = runtime(loading, true);
+    assert!(rt.find("operations-refresh").is_some());
+    assert!(rt.find("operations-loading").is_some());
+
+    let mut failed = State::demo_scene("empty");
+    failed.settings_open = true;
+    failed.settings_section = SettingsSection::Operations;
+    failed.operations_module = OperationalModule::Logs;
+    failed.operations_error = Some("logs refused".to_owned());
+    let rt = runtime(failed, true);
+    assert!(rt.find("operations-error").is_some());
+    let failed_text = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(failed_text.contains("logs refused"), "{failed_text}");
+}
+
+#[test]
+fn operations_logs_panel_limits_rows_and_expands_long_messages() {
+    use crate::state::SettingsSection;
+    use hermes_protocol::OperationalModule;
+
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.set_settings_section(SettingsSection::Operations);
+    state.select_operations_module(OperationalModule::Logs);
+    let entries: Vec<serde_json::Value> = (0..30)
+        .map(|index| {
+            let message = if index == 0 {
+                format!("START-MARKER-{}TAIL-MARKER", "x".repeat(300))
+            } else {
+                format!("log entry {index}")
+            };
+            json!({
+                "id": format!("entry-{index}"),
+                "timestamp": format!("2026-12-25T09:00:{index:02}Z"),
+                "level": "info",
+                "source": "test",
+                "message": message
+            })
+        })
+        .collect();
+    state.operations_data = Some(json!({ "entries": entries, "limit": 50, "offset": 0 }));
+    let mut rt = runtime_with_size(state, true, (1240.0, 5000.0));
+    assert!(rt.find("operations-logs-entry-0").is_some());
+    assert!(rt.find("operations-logs-entry-24").is_some());
+    assert!(rt.find("operations-logs-entry-25").is_none());
+    assert!(rt.find("operations-logs-show-all").is_some());
+    let texts = |rt: &Runtime<State>| {
+        rt.elements()
+            .iter()
+            .filter_map(|element| element.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let message_text = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .iter()
+            .filter(|element| element.key.as_deref() == Some(key))
+            .find_map(|element| element.text.clone())
+            .unwrap_or_default()
+    };
+    let rendered = texts(&rt);
+    assert!(rendered.contains("Showing 25 of 30 entries"), "{rendered}");
+    assert!(!message_text(&rt, "operations-logs-entry-0-message").contains("TAIL-MARKER"));
+    assert!(rt.find("operations-logs-expand-0").is_some());
+    click(&mut rt, "operations-logs-expand-0");
+    assert!(message_text(&rt, "operations-logs-entry-0-message").contains("TAIL-MARKER"));
+    click(&mut rt, "operations-logs-show-all");
+    assert!(rt.find("operations-logs-entry-25").is_some());
+    assert!(rt.find("operations-logs-entry-29").is_some());
+    assert!(rt.find("operations-logs-show-less").is_some());
+    assert!(texts(&rt).contains("30 entries"));
+    click(&mut rt, "operations-logs-show-less");
+    assert!(!rt.state.operations_logs_show_all);
+    assert!(rt.find("operations-logs-entry-25").is_none());
+
+    rt.update(|s, tx| {
+        s.operations_logs_query = rune::TextEdit::new("TAIL-MARKER");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    let filtered = texts(&rt);
+    assert!(filtered.contains("Showing 1 of 30 entries"), "{filtered}");
+    assert!(message_text(&rt, "operations-logs-entry-0-message").contains("TAIL-MARKER"));
+    assert!(!message_text(&rt, "operations-logs-entry-1-message").contains("log entry 1"));
+}
+
+#[test]
 fn operations_usage_billing_panel_renders_summary_sections_and_states() {
     use crate::state::{SettingsSection, UsageBillingSectionState, UsageBillingSections};
     use hermes_protocol::OperationalModule;

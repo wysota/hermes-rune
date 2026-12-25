@@ -370,6 +370,9 @@ fn main() {
             ("operations-usage-billing", |s| {
                 *s = State::demo_scene("operations-usage-billing")
             }),
+            ("operations-logs", |s| {
+                *s = State::demo_scene("operations-logs")
+            }),
         ],
         on_key: Some(on_key),
         ..AppSpec::new(
