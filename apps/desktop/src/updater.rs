@@ -187,7 +187,7 @@ fn linux_config(
     config: &UpdaterConfig,
     allow_local: bool,
 ) -> rune_update::linux::LinuxUpdateConfig {
-    let linux = rune_update::linux::LinuxUpdateConfig::from_updater(config)
+    rune_update::linux::LinuxUpdateConfig::from_updater(config)
         .with_package_name(APP_SLUG)
         .with_wm_class(BUNDLE_ID)
         .with_url_scheme(APP_SLUG)
@@ -195,8 +195,7 @@ fn linux_config(
         .with_version_banner_prefix(APP_SLUG)
         .with_forbidden_data_dirs(vec![".hermes".to_owned()])
         .with_legacy_xdg_data_app_dir(format!("{APP_SLUG}-app"))
-        .with_allow_local_channel(allow_local);
-    linux
+        .with_allow_local_channel(allow_local)
 }
 
 fn make_feed(config: &UpdaterConfig) -> Arc<dyn rune_update::feed::Feed> {
@@ -438,10 +437,10 @@ impl Updater {
 
     pub fn set_auto_check_pref(&mut self, enabled: bool) {
         self.auto_check = enabled;
-        if let Some(running) = &self.running {
-            if let Ok(mut service) = running.service.lock() {
-                service.set_auto_check_enabled(enabled);
-            }
+        if let Some(running) = &self.running
+            && let Ok(mut service) = running.service.lock()
+        {
+            service.set_auto_check_enabled(enabled);
         }
     }
 
@@ -878,9 +877,11 @@ mod tests {
 
     #[test]
     fn fetched_release_notes_override_fallbacks_only_for_the_requested_version() {
-        let mut updater = Updater::default();
-        updater.notes_version = Some("0.2.0".to_owned());
-        updater.notes_loading = true;
+        let mut updater = Updater {
+            notes_version: Some("0.2.0".to_owned()),
+            notes_loading: true,
+            ..Updater::default()
+        };
         assert!(updater.release_notes_loading("0.2.0"));
         updater.receive_release_notes("0.2.0", Some("### Added\n- Notes".to_owned()));
         assert_eq!(

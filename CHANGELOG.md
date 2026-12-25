@@ -11,6 +11,10 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Fixed
 
+- Right-sidebar session controls now expose the previously unwired actions: steer a live
+  subagent, refresh session controls, show the session workspace diff, and move the session
+  workspace directory; queue edits detect unchanged text without sending an RPC. Clippy cleanup
+  removes all workspace warnings and `scripts/phase0-check.sh` now runs clippy with `-D warnings`.
 - Client-owned slash commands (`/help`, `/undo`, `/retry`, `/branch`, `/compact`, `/rename`,
   `/archive`, `/delete`) run locally before `slash.exec` again, matching v0.1.1 and the gateway's
   desktop-owned command parity instead of relying on a method-not-found fallback.

@@ -1879,9 +1879,10 @@ impl CommandsCatalogResult {
                 return;
             }
             let kind = self.commands.get(&text).map(|meta| {
-                if meta.slash_exec == Some(true) {
-                    "command".to_owned()
-                } else if meta.desktop.is_some() || meta.argument_mode.is_some() {
+                if meta.slash_exec == Some(true)
+                    || meta.desktop.is_some()
+                    || meta.argument_mode.is_some()
+                {
                     "command".to_owned()
                 } else {
                     "skill".to_owned()

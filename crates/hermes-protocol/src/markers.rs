@@ -100,12 +100,11 @@ fn strip_generated_source(text: &str, source: &str) -> String {
     while !rest.is_empty() {
         if let Some(hit) = rest.find('!')
             && rest[hit..].starts_with("![")
+            && let Some(end) = consume_markdown_image(&rest[hit..], source)
         {
-            if let Some(end) = consume_markdown_image(&rest[hit..], source) {
-                out.push_str(&rest[..hit]);
-                rest = &rest[hit + end..];
-                continue;
-            }
+            out.push_str(&rest[..hit]);
+            rest = &rest[hit + end..];
+            continue;
         }
         if let Some(hit) = rest.find('[')
             && let Some(end) = consume_media_link(&rest[hit..], &encoded, source)
@@ -168,7 +167,7 @@ fn consume_media_link(text: &str, encoded: &str, source: &str) -> Option<usize> 
     let href = text[target_start..close].trim();
     let decoded = href
         .strip_prefix("#media:")
-        .map(|value| percent_decode(value))
+        .map(percent_decode)
         .or_else(|| {
             href.strip_prefix("#preview/")
                 .or_else(|| href.strip_prefix("#preview:"))
@@ -203,12 +202,13 @@ fn percent_decode(value: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
-                out.push(byte);
-                index += 3;
-                continue;
-            }
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16)
+        {
+            out.push(byte);
+            index += 3;
+            continue;
         }
         out.push(bytes[index]);
         index += 1;
@@ -528,9 +528,7 @@ fn json_image_close(text: &str) -> Option<usize> {
         let rest = &text[quote + 1..];
         let mut seen_braces = 0;
         for (offset, ch) in rest.char_indices() {
-            if ch == '{' {
-                seen_braces += 1;
-            } else if ch == '}' {
+            if matches!(ch, '{' | '}') {
                 seen_braces += 1;
             }
             if seen_braces == 2 {
@@ -719,21 +717,21 @@ pub fn parse_system_marker(text: &str) -> Option<SystemMarker> {
             });
         }
     }
-    if let Some(rest) = trimmed.strip_prefix("steer:") {
-        if !rest.trim().is_empty() {
-            return Some(SystemMarker::Steer {
-                text: rest.trim().to_owned(),
-            });
-        }
+    if let Some(rest) = trimmed.strip_prefix("steer:")
+        && !rest.trim().is_empty()
+    {
+        return Some(SystemMarker::Steer {
+            text: rest.trim().to_owned(),
+        });
     }
-    if let Some(rest) = trimmed.strip_prefix("review:") {
-        if !rest.trim().is_empty() {
-            let (label, detail) = rest.split_once(':').unwrap_or((rest, ""));
-            return Some(SystemMarker::Review {
-                label: label.trim().to_owned(),
-                detail: detail.trim().to_owned(),
-            });
-        }
+    if let Some(rest) = trimmed.strip_prefix("review:")
+        && !rest.trim().is_empty()
+    {
+        let (label, detail) = rest.split_once(':').unwrap_or((rest, ""));
+        return Some(SystemMarker::Review {
+            label: label.trim().to_owned(),
+            detail: detail.trim().to_owned(),
+        });
     }
     None
 }
@@ -842,22 +840,21 @@ pub fn async_result_body(content: &str) -> Option<String> {
                 bodies.push(body.trim().to_owned());
             }
         }
-    } else if content.starts_with("Cron job ") {
-        if let Some(index) = content
+    } else if content.starts_with("Cron job ")
+        && let Some(index) = content
             .lines()
             .position(|line| line == "--- JOB OUTPUT ---")
-        {
-            let body = content
-                .lines()
-                .skip(index + 1)
-                .filter(|line| {
-                    !line.starts_with("Full live transcript (complete tool/assistant trace):")
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            if !body.trim().is_empty() {
-                bodies.push(body.trim().to_owned());
-            }
+    {
+        let body = content
+            .lines()
+            .skip(index + 1)
+            .filter(|line| {
+                !line.starts_with("Full live transcript (complete tool/assistant trace):")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !body.trim().is_empty() {
+            bodies.push(body.trim().to_owned());
         }
     }
     if bodies.is_empty() {
@@ -924,7 +921,7 @@ mod tests {
         let parsed = parse_user_prompt(&raw);
         assert_eq!(parsed.text, "describe this thanks");
         assert_eq!(parsed.attachments, ["attached image"]);
-        assert_eq!(parsed.previews, [data.clone()]);
+        assert_eq!(parsed.previews, std::slice::from_ref(&data));
         let bare = parse_user_prompt(&format!("look {data} now"));
         assert_eq!(bare.text, "look  now");
         assert_eq!(bare.previews.len(), 1);

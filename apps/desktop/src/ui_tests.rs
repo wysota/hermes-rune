@@ -4349,17 +4349,58 @@ fn right_sidebar_shows_subagents_controls_and_rollbacks() {
         "subagent-row-sa-1",
         "subagent-tail-sa-1",
         "subagent-interrupt-sa-1",
+        "subagent-steer-input-sa-1",
+        "subagent-steer-sa-1",
         "right-sidebar-control",
+        "right-sidebar-refresh-control",
         "control-goal-pause",
         "control-loop-pause",
         "control-heartbeat-pause",
         "right-sidebar-rollbacks",
+        "right-sidebar-session-diff",
+        "workspace-move-input",
+        "workspace-move-submit",
         "rollback-row-abc123",
         "rollback-diff-abc123",
         "rollback-restore-abc123",
     ] {
         assert!(rt.find(key).is_some(), "missing `{key}`");
     }
+
+    rt.update(|s, tx| {
+        s.subagent_steer_draft_mut("sa-1").text = "focus on tests".to_owned();
+        s.workspace_move_draft = rune::TextEdit::new("/repo/app");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    scroll_right_sidebar_to(&mut rt, "subagent-steer-sa-1");
+    click(&mut rt, "subagent-steer-sa-1");
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("steer queued for sa-1")),
+        "unexpected note: {:?}",
+        rt.state.note
+    );
+    scroll_right_sidebar_to(&mut rt, "right-sidebar-session-diff");
+    click(&mut rt, "right-sidebar-session-diff");
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("no workspace diff"))
+    );
+    scroll_right_sidebar_to(&mut rt, "workspace-move-submit");
+    click(&mut rt, "workspace-move-submit");
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .is_some_and(|note| note.contains("workspace moved to /repo/app")),
+        "unexpected note: {:?}",
+        rt.state.note
+    );
 
     scroll_right_sidebar_to(&mut rt, "subagent-tail-sa-1");
     click(&mut rt, "subagent-tail-sa-1");
@@ -4542,14 +4583,21 @@ fn rollback_cancel_escape_and_control_clear_require_confirmation() {
 }
 
 fn scroll_right_sidebar_to(rt: &mut Runtime<State>, key: &str) {
+    let mut last_y: Option<i32> = None;
     for _ in 0..80 {
         let Some((_, y)) = rt.find(key) else {
             panic!("element `{key}` was not found");
         };
-        if (100.0..=780.0).contains(&y) {
+        if (100.0..=650.0).contains(&y) {
             return;
         }
-        let delta = if y > 780.0 { -180.0 } else { 180.0 };
+        let sample = (y * 10.0).round() as i32;
+        if last_y == Some(sample) {
+            // The scroll reached an edge and the element remains visible at the viewport bottom.
+            return;
+        }
+        last_y = Some(sample);
+        let delta = if y > 650.0 { -180.0 } else { 180.0 };
         rt.wheel(1100.0, 420.0, delta);
         for _ in 0..3 {
             rt.frame(1.0 / 60.0);

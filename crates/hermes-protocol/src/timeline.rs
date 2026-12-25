@@ -120,6 +120,8 @@ pub struct ToolGroup {
     pub running: bool,
 }
 
+type MissingUserRow = (String, Vec<String>, Vec<String>, Option<i64>, Option<f64>);
+
 /// One conversation's rendered timeline plus the delivery cursor for the in-flight reply.
 #[derive(Debug, Clone, Default)]
 pub struct Timeline {
@@ -743,8 +745,7 @@ impl Timeline {
         messages: &[TranscriptMessage],
         insert_at: Option<usize>,
     ) -> bool {
-        let mut missing: Vec<(String, Vec<String>, Vec<String>, Option<i64>, Option<f64>)> =
-            Vec::new();
+        let mut missing: Vec<MissingUserRow> = Vec::new();
         for message in messages {
             if message.role != "user"
                 || matches!(
@@ -809,10 +810,13 @@ impl Timeline {
         if missing.is_empty() {
             return false;
         }
-        let mut index = insert_at
+        let start = insert_at
             .unwrap_or(self.entries.len())
             .min(self.entries.len());
-        for (text, attachments, previews, row_id, timestamp) in missing {
+        for (offset, (text, attachments, previews, row_id, timestamp)) in
+            missing.into_iter().enumerate()
+        {
+            let index = start + offset;
             let id = self.next_id("user");
             let mut entry = Entry::chat(id, EntryRole::User, text, timestamp);
             entry.row_id = row_id;
@@ -829,7 +833,6 @@ impl Timeline {
             {
                 *reasoning += 1;
             }
-            index += 1;
         }
         true
     }

@@ -644,7 +644,7 @@ impl SignInState {
     pub fn supports_native_oauth(&self) -> bool {
         self.auth_flows
             .iter()
-            .any(|flow| flow.trim().to_ascii_lowercase() == "native_pkce")
+            .any(|flow| flow.trim().eq_ignore_ascii_case("native_pkce"))
     }
 
     pub fn ready_to_submit(&self) -> bool {
@@ -998,6 +998,7 @@ pub struct State {
     pub subagents: Option<SubagentListResult>,
     pub subagent_tail: Option<SubagentTailResult>,
     pub subagent_error: Option<String>,
+    subagent_steer_drafts: HashMap<String, TextEdit>,
     pub session_control: Option<SessionControlSnapshot>,
     pub session_control_error: Option<String>,
     pub rollbacks: Option<RollbackListResult>,
@@ -1014,6 +1015,7 @@ pub struct State {
     pub rollback_session_diff: Option<RollbackSessionDiffResult>,
     pub rollback_error: Option<String>,
     pub workspace_move: Option<SessionWorkspaceMoveResult>,
+    pub workspace_move_draft: TextEdit,
     pub pending_clarify: Option<PendingClarify>,
     pending_clarifies: VecDeque<PendingClarify>,
     clarify_drafts: HashMap<String, TextEdit>,
@@ -1223,6 +1225,28 @@ pub struct State {
     session_action_seq: u64,
 }
 
+/// Run a non-local slash command on the gateway: `slash.exec` first, then `command.dispatch`
+/// for older gateways that only implement the legacy executor.
+fn run_gateway_slash_command(
+    client: &GatewayClient,
+    runtime: &str,
+    command: &str,
+) -> Result<SlashExecResult, ProtocolError> {
+    match client.request("slash.exec", slash_exec_params(runtime, command)) {
+        Ok(value) => parse_value::<SlashExecResult>(value, "slash.exec"),
+        Err(error) if error.is_method_not_found() => {
+            let (name, arg) = State::split_slash_command(command);
+            client
+                .request(
+                    "command.dispatch",
+                    command_dispatch_params(name, arg, Some(runtime)),
+                )
+                .and_then(|value| parse_value::<SlashExecResult>(value, "command.dispatch"))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Base reconnect delay before per-attempt deterministic jitter.
 fn reconnect_base_delay_ms(attempt: u32) -> u64 {
     match attempt {
@@ -1331,6 +1355,7 @@ impl State {
             subagents: None,
             subagent_tail: None,
             subagent_error: None,
+            subagent_steer_drafts: HashMap::new(),
             session_control: None,
             session_control_error: None,
             rollbacks: None,
@@ -1342,6 +1367,7 @@ impl State {
             rollback_session_diff: None,
             rollback_error: None,
             workspace_move: None,
+            workspace_move_draft: TextEdit::new(""),
             pending_clarify: None,
             pending_clarifies: VecDeque::new(),
             clarify_drafts: HashMap::new(),
@@ -8792,11 +8818,7 @@ impl State {
     }
 
     pub fn close_completions(&mut self) {
-        if self.completion.open || !self.completion.items.is_empty() {
-            self.completion = ComposerCompletion::default();
-        } else {
-            self.completion = ComposerCompletion::default();
-        }
+        self.completion = ComposerCompletion::default();
         self.completion_seq = self.completion_seq.wrapping_add(1);
     }
 
@@ -8870,23 +8892,24 @@ impl State {
             self.completion = next;
             return;
         }
-        if trigger == CompletionTrigger::Slash && query == "/" {
-            if let Some(catalog) = &self.command_catalog {
-                next.items = catalog
-                    .entries()
-                    .into_iter()
-                    .map(|entry| CompletionItem {
-                        text: entry.text.clone(),
-                        display: entry.text,
-                        meta: entry.meta,
-                        kind: entry.kind,
-                    })
-                    .collect();
-                next.replace_from = Some(1);
-                next.loading = false;
-                self.completion = next;
-                return;
-            }
+        if trigger == CompletionTrigger::Slash
+            && query == "/"
+            && let Some(catalog) = &self.command_catalog
+        {
+            next.items = catalog
+                .entries()
+                .into_iter()
+                .map(|entry| CompletionItem {
+                    text: entry.text.clone(),
+                    display: entry.text,
+                    meta: entry.meta,
+                    kind: entry.kind,
+                })
+                .collect();
+            next.replace_from = Some(1);
+            next.loading = false;
+            self.completion = next;
+            return;
         }
         let Some(client) = self.client.clone() else {
             next.loading = false;
@@ -9215,23 +9238,7 @@ impl State {
         self.slash_expected_draft = self.draft.text.clone();
         self.note = Some(format!("Running {}…", clip(&command, 48)));
         let _ = rune::task::spawn("hermes slash command", move || {
-            let result = (|| -> Result<SlashExecResult, ProtocolError> {
-                match client.request("slash.exec", slash_exec_params(&runtime, &command)) {
-                    Ok(value) => parse_value::<SlashExecResult>(value, "slash.exec"),
-                    Err(error) if error.is_method_not_found() => {
-                        let (name, arg) = State::split_slash_command(&command);
-                        client
-                            .request(
-                                "command.dispatch",
-                                command_dispatch_params(name, arg, Some(runtime.as_str())),
-                            )
-                            .and_then(|value| {
-                                parse_value::<SlashExecResult>(value, "command.dispatch")
-                            })
-                    }
-                    Err(error) => Err(error),
-                }
-            })();
+            let result = run_gateway_slash_command(&client, &runtime, &command);
             handle.update(move |s, tx| {
                 if s.connect_gen != generation || s.history_seq != view_seq {
                     return;
@@ -10268,6 +10275,12 @@ impl State {
             self.error = Some("Queued message cannot be empty.".to_owned());
             return;
         }
+        if text == edit.original_text.trim() {
+            self.queue_edit = None;
+            self.note = Some("Queued message unchanged.".to_owned());
+            self.error = None;
+            return;
+        }
         if self.demo {
             if let Some(entry) = self
                 .queued_admissions
@@ -10723,6 +10736,7 @@ impl State {
         self.subagents = None;
         self.subagent_tail = None;
         self.subagent_error = None;
+        self.subagent_steer_drafts.clear();
         self.session_control = None;
         self.session_control_error = None;
         self.rollbacks = None;
@@ -10958,6 +10972,31 @@ impl State {
                 tx.instant();
             });
         });
+    }
+
+    pub fn subagent_steer_draft(&self, subagent_id: &str) -> Option<&TextEdit> {
+        self.subagent_steer_drafts.get(subagent_id)
+    }
+
+    pub fn subagent_steer_draft_mut(&mut self, subagent_id: &str) -> &mut TextEdit {
+        self.subagent_steer_drafts
+            .entry(subagent_id.to_owned())
+            .or_insert_with(|| TextEdit::new(""))
+    }
+
+    /// Submit the per-subagent steer draft from the sidebar input.
+    pub fn submit_subagent_steer(&mut self, subagent_id: &str) {
+        let text = self
+            .subagent_steer_drafts
+            .get(subagent_id)
+            .map(|draft| draft.text.clone())
+            .unwrap_or_default();
+        self.steer_subagent(subagent_id, &text);
+        if self.subagent_error.is_none()
+            && let Some(draft) = self.subagent_steer_drafts.get_mut(subagent_id)
+        {
+            draft.clear();
+        }
     }
 
     pub fn steer_subagent(&mut self, subagent_id: &str, text: &str) {
@@ -11956,7 +11995,7 @@ impl State {
                     .map(|_| ())
             };
             let pending = retry;
-            let _ = handle.update(move |s, tx| {
+            handle.update(move |s, tx| {
                 s.apply_clarify_answer_outcome(
                     &runtime_for_ui,
                     selected_for_ui.as_deref(),
@@ -14780,7 +14819,7 @@ mod tests {
             std::process::id()
         ));
         std::fs::write(&path, include_bytes!("../../../fixtures/demo-cat.png")).unwrap();
-        state.add_attachment_paths(&[path.clone()]);
+        state.add_attachment_paths(std::slice::from_ref(&path));
         let _ = std::fs::remove_file(&path);
         assert_eq!(state.attachments.len(), 1);
         assert_eq!(state.attachments[0].kind, AttachmentKind::Image);
@@ -15145,7 +15184,7 @@ mod tests {
             .iter()
             .map(|entry| entry.text.as_str())
             .collect();
-        assert!(texts.iter().any(|text| *text == "gateway says hi"));
+        assert!(texts.contains(&"gateway says hi"));
         assert!(texts.iter().any(|text| text.contains("check this")));
 
         exec.apply_slash_result(SlashExecResult {
@@ -16489,7 +16528,7 @@ mod tests {
         .unwrap()]);
         let entry = &state.timeline.entries()[0];
         assert_eq!(entry.text, "restored image");
-        assert_eq!(entry.attachment_previews, [data.clone()]);
+        assert_eq!(entry.attachment_previews, std::slice::from_ref(&data));
         state.sync_media();
         match state.media.get(&data) {
             Some(crate::media::MediaEntry {
@@ -17193,6 +17232,12 @@ mod tests {
         assert_eq!(edit.original_text, "first queued");
         assert_eq!(edit.draft.text, "first queued");
         assert!(!edit.submission_id.is_empty());
+        // Saving an unchanged text closes the editor without sending an RPC.
+        state.save_queue_edit();
+        assert!(state.queue_edit.is_none());
+        assert_eq!(state.queued_admission("q1").unwrap().text, "first queued");
+        assert!(state.note.as_deref().unwrap_or("").contains("unchanged"));
+        state.begin_queue_edit("q1");
         state.queue_edit.as_mut().unwrap().draft = TextEdit::new("edited queued");
         state.save_queue_edit();
         assert!(state.queue_edit.is_none());
@@ -19164,7 +19209,7 @@ mod tests {
         });
         // refresh_sessions bumps the sequence only once it can request; either way the event
         // was not dropped by the transcript filter (no panic and title state remains).
-        assert!(state.sessions_seq == before || state.sessions_seq > before);
+        assert!(state.sessions_seq >= before);
 
         // A transcript event for another session is still ignored.
         state.timeline = Timeline::new();
@@ -19289,11 +19334,7 @@ mod tests {
                 json!({"jsonrpc":"2.0","id":info["id"],"result":{"connection":"A"}}),
             )
             .await;
-            while let Ok(Some(Ok(Message::Close(_)))) =
-                tokio::time::timeout(Duration::from_secs(5), ws.next()).await
-            {
-                break;
-            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
         });
         let server_b = tokio::spawn(async move {
             let (stream, _) = listener_b.accept().await.unwrap();
@@ -19307,11 +19348,7 @@ mod tests {
                 json!({"jsonrpc":"2.0","id":info["id"],"result":{"connection":"B"}}),
             )
             .await;
-            while let Ok(Some(Ok(Message::Close(_)))) =
-                tokio::time::timeout(Duration::from_secs(5), ws.next()).await
-            {
-                break;
-            }
+            let _ = tokio::time::timeout(Duration::from_secs(5), ws.next()).await;
         });
 
         let mut state = State::new(Endpoint::default(), None);

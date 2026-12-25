@@ -299,10 +299,10 @@ pub fn server_request_answer(method: &str, input: &str, cancelled: bool) -> Valu
                 return json!({});
             }
             let trimmed = input.trim();
-            if trimmed.starts_with('{') {
-                if let Ok(Value::Object(object)) = serde_json::from_str::<Value>(trimmed) {
-                    return Value::Object(object);
-                }
+            if trimmed.starts_with('{')
+                && let Ok(Value::Object(object)) = serde_json::from_str::<Value>(trimmed)
+            {
+                return Value::Object(object);
             }
             json!({"said": input})
         }

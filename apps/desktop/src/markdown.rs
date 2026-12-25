@@ -699,15 +699,15 @@ fn strip_citations_in_prose(
                 continue;
             }
         }
-        if ch == '[' {
-            if let Some((id_part, end)) = numeric_citation_at(&chars, index) {
-                let keep = id_part.split(',').all(|id| source_ids.contains(id.trim()));
-                if keep {
-                    out.extend(&chars[index..end]);
-                }
-                index = end;
-                continue;
+        if ch == '['
+            && let Some((id_part, end)) = numeric_citation_at(&chars, index)
+        {
+            let keep = id_part.split(',').all(|id| source_ids.contains(id.trim()));
+            if keep {
+                out.extend(&chars[index..end]);
             }
+            index = end;
+            continue;
         }
         out.push(ch);
         index += 1;
@@ -755,25 +755,25 @@ fn numeric_citation_at(chars: &[char], start: usize) -> Option<(String, usize)> 
 fn parse_preview_line(trimmed: &str) -> Option<Block> {
     let trimmed = trimmed.trim();
     // `[Preview: label](#preview/...)` as a whole line.
-    if let Some(rest) = trimmed.strip_prefix("[Preview:") {
-        if let Some((label, target)) = rest.split_once("](#preview") {
-            let target = target.trim_end_matches(')').trim();
-            let target = target
-                .strip_prefix(':')
-                .or_else(|| target.strip_prefix('/'))
-                .unwrap_or(target);
-            let decoded = percent_decode(target);
-            let label = label.trim().to_owned();
-            return Some(Block::Preview {
-                label: if label.is_empty() {
-                    crate::media::display_name(&decoded)
-                } else {
-                    label
-                },
-                target: decoded,
-                height: None,
-            });
-        }
+    if let Some(rest) = trimmed.strip_prefix("[Preview:")
+        && let Some((label, target)) = rest.split_once("](#preview")
+    {
+        let target = target.trim_end_matches(')').trim();
+        let target = target
+            .strip_prefix(':')
+            .or_else(|| target.strip_prefix('/'))
+            .unwrap_or(target);
+        let decoded = percent_decode(target);
+        let label = label.trim().to_owned();
+        return Some(Block::Preview {
+            label: if label.is_empty() {
+                crate::media::display_name(&decoded)
+            } else {
+                label
+            },
+            target: decoded,
+            height: None,
+        });
     }
     if let Some(attrs) = trimmed.strip_prefix("::preview") {
         let attrs_text = attrs.trim();
@@ -1025,12 +1025,13 @@ pub(crate) fn percent_decode(value: &str) -> String {
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;
     while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            if let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
-                out.push(byte);
-                index += 3;
-                continue;
-            }
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16)
+        {
+            out.push(byte);
+            index += 3;
+            continue;
         }
         out.push(bytes[index]);
         index += 1;
@@ -1584,19 +1585,19 @@ fn parse_canonical_directive(rest: &str) -> Option<(String, String, String, usiz
     }
     let mut consumed = 1 + type_len + 1 + close + 1;
     let mut label = value.clone();
-    if let Some(attr_rest) = after_open[close + 1..].strip_prefix('{') {
-        if let Some(end) = attr_rest.find('}') {
-            let attrs = &attr_rest[..end];
-            for pair in attrs.split_whitespace() {
-                if let Some(name) = pair.strip_prefix("name=") {
-                    let name = name.trim_matches(['"', '\'']);
-                    if !name.is_empty() {
-                        label = name.to_owned();
-                    }
+    if let Some(attr_rest) = after_open[close + 1..].strip_prefix('{')
+        && let Some(end) = attr_rest.find('}')
+    {
+        let attrs = &attr_rest[..end];
+        for pair in attrs.split_whitespace() {
+            if let Some(name) = pair.strip_prefix("name=") {
+                let name = name.trim_matches(['"', '\'']);
+                if !name.is_empty() {
+                    label = name.to_owned();
                 }
             }
-            consumed += 1 + end + 1;
         }
+        consumed += 1 + end + 1;
     }
     Some((kind.to_owned(), value, label, consumed))
 }

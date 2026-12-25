@@ -14,6 +14,9 @@ fi
 echo "==> cargo fmt --check"
 "$CARGO" fmt --all -- --check
 
+echo "==> cargo clippy (workspace, all targets, warnings as errors)"
+"$CARGO" clippy --workspace --all-targets -- -D warnings
+
 echo "==> protocol tests (unit + live-socket mock gateway)"
 "$CARGO" test -p hermes-protocol
 

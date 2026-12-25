@@ -115,7 +115,7 @@ hermes-rune --demo
 - **Attachments:** use **+ Attach**, drag files onto the window, or paste images/files. Files are uploaded when you send the message.
 - **Models:** use the model pill in the composer to pick a provider/model, and the options pill beside it for **Thinking**, **Fast** and **Effort**. Switching a guarded or expensive model asks for confirmation.
 - **Message actions:** copy replies; edit the latest user message or regenerate the latest assistant reply.
-- **Session insights:** the right sidebar's Agent tab includes session usage/context breakdown, live subagents (tail/interrupt), goal/loop/heartbeat controls, and repository checkpoints (list, diff, restore) loaded from the gateway. Refresh loads `session.usage`, `session.stats`, `session.account_usage`, `session.context_breakdown`, `subagent.list`, `session.control.read` and `rollback.list`; unavailable methods on older gateways are skipped.
+- **Session insights:** the right sidebar's Agent tab includes session usage/context breakdown, live subagents (tail, steer and interrupt), goal/loop/heartbeat controls with a Control refresh action, workspace directory move, and repository checkpoints (list, diff, session diff, restore) loaded from the gateway. Refresh loads `session.usage`, `session.stats`, `session.account_usage`, `session.context_breakdown`, `subagent.list`, `session.control.read` and `rollback.list`; unavailable methods on older gateways are skipped.
 - **Queue and recovery:** while a turn is running, **Queue** submits a follow-up to the gateway's FIFO queue. The queue panel above the composer shows pending follow-ups and lets you **Edit** (saved through `prompt.replace_queued` with a stable idempotency id), **Delete** (`prompt.cancel`), recover the text to composer, or check a held turn. A turn lost across an owner restart (`unknown`) is acknowledged with **Discard** (`prompt.resolve_unknown`) or recovered with **Use text**; a detached worker hold can be checked with `prompt.recheck_detached_hold`, and a queue paused by Stop is released with **Resume queue** (`prompt.resume_queue`).
 - **Approvals:** approval cards show the command or target, the policy `why`, one-time/session/permanent choices (honoring `smart_denied` and permanent-allow flags), and a checklist for batched scheduled jobs whose kept indices are sent as `include`. Command edits on the card are local copies for pasting into the composer; the gateway always runs the original requested command.
 - **Other gateway prompts:** server→client requests beyond approvals render as cards with the request purpose, details and an optional value field. Secret, sudo, vault, setup, plugin, connection and theme requests are answered on the socket that sent them with their documented result shapes or a skip/decline; unknown request types are rejected with JSON-RPC `-32601` so the gateway never hangs.
@@ -184,8 +184,9 @@ cargo run -p hermes-rune -- --demo
 # Optimized build for daily use
 cargo run --release -p hermes-rune
 
-# Tests and formatting
+# Tests, formatting and lint
 cargo fmt --all -- --check
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test -p hermes-protocol
 cargo test -p hermes-rune
 ```

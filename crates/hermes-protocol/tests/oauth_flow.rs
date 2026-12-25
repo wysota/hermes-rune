@@ -498,7 +498,7 @@ fn loopback_rejects_error_callback_and_honours_cancel_and_timeout() {
         .wait_for_code(Duration::from_millis(0), &cancel)
         .expect_err("zero timeout stops");
     assert_eq!(error, LoopbackError::TimedOut);
-    assert_eq!(cancel.load(Ordering::Relaxed), false);
+    assert!(!cancel.load(Ordering::Relaxed));
 }
 
 #[test]

@@ -588,7 +588,7 @@ fn format_count(value: i64) -> String {
     let digits = value.unsigned_abs().to_string();
     let mut out = String::new();
     for (index, ch) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index) % 3 == 0 {
+        if index > 0 && (digits.len() - index).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
@@ -913,6 +913,10 @@ fn right_sidebar_subagents_section(state: &State, p: &Palette) -> El {
                 }
                 let tail_id = id.clone();
                 let interrupt_id = id.clone();
+                let empty_steer = TextEdit::new("");
+                let steer_draft = state.subagent_steer_draft(&id).unwrap_or(&empty_steer);
+                let steer_edit_id = id.clone();
+                let steer_button_id = id.clone();
                 section = section.child(
                     sidebar_card(format!("subagent-row-{id}"), p)
                         .child(
@@ -968,6 +972,36 @@ fn right_sidebar_subagents_section(state: &State, p: &Palette) -> El {
                                     .on_press(
                                         move |s: &mut State| s.interrupt_subagent(&interrupt_id),
                                     ),
+                                ),
+                        )
+                        .child(
+                            row()
+                                .w_full()
+                                .items_center()
+                                .gap(4.0)
+                                .child(
+                                    text_input(steer_draft, TextStyle::new(11.0, 400.0).lh(15.0))
+                                        .key(format!("subagent-steer-input-{id}"))
+                                        .label(format!("Steer message for {id}"))
+                                        .placeholder("Steer this subagent…", p.text_faint)
+                                        .color(p.text)
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .min_h(28.0)
+                                        .px(7.0)
+                                        .py(4.0)
+                                        .radius(7.0)
+                                        .fill(p.panel)
+                                        .border(1.0, p.border_soft)
+                                        .on_edit(move |s: &mut State| {
+                                            s.subagent_steer_draft_mut(&steer_edit_id)
+                                        }),
+                                )
+                                .child(
+                                    mini_action_button(&format!("subagent-steer-{id}"), "Steer", p)
+                                        .on_press(move |s: &mut State| {
+                                            s.submit_subagent_steer(&steer_button_id)
+                                        }),
                                 ),
                         ),
                 );
@@ -1069,7 +1103,18 @@ fn status_text(status: &str) -> &str {
 }
 
 fn right_sidebar_control_section(state: &State, p: &Palette) -> El {
-    let mut section = sidebar_section("right-sidebar-control", "Control", p);
+    let mut section = col()
+        .key("right-sidebar-control")
+        .w_full()
+        .gap(6.0)
+        .pt(16.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
+        .child(
+            sidebar_section_header("right-sidebar-control-header", "Control", p).child(
+                mini_action_button("right-sidebar-refresh-control", "Refresh", p)
+                    .on_press(|s: &mut State| s.refresh_session_control()),
+            ),
+        );
     if let Some(error) = state.session_control_error.as_deref() {
         section = section.child(
             text(error.to_owned())
@@ -1330,17 +1375,71 @@ fn right_sidebar_control_section(state: &State, p: &Palette) -> El {
 }
 
 fn right_sidebar_rollbacks_section(state: &State, p: &Palette) -> El {
-    let header = sidebar_section_header("right-sidebar-rollbacks-header", "Rollbacks", p).child(
-        mini_action_button("right-sidebar-refresh-rollbacks", "Refresh", p)
-            .on_press(|s: &mut State| s.refresh_rollbacks()),
-    );
+    let header = sidebar_section_header("right-sidebar-rollbacks-header", "Rollbacks", p)
+        .child(
+            mini_action_button("right-sidebar-session-diff", "Session diff", p)
+                .on_press(|s: &mut State| s.refresh_rollback_session_diff()),
+        )
+        .child(
+            mini_action_button("right-sidebar-refresh-rollbacks", "Refresh", p)
+                .on_press(|s: &mut State| s.refresh_rollbacks()),
+        );
     let mut section = col()
         .key("right-sidebar-rollbacks")
         .w_full()
         .gap(6.0)
         .pt(16.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], p.border_soft)
-        .child(header);
+        .child(header)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(4.0)
+                .child(
+                    text_input(
+                        &state.workspace_move_draft,
+                        TextStyle::new(11.0, 400.0).lh(15.0),
+                    )
+                    .key("workspace-move-input")
+                    .label("Session workspace directory")
+                    .placeholder("Move workspace to…", p.text_faint)
+                    .color(p.text)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .min_h(28.0)
+                    .px(7.0)
+                    .py(4.0)
+                    .radius(7.0)
+                    .fill(p.panel_alt)
+                    .border(1.0, p.border_soft)
+                    .on_edit(|s: &mut State| &mut s.workspace_move_draft),
+                )
+                .child(
+                    mini_action_button("workspace-move-submit", "Move", p).on_press(
+                        |s: &mut State| {
+                            let cwd = s.workspace_move_draft.text.clone();
+                            s.move_session_workspace(&cwd);
+                        },
+                    ),
+                ),
+        );
+    if let Some(moved) = state.workspace_move.as_ref() {
+        let detail = match moved.git_repo_root.as_deref() {
+            Some(root) if !root.trim().is_empty() => {
+                format!("Workspace: {} (repo {})", moved.cwd, root.trim())
+            }
+            _ => format!("Workspace: {}", moved.cwd),
+        };
+        section = section.child(
+            text(detail)
+                .key("workspace-move-result")
+                .w_full()
+                .wrap()
+                .font(SMALL_REGULAR)
+                .color(p.text_muted),
+        );
+    }
     if let Some(error) = state.rollback_error.as_deref() {
         section = section.child(
             text(error.to_owned())
@@ -1490,6 +1589,56 @@ fn right_sidebar_rollbacks_section(state: &State, p: &Palette) -> El {
                 .color(p.text)
                 .selectable(true),
         );
+        section = section.child(diff_view);
+    }
+    if let Some(diff) = state.rollback_session_diff.as_ref() {
+        let mut diff_view = col()
+            .key("rollback-session-diff-view")
+            .w_full()
+            .min_w(0.0)
+            .gap(4.0)
+            .px(8.0)
+            .py(6.0)
+            .radius(8.0)
+            .fill(p.code_bg)
+            .border(1.0, p.border_soft)
+            .child(
+                text(if !diff.enabled {
+                    "Session diff unavailable: checkpoints are disabled.".to_owned()
+                } else if let Some(error) = diff.error.as_deref().filter(|e| !e.trim().is_empty()) {
+                    format!("Session diff failed: {}", error.trim())
+                } else if diff.empty || (diff.stat.trim().is_empty() && diff.diff.trim().is_empty())
+                {
+                    "No session workspace changes.".to_owned()
+                } else {
+                    format!("Session diff · {} lines", diff.diff_lines)
+                })
+                .w_full()
+                .wrap()
+                .font(CODE_LABEL)
+                .color(p.text_muted),
+            );
+        if !diff.stat.trim().is_empty() {
+            diff_view = diff_view.child(
+                text(clip(&diff.stat, 1200))
+                    .w_full()
+                    .wrap()
+                    .font(CODE)
+                    .color(p.text_muted)
+                    .selectable(true),
+            );
+        }
+        if !diff.diff.trim().is_empty() {
+            diff_view = diff_view.child(
+                text(clip(&diff.diff, 8000))
+                    .key("rollback-session-diff-text")
+                    .w_full()
+                    .wrap()
+                    .font(CODE)
+                    .color(p.text)
+                    .selectable(true),
+            );
+        }
         section = section.child(diff_view);
     }
     if let Some(restore) = state.rollback_restore.as_ref() {
@@ -6866,7 +7015,7 @@ fn media_player_card(
         );
     }
     if is_audio {
-        return col()
+        col()
             .key(format!("{key}-audio-player"))
             .role("group")
             .label(format!("Audio {name}"))
@@ -6905,7 +7054,7 @@ fn media_player_card(
                             .selection_color(p.selection),
                     ),
             )
-            .child(controls);
+            .child(controls)
     } else {
         let (natural_w, natural_h) = player.natural_size().unwrap_or((16, 9));
         let display_w = 420.0_f32;
