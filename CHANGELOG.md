@@ -59,6 +59,18 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Dedicated Operations **Usage & billing** panel for the `usage_billing` module, sharing the
+  Billing & usage fixture and guarded `usage.summary` / `billing.status` / `subscription.status`
+  collection (only through `request_operation`): summary cards for input/output/total tokens,
+  cost/USD, period, plan, remaining credits, renewal and subscription status, plus separate
+  Available/Unavailable/Error section rows so missing or refused methods never hide successful
+  sections. Counts/USD use exact decimal/exponent parsing with thousands grouping and at least two
+  currency decimals (no floating-point rounding; time strings are preserved verbatim), redaction
+  masks `session_token`/`api_key` (covered by mock-gateway and fixture tests), loading/empty/error
+  states and Refresh are explicit, and the same structured panel is reused on the Billing & usage
+  page. Includes state logic/formatting/redaction tests, headless UI coverage and a deterministic
+  `operations-usage-billing` demo scene/render; the panel is read-only and performs no billing
+  writes.
 - Server-request drafts and reconnect restoration by request id: generic server-request text drafts
   and structured option choices are stored per request id and survive reconnect queue reordering,
   approval command-editor drafts are keyed by approval request id (unifying canonical and legacy

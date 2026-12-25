@@ -1203,6 +1203,83 @@ struct ConnectionSecrets {
     headers: BTreeMap<String, String>,
 }
 
+/// Status of one usage/billing read method (`usage.summary`, `billing.status`,
+/// `subscription.status`) for the Operations panel.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UsageBillingSectionState {
+    Ready(Value),
+    Unavailable(String),
+    Error(String),
+}
+
+/// Structured result of the three guarded usage/billing read methods. Missing/refused methods
+/// stay as separate sections instead of hiding the sections that did succeed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageBillingSections {
+    pub usage: UsageBillingSectionState,
+    pub billing: UsageBillingSectionState,
+    pub subscription: UsageBillingSectionState,
+}
+
+impl UsageBillingSections {
+    pub fn from_operations_value(value: &Value) -> Self {
+        let section = |method: &str| match value.get(method) {
+            Some(value) if !value.is_null() => UsageBillingSectionState::Ready(value.clone()),
+            _ => UsageBillingSectionState::Unavailable(format!(
+                "This gateway did not return `{method}`."
+            )),
+        };
+        Self {
+            usage: section("usage.summary"),
+            billing: section("billing.status"),
+            subscription: section("subscription.status"),
+        }
+    }
+
+    pub fn has_ready(&self) -> bool {
+        [&self.usage, &self.billing, &self.subscription]
+            .iter()
+            .any(|section| matches!(section, UsageBillingSectionState::Ready(_)))
+    }
+
+    pub fn first_error(&self) -> Option<&str> {
+        [&self.usage, &self.billing, &self.subscription]
+            .iter()
+            .find_map(|section| match section {
+                UsageBillingSectionState::Error(error) => Some(error.as_str()),
+                _ => None,
+            })
+    }
+
+    pub fn to_value(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        let mut insert = |key: &str, section: &UsageBillingSectionState| {
+            if let UsageBillingSectionState::Ready(value) = section {
+                map.insert(key.to_owned(), value.clone());
+            }
+        };
+        insert("usage.summary", &self.usage);
+        insert("billing.status", &self.billing);
+        insert("subscription.status", &self.subscription);
+        Value::Object(map)
+    }
+}
+
+/// Formatted summary of the three usage/billing sections for cards (values stay as exact
+/// formatted strings; nothing is rounded or converted through floating point).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageBillingSummary {
+    pub input_tokens: Option<String>,
+    pub output_tokens: Option<String>,
+    pub total_tokens: Option<String>,
+    pub cost_usd: Option<String>,
+    pub period: Option<String>,
+    pub plan: Option<String>,
+    pub credits_remaining: Option<String>,
+    pub renewal: Option<String>,
+    pub subscription_status: Option<String>,
+}
+
 pub struct State {
     pub endpoint: Endpoint,
     pub demo: bool,
@@ -1520,6 +1597,8 @@ pub struct State {
     pub operations_loading: bool,
     pub operations_error: Option<String>,
     pub operations_data: Option<Value>,
+    /// Structured usage/billing sections (including per-method missing/error states).
+    pub usage_billing: Option<UsageBillingSections>,
     operations_seq: u64,
     pub operations_action_busy: bool,
     pub operations_action_error: Option<String>,
@@ -1656,6 +1735,426 @@ fn run_gateway_slash_command(
         }
         Err(error) => Err(error),
     }
+}
+
+/// Shared deterministic fixture for the Billing & usage page and the Operations usage_billing
+/// panel. Callers redact before display.
+fn demo_usage_billing_fixture() -> Value {
+    json!({
+        "usage.summary": {
+            "input_tokens": 182400,
+            "output_tokens": 42100,
+            "total_tokens": 224500,
+            "cost_usd": 1.87,
+            "period": "this month",
+            "session_token": "demo-secret-billing-session"
+        },
+        "billing.status": {
+            "plan": "plus",
+            "credits_remaining_usd": 12.45,
+            "renewal": "2027-01-01",
+            "api_key": "demo-secret-billing-key"
+        },
+        "subscription.status": {
+            "plan": "plus",
+            "status": "active",
+            "credits_remaining_usd": 12.45,
+            "renewal": "2027-01-01"
+        }
+    })
+}
+
+fn usage_billing_sections_from_fixture(mut fixture: Value) -> UsageBillingSections {
+    redact_operation_value(&mut fixture);
+    UsageBillingSections::from_operations_value(&fixture)
+}
+
+fn demo_usage_billing_sections() -> UsageBillingSections {
+    usage_billing_sections_from_fixture(demo_usage_billing_fixture())
+}
+
+/// Collect the three guarded usage/billing methods. A method that is missing or refuses is
+/// represented as its own unavailable/error section so the remaining sections still render.
+fn collect_usage_billing_sections(client: &GatewayClient) -> UsageBillingSections {
+    let section = |method: &str| match request_operation(
+        client,
+        OperationalModule::UsageBilling,
+        method,
+        json!({}),
+    ) {
+        Ok(mut value) => {
+            redact_operation_value(&mut value);
+            UsageBillingSectionState::Ready(value)
+        }
+        Err(error) if error.is_method_not_found() => UsageBillingSectionState::Unavailable(
+            format!("This gateway does not provide `{method}`."),
+        ),
+        Err(error) => UsageBillingSectionState::Error(friendly_error(&error)),
+    };
+    UsageBillingSections {
+        usage: section("usage.summary"),
+        billing: section("billing.status"),
+        subscription: section("subscription.status"),
+    }
+}
+
+/// Split a decimal/scientific/exponent string into exact integer and fraction digits without
+/// going through a floating-point number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DecimalParts {
+    negative: bool,
+    integer: String,
+    fraction: String,
+}
+
+fn parse_decimal_parts(raw: &str) -> Option<DecimalParts> {
+    let mut text = raw.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(rest) = text.strip_prefix('$') {
+        text = rest.trim();
+    }
+    let (negative, text) = if let Some(rest) = text.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = text.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, text)
+    };
+    if text.is_empty() {
+        return None;
+    }
+    let (mantissa, exponent) = match text.find(['e', 'E']) {
+        Some(index) => {
+            let exp: i32 = text[index + 1..].parse().ok()?;
+            if !(-1000..=1000).contains(&exp) {
+                return None;
+            }
+            (&text[..index], exp)
+        }
+        None => (text, 0),
+    };
+    let (int_part, frac_part) = match mantissa.split_once('.') {
+        Some((int_part, frac_part)) => (int_part, frac_part),
+        None => (mantissa, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let all = format!("{int_part}{frac_part}");
+    if all.bytes().all(|b| b == b'0') {
+        return Some(DecimalParts {
+            negative: false,
+            integer: "0".to_owned(),
+            fraction: String::new(),
+        });
+    }
+    let point = int_part.len() as i64 + exponent as i64;
+    let (integer, fraction) = if point <= 0 {
+        (
+            "0".to_owned(),
+            format!("{}{}", "0".repeat((-point) as usize), all),
+        )
+    } else if point as usize >= all.len() {
+        (
+            format!("{}{}", all, "0".repeat(point as usize - all.len())),
+            String::new(),
+        )
+    } else {
+        (
+            all[..point as usize].to_owned(),
+            all[point as usize..].to_owned(),
+        )
+    };
+    let integer = integer.trim_start_matches('0');
+    let integer = if integer.is_empty() { "0" } else { integer };
+    Some(DecimalParts {
+        negative,
+        integer: integer.to_owned(),
+        fraction,
+    })
+}
+
+fn group_decimal_integer(integer: &str) -> String {
+    let mut out = String::with_capacity(integer.len() + integer.len() / 3);
+    let first = integer.len() % 3;
+    if first > 0 {
+        out.push_str(&integer[..first]);
+    }
+    let mut index = first;
+    while index < integer.len() {
+        if !out.is_empty() {
+            out.push(',');
+        }
+        out.push_str(&integer[index..index + 3]);
+        index += 3;
+    }
+    out
+}
+
+fn format_usage_count_value(value: &Value) -> Option<String> {
+    let raw = match value {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        _ => return None,
+    };
+    let parts = parse_decimal_parts(&raw)?;
+    let mut out = String::new();
+    if parts.negative {
+        out.push('-');
+    }
+    out.push_str(&group_decimal_integer(&parts.integer));
+    let fraction = parts.fraction.trim_end_matches('0');
+    if !fraction.is_empty() {
+        out.push('.');
+        out.push_str(fraction);
+    }
+    Some(out)
+}
+
+fn format_usage_usd_value(value: &Value) -> Option<String> {
+    let raw = match value {
+        Value::String(text) => text.clone(),
+        Value::Number(number) => number.to_string(),
+        _ => return None,
+    };
+    let parts = parse_decimal_parts(&raw)?;
+    let mut out = String::new();
+    if parts.negative {
+        out.push('-');
+    }
+    out.push('$');
+    out.push_str(&group_decimal_integer(&parts.integer));
+    out.push('.');
+    let fraction = parts.fraction.trim_end_matches('0');
+    if fraction.len() < 2 {
+        out.push_str(&format!("{fraction:0<2}"));
+    } else {
+        out.push_str(fraction);
+    }
+    Some(out)
+}
+
+fn format_usage_time(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) if !text.trim().is_empty() => Some(text.trim().to_owned()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
+}
+
+fn usage_lookup<'a, 'k>(value: &'a Value, keys: &[&'k str]) -> Option<(&'a Value, &'k str)> {
+    for key in keys {
+        if let Some(found) = value.get(*key)
+            && !found.is_null()
+        {
+            return Some((found, *key));
+        }
+    }
+    None
+}
+
+fn usage_roots(value: &Value) -> Vec<&Value> {
+    let mut roots = vec![value];
+    for key in ["usage", "summary", "billing", "subscription", "current"] {
+        if let Some(nested) = value.get(key)
+            && nested.is_object()
+        {
+            roots.push(nested);
+        }
+    }
+    roots
+}
+
+fn usage_field_text(value: &Value, keys: &[&str]) -> Option<String> {
+    for root in usage_roots(value) {
+        if let Some((found, _)) = usage_lookup(root, keys)
+            && let Some(text) = format_usage_time(found)
+        {
+            return Some(text);
+        }
+    }
+    None
+}
+
+fn usage_field_count(value: &Value, keys: &[&str]) -> Option<String> {
+    for root in usage_roots(value) {
+        if let Some((found, _)) = usage_lookup(root, keys)
+            && let Some(formatted) = format_usage_count_value(found)
+        {
+            return Some(formatted);
+        }
+    }
+    None
+}
+
+fn usage_field_usd(value: &Value, keys: &[&str]) -> Option<String> {
+    for root in usage_roots(value) {
+        if let Some((found, _)) = usage_lookup(root, keys)
+            && let Some(formatted) = format_usage_usd_value(found)
+        {
+            return Some(formatted);
+        }
+    }
+    None
+}
+
+fn usage_field_credits(value: &Value, keys: &[&str]) -> Option<String> {
+    for root in usage_roots(value) {
+        if let Some((found, used_key)) = usage_lookup(root, keys) {
+            let raw: Option<String> = match found {
+                Value::String(text) if text.trim().starts_with('$') => Some(text.trim().to_owned()),
+                _ => None,
+            };
+            if raw.is_none() {
+                if used_key.to_ascii_lowercase().contains("usd") {
+                    if let Some(formatted) = format_usage_usd_value(found) {
+                        return Some(formatted);
+                    }
+                } else if let Some(formatted) = format_usage_count_value(found) {
+                    return Some(formatted);
+                }
+            }
+            return format_usage_time(found);
+        }
+    }
+    None
+}
+
+fn usage_field_period(value: &Value) -> Option<String> {
+    for root in usage_roots(value) {
+        if let Some((found, _)) = usage_lookup(
+            root,
+            &[
+                "period",
+                "billing_period",
+                "usage_period",
+                "cycle",
+                "billing_cycle",
+            ],
+        ) {
+            if let Some(text) = format_usage_time(found) {
+                return Some(text);
+            }
+            if found.is_object() {
+                let parts = ["start", "from", "begin"]
+                    .iter()
+                    .find_map(|key| found.get(*key).and_then(format_usage_time))
+                    .or_else(|| found.get("label").and_then(format_usage_time));
+                let end = ["end", "to", "until"]
+                    .iter()
+                    .find_map(|key| found.get(*key).and_then(format_usage_time));
+                match (parts, end) {
+                    (Some(start), Some(end)) => return Some(format!("{start} – {end}")),
+                    (Some(only), None) | (None, Some(only)) => return Some(only),
+                    _ => {}
+                }
+            }
+        }
+        let start = ["period_start", "cycle_start", "start"]
+            .iter()
+            .find_map(|key| root.get(*key).and_then(format_usage_time));
+        let end = ["period_end", "cycle_end", "end"]
+            .iter()
+            .find_map(|key| root.get(*key).and_then(format_usage_time));
+        if let (Some(start), Some(end)) = (&start, &end) {
+            return Some(format!("{start} – {end}"));
+        }
+        if let Some(start) = start {
+            return Some(start);
+        }
+    }
+    None
+}
+
+/// Build the formatted summary cards from the structured usage/billing sections. Only Ready
+/// sections contribute values; partial answers still show every available field and leave the
+/// missing ones as None (rendered as an explicit dash).
+pub fn usage_billing_summary(sections: &UsageBillingSections) -> UsageBillingSummary {
+    let usage = match &sections.usage {
+        UsageBillingSectionState::Ready(value) => Some(value),
+        _ => None,
+    };
+    let billing = match &sections.billing {
+        UsageBillingSectionState::Ready(value) => Some(value),
+        _ => None,
+    };
+    let subscription = match &sections.subscription {
+        UsageBillingSectionState::Ready(value) => Some(value),
+        _ => None,
+    };
+    let mut summary = UsageBillingSummary::default();
+    let token_keys_in = ["input_tokens", "prompt_tokens", "tokens_in", "inputTokens"];
+    let token_keys_out = [
+        "output_tokens",
+        "completion_tokens",
+        "tokens_out",
+        "outputTokens",
+    ];
+    let token_keys_total = ["total_tokens", "tokens_total", "totalTokens"];
+    if let Some(usage) = usage {
+        summary.input_tokens = usage_field_count(usage, &token_keys_in);
+        summary.output_tokens = usage_field_count(usage, &token_keys_out);
+        summary.total_tokens = usage_field_count(usage, &token_keys_total);
+        summary.cost_usd = usage_field_usd(
+            usage,
+            &[
+                "cost_usd",
+                "total_cost_usd",
+                "cost",
+                "total_cost",
+                "costUsd",
+            ],
+        );
+        summary.period = usage_field_period(usage);
+    }
+    let plan_keys = ["plan", "plan_name", "tier_name", "tier", "tier_id"];
+    let credit_keys = [
+        "credits_remaining_usd",
+        "credits_remaining",
+        "remaining_credits",
+        "remaining_credits_usd",
+        "remaining_usd",
+        "balance_usd",
+        "subscription_remaining_display",
+        "monthly_credits",
+    ];
+    let renewal_keys = [
+        "renewal",
+        "renews_at",
+        "renewal_at",
+        "renewal_date",
+        "cycle_ends_at",
+        "current_period_end",
+        "next_renewal",
+        "renews_display",
+        "renewal_display",
+    ];
+    if let Some(billing) = billing {
+        summary.plan = usage_field_text(billing, &plan_keys);
+        summary.credits_remaining = usage_field_credits(billing, &credit_keys);
+        summary.renewal = usage_field_text(billing, &renewal_keys);
+    }
+    if let Some(subscription) = subscription {
+        if summary.plan.is_none() {
+            summary.plan = usage_field_text(subscription, &plan_keys);
+        }
+        if summary.credits_remaining.is_none() {
+            summary.credits_remaining = usage_field_credits(subscription, &credit_keys);
+        }
+        if summary.renewal.is_none() {
+            summary.renewal = usage_field_text(subscription, &renewal_keys);
+        }
+        summary.subscription_status =
+            usage_field_text(subscription, &["status", "state", "subscription_status"]);
+    }
+    summary
 }
 
 /// Call one module's read methods (guarded by `request_operation`), combining successful values
@@ -2038,6 +2537,7 @@ impl State {
             operations_loading: false,
             operations_error: None,
             operations_data: None,
+            usage_billing: None,
             operations_seq: 0,
             operations_action_busy: false,
             operations_action_error: None,
@@ -3011,6 +3511,7 @@ impl State {
         self.operations_action_busy = false;
         self.operations_action_seq = self.operations_action_seq.wrapping_add(1);
         self.operations_action_drafts.clear();
+        self.usage_billing = None;
         if module == OperationalModule::Logs {
             self.operations_logs_offset = 0;
         }
@@ -3020,6 +3521,11 @@ impl State {
     /// Fetch the selected operational module through the guarded `request_operation` helper.
     pub fn refresh_operations_module(&mut self) {
         let module = self.operations_module;
+        if module == OperationalModule::UsageBilling {
+            self.refresh_usage_billing();
+            return;
+        }
+        self.usage_billing = None;
         if self.demo {
             self.operations_loading = false;
             self.operations_error = None;
@@ -5302,149 +5808,165 @@ impl State {
         }
     }
 
-    fn refresh_operational_page(
-        &mut self,
-        module: OperationalModule,
-        requests: &'static [(OperationalModule, &'static str)],
-    ) {
-        let is_billing = module == OperationalModule::UsageBilling;
+    /// Shared loader for the Billing & usage page and the Operations usage_billing module panel.
+    /// It collects `usage.summary`, `billing.status` and `subscription.status` through the guarded
+    /// `request_operation` helper and keeps each method as a separate section.
+    fn refresh_usage_billing(&mut self) {
+        let update_operations = self.operations_module == OperationalModule::UsageBilling;
         if self.demo {
-            let fixture = if is_billing {
-                json!({
-                    "usage.summary": {
-                        "input_tokens": 182400,
-                        "output_tokens": 42100,
-                        "total_tokens": 224500,
-                        "cost_usd": 1.87,
-                        "period": "this month"
-                    },
-                    "billing.status": {
-                        "plan": "plus",
-                        "credits_remaining_usd": 12.45,
-                        "renewal": "2027-01-01"
-                    }
-                })
-            } else {
-                json!({
-                    "runtime.describe": {
-                        "version": "0.2.0-beta.1",
-                        "protocol": 1,
-                        "status": "ready",
-                        "gateway": "local mock"
-                    },
-                    "logs.list": {
-                        "entries": 3,
-                        "level": "info",
-                        "last_message": "gateway ready"
-                    }
-                })
-            };
-            if is_billing {
-                self.billing_loading = false;
-                self.billing_error = None;
-                self.billing_data = Some(fixture);
-            } else {
-                self.system_loading = false;
-                self.system_error = None;
-                self.system_data = Some(fixture);
+            let sections = demo_usage_billing_sections();
+            let value = sections.to_value();
+            self.usage_billing = Some(sections);
+            self.billing_loading = false;
+            self.billing_error = None;
+            self.billing_data = Some(value.clone());
+            if update_operations {
+                self.operations_loading = false;
+                self.operations_error = None;
+                self.operations_data = Some(value);
             }
             return;
         }
         let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
-            let message = "Connect to a gateway to load this page.".to_owned();
-            if is_billing {
-                self.billing_loading = false;
-                self.billing_error = Some(message);
-                self.billing_data = None;
-            } else {
-                self.system_loading = false;
-                self.system_error = Some(message);
-                self.system_data = None;
+            let message = "Connect to a gateway to load Usage & billing.".to_owned();
+            self.billing_loading = false;
+            self.billing_error = Some(message.clone());
+            self.billing_data = None;
+            self.usage_billing = None;
+            if update_operations {
+                self.operations_loading = false;
+                self.operations_data = None;
+                self.operations_error = Some(message);
             }
             return;
         };
         let generation = self.connect_gen;
-        if is_billing {
-            self.billing_seq = self.billing_seq.wrapping_add(1);
-            let seq = self.billing_seq;
-            self.billing_loading = true;
-            self.billing_error = None;
-            self.billing_data = None;
-            let _ = rune::task::spawn("hermes billing page", move || {
-                let result = collect_operation_requests(&client, requests);
-                handle.update(move |s, tx| {
-                    if s.connect_gen != generation || s.billing_seq != seq {
-                        return;
-                    }
-                    s.billing_loading = false;
-                    match result {
-                        Ok(value) => {
-                            s.billing_data = Some(value);
-                            s.billing_error = None;
-                        }
-                        Err(error) => {
-                            s.billing_data = None;
-                            s.billing_error = Some(format!(
-                                "Could not load billing details: {}",
-                                friendly_error(&error)
-                            ));
-                        }
-                    }
-                    tx.instant();
-                });
-            });
+        self.billing_seq = self.billing_seq.wrapping_add(1);
+        let billing_seq = self.billing_seq;
+        let operations_seq = if update_operations {
+            self.operations_seq = self.operations_seq.wrapping_add(1);
+            self.operations_seq
         } else {
-            self.system_seq = self.system_seq.wrapping_add(1);
-            let seq = self.system_seq;
-            self.system_loading = true;
-            self.system_error = None;
-            self.system_data = None;
-            let _ = rune::task::spawn("hermes system page", move || {
-                let result = collect_operation_requests(&client, requests);
-                handle.update(move |s, tx| {
-                    if s.connect_gen != generation || s.system_seq != seq {
-                        return;
-                    }
-                    s.system_loading = false;
-                    match result {
-                        Ok(value) => {
-                            s.system_data = Some(value);
-                            s.system_error = None;
-                        }
-                        Err(error) => {
-                            s.system_data = None;
-                            s.system_error = Some(format!(
-                                "Could not load system details: {}",
-                                friendly_error(&error)
-                            ));
-                        }
-                    }
-                    tx.instant();
-                });
-            });
+            self.operations_seq
+        };
+        self.billing_loading = true;
+        self.billing_error = None;
+        self.billing_data = None;
+        self.usage_billing = None;
+        if update_operations {
+            self.operations_loading = true;
+            self.operations_error = None;
+            self.operations_data = None;
         }
+        let _ = rune::task::spawn("hermes usage billing page", move || {
+            let sections = collect_usage_billing_sections(&client);
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.billing_seq != billing_seq {
+                    return;
+                }
+                s.billing_loading = false;
+                let has_ready = sections.has_ready();
+                let first_error = sections.first_error().map(str::to_owned);
+                let value = sections.to_value();
+                s.usage_billing = Some(sections);
+                if has_ready || first_error.is_none() {
+                    s.billing_data = Some(value.clone());
+                    s.billing_error = None;
+                } else {
+                    s.billing_data = None;
+                    s.billing_error = Some(format!(
+                        "Could not load billing details: {}",
+                        first_error.as_deref().unwrap_or("")
+                    ));
+                }
+                if s.operations_module == OperationalModule::UsageBilling
+                    && s.operations_seq == operations_seq
+                {
+                    s.operations_loading = false;
+                    if has_ready || first_error.is_none() {
+                        s.operations_data = Some(value);
+                        s.operations_error = None;
+                    } else {
+                        s.operations_data = None;
+                        s.operations_error = Some(format!(
+                            "Could not load {}: {}",
+                            OperationalModule::UsageBilling.title(),
+                            first_error.as_deref().unwrap_or("")
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    fn refresh_system_page_data(&mut self, requests: &'static [(OperationalModule, &'static str)]) {
+        if self.demo {
+            let fixture = json!({
+                "runtime.describe": {
+                    "version": "0.2.0-beta.1",
+                    "protocol": 1,
+                    "status": "ready",
+                    "gateway": "local mock"
+                },
+                "logs.list": {
+                    "entries": 3,
+                    "level": "info",
+                    "last_message": "gateway ready"
+                }
+            });
+            self.system_loading = false;
+            self.system_error = None;
+            self.system_data = Some(fixture);
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            self.system_loading = false;
+            self.system_error = Some("Connect to a gateway to load this page.".to_owned());
+            self.system_data = None;
+            return;
+        };
+        let generation = self.connect_gen;
+        self.system_seq = self.system_seq.wrapping_add(1);
+        let seq = self.system_seq;
+        self.system_loading = true;
+        self.system_error = None;
+        self.system_data = None;
+        let _ = rune::task::spawn("hermes system page", move || {
+            let result = collect_operation_requests(&client, requests);
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.system_seq != seq {
+                    return;
+                }
+                s.system_loading = false;
+                match result {
+                    Ok(value) => {
+                        s.system_data = Some(value);
+                        s.system_error = None;
+                    }
+                    Err(error) => {
+                        s.system_data = None;
+                        s.system_error = Some(format!(
+                            "Could not load system details: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
     }
 
     pub fn refresh_billing_page(&mut self) {
-        self.refresh_operational_page(
-            OperationalModule::UsageBilling,
-            &[
-                (OperationalModule::UsageBilling, "usage.summary"),
-                (OperationalModule::UsageBilling, "billing.status"),
-                (OperationalModule::UsageBilling, "subscription.status"),
-            ],
-        );
+        self.refresh_usage_billing();
     }
 
     pub fn refresh_system_page(&mut self) {
-        self.refresh_operational_page(
-            OperationalModule::Capabilities,
-            &[
-                (OperationalModule::Capabilities, "runtime.describe"),
-                (OperationalModule::Logs, "logs.list"),
-                (OperationalModule::Starmap, "starmap.get"),
-            ],
-        );
+        self.refresh_system_page_data(&[
+            (OperationalModule::Capabilities, "runtime.describe"),
+            (OperationalModule::Logs, "logs.list"),
+            (OperationalModule::Starmap, "starmap.get"),
+        ]);
     }
 
     pub fn set_locale(&mut self, locale: &str) {
@@ -18432,6 +18954,15 @@ impl State {
             state.open_workspace_child_dir("src");
             state.open_workspace_file_preview("main.rs");
         }
+        if name == "operations-usage-billing" {
+            state.selected = Some("demo-rust".to_owned());
+            state.title = "Usage & billing operations demo".to_owned();
+            state.timeline = demo_timeline();
+            state.draft = TextEdit::new("Explain the approval bridge");
+            state.settings_open = true;
+            state.set_settings_section(SettingsSection::Operations);
+            state.select_operations_module(OperationalModule::UsageBilling);
+        }
         if name == "palette" || name == "palette-light" {
             state.selected = Some("demo-rust".to_owned());
             state.title = "Command palette demo".to_owned();
@@ -21752,6 +22283,153 @@ mod tests {
         assert_eq!(jobs[1]["state"], "paused");
         let rendered = data.to_string();
         assert!(!rendered.contains("demo-secret"), "{rendered}");
+    }
+
+    #[test]
+    fn operations_usage_billing_demo_fixture_is_structured_redacted_and_shared() {
+        let mut state = State::demo_scene("empty");
+        state.select_operations_module(OperationalModule::UsageBilling);
+        assert!(!state.operations_loading);
+        assert!(state.operations_error.is_none());
+        let sections = state
+            .usage_billing
+            .clone()
+            .expect("structured usage billing");
+        assert!(matches!(sections.usage, UsageBillingSectionState::Ready(_)));
+        assert!(matches!(
+            sections.billing,
+            UsageBillingSectionState::Ready(_)
+        ));
+        assert!(matches!(
+            sections.subscription,
+            UsageBillingSectionState::Ready(_)
+        ));
+        let data = state.operations_data.clone().expect("operations data");
+        assert_eq!(data, sections.to_value());
+        assert_eq!(state.billing_data.as_ref(), Some(&data));
+        assert_eq!(data["usage.summary"]["session_token"], "••••");
+        assert_eq!(data["billing.status"]["api_key"], "••••");
+        assert!(
+            !data.to_string().contains("demo-secret"),
+            "usage billing fixture leaked a secret: {}",
+            data
+        );
+        let summary = usage_billing_summary(&sections);
+        assert_eq!(summary.input_tokens.as_deref(), Some("182,400"));
+        assert_eq!(summary.output_tokens.as_deref(), Some("42,100"));
+        assert_eq!(summary.total_tokens.as_deref(), Some("224,500"));
+        assert_eq!(summary.cost_usd.as_deref(), Some("$1.87"));
+        assert_eq!(summary.period.as_deref(), Some("this month"));
+        assert_eq!(summary.plan.as_deref(), Some("plus"));
+        assert_eq!(summary.credits_remaining.as_deref(), Some("$12.45"));
+        assert_eq!(summary.renewal.as_deref(), Some("2027-01-01"));
+        assert_eq!(summary.subscription_status.as_deref(), Some("active"));
+
+        // Refreshing from the Billing & usage page also refreshes the structured panel.
+        state.usage_billing = None;
+        state.operations_data = None;
+        state.refresh_billing_page();
+        assert!(state.usage_billing.is_some());
+        assert!(state.operations_data.is_some());
+        // Switching modules drops the usage_billing-specific structured result.
+        state.select_operations_module(OperationalModule::Cron);
+        assert!(state.usage_billing.is_none());
+    }
+
+    #[test]
+    fn usage_billing_sections_preserve_precision_partial_states_and_redaction() {
+        let mut fixture = json!({
+            "usage.summary": {
+                "input_tokens": "100000000000000000001",
+                "output_tokens": 9007199254740993u64,
+                "total_tokens": "1234567.2500",
+                "cost_usd": "1234.5000",
+                "period": {"start": "2026-07-01", "end": "2026-07-31"},
+                "session_token": "usage-secret-session"
+            },
+            "billing.status": {
+                "plan": "Ultra",
+                "credits_remaining_usd": "1234.5000",
+                "renewal": "2026-07-31T00:00:00.000Z",
+                "api_key": "usage-secret-key"
+            }
+        });
+        redact_operation_value(&mut fixture);
+        let sections = UsageBillingSections::from_operations_value(&fixture);
+        assert!(matches!(sections.usage, UsageBillingSectionState::Ready(_)));
+        assert!(matches!(
+            sections.billing,
+            UsageBillingSectionState::Ready(_)
+        ));
+        assert!(matches!(
+            sections.subscription,
+            UsageBillingSectionState::Unavailable(_)
+        ));
+        assert!(sections.has_ready());
+        assert!(sections.first_error().is_none());
+        let value = sections.to_value();
+        assert_eq!(value["usage.summary"]["session_token"], "••••");
+        assert_eq!(value["billing.status"]["api_key"], "••••");
+        assert!(value.get("subscription.status").is_none());
+        assert!(!value.to_string().contains("usage-secret"));
+        let summary = usage_billing_summary(&sections);
+        assert_eq!(
+            summary.input_tokens.as_deref(),
+            Some("100,000,000,000,000,000,001")
+        );
+        assert_eq!(
+            summary.output_tokens.as_deref(),
+            Some("9,007,199,254,740,993")
+        );
+        assert_eq!(summary.total_tokens.as_deref(), Some("1,234,567.25"));
+        assert_eq!(summary.cost_usd.as_deref(), Some("$1,234.50"));
+        assert_eq!(summary.period.as_deref(), Some("2026-07-01 – 2026-07-31"));
+        assert_eq!(summary.plan.as_deref(), Some("Ultra"));
+        assert_eq!(summary.credits_remaining.as_deref(), Some("$1,234.50"));
+        assert_eq!(summary.renewal.as_deref(), Some("2026-07-31T00:00:00.000Z"));
+        assert!(summary.subscription_status.is_none());
+
+        assert_eq!(
+            format_usage_usd_value(&json!("1e-7")).as_deref(),
+            Some("$0.0000001")
+        );
+        assert_eq!(
+            format_usage_usd_value(&json!("-1234.5")).as_deref(),
+            Some("-$1,234.50")
+        );
+        assert_eq!(
+            format_usage_usd_value(&json!("0.1000")).as_deref(),
+            Some("$0.10")
+        );
+        assert_eq!(
+            format_usage_count_value(&json!("9007199254740993")).as_deref(),
+            Some("9,007,199,254,740,993")
+        );
+        assert_eq!(
+            format_usage_count_value(&json!("001234")).as_deref(),
+            Some("1,234")
+        );
+
+        let partial = UsageBillingSections {
+            usage: UsageBillingSectionState::Ready(json!({
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "cost": "0.000125",
+                "period": "today"
+            })),
+            billing: UsageBillingSectionState::Unavailable(
+                "This gateway does not provide `billing.status`.".to_owned(),
+            ),
+            subscription: UsageBillingSectionState::Error("permission denied".to_owned()),
+        };
+        let summary = usage_billing_summary(&partial);
+        assert_eq!(summary.input_tokens.as_deref(), Some("10"));
+        assert_eq!(summary.output_tokens.as_deref(), Some("5"));
+        assert!(summary.total_tokens.is_none());
+        assert_eq!(summary.cost_usd.as_deref(), Some("$0.000125"));
+        assert_eq!(summary.period.as_deref(), Some("today"));
+        assert_eq!(partial.first_error(), Some("permission denied"));
+        assert!(!partial.to_value().get("billing.status").is_some());
     }
 
     #[test]
@@ -28211,7 +28889,7 @@ mod tests {
         .unwrap();
         let client_a = connection_a.client.clone();
         let client_b = connection_b.client.clone();
-        let (billing, system) = tokio::task::spawn_blocking(move || {
+        let (billing, sections, system) = tokio::task::spawn_blocking(move || {
             let billing = collect_operation_requests(
                 &client_a,
                 &[
@@ -28221,6 +28899,7 @@ mod tests {
                 ],
             )
             .unwrap();
+            let sections = collect_usage_billing_sections(&client_a);
             let system = collect_operation_requests(
                 &client_b,
                 &[
@@ -28230,7 +28909,7 @@ mod tests {
                 ],
             )
             .unwrap();
-            (billing, system)
+            (billing, sections, system)
         })
         .await
         .unwrap();
@@ -28241,6 +28920,19 @@ mod tests {
         assert!(!billing.to_string().contains("billing-secret"));
         // Missing optional method was tolerated and did not block other methods.
         assert!(billing.get("subscription.status").is_none());
+        assert!(matches!(sections.usage, UsageBillingSectionState::Ready(_)));
+        assert!(matches!(
+            sections.billing,
+            UsageBillingSectionState::Ready(_)
+        ));
+        assert!(matches!(
+            sections.subscription,
+            UsageBillingSectionState::Unavailable(_)
+        ));
+        let sections_value = sections.to_value();
+        assert_eq!(sections_value["usage.summary"]["session_token"], "••••");
+        assert_eq!(sections_value["billing.status"]["api_key"], "••••");
+        assert!(!sections_value.to_string().contains("billing-secret"));
 
         assert_eq!(system["runtime.describe"]["gateway"], "system-b");
         assert_eq!(system["runtime.describe"]["secret"], "••••");

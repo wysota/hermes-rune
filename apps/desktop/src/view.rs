@@ -13420,6 +13420,281 @@ fn operations_cron_panel(data: &Value, p: &Palette) -> El {
     panel
 }
 
+fn usage_billing_row(key: &str, label: &str, value: Option<&str>, p: &Palette) -> El {
+    let present = value.is_some();
+    row()
+        .w_full()
+        .min_w(0.0)
+        .items_start()
+        .gap(8.0)
+        .child(
+            text(label.to_owned())
+                .w(92.0)
+                .font(SMALL)
+                .color(p.text_muted),
+        )
+        .child(
+            text(value.unwrap_or("—").to_owned())
+                .key(key)
+                .grow(1.0)
+                .min_w(0.0)
+                .wrap()
+                .font(SMALL_STRONG)
+                .color(if present { p.text } else { p.text_faint })
+                .selectable(true),
+        )
+}
+
+fn usage_billing_card(key: &str, title: &str, rows: Vec<El>, p: &Palette) -> El {
+    let mut card = col()
+        .key(key)
+        .w(220.0)
+        .min_w(0.0)
+        .gap(5.0)
+        .px(10.0)
+        .py(9.0)
+        .radius(9.0)
+        .fill(p.panel)
+        .border(1.0, p.border_soft)
+        .child(
+            text(title.to_owned())
+                .font(SMALL_STRONG)
+                .color(p.text)
+                .pb(2.0),
+        );
+    for row_el in rows {
+        card = card.child(row_el);
+    }
+    card
+}
+
+fn usage_billing_section_view(
+    slug: &str,
+    method: &str,
+    title: &str,
+    section: &crate::state::UsageBillingSectionState,
+    p: &Palette,
+) -> El {
+    let key = format!("usage-billing-section-{slug}");
+    let mut card = col()
+        .key(&key)
+        .w_full()
+        .min_w(0.0)
+        .gap(3.0)
+        .px(10.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(p.panel)
+        .border(1.0, p.border_soft)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(format!("{title} · {method}"))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .font(SMALL_STRONG)
+                        .color(p.text),
+                )
+                .child(match section {
+                    crate::state::UsageBillingSectionState::Ready(_) => {
+                        text("Available".to_owned())
+                            .key(format!("{key}-ready"))
+                            .font(SMALL)
+                            .color(p.success)
+                    }
+                    crate::state::UsageBillingSectionState::Unavailable(_) => {
+                        text("Unavailable".to_owned())
+                            .key(format!("{key}-unavailable-label"))
+                            .font(SMALL)
+                            .color(p.warning)
+                    }
+                    crate::state::UsageBillingSectionState::Error(_) => text("Error".to_owned())
+                        .key(format!("{key}-error-label"))
+                        .font(SMALL)
+                        .color(p.danger),
+                }),
+        );
+    match section {
+        crate::state::UsageBillingSectionState::Ready(_) => {}
+        crate::state::UsageBillingSectionState::Unavailable(reason) => {
+            card = card.child(
+                text(reason.clone())
+                    .key(format!("{key}-unavailable"))
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.warning),
+            );
+        }
+        crate::state::UsageBillingSectionState::Error(error) => {
+            card = card.child(
+                text(error.clone())
+                    .key(format!("{key}-error"))
+                    .role("alert")
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.danger),
+            );
+        }
+    }
+    card
+}
+
+fn operations_usage_billing_panel(
+    sections: &crate::state::UsageBillingSections,
+    p: &Palette,
+) -> El {
+    let summary = crate::state::usage_billing_summary(sections);
+    let has_ready = sections.has_ready();
+    let has_error = sections.first_error().is_some();
+    let mut panel = col()
+        .key("usage-billing-panel")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .px(12.0)
+        .py(10.0)
+        .radius(10.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .child(
+            text("Usage & billing summary".to_owned())
+                .key("usage-billing-heading")
+                .font(SMALL_STRONG)
+                .color(p.text),
+        );
+    if !has_ready {
+        if has_error {
+            panel = panel.child(
+                text("Usage & billing could not be loaded.".to_owned())
+                    .key("usage-billing-error")
+                    .role("alert")
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.danger),
+            );
+        } else {
+            panel = panel.child(
+                text("No usage or billing data reported by this gateway.".to_owned())
+                    .key("usage-billing-empty")
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.text_muted),
+            );
+        }
+    } else {
+        let tokens = usage_billing_card(
+            "usage-billing-card-tokens",
+            "Tokens",
+            vec![
+                usage_billing_row(
+                    "usage-billing-input-tokens",
+                    "Input tokens",
+                    summary.input_tokens.as_deref(),
+                    p,
+                ),
+                usage_billing_row(
+                    "usage-billing-output-tokens",
+                    "Output tokens",
+                    summary.output_tokens.as_deref(),
+                    p,
+                ),
+                usage_billing_row(
+                    "usage-billing-total-tokens",
+                    "Total tokens",
+                    summary.total_tokens.as_deref(),
+                    p,
+                ),
+            ],
+            p,
+        );
+        let cost = usage_billing_card(
+            "usage-billing-card-cost",
+            "Cost & period",
+            vec![
+                usage_billing_row(
+                    "usage-billing-cost-usd",
+                    "Cost (USD)",
+                    summary.cost_usd.as_deref(),
+                    p,
+                ),
+                usage_billing_row(
+                    "usage-billing-period",
+                    "Period",
+                    summary.period.as_deref(),
+                    p,
+                ),
+            ],
+            p,
+        );
+        let mut plan_rows = vec![
+            usage_billing_row("usage-billing-plan", "Plan", summary.plan.as_deref(), p),
+            usage_billing_row(
+                "usage-billing-credits-remaining",
+                "Credits",
+                summary.credits_remaining.as_deref(),
+                p,
+            ),
+            usage_billing_row(
+                "usage-billing-renewal",
+                "Renewal",
+                summary.renewal.as_deref(),
+                p,
+            ),
+        ];
+        if summary.subscription_status.is_some() {
+            plan_rows.push(usage_billing_row(
+                "usage-billing-subscription-status",
+                "Status",
+                summary.subscription_status.as_deref(),
+                p,
+            ));
+        }
+        let plan = usage_billing_card("usage-billing-card-plan", "Plan", plan_rows, p);
+        panel = panel.child(
+            row()
+                .key("usage-billing-cards")
+                .w_full()
+                .min_w(0.0)
+                .flex_wrap()
+                .items_start()
+                .gap(8.0)
+                .child(tokens)
+                .child(cost)
+                .child(plan),
+        );
+    }
+    panel = panel
+        .child(usage_billing_section_view(
+            "usage",
+            "usage.summary",
+            "Usage",
+            &sections.usage,
+            p,
+        ))
+        .child(usage_billing_section_view(
+            "billing",
+            "billing.status",
+            "Billing",
+            &sections.billing,
+            p,
+        ))
+        .child(usage_billing_section_view(
+            "subscription",
+            "subscription.status",
+            "Subscription",
+            &sections.subscription,
+            p,
+        ));
+    panel
+}
+
 fn settings_choice_button(
     key: &str,
     label: &str,
@@ -15558,6 +15833,12 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 if state.operations_module == hermes_protocol::OperationalModule::Cron {
                     body = body.child(operations_cron_panel(data, p));
                 }
+                if state.operations_module == hermes_protocol::OperationalModule::UsageBilling {
+                    let sections = state.usage_billing.clone().unwrap_or_else(|| {
+                        crate::state::UsageBillingSections::from_operations_value(data)
+                    });
+                    body = body.child(operations_usage_billing_panel(&sections, p));
+                }
                 let rendered =
                     serde_json::to_string_pretty(data).unwrap_or_else(|_| data.to_string());
                 let empty = data.is_null()
@@ -15593,7 +15874,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
             settings_card("settings-card-operations", "Operations", vec![body], p)
         }
         SettingsSection::Billing => {
-            let rows = vec![
+            let mut rows = vec![
                 row()
                     .w_full()
                     .items_center()
@@ -15613,14 +15894,23 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                             .font(SMALL)
                             .color(p.text_muted),
                     ),
-                operational_page_rows(
-                    "billing",
-                    state.billing_loading,
-                    &state.billing_error,
-                    &state.billing_data,
-                    p,
-                ),
             ];
+            if !state.billing_loading
+                && state.billing_error.is_none()
+                && let Some(data) = &state.billing_data
+            {
+                let sections = state.usage_billing.clone().unwrap_or_else(|| {
+                    crate::state::UsageBillingSections::from_operations_value(data)
+                });
+                rows.push(operations_usage_billing_panel(&sections, p));
+            }
+            rows.push(operational_page_rows(
+                "billing",
+                state.billing_loading,
+                &state.billing_error,
+                &state.billing_data,
+                p,
+            ));
             settings_card("settings-card-billing", "Billing & usage", rows, p)
         }
         SettingsSection::System => {

@@ -1066,6 +1066,148 @@ fn operations_cron_panel_renders_schedule_jobs_and_empty_state() {
 }
 
 #[test]
+fn operations_usage_billing_panel_renders_summary_sections_and_states() {
+    use crate::state::{SettingsSection, UsageBillingSectionState, UsageBillingSections};
+    use hermes_protocol::OperationalModule;
+
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.set_settings_section(SettingsSection::Operations);
+    state.select_operations_module(OperationalModule::UsageBilling);
+    let mut rt = runtime_with_size(state, true, (1240.0, 2400.0));
+    for key in [
+        "operations-module-usage_billing",
+        "operations-refresh",
+        "usage-billing-panel",
+        "usage-billing-heading",
+        "usage-billing-cards",
+        "usage-billing-card-tokens",
+        "usage-billing-input-tokens",
+        "usage-billing-output-tokens",
+        "usage-billing-total-tokens",
+        "usage-billing-card-cost",
+        "usage-billing-cost-usd",
+        "usage-billing-period",
+        "usage-billing-card-plan",
+        "usage-billing-plan",
+        "usage-billing-credits-remaining",
+        "usage-billing-renewal",
+        "usage-billing-subscription-status",
+        "usage-billing-section-usage",
+        "usage-billing-section-usage-ready",
+        "usage-billing-section-billing",
+        "usage-billing-section-billing-ready",
+        "usage-billing-section-subscription",
+        "usage-billing-section-subscription-ready",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for expected in [
+        "182,400",
+        "42,100",
+        "224,500",
+        "$1.87",
+        "this month",
+        "plus",
+        "$12.45",
+        "2027-01-01",
+        "active",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "usage billing panel missing `{expected}`: {rendered}"
+        );
+    }
+    assert!(
+        !rendered.contains("demo-secret"),
+        "usage billing panel leaked redacted fields: {rendered}"
+    );
+    click(&mut rt, "operations-refresh");
+    assert!(rt.find("usage-billing-panel").is_some());
+    assert!(rt.find("operations-action-error").is_none());
+
+    // Partial responses keep their own section states and render available summary values.
+    let mut partial = State::demo_scene("empty");
+    partial.settings_open = true;
+    partial.set_settings_section(SettingsSection::Operations);
+    partial.select_operations_module(OperationalModule::UsageBilling);
+    let sections = UsageBillingSections {
+        usage: UsageBillingSectionState::Ready(json!({
+            "input_tokens": "1000",
+            "output_tokens": "250",
+            "total_tokens": "1250",
+            "cost_usd": "0.000125",
+            "period": "today"
+        })),
+        billing: UsageBillingSectionState::Unavailable(
+            "This gateway does not provide `billing.status`.".to_owned(),
+        ),
+        subscription: UsageBillingSectionState::Error("permission denied".to_owned()),
+    };
+    partial.operations_data = Some(sections.to_value());
+    partial.usage_billing = Some(sections);
+    let rt = runtime_with_size(partial, true, (1240.0, 2400.0));
+    assert!(rt.find("usage-billing-panel").is_some());
+    assert!(rt.find("usage-billing-section-usage-ready").is_some());
+    assert!(
+        rt.find("usage-billing-section-billing-unavailable")
+            .is_some()
+    );
+    assert!(
+        rt.find("usage-billing-section-subscription-error")
+            .is_some()
+    );
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("1,000"), "{rendered}");
+    assert!(rendered.contains("$0.000125"), "{rendered}");
+    assert!(rendered.contains("billing.status"), "{rendered}");
+    assert!(rendered.contains("permission denied"), "{rendered}");
+
+    // Explicit empty, loading and error states for the module view.
+    let mut empty = State::demo_scene("empty");
+    empty.settings_open = true;
+    empty.set_settings_section(SettingsSection::Operations);
+    empty.select_operations_module(OperationalModule::UsageBilling);
+    let empty_sections = UsageBillingSections {
+        usage: UsageBillingSectionState::Unavailable("missing usage".to_owned()),
+        billing: UsageBillingSectionState::Unavailable("missing billing".to_owned()),
+        subscription: UsageBillingSectionState::Unavailable("missing subscription".to_owned()),
+    };
+    empty.operations_data = Some(empty_sections.to_value());
+    empty.usage_billing = Some(empty_sections);
+    let rt = runtime_with_size(empty, true, (1240.0, 2000.0));
+    assert!(rt.find("usage-billing-empty").is_some());
+    assert!(rt.find("usage-billing-section-usage-unavailable").is_some());
+
+    let mut loading = State::demo_scene("empty");
+    loading.settings_open = true;
+    loading.settings_section = SettingsSection::Operations;
+    loading.operations_module = OperationalModule::UsageBilling;
+    loading.operations_loading = true;
+    let rt = runtime(loading, true);
+    assert!(rt.find("operations-loading").is_some());
+
+    let mut failed = State::demo_scene("empty");
+    failed.settings_open = true;
+    failed.settings_section = SettingsSection::Operations;
+    failed.operations_module = OperationalModule::UsageBilling;
+    failed.operations_error = Some("billing refused".to_owned());
+    let rt = runtime(failed, true);
+    assert!(rt.find("operations-error").is_some());
+}
+
+#[test]
 fn workspace_file_browser_lists_folders_breadcrumbs_and_states() {
     let mut state = State::demo_scene("demo");
     state.open_files_tab();
@@ -6415,8 +6557,10 @@ fn settings_billing_and_system_pages_render_operational_modules() {
     assert!(rt.find("settings-card-billing").is_some());
     assert!(rt.find("billing-refresh").is_some());
     assert!(rt.find("billing-content").is_some());
+    assert!(rt.find("usage-billing-panel").is_some());
     click(&mut rt, "billing-refresh");
     assert!(rt.find("billing-content").is_some());
+    assert!(rt.find("usage-billing-panel").is_some());
 
     let mut state = State::demo_scene("empty");
     state.settings_open = true;
