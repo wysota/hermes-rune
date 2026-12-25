@@ -42,9 +42,10 @@ use hermes_protocol::{
     CompletionItem, CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse,
     ConfigSetReceipt, ConnectionRegistry, ConnectionRoute, ContextBreakdownResult,
     DEFAULT_LOGIN_TIMEOUT, DetachedHold, Endpoint, Entry, FileAttachResult, GROUPS_CAPABILITIES,
-    GROUPS_LIST, GatewayClient, GatewayEvent, GroupCapabilitiesAssessment, GroupExecutionMode,
-    GroupListPage, GroupMethods, GroupRoom, GroupTombstone, GroupUnavailableReason,
-    GroupsChangedRouter, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
+    GROUPS_CREATE, GROUPS_LIST, GatewayClient, GatewayEvent, GroupCapabilitiesAssessment,
+    GroupExecutionMode, GroupListPage, GroupMethods, GroupRoom, GroupRoomMemberInput,
+    GroupRoomResult, GroupTombstone, GroupUnavailableReason, GroupsChangedRouter,
+    LocalGroupMemberSeed, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
     ModelOptionsResult, ModelProvider, Notice, OpenRequestEntry, OperationAction,
     OperationalModule, PaginatedSessions, ProfileModelPin, ProfileRow, ProfilesConfigureResult,
     ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult,
@@ -59,8 +60,9 @@ use hermes_protocol::{
     SessionSearchResult, SessionStats, SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry,
     SlashExecResult, SubagentInterruptResult, SubagentListResult, SubagentSteerResult,
     SubagentTailResult, SupervisionPolicy, Timeline, ToolsetEntry, assess_group_capabilities,
-    base64_data_url, classify_group_capabilities_protocol_error, decode_data_url, encode_base64,
-    encode_path_segment, flatten_project_sessions, groups_capabilities_params, groups_list_params,
+    base64_data_url, build_local_group_roster, classify_group_capabilities_protocol_error,
+    decode_data_url, encode_base64, encode_path_segment, flatten_project_sessions,
+    groups_capabilities_params, groups_create_params, groups_list_params,
     import_hermes_session_with_headers, is_supported_server_request, normalize_remote_headers,
     oauth_session_from_tokens_with_headers, probe_remote_auth_with_headers, read_gateway_media_for,
     request_operation, resolve_target, sign_in_remote_with_provider_with_headers,
@@ -839,6 +841,48 @@ fn sanitize_pinned_sessions(raw: BTreeMap<String, Vec<String>>) -> BTreeMap<Stri
         }
     }
     out
+}
+
+fn sanitize_group_room_owners(
+    raw: Vec<crate::preferences::SavedGroupRoom>,
+) -> Vec<GroupRoomOwnerRecord> {
+    let mut cleaned = Vec::new();
+    for owner in raw {
+        let connection_id = owner.connection_id.trim();
+        let profile = owner.profile.trim();
+        let room_id = owner.room_id.trim();
+        if connection_id.is_empty() || profile.is_empty() || room_id.is_empty() {
+            continue;
+        }
+        let name: String = owner
+            .name
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .take(200)
+            .collect();
+        let name = name.trim().to_owned();
+        if cleaned.iter().any(|existing: &GroupRoomOwnerRecord| {
+            existing.connection_id == connection_id
+                && existing.profile == profile
+                && existing.room_id == room_id
+        }) {
+            continue;
+        }
+        cleaned.push(GroupRoomOwnerRecord {
+            connection_id: connection_id.to_owned(),
+            profile: profile.to_owned(),
+            room_id: room_id.to_owned(),
+            name: if name.is_empty() {
+                room_id.to_owned()
+            } else {
+                name
+            },
+        });
+        if cleaned.len() >= 100 {
+            break;
+        }
+    }
+    cleaned
 }
 
 fn session_row_from_search_hit(hit: &SessionSearchHit) -> SessionRow {
@@ -1698,6 +1742,49 @@ pub struct GroupRoomListState {
     pub error: Option<String>,
 }
 
+/// Local owner record saved after `groups.create` confirms a room. Contains only non-secret
+/// routing identity and the user-visible room name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRoomOwnerRecord {
+    pub connection_id: String,
+    pub profile: String,
+    pub room_id: String,
+    pub name: String,
+}
+
+/// One frozen create request: generated once per route+name+selected-bots key and resent verbatim
+/// when an earlier attempt's outcome was uncertain.
+#[derive(Debug, Clone, PartialEq)]
+struct GroupCreateIntent {
+    key: String,
+    connection_id: String,
+    profile: String,
+    room_id: String,
+    name: String,
+    members: Vec<GroupRoomMemberInput>,
+    payload: Value,
+    uncertain: bool,
+}
+
+/// Creation-relevant shape of a capabilities answer, revalidated immediately before the first
+/// write. A changed signature requires a fresh deliberate Create click.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GroupCreatePlanSignature {
+    mode: GroupExecutionMode,
+    create_offered: bool,
+    seatable_profiles: Option<Vec<String>>,
+}
+
+impl GroupCreatePlanSignature {
+    fn from_assessment(assessment: &GroupCapabilitiesAssessment) -> Self {
+        Self {
+            mode: assessment.mode,
+            create_offered: assessment.methods.offers_method(GROUPS_CREATE),
+            seatable_profiles: assessment.seatable_profiles.clone(),
+        }
+    }
+}
+
 pub struct State {
     pub endpoint: Endpoint,
     pub demo: bool,
@@ -2097,6 +2184,19 @@ pub struct State {
     group_room_tombstones: HashSet<GroupRoomBinding>,
     group_changed_router: GroupsChangedRouter,
     pub selected_group_room: Option<GroupRoomBinding>,
+    /// "New group chat" dialog state, frozen create intent and local owner records.
+    pub group_create_dialog_open: bool,
+    pub group_create_name: TextEdit,
+    pub group_create_search: TextEdit,
+    pub group_create_selected: Vec<String>,
+    pub group_create_error: Option<String>,
+    pub group_create_notice: Option<String>,
+    pub group_create_busy: bool,
+    pub group_create_busy_text: String,
+    group_create_intent: Option<GroupCreateIntent>,
+    group_create_seq: u64,
+    group_create_blocked_after_retry_refusal: bool,
+    pub group_room_owners: Vec<GroupRoomOwnerRecord>,
     /// Source path and matched-motion id of the image open in the full-window preview overlay.
     pub image_viewer: Option<ImageViewer>,
     pub diagram_viewer: Option<DiagramViewer>,
@@ -3068,6 +3168,18 @@ impl State {
             group_room_tombstones: HashSet::new(),
             group_changed_router: GroupsChangedRouter::new(),
             selected_group_room: None,
+            group_create_dialog_open: false,
+            group_create_name: TextEdit::new(""),
+            group_create_search: TextEdit::new(""),
+            group_create_selected: Vec::new(),
+            group_create_error: None,
+            group_create_notice: None,
+            group_create_busy: false,
+            group_create_busy_text: String::new(),
+            group_create_intent: None,
+            group_create_seq: 0,
+            group_create_blocked_after_retry_refusal: false,
+            group_room_owners: Vec::new(),
             image_viewer: None,
             diagram_viewer: None,
             last_event_seq: None,
@@ -3938,6 +4050,7 @@ impl State {
         self.keybinding_error = None;
         self.pinned_sessions = sanitize_pinned_sessions(prefs.pinned_sessions);
         self.palette_recent = sanitize_palette_recent(prefs.palette_recent);
+        self.group_room_owners = sanitize_group_room_owners(prefs.group_room_owners);
         self.saved_connections = prefs.connections.clone();
         self.active_connection_id = prefs.active_connection.clone();
         if let Some(active) = self
@@ -3997,6 +4110,16 @@ impl State {
         prefs.active_connection = self.active_connection_id.clone();
         prefs.pinned_sessions = self.pinned_sessions.clone();
         prefs.palette_recent = self.palette_recent.clone();
+        prefs.group_room_owners = self
+            .group_room_owners
+            .iter()
+            .map(|owner| crate::preferences::SavedGroupRoom {
+                connection_id: owner.connection_id.clone(),
+                profile: owner.profile.clone(),
+                room_id: owner.room_id.clone(),
+                name: owner.name.clone(),
+            })
+            .collect();
         prefs
     }
 
@@ -9627,6 +9750,13 @@ impl State {
 
     /// The route used for the currently displayed connection/profile. In live mode it exists only
     /// while the socket is Ready; demo scenes use a stable synthetic route.
+    fn active_group_connection_id(&self) -> String {
+        self.active_connection_id
+            .clone()
+            .or_else(|| self.connection_key.clone())
+            .unwrap_or_else(|| self.profile.clone())
+    }
+
     pub fn active_group_capabilities_route(&self) -> Option<GroupCapabilitiesRoute> {
         if self.demo {
             return Some(GroupCapabilitiesRoute {
@@ -9639,10 +9769,7 @@ impl State {
             return None;
         }
         Some(GroupCapabilitiesRoute {
-            connection_id: self
-                .connection_key
-                .clone()
-                .unwrap_or_else(|| self.profile.clone()),
+            connection_id: self.active_group_connection_id(),
             profile: self.profile.clone(),
             socket_generation: self
                 .connection_instance
@@ -9738,7 +9865,9 @@ impl State {
     }
 
     fn group_chat_view_visible(&self) -> bool {
-        self.groups_open || (self.left_sidebar_open && !self.settings_open && !self.agents_open)
+        self.groups_open
+            || self.group_create_dialog_open
+            || (self.left_sidebar_open && !self.settings_open && !self.agents_open)
     }
 
     pub fn open_groups_panel(&mut self) {
@@ -9932,10 +10061,7 @@ impl State {
     }
 
     fn invalidate_active_group_capabilities(&mut self) {
-        let connection_id = self
-            .connection_key
-            .clone()
-            .unwrap_or_else(|| self.profile.clone());
+        let connection_id = self.active_group_connection_id();
         let profile = self.profile.clone();
         self.group_capabilities
             .retain(|route, _| !(route.connection_id == connection_id && route.profile == profile));
@@ -10040,10 +10166,580 @@ impl State {
         self.close_completions();
     }
 
-    /// Entry point for the sidebar's "New group chat" row. Creation lands in a later task, so
-    /// this only records a clear placeholder note.
+    /// Entry point for the sidebar's "New group chat" row: opens a fresh creation dialog/intent.
     pub fn request_new_group_chat(&mut self) {
-        self.note = Some("Creating group chats is not available yet.".to_owned());
+        self.open_group_create_dialog();
+    }
+
+    pub fn open_group_create_dialog(&mut self) {
+        self.group_create_dialog_open = true;
+        self.group_create_name = TextEdit::new("");
+        self.group_create_search = TextEdit::new("");
+        self.group_create_selected.clear();
+        self.group_create_error = None;
+        self.group_create_notice = None;
+        self.group_create_busy = false;
+        self.group_create_busy_text.clear();
+        self.group_create_intent = None;
+        self.group_create_blocked_after_retry_refusal = false;
+        self.group_create_seq = self.group_create_seq.wrapping_add(1);
+        self.settings_open = false;
+        self.agents_open = false;
+        self.profile_picker_open = false;
+        self.model_picker_open = false;
+        self.model_options_open = false;
+        self.session_menu_open = false;
+        self.close_screenshot_menu();
+        self.close_completions();
+        if !self.demo
+            && !matches!(
+                self.group_capabilities_status(),
+                GroupCapabilitiesStatus::Ready(_)
+            )
+        {
+            self.refresh_group_capabilities();
+        }
+    }
+
+    pub fn close_group_create_dialog(&mut self) {
+        if self.group_create_busy {
+            return;
+        }
+        self.group_create_dialog_open = false;
+        self.group_create_seq = self.group_create_seq.wrapping_add(1);
+        self.group_create_intent = None;
+        self.group_create_blocked_after_retry_refusal = false;
+        self.group_create_busy = false;
+        self.group_create_busy_text.clear();
+        self.group_create_error = None;
+        self.group_create_notice = None;
+        self.group_create_selected.clear();
+        self.group_create_name = TextEdit::new("");
+        self.group_create_search = TextEdit::new("");
+    }
+
+    pub fn group_create_input_changed(&mut self) {
+        if self.group_create_busy {
+            return;
+        }
+        self.group_create_error = None;
+        self.group_create_notice = None;
+        self.group_create_blocked_after_retry_refusal = false;
+    }
+
+    /// Current connection roster filtered by `seatable_profiles` when the gateway supplied it.
+    /// An absent field means no filter; an explicit empty/filtered list keeps the picker empty.
+    pub fn group_create_profiles(&self) -> Vec<&ProfileRow> {
+        let seatable = self.group_seatable_profiles();
+        self.profiles
+            .iter()
+            .filter(|row| {
+                seatable
+                    .as_ref()
+                    .is_none_or(|names| names.iter().any(|name| name.trim() == row.name.trim()))
+            })
+            .collect()
+    }
+
+    /// Current connection roster filtered by the dialog search text (label, profile name or
+    /// description, case-insensitive).
+    pub fn filtered_group_create_profiles(&self) -> Vec<&ProfileRow> {
+        let query = self.group_create_search.text.trim().to_lowercase();
+        self.group_create_profiles()
+            .into_iter()
+            .filter(|row| {
+                if query.is_empty() {
+                    return true;
+                }
+                profile_label_for(row).to_lowercase().contains(&query)
+                    || row.name.to_lowercase().contains(&query)
+                    || row.description.to_lowercase().contains(&query)
+            })
+            .collect()
+    }
+
+    pub fn toggle_group_create_profile(&mut self, profile: &str) {
+        if self.group_create_busy {
+            return;
+        }
+        if let Some(index) = self
+            .group_create_selected
+            .iter()
+            .position(|selected| selected == profile)
+        {
+            self.group_create_selected.remove(index);
+        } else if self
+            .group_create_profiles()
+            .iter()
+            .any(|row| row.name == profile)
+        {
+            self.group_create_selected.push(profile.to_owned());
+        } else {
+            return;
+        }
+        self.group_create_input_changed();
+    }
+
+    pub fn group_create_plan_error(&self) -> Option<String> {
+        if self.active_group_capabilities_route().is_none() {
+            return Some(GroupCapabilitiesFailure::NoConnection.message().to_owned());
+        }
+        match self.group_capabilities_status() {
+            GroupCapabilitiesStatus::Checking => Some("Checking group chat support…".to_owned()),
+            GroupCapabilitiesStatus::Unavailable(failure) => Some(failure.message().to_owned()),
+            GroupCapabilitiesStatus::Ready(assessment) => {
+                if assessment.methods.offers_method(GROUPS_CREATE) {
+                    None
+                } else {
+                    Some("This gateway does not offer group creation.".to_owned())
+                }
+            }
+        }
+    }
+
+    pub fn group_create_validation(&self) -> Result<(String, Vec<GroupRoomMemberInput>), String> {
+        let name = self.group_create_name.text.trim();
+        if name.is_empty() {
+            return Err("Enter a group name.".to_owned());
+        }
+        if name.chars().count() > 200 {
+            return Err("Group name must be 200 characters or fewer.".to_owned());
+        }
+        if self.group_create_selected.len() < 2 {
+            return Err("Select at least 2 bots for a group chat.".to_owned());
+        }
+        if self.group_create_selected.len() > 6 {
+            return Err("Select at most 6 bots for a group chat.".to_owned());
+        }
+        let available: Vec<String> = self
+            .group_create_profiles()
+            .into_iter()
+            .map(|row| row.name.clone())
+            .collect();
+        for selected in &self.group_create_selected {
+            if !self.profiles.iter().any(|row| row.name == *selected) {
+                return Err(
+                    "Bots on other computers are not supported yet (peer support is coming). Switch to the connection where those bots run, or remove them."
+                        .to_owned(),
+                );
+            }
+            if !available.iter().any(|name| name == selected) {
+                return Err(format!(
+                    "Profile `{selected}` cannot be seated on this gateway. Choose another bot or update Hermes."
+                ));
+            }
+        }
+        let seeds: Vec<LocalGroupMemberSeed> = self
+            .group_create_selected
+            .iter()
+            .map(|selected| {
+                let row = self
+                    .profiles
+                    .iter()
+                    .find(|row| row.name == *selected)
+                    .expect("selected profile validated above");
+                let label = profile_label_for(row);
+                LocalGroupMemberSeed {
+                    profile: row.name.clone(),
+                    handle: row.name.clone(),
+                    display_name: (!label.trim().is_empty()).then_some(label),
+                }
+            })
+            .collect();
+        let members = build_local_group_roster(&seeds).map_err(|error| error.to_string())?;
+        Ok((name.to_owned(), members))
+    }
+
+    pub fn can_submit_group_create(&self) -> bool {
+        !self.group_create_busy
+            && !self.group_create_blocked_after_retry_refusal
+            && self.group_create_plan_error().is_none()
+            && self.group_create_validation().is_ok()
+    }
+
+    pub fn group_create_retrying(&self) -> bool {
+        self.group_create_intent
+            .as_ref()
+            .is_some_and(|intent| intent.uncertain)
+    }
+
+    fn record_group_room_owner(
+        &mut self,
+        route: &GroupCapabilitiesRoute,
+        room_id: &str,
+        name: &str,
+    ) {
+        if let Some(existing) = self.group_room_owners.iter_mut().find(|owner| {
+            owner.connection_id == route.connection_id
+                && owner.profile == route.profile
+                && owner.room_id == room_id
+        }) {
+            existing.name = name.to_owned();
+        } else {
+            self.group_room_owners.push(GroupRoomOwnerRecord {
+                connection_id: route.connection_id.clone(),
+                profile: route.profile.clone(),
+                room_id: room_id.to_owned(),
+                name: name.to_owned(),
+            });
+        }
+        self.persist_preferences();
+    }
+
+    fn mark_group_create_uncertain(&mut self) {
+        self.group_create_busy = false;
+        self.group_create_busy_text.clear();
+        if let Some(intent) = self.group_create_intent.as_mut() {
+            intent.uncertain = true;
+        }
+        self.group_create_error = None;
+        self.group_create_notice = Some(
+            "Could not confirm whether the group chat was created. Retry sends the same request safely."
+                .to_owned(),
+        );
+    }
+
+    fn complete_group_create_success(
+        &mut self,
+        route: &GroupCapabilitiesRoute,
+        mut room: GroupRoom,
+    ) {
+        let fallback_name = self
+            .group_create_intent
+            .as_ref()
+            .map(|intent| intent.name.clone())
+            .unwrap_or_else(|| room.name.clone());
+        if room.name.trim().is_empty() {
+            room.name = fallback_name;
+        }
+        if room.authority_gateway_id.trim().is_empty() {
+            room.authority_gateway_id = "local".to_owned();
+        }
+        if room.revision <= 0 {
+            room.revision = 1;
+        }
+        if room.authority_epoch <= 0 {
+            room.authority_epoch = 1;
+        }
+        if room.updated_at <= 0.0 {
+            room.updated_at = unix_now();
+        }
+        let room_id = room.room_id.clone();
+        let room_name = room.name.clone();
+        self.record_group_room_owner(route, &room_id, &room_name);
+        self.group_create_intent = None;
+        self.group_create_error = None;
+        self.group_create_notice = None;
+        self.group_create_busy = false;
+        self.group_create_busy_text.clear();
+        self.group_create_blocked_after_retry_refusal = false;
+        self.group_create_dialog_open = false;
+        self.group_create_seq = self.group_create_seq.wrapping_add(1);
+        self.group_create_name = TextEdit::new("");
+        self.group_create_search = TextEdit::new("");
+        self.group_create_selected.clear();
+        let entry = self.group_rooms.entry(route.clone()).or_default();
+        entry.rooms.retain(|existing| existing.room_id != room_id);
+        entry.rooms.push(room);
+        entry.loaded = true;
+        entry.loading = false;
+        entry.error = None;
+        self.open_group_room(&room_id);
+        self.refresh_group_rooms();
+    }
+
+    fn handle_group_create_result(
+        &mut self,
+        route: &GroupCapabilitiesRoute,
+        seq: u64,
+        retry_uncertain: bool,
+        result: Result<Value, ProtocolError>,
+    ) {
+        if self.group_create_seq != seq || !self.group_create_dialog_open {
+            return;
+        }
+        self.group_create_busy = false;
+        self.group_create_busy_text.clear();
+        let Some(active_route) = self.active_group_capabilities_route() else {
+            self.group_create_error = Some(
+                "The connection or profile changed. Review the plan and try again.".to_owned(),
+            );
+            return;
+        };
+        if active_route.connection_id != route.connection_id
+            || active_route.profile != route.profile
+        {
+            self.group_create_error = Some(
+                "The connection or profile changed. Review the plan and try again.".to_owned(),
+            );
+            return;
+        }
+        match result {
+            Ok(value) => match serde_json::from_value::<GroupRoomResult>(value) {
+                Ok(parsed) if !parsed.room.room_id.trim().is_empty() => {
+                    self.complete_group_create_success(&active_route, parsed.room);
+                }
+                Ok(_) | Err(_) => self.mark_group_create_uncertain(),
+            },
+            Err(error) => {
+                let decoded = hermes_protocol::decode_group_error(&error);
+                let uncertain = matches!(decoded, hermes_protocol::GroupError::Transport(_))
+                    || matches!(error, ProtocolError::InvalidFrame(_));
+                if uncertain {
+                    self.mark_group_create_uncertain();
+                    return;
+                }
+                let message = group_create_refusal_message(&error, &decoded);
+                let was_uncertain = retry_uncertain
+                    || self
+                        .group_create_intent
+                        .as_ref()
+                        .is_some_and(|intent| intent.uncertain);
+                self.group_create_intent = None;
+                self.group_create_error = Some(message);
+                if was_uncertain {
+                    self.group_create_blocked_after_retry_refusal = true;
+                    self.group_create_notice = Some(
+                        "The earlier create attempt was refused and ended. Refresh the group chat list before trying again."
+                            .to_owned(),
+                    );
+                    self.refresh_group_rooms();
+                } else {
+                    self.group_create_notice = None;
+                }
+            }
+        }
+    }
+
+    fn send_group_create_request(&mut self, route: GroupCapabilitiesRoute) {
+        let Some(intent) = self.group_create_intent.clone() else {
+            self.group_create_busy = false;
+            self.group_create_busy_text.clear();
+            self.group_create_error =
+                Some("The group chat draft changed. Press Create group again.".to_owned());
+            return;
+        };
+        if intent.connection_id != route.connection_id || intent.profile != route.profile {
+            self.group_create_busy = false;
+            self.group_create_busy_text.clear();
+            self.group_create_error = Some(
+                "The connection or profile changed. Review the plan and try again.".to_owned(),
+            );
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.group_create_busy = false;
+            self.group_create_busy_text.clear();
+            self.group_create_error =
+                Some(GroupCapabilitiesFailure::NoConnection.message().to_owned());
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            self.group_create_busy = false;
+            self.group_create_busy_text.clear();
+            self.group_create_error = Some("Could not start group creation.".to_owned());
+            return;
+        };
+        self.group_create_busy = true;
+        self.group_create_busy_text = "Creating group chat…".to_owned();
+        self.group_create_seq = self.group_create_seq.wrapping_add(1);
+        let seq = self.group_create_seq;
+        let request_route = route.clone();
+        let retry_uncertain = intent.uncertain;
+        let payload = intent.payload.clone();
+        let spawned = rune::task::spawn("hermes groups.create", move || {
+            let result = client.request(GROUPS_CREATE, payload);
+            handle.update(move |s, tx| {
+                if s.group_create_seq != seq || !s.group_create_dialog_open {
+                    return;
+                }
+                s.handle_group_create_result(&request_route, seq, retry_uncertain, result);
+                tx.instant();
+            });
+        });
+        if spawned.is_err() {
+            self.group_create_busy = false;
+            self.group_create_busy_text.clear();
+            if let Some(intent) = self.group_create_intent.as_mut() {
+                intent.uncertain = true;
+            }
+            self.group_create_error = Some("Could not start group creation.".to_owned());
+        }
+    }
+
+    fn finish_group_create_revalidation(
+        &mut self,
+        route: &GroupCapabilitiesRoute,
+        seq: u64,
+        before: GroupCreatePlanSignature,
+        selected: Vec<String>,
+        result: Result<Value, ProtocolError>,
+    ) {
+        if self.group_create_seq != seq || !self.group_create_dialog_open {
+            return;
+        }
+        self.group_create_busy = false;
+        self.group_create_busy_text.clear();
+        let Some(active_route) = self.active_group_capabilities_route() else {
+            self.group_create_error = Some(
+                "The connection or profile changed. Review the plan and try again.".to_owned(),
+            );
+            return;
+        };
+        if active_route.connection_id != route.connection_id
+            || active_route.profile != route.profile
+        {
+            self.group_create_error = Some(
+                "The connection or profile changed. Review the plan and try again.".to_owned(),
+            );
+            return;
+        }
+        let status = Self::group_capabilities_status_from_result(result);
+        let changed = match &status {
+            GroupCapabilitiesStatus::Ready(assessment) => {
+                GroupCreatePlanSignature::from_assessment(assessment) != before
+            }
+            GroupCapabilitiesStatus::Checking | GroupCapabilitiesStatus::Unavailable(_) => true,
+        };
+        self.group_capabilities.insert(active_route.clone(), status);
+        if let Some(err) = self.group_create_plan_error() {
+            self.group_create_error = Some(err);
+            return;
+        }
+        if self.group_create_selected != selected {
+            self.group_create_error = Some(
+                "The selected bots changed. Review the plan and press Create group again."
+                    .to_owned(),
+            );
+            return;
+        }
+        if let Err(err) = self.group_create_validation() {
+            self.group_create_error = Some(err);
+            return;
+        }
+        if changed {
+            self.group_create_error = Some(
+                "Group chat support changed. Review the plan and press Create group again."
+                    .to_owned(),
+            );
+            return;
+        }
+        self.send_group_create_request(active_route);
+    }
+
+    pub fn submit_group_create(&mut self) {
+        if self.group_create_busy || self.group_create_blocked_after_retry_refusal {
+            return;
+        }
+        self.group_create_error = None;
+        self.group_create_notice = None;
+        if let Some(err) = self.group_create_plan_error() {
+            self.group_create_error = Some(err);
+            return;
+        }
+        let (name, members) = match self.group_create_validation() {
+            Ok(valid) => valid,
+            Err(err) => {
+                self.group_create_error = Some(err);
+                return;
+            }
+        };
+        let Some(route) = self.active_group_capabilities_route() else {
+            self.group_create_error =
+                Some(GroupCapabilitiesFailure::NoConnection.message().to_owned());
+            return;
+        };
+        let status = self.group_capabilities_status();
+        let GroupCapabilitiesStatus::Ready(assessment) = status else {
+            self.group_create_error =
+                Some(self.group_create_plan_error().unwrap_or_else(|| {
+                    "Group chats are not available on this gateway.".to_owned()
+                }));
+            return;
+        };
+        let before = GroupCreatePlanSignature::from_assessment(&assessment);
+        let key = group_create_intent_key(&route, &name, &self.group_create_selected);
+        if self
+            .group_create_intent
+            .as_ref()
+            .is_none_or(|intent| intent.key != key)
+        {
+            let room_id = fresh_id("group-room");
+            let payload = groups_create_params(&route.profile, &room_id, &name, &members);
+            self.group_create_intent = Some(GroupCreateIntent {
+                key,
+                connection_id: route.connection_id.clone(),
+                profile: route.profile.clone(),
+                room_id,
+                name: name.clone(),
+                members: members.clone(),
+                payload,
+                uncertain: false,
+            });
+        }
+        if self.demo {
+            let intent = self
+                .group_create_intent
+                .clone()
+                .expect("intent created above");
+            let now = unix_now();
+            let members = intent
+                .members
+                .iter()
+                .map(|member| hermes_protocol::GroupRoomMember {
+                    member_id: member.member_id.clone(),
+                    profile: member.profile.clone(),
+                    handle: member.handle.clone(),
+                    display_name: member.display_name.clone().unwrap_or_default(),
+                    target: member.target.clone(),
+                })
+                .collect();
+            let room = GroupRoom {
+                room_id: intent.room_id,
+                name: intent.name,
+                members,
+                authority_gateway_id: "install:demo".to_owned(),
+                authority_epoch: 1,
+                revision: 1,
+                updated_at: now,
+                disbanded_at: None,
+                latest_seq: Some(0),
+            };
+            self.complete_group_create_success(&route, room);
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.group_create_error =
+                Some(GroupCapabilitiesFailure::NoConnection.message().to_owned());
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            self.group_create_error = Some("Could not start group creation.".to_owned());
+            return;
+        };
+        self.group_create_busy = true;
+        self.group_create_busy_text = "Revalidating group chat support…".to_owned();
+        self.group_create_seq = self.group_create_seq.wrapping_add(1);
+        let seq = self.group_create_seq;
+        let request_route = route.clone();
+        let selected = self.group_create_selected.clone();
+        let profile = route.profile.clone();
+        let params = groups_capabilities_params(&profile);
+        let spawned = rune::task::spawn("hermes groups.create revalidate", move || {
+            let result = client.request(GROUPS_CAPABILITIES, params);
+            handle.update(move |s, tx| {
+                if s.group_create_seq != seq || !s.group_create_dialog_open {
+                    return;
+                }
+                s.finish_group_create_revalidation(&request_route, seq, before, selected, result);
+                tx.instant();
+            });
+        });
+        if spawned.is_err() {
+            self.group_create_busy = false;
+            self.group_create_busy_text.clear();
+            self.group_create_error = Some("Could not start group creation.".to_owned());
+        }
     }
 
     /// Confirm a disband from a matching tombstone. Only a matching tombstone removes the room
@@ -20974,6 +21670,12 @@ impl State {
                 },
             );
         }
+        if name == "groups-create" {
+            state.title = "New group chat demo".to_owned();
+            state.open_group_create_dialog();
+            state.group_create_name = TextEdit::new("Release planning");
+            state.group_create_selected = vec!["default".to_owned(), "research".to_owned()];
+        }
         state
     }
 
@@ -22499,6 +23201,110 @@ fn demo_model_providers() -> Vec<ModelProvider> {
             },
         },
     ]
+}
+
+fn group_create_intent_key(
+    route: &GroupCapabilitiesRoute,
+    name: &str,
+    selected: &[String],
+) -> String {
+    format!(
+        "{}|{}|{}|{}",
+        route.connection_id,
+        route.profile,
+        name.trim(),
+        selected.join(",")
+    )
+}
+
+fn group_create_refusal_message(
+    error: &ProtocolError,
+    decoded: &hermes_protocol::GroupError,
+) -> String {
+    let (message, detail) = match error {
+        ProtocolError::Rpc { message, data, .. } => (
+            Some(message.trim()),
+            data.as_ref()
+                .and_then(|data| data.get("detail"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|detail| !detail.is_empty()),
+        ),
+        _ => (None, None),
+    };
+    let conflict = |text: &str| {
+        if text.contains("room_id belongs to a disbanded room") {
+            Some(
+                "That group chat ID belongs to a disbanded room. Start a new group chat."
+                    .to_owned(),
+            )
+        } else if text.contains("room_id already exists with different state") {
+            Some(
+                "That group chat ID already exists with different settings. Start a new group chat."
+                    .to_owned(),
+            )
+        } else if text.contains("room_id already belongs to a different authority") {
+            Some(
+                "That group chat ID belongs to another gateway authority. Start a new group chat."
+                    .to_owned(),
+            )
+        } else {
+            None
+        }
+    };
+    for candidate in [detail, message].into_iter().flatten() {
+        if let Some(mapped) = conflict(candidate) {
+            return mapped;
+        }
+    }
+    if matches!(
+        decoded,
+        hermes_protocol::GroupError::Refused {
+            reason: Some(hermes_protocol::GroupRefusalReason::InvalidParams),
+            ..
+        }
+    ) && let Some(detail) = detail
+    {
+        let cleaned: String = detail
+            .chars()
+            .map(|ch| if ch.is_control() { ' ' } else { ch })
+            .take(300)
+            .collect();
+        let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !cleaned.is_empty() {
+            return format!("Could not create group chat: {cleaned}");
+        }
+    }
+    match decoded {
+        hermes_protocol::GroupError::MethodUnavailable => {
+            "This gateway does not support group chats.".to_owned()
+        }
+        hermes_protocol::GroupError::Refused { reason, .. } => match reason {
+            Some(hermes_protocol::GroupRefusalReason::PermissionDenied) => {
+                "The gateway denied permission to create this group chat.".to_owned()
+            }
+            Some(hermes_protocol::GroupRefusalReason::ProfileMismatch) => {
+                "This group belongs to a different profile. Switch profiles and try again."
+                    .to_owned()
+            }
+            Some(hermes_protocol::GroupRefusalReason::RuntimeCoordinationRequired) => {
+                "The group chat driver is not running. Restart or update Hermes and try again."
+                    .to_owned()
+            }
+            Some(hermes_protocol::GroupRefusalReason::RoomMembershipBusy) => {
+                "The room membership changed. Review the roster and try again.".to_owned()
+            }
+            Some(hermes_protocol::GroupRefusalReason::SessionBusy) => {
+                "A group chat turn is busy; try again in a moment.".to_owned()
+            }
+            Some(hermes_protocol::GroupRefusalReason::MemberHomeUnknown) => {
+                "A selected bot profile is missing on the gateway. Restore it and try again."
+                    .to_owned()
+            }
+            _ => "The gateway refused to create the group chat.".to_owned(),
+        },
+        _ => "The gateway refused to create the group chat.".to_owned(),
+    }
 }
 
 fn group_rooms_load_error(error: &ProtocolError) -> String {
@@ -33641,15 +34447,13 @@ mod tests {
             "Release room"
         );
 
-        // New group chat row is a clear placeholder entry point (creation is a later task).
+        // New group chat opens a fresh creation dialog without changing the selected room.
         state.request_new_group_chat();
-        assert!(
-            state
-                .note
-                .as_deref()
-                .unwrap_or("")
-                .contains("Creating group chats")
-        );
+        assert!(state.group_create_dialog_open);
+        assert!(state.group_create_name.text.is_empty());
+        assert_eq!(state.selected_group_room.as_ref(), Some(&binding));
+        state.close_group_create_dialog();
+        assert!(!state.group_create_dialog_open);
 
         // groups.changed routes per route and deduplicates broadcast_id; malformed payloads and
         // duplicates don't trigger another list refresh.
@@ -33760,5 +34564,802 @@ mod tests {
         assert_eq!(rt.state.group_rooms_seq, seq);
         drop(rt);
         drop(handle);
+    }
+
+    fn live_group_create_state(client: Option<GatewayClient>) -> State {
+        let mut state = live_group_capabilities_state();
+        state.profiles = demo_profiles();
+        let route = state.active_group_capabilities_route().unwrap();
+        let mut capabilities = gateway_group_capabilities_value();
+        capabilities["seatable_profiles"] = json!(["default", "research", "programmer"]);
+        state.group_capabilities.insert(
+            route.clone(),
+            GroupCapabilitiesStatus::Ready(assess_group_capabilities(&capabilities)),
+        );
+        state.group_rooms.insert(
+            route,
+            GroupRoomListState {
+                rooms: Vec::new(),
+                loading: false,
+                loaded: true,
+                error: None,
+            },
+        );
+        state.client = client;
+        state
+    }
+
+    #[test]
+    fn group_create_local_validations_cover_name_size_roster_and_seatable_profiles() {
+        let mut state = State::demo_scene("groups-create");
+        assert!(state.group_create_dialog_open);
+        assert!(state.can_submit_group_create());
+        assert_eq!(
+            state
+                .filtered_group_create_profiles()
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            ["default", "research"]
+        );
+
+        state.group_create_name = TextEdit::new("   ");
+        assert_eq!(
+            state.group_create_validation(),
+            Err("Enter a group name.".to_owned())
+        );
+        state.group_create_name = TextEdit::new("x".repeat(201));
+        assert!(state.group_create_validation().unwrap_err().contains("200"));
+        state.group_create_name = TextEdit::new("x".repeat(200));
+        assert!(state.group_create_validation().is_ok());
+        state.group_create_name = TextEdit::new("Release planning");
+
+        state.group_create_selected = vec!["default".to_owned()];
+        assert!(
+            state
+                .group_create_validation()
+                .unwrap_err()
+                .contains("at least 2")
+        );
+        state.group_create_selected = vec!["default".to_owned(); 2];
+        assert!(
+            state
+                .group_create_validation()
+                .unwrap_err()
+                .contains("duplicated")
+        );
+        // Non-seatable current-roster profile is rejected.
+        state.profiles.push(ProfileRow {
+            name: "programmer".to_owned(),
+            display_name: "Programmer".to_owned(),
+            ..ProfileRow::default()
+        });
+        state.group_create_selected = vec!["default".to_owned(), "programmer".to_owned()];
+        assert!(
+            state
+                .group_create_validation()
+                .unwrap_err()
+                .contains("cannot be seated")
+        );
+        // Bots outside this connection's roster are rejected with the peer-support reason.
+        state.group_create_selected = vec!["default".to_owned(), "other-computer".to_owned()];
+        let peer_error = state.group_create_validation().unwrap_err();
+        assert!(peer_error.contains("other computers"), "{peer_error}");
+        assert!(peer_error.contains("peer support"), "{peer_error}");
+        // More than six selected bots are rejected with a concrete reason.
+        state.group_create_selected = (0..7).map(|index| format!("bot-{index}")).collect();
+        assert!(
+            state
+                .group_create_validation()
+                .unwrap_err()
+                .contains("at most 6")
+        );
+        // Duplicate handle/profile case-insensitive and reserved @all/@everyone handles.
+        state.profiles = demo_profiles();
+        state.profiles.push(ProfileRow {
+            name: "all".to_owned(),
+            display_name: "All".to_owned(),
+            ..ProfileRow::default()
+        });
+        state.profiles.push(ProfileRow {
+            name: "everyone".to_owned(),
+            display_name: "Everyone".to_owned(),
+            ..ProfileRow::default()
+        });
+        let route = state.active_group_capabilities_route().unwrap();
+        state.group_capabilities.insert(
+            route,
+            GroupCapabilitiesStatus::Ready(assess_group_capabilities(&json!({
+                "driver": true,
+                "persistent_process": true,
+                "features": [],
+                "methods": ["groups.create"],
+                "seatable_profiles": null
+            }))),
+        );
+        assert_eq!(state.group_create_profiles().len(), 5);
+        state.group_create_selected = vec!["default".to_owned(), "all".to_owned()];
+        let reserved = state.group_create_validation().unwrap_err();
+        assert!(
+            reserved.contains("@all") || reserved.contains("reserved"),
+            "{reserved}"
+        );
+        state.group_create_selected = vec!["default".to_owned(), "everyone".to_owned()];
+        assert!(
+            state
+                .group_create_validation()
+                .unwrap_err()
+                .contains("reserved")
+        );
+        state.group_create_selected = vec!["default".to_owned(), "research".to_owned()];
+        assert!(state.group_create_validation().is_ok());
+
+        // Missing seatable_profiles means no filter; empty list keeps the picker empty.
+        assert_eq!(state.group_create_profiles().len(), 5);
+        state.group_create_selected.clear();
+        let empty_filter = assess_group_capabilities(&json!({
+            "driver": true, "persistent_process": true, "features": [],
+            "methods": ["groups.create"], "seatable_profiles": []
+        }));
+        let route = state.active_group_capabilities_route().unwrap();
+        state
+            .group_capabilities
+            .insert(route, GroupCapabilitiesStatus::Ready(empty_filter));
+        assert!(state.group_create_profiles().is_empty());
+
+        // Search filters by label, name or description without mutating selection.
+        let mut search = State::demo_scene("groups-create");
+        search.group_create_search = TextEdit::new("research");
+        assert_eq!(
+            search
+                .filtered_group_create_profiles()
+                .iter()
+                .map(|row| row.name.as_str())
+                .collect::<Vec<_>>(),
+            ["research"]
+        );
+        search.group_create_search = TextEdit::new("zzz");
+        assert!(search.filtered_group_create_profiles().is_empty());
+        search.toggle_group_create_profile("programmer");
+        assert!(
+            !search
+                .group_create_selected
+                .iter()
+                .any(|name| name == "programmer")
+        );
+    }
+
+    #[test]
+    fn group_create_demo_success_records_owner_opens_room_and_reopen_starts_fresh() {
+        let mut state = State::demo_scene("groups-create");
+        assert!(state.can_submit_group_create());
+        state.submit_group_create();
+        assert!(!state.group_create_dialog_open);
+        assert!(state.groups_open);
+        assert!(state.group_create_intent.is_none());
+        assert!(state.group_create_name.text.is_empty());
+        let selection = state
+            .selected_group_room
+            .clone()
+            .expect("new room selected");
+        assert_eq!(selection.connection_id, "demo");
+        assert_eq!(selection.profile, "default");
+        assert!(selection.room_id.starts_with("group-room-"));
+        let room = state.selected_group_room_room().expect("room in cache");
+        assert_eq!(room.name, "Release planning");
+        assert_eq!(room.members.len(), 2);
+        assert_eq!(room.members[0].profile, "default");
+        assert_eq!(
+            room.members[0].target.as_ref().unwrap()["kind"],
+            json!("local")
+        );
+        assert_eq!(state.group_room_owners.len(), 1);
+        let owner = &state.group_room_owners[0];
+        assert_eq!(owner.connection_id, "demo");
+        assert_eq!(owner.profile, "default");
+        assert_eq!(owner.room_id, selection.room_id);
+        assert_eq!(owner.name, "Release planning");
+        assert!(
+            state
+                .active_group_rooms_state()
+                .unwrap()
+                .rooms
+                .iter()
+                .any(|room| room.room_id == selection.room_id)
+        );
+        let prefs = state.build_preferences_for_tests();
+        assert_eq!(prefs.group_room_owners.len(), 1);
+        assert_eq!(prefs.group_room_owners[0].room_id, selection.room_id);
+        assert_eq!(prefs.group_room_owners[0].name, "Release planning");
+
+        // Local owner record import is sanitized (no empty ids, controls or duplicates).
+        let mut restored = State::demo_scene("empty");
+        restored.apply_preferences(crate::preferences::Preferences {
+            group_room_owners: vec![
+                crate::preferences::SavedGroupRoom {
+                    connection_id: " conn ".to_owned(),
+                    profile: " default ".to_owned(),
+                    room_id: " room-1 ".to_owned(),
+                    name: " Clean\nname ".to_owned(),
+                },
+                crate::preferences::SavedGroupRoom {
+                    connection_id: "conn".to_owned(),
+                    profile: "default".to_owned(),
+                    room_id: "room-1".to_owned(),
+                    name: "duplicate".to_owned(),
+                },
+                crate::preferences::SavedGroupRoom {
+                    connection_id: "".to_owned(),
+                    profile: "default".to_owned(),
+                    room_id: "room-2".to_owned(),
+                    name: "bad".to_owned(),
+                },
+            ],
+            ..crate::preferences::Preferences::default()
+        });
+        assert_eq!(restored.group_room_owners.len(), 1);
+        assert_eq!(restored.group_room_owners[0].room_id, "room-1");
+        assert_eq!(restored.group_room_owners[0].name, "Clean name");
+
+        // Closing while busy is blocked; reopening starts a fresh dialog and intent.
+        state.open_group_create_dialog();
+        assert!(state.group_create_dialog_open);
+        assert!(state.group_create_name.text.is_empty());
+        assert!(state.group_create_selected.is_empty());
+        state.group_create_name = TextEdit::new("Draft name");
+        state.group_create_selected = vec!["default".to_owned(), "research".to_owned()];
+        state.group_create_busy = true;
+        state.close_group_create_dialog();
+        assert!(
+            state.group_create_dialog_open,
+            "busy dialog must stay locked"
+        );
+        state.group_create_busy = false;
+        state.close_group_create_dialog();
+        assert!(!state.group_create_dialog_open);
+        assert!(state.group_create_intent.is_none());
+        state.request_new_group_chat();
+        assert!(state.group_create_dialog_open);
+        assert!(state.group_create_name.text.is_empty());
+        assert!(state.group_create_selected.is_empty());
+    }
+
+    #[test]
+    fn group_create_real_invocation_freezes_payload_and_refusal_maps_details() {
+        let mut state = live_group_create_state(None);
+        state.open_group_create_dialog();
+        state.group_create_name = TextEdit::new("Team sync");
+        state.group_create_selected = vec!["default".to_owned(), "research".to_owned()];
+        state.submit_group_create();
+        // Without a client the revalidation cannot run, but the frozen intent was created once.
+        let intent = state.group_create_intent.clone().expect("frozen intent");
+        assert_eq!(intent.name, "Team sync");
+        assert_eq!(intent.members.len(), 2);
+        assert_eq!(intent.payload["room_id"], json!(intent.room_id));
+        assert_eq!(intent.payload["name"], json!("Team sync"));
+        assert!(!intent.uncertain);
+        assert!(
+            state
+                .group_create_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Not connected")
+        );
+
+        // Keeping the same key reuses the frozen room id; changing the selection changes the key
+        // and mints a new room id.
+        let old_room = intent.room_id.clone();
+        state.submit_group_create();
+        assert_eq!(
+            state.group_create_intent.as_ref().unwrap().room_id,
+            old_room
+        );
+        state.group_create_selected = vec!["default".to_owned(), "programmer".to_owned()];
+        state.group_create_validation().unwrap();
+        state.submit_group_create();
+        let next = state.group_create_intent.clone().unwrap();
+        assert_ne!(next.room_id, old_room);
+
+        // A coded refusal ends the frozen intent and shows safe mapped messages (including
+        // roster validation detail with the rejected member name).
+        let route = state.active_group_capabilities_route().unwrap();
+        let seq = state.group_create_seq;
+        state.handle_group_create_result(
+            &route,
+            seq,
+            false,
+            Err(ProtocolError::rpc(
+                4001,
+                "invalid_params",
+                Some(json!({
+                    "reason": "invalid_params",
+                    "detail": "member 1 profile 'beta' is parked"
+                })),
+            )),
+        );
+        assert!(state.group_create_intent.is_none());
+        assert!(!state.group_create_busy);
+        let error = state.group_create_error.clone().unwrap_or_default();
+        assert!(
+            error.contains("member 1 profile 'beta' is parked"),
+            "{error}"
+        );
+        assert!(!state.group_create_blocked_after_retry_refusal);
+
+        // A refused retry of an uncertain intent ends the intent and blocks creating a new room
+        // until the dialog is reopened/refreshed.
+        let before_seq = state.group_create_seq;
+        state.group_create_intent = Some(GroupCreateIntent {
+            key: "conn-team|team|Team sync|default,research".to_owned(),
+            connection_id: route.connection_id.clone(),
+            profile: route.profile.clone(),
+            room_id: "frozen-room".to_owned(),
+            name: "Team sync".to_owned(),
+            members: Vec::new(),
+            payload: json!({}),
+            uncertain: true,
+        });
+        state.handle_group_create_result(
+            &route,
+            before_seq,
+            true,
+            Err(ProtocolError::rpc(
+                4001,
+                "invalid_params",
+                Some(json!({
+                    "reason": "invalid_params",
+                    "detail": "room_id already exists with different state"
+                })),
+            )),
+        );
+        assert!(state.group_create_intent.is_none());
+        assert!(state.group_create_blocked_after_retry_refusal);
+        assert!(!state.can_submit_group_create());
+        assert!(
+            state
+                .group_create_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("refused and ended")
+        );
+        assert!(
+            state
+                .group_create_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("already exists with different settings")
+        );
+
+        // Known conflicts and reason mappings stay safe without raw transport text.
+        let conflict = group_create_refusal_message(
+            &ProtocolError::rpc(
+                4001,
+                "invalid_params",
+                Some(
+                    json!({"reason": "invalid_params", "detail": "room_id belongs to a disbanded room"}),
+                ),
+            ),
+            &hermes_protocol::GroupError::Refused {
+                code: 4001,
+                reason: Some(hermes_protocol::GroupRefusalReason::InvalidParams),
+                admitted_nothing: false,
+            },
+        );
+        assert!(conflict.contains("disbanded room"));
+        let denied = group_create_refusal_message(
+            &ProtocolError::rpc(
+                4001,
+                "permission_denied",
+                Some(json!({"reason": "permission_denied", "detail": "secret-detail"})),
+            ),
+            &hermes_protocol::GroupError::Refused {
+                code: 4001,
+                reason: Some(hermes_protocol::GroupRefusalReason::PermissionDenied),
+                admitted_nothing: false,
+            },
+        );
+        assert!(denied.contains("denied permission"));
+        assert!(!denied.contains("secret-detail"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn group_create_mock_gateway_lost_response_retries_same_payload_then_refusal_ends_intent()
+    {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        async fn next_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        ) -> Value {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                    .await
+                    .expect("mock gateway timed out")
+                    .expect("mock socket ended")
+                    .expect("socket error");
+                if let Message::Text(text) = message {
+                    return serde_json::from_str(text.as_str()).unwrap();
+                }
+            }
+        }
+        async fn send_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            value: Value,
+        ) {
+            ws.send(Message::Text(value.to_string().into()))
+                .await
+                .unwrap();
+        }
+        async fn handshake(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
+            send_json(
+                ws,
+                json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}}),
+            )
+            .await;
+            let caps = next_json(ws).await;
+            assert_eq!(caps["method"], "client.capabilities");
+            send_json(
+                ws,
+                json!({"jsonrpc":"2.0","id":caps["id"],"result":{"server_requests":[]}}),
+            )
+            .await;
+        }
+        async fn reply_capabilities(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        ) {
+            let req = next_json(ws).await;
+            assert_eq!(req["method"], "groups.capabilities");
+            assert_eq!(req["params"]["profile"], "team");
+            let mut capabilities = gateway_group_capabilities_value();
+            capabilities["seatable_profiles"] = json!(["default", "research", "programmer"]);
+            send_json(
+                ws,
+                json!({"jsonrpc":"2.0","id":req["id"],"result":capabilities}),
+            )
+            .await;
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captures = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+        let server_captures = captures.clone();
+        let server = tokio::spawn(async move {
+            // Connection 1: revalidation succeeds, then groups.create loses its reply by closing
+            // the socket after receiving the request.
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            handshake(&mut ws).await;
+            reply_capabilities(&mut ws).await;
+            let create = next_json(&mut ws).await;
+            assert_eq!(create["method"], "groups.create");
+            server_captures
+                .lock()
+                .unwrap()
+                .push(create["params"].clone());
+            drop(ws);
+
+            // Connection 2: the retry revalidates, then resends the identical payload and gets a
+            // success receipt; it also answers the post-success list refresh.
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            handshake(&mut ws).await;
+            reply_capabilities(&mut ws).await;
+            let retry = next_json(&mut ws).await;
+            assert_eq!(retry["method"], "groups.create");
+            server_captures
+                .lock()
+                .unwrap()
+                .push(retry["params"].clone());
+            let room_id = retry["params"]["room_id"].as_str().unwrap().to_owned();
+            let name = retry["params"]["name"].as_str().unwrap().to_owned();
+            send_json(
+                &mut ws,
+                json!({
+                    "jsonrpc":"2.0","id":retry["id"],
+                    "result":{"room":{
+                        "room_id": room_id,
+                        "name": name,
+                        "members": retry["params"]["members"].clone(),
+                        "authority_gateway_id": "install:test",
+                        "authority_epoch": 1,
+                        "revision": 1,
+                        "updated_at": 100.0,
+                        "latest_seq": 0
+                    }}
+                }),
+            )
+            .await;
+            let list = next_json(&mut ws).await;
+            assert_eq!(list["method"], "groups.list");
+            send_json(
+                &mut ws,
+                json!({
+                    "jsonrpc":"2.0","id":list["id"],
+                    "result":{"rooms":[{
+                        "room_id": room_id,
+                        "name": name,
+                        "members": retry["params"]["members"].clone(),
+                        "authority_gateway_id": "install:test",
+                        "authority_epoch": 1,
+                        "revision": 1,
+                        "updated_at": 100.0,
+                        "latest_seq": 0
+                    }]}
+                }),
+            )
+            .await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+        });
+
+        async fn connect_mock(addr: std::net::SocketAddr) -> hermes_protocol::Connection {
+            tokio::task::spawn_blocking(move || {
+                let target =
+                    hermes_protocol::resolve_remote(&format!("ws://{addr}"), None).unwrap();
+                GatewayClient::connect(target, ClientIdentity::default()).unwrap()
+            })
+            .await
+            .unwrap()
+        }
+        let conn1 = connect_mock(addr).await;
+        let state = live_group_create_state(Some(conn1.client.clone()));
+        let (mut rt, handle) = state_headless_runtime(state);
+        rt.frame(0.0);
+        handle.update(|s, tx| {
+            s.open_group_create_dialog();
+            s.group_create_name = TextEdit::new("Team sync");
+            s.group_create_selected = vec!["default".to_owned(), "research".to_owned()];
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        handle.update(|s, tx| {
+            s.submit_group_create();
+            tx.instant();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            rt.frame(1.0 / 60.0);
+            if !captures.lock().unwrap().is_empty()
+                && !rt.state.group_create_busy
+                && rt
+                    .state
+                    .group_create_notice
+                    .as_deref()
+                    .is_some_and(|notice| notice.contains("Could not confirm"))
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "lost response did not settle as uncertain: busy={} notice={:?} error={:?}",
+                rt.state.group_create_busy,
+                rt.state.group_create_notice,
+                rt.state.group_create_error
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rt.state.group_create_dialog_open);
+        assert!(
+            rt.state
+                .group_create_intent
+                .as_ref()
+                .is_some_and(|intent| intent.uncertain)
+        );
+        assert!(rt.state.group_room_owners.is_empty());
+
+        let conn2 = connect_mock(addr).await;
+        let client2 = conn2.client.clone();
+        handle.update(move |s, tx| {
+            s.client = Some(client2.clone());
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        handle.update(|s, tx| {
+            s.submit_group_create();
+            tx.instant();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            rt.frame(1.0 / 60.0);
+            if !rt.state.group_create_dialog_open && rt.state.selected_group_room.is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retry did not complete: busy={} error={:?} notice={:?}",
+                rt.state.group_create_busy,
+                rt.state.group_create_error,
+                rt.state.group_create_notice
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let captured = captures.lock().unwrap().clone();
+        assert_eq!(captured.len(), 2);
+        assert_eq!(
+            captured[0], captured[1],
+            "retry must resend the exact frozen payload"
+        );
+        let room_id = captured[0]["room_id"].as_str().unwrap();
+        let selection = rt.state.selected_group_room.clone().unwrap();
+        assert_eq!(selection.room_id, room_id);
+        assert_eq!(rt.state.group_create_intent, None);
+        assert_eq!(rt.state.group_room_owners.len(), 1);
+        assert_eq!(rt.state.group_room_owners[0].room_id, room_id);
+        drop(rt);
+        drop(handle);
+        drop(conn1);
+        drop(conn2);
+        server.await.expect("mock gateway");
+
+        // Separate mock connection: a coded refusal ends the intent, surfaces data.detail and
+        // does not retry/post a second groups.create.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let creates = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let server_creates = creates.clone();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            handshake(&mut ws).await;
+            reply_capabilities(&mut ws).await;
+            let create = next_json(&mut ws).await;
+            assert_eq!(create["method"], "groups.create");
+            server_creates.fetch_add(1, Ordering::SeqCst);
+            send_json(
+                &mut ws,
+                json!({
+                    "jsonrpc":"2.0","id":create["id"],
+                    "error":{
+                        "code":4001,
+                        "message":"invalid_params",
+                        "data":{
+                            "reason":"invalid_params",
+                            "detail":"member 1 profile 'beta' is parked"
+                        }
+                    }
+                }),
+            )
+            .await;
+            let _ = tokio::time::timeout(Duration::from_millis(400), ws.next()).await;
+            assert_eq!(server_creates.load(Ordering::SeqCst), 1);
+        });
+        let conn = tokio::task::spawn_blocking(move || {
+            let target = hermes_protocol::resolve_remote(&format!("ws://{addr}"), None).unwrap();
+            GatewayClient::connect(target, ClientIdentity::default()).unwrap()
+        })
+        .await
+        .unwrap();
+        let state = live_group_create_state(Some(conn.client.clone()));
+        let (mut rt, handle) = state_headless_runtime(state);
+        rt.frame(0.0);
+        handle.update(|s, tx| {
+            s.open_group_create_dialog();
+            s.group_create_name = TextEdit::new("Team sync");
+            s.group_create_selected = vec!["default".to_owned(), "research".to_owned()];
+            s.submit_group_create();
+            tx.instant();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            rt.frame(1.0 / 60.0);
+            if !rt.state.group_create_busy && rt.state.group_create_error.is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "refusal did not settle: busy={} error={:?}",
+                rt.state.group_create_busy,
+                rt.state.group_create_error
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            rt.state.group_create_dialog_open,
+            "refusal keeps draft/dialog"
+        );
+        assert!(rt.state.group_create_intent.is_none());
+        assert_eq!(rt.state.group_room_owners.len(), 0);
+        let error = rt.state.group_create_error.clone().unwrap_or_default();
+        assert!(
+            error.contains("member 1 profile 'beta' is parked"),
+            "{error}"
+        );
+        assert!(
+            !error.contains("Connection") && !error.contains("transport"),
+            "{error}"
+        );
+        assert!(
+            rt.state.can_submit_group_create(),
+            "coded refusal ended the intent"
+        );
+        rt.frame(1.0 / 60.0);
+        assert_eq!(creates.load(Ordering::SeqCst), 1);
+        drop(rt);
+        drop(handle);
+        drop(conn);
+        server.await.expect("mock gateway");
+    }
+
+    #[test]
+    fn group_create_revalidation_requires_fresh_click_when_capabilities_change() {
+        let mut state = live_group_create_state(None);
+        state.open_group_create_dialog();
+        state.group_create_name = TextEdit::new("Team sync");
+        state.group_create_selected = vec!["default".to_owned(), "research".to_owned()];
+        state.submit_group_create();
+        // No client: frozen intent exists, then reuse the plan signature for a direct revalidation.
+        let intent = state.group_create_intent.clone().expect("intent");
+        let route = state.active_group_capabilities_route().unwrap();
+        let before = match state.group_capabilities_status() {
+            GroupCapabilitiesStatus::Ready(assessment) => {
+                GroupCreatePlanSignature::from_assessment(&assessment)
+            }
+            _ => panic!("expected ready"),
+        };
+        let mut changed = gateway_group_capabilities_value();
+        changed["seatable_profiles"] = json!(["default", "research", "programmer", "ops"]);
+        let seq = state.group_create_seq;
+        state.finish_group_create_revalidation(
+            &route,
+            seq,
+            before.clone(),
+            state.group_create_selected.clone(),
+            Ok(changed.clone()),
+        );
+        assert!(
+            state
+                .group_create_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Group chat support changed"),
+            "{:?}",
+            state.group_create_error
+        );
+        assert_eq!(state.group_create_intent.as_ref(), Some(&intent));
+        assert_eq!(state.group_create_selected, ["default", "research"]);
+        assert!(state.group_create_dialog_open, "draft stays open");
+
+        // The next deliberate click uses the updated plan and moves on to the send step (which
+        // without a client reports Not connected rather than the changed-plan warning).
+        state.submit_group_create();
+        assert!(
+            state
+                .group_create_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Not connected"),
+            "{:?}",
+            state.group_create_error
+        );
+
+        // A changed plan that removes creation entirely disables Create and keeps the draft.
+        let mut no_create = gateway_group_capabilities_value();
+        no_create["methods"] = json!(["groups.list"]);
+        let before = match state.group_capabilities_status() {
+            GroupCapabilitiesStatus::Ready(assessment) => {
+                GroupCreatePlanSignature::from_assessment(&assessment)
+            }
+            _ => panic!("expected ready"),
+        };
+        let seq = state.group_create_seq;
+        state.finish_group_create_revalidation(
+            &route,
+            seq,
+            before,
+            state.group_create_selected.clone(),
+            Ok(no_create),
+        );
+        assert!(!state.can_submit_group_create());
+        assert!(
+            state
+                .group_create_plan_error()
+                .as_deref()
+                .unwrap_or("")
+                .contains("does not offer group creation"),
+            "{:?}",
+            state.group_create_plan_error()
+        );
+        assert_eq!(state.group_create_name.text, "Team sync");
     }
 }

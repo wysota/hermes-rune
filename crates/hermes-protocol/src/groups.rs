@@ -195,6 +195,120 @@ fn member_values(members: &[GroupRoomMemberInput]) -> Vec<Value> {
     members.iter().map(GroupRoomMemberInput::to_wire).collect()
 }
 
+/// Input for one local member when building a new room roster. `member_id` and `profile` are
+/// always the local profile name; `handle` defaults to the profile when omitted/blank.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalGroupMemberSeed {
+    pub profile: String,
+    pub handle: String,
+    pub display_name: Option<String>,
+}
+
+/// Why a local room roster is invalid. Display text is safe to show to the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupRosterError {
+    TooFew,
+    TooMany,
+    EmptyProfile,
+    ReservedHandle(String),
+    DuplicateMemberId(String),
+    DuplicateHandle(String),
+    DuplicateProfile(String),
+}
+
+impl fmt::Display for GroupRosterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooFew => f.write_str("Select at least 2 bots for a group chat."),
+            Self::TooMany => f.write_str("Select at most 6 bots for a group chat."),
+            Self::EmptyProfile => f.write_str("A selected bot has no profile name."),
+            Self::ReservedHandle(handle) => {
+                write!(
+                    f,
+                    "The handle `{handle}` is reserved; choose another bot name."
+                )
+            }
+            Self::DuplicateMemberId(id) => {
+                write!(
+                    f,
+                    "The member id `{id}` is duplicated; choose different bots."
+                )
+            }
+            Self::DuplicateHandle(handle) => {
+                write!(
+                    f,
+                    "The handle `{handle}` is duplicated; choose different bots."
+                )
+            }
+            Self::DuplicateProfile(profile) => {
+                write!(f, "The profile `{profile}` is selected more than once.")
+            }
+        }
+    }
+}
+
+impl std::error::Error for GroupRosterError {}
+
+/// Build and validate the local members of a new gateway-owned group chat (the equivalent of
+/// `canonicalGroupRoster` for bots on this connection): 2–6 members, unique `member_id`, `profile`
+/// and `handle` case-insensitively, reserved `@all`/`@everyone` handles rejected, and every member
+/// pinned to `{kind: "local", profile}`.
+pub fn build_local_group_roster(
+    members: &[LocalGroupMemberSeed],
+) -> Result<Vec<GroupRoomMemberInput>, GroupRosterError> {
+    if members.len() < 2 {
+        return Err(GroupRosterError::TooFew);
+    }
+    if members.len() > 6 {
+        return Err(GroupRosterError::TooMany);
+    }
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut seen_handles = std::collections::HashSet::new();
+    let mut seen_profiles = std::collections::HashSet::new();
+    let mut roster = Vec::with_capacity(members.len());
+    for seed in members {
+        let profile = seed.profile.trim();
+        if profile.is_empty() {
+            return Err(GroupRosterError::EmptyProfile);
+        }
+        let mut handle = seed.handle.trim().to_owned();
+        if handle.is_empty() {
+            handle = profile.to_owned();
+        }
+        let reserved_candidate = handle.trim_start_matches('@').to_ascii_lowercase();
+        if matches!(reserved_candidate.as_str(), "all" | "everyone") {
+            return Err(GroupRosterError::ReservedHandle(handle));
+        }
+        let id_key = profile.to_ascii_lowercase();
+        let handle_key = handle.to_ascii_lowercase();
+        let profile_key = profile.to_ascii_lowercase();
+        if !seen_ids.insert(id_key) {
+            return Err(GroupRosterError::DuplicateMemberId(profile.to_owned()));
+        }
+        if !seen_handles.insert(handle_key) {
+            return Err(GroupRosterError::DuplicateHandle(handle));
+        }
+        if !seen_profiles.insert(profile_key) {
+            return Err(GroupRosterError::DuplicateProfile(profile.to_owned()));
+        }
+        let display_name = seed
+            .display_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
+        let mut member = GroupRoomMemberInput::local(
+            profile.to_owned(),
+            profile.to_owned(),
+            handle,
+            json!({"kind": "local", "profile": profile}),
+        );
+        member.display_name = display_name;
+        roster.push(member);
+    }
+    Ok(roster)
+}
+
 /// Routing mode stored in room context.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum GroupRouting {
@@ -2754,5 +2868,95 @@ mod tests {
             }))
             .is_err()
         );
+    }
+
+    #[test]
+    fn groups_create_roster_validation_and_builder_idempotence() {
+        let seed = |profile: &str, handle: &str, display: Option<&str>| LocalGroupMemberSeed {
+            profile: profile.to_owned(),
+            handle: handle.to_owned(),
+            display_name: display.map(str::to_owned),
+        };
+        let roster = build_local_group_roster(&[
+            seed("default", "", Some("Hermes")),
+            seed("research", "@scout", None),
+        ])
+        .unwrap();
+        assert_eq!(roster.len(), 2);
+        assert_eq!(roster[0].member_id, "default");
+        assert_eq!(roster[0].profile, "default");
+        assert_eq!(roster[0].handle, "default");
+        assert_eq!(roster[0].display_name.as_deref(), Some("Hermes"));
+        assert_eq!(
+            roster[0].target.as_ref().unwrap(),
+            &json!({"kind": "local", "profile": "default"})
+        );
+        assert_eq!(roster[1].handle, "@scout");
+        assert_eq!(roster[1].display_name, None);
+        assert_eq!(
+            build_local_group_roster(&[
+                seed("default", "default", None),
+                seed("research", "", None)
+            ])
+            .unwrap()[1]
+                .handle,
+            "research"
+        );
+
+        assert_eq!(
+            build_local_group_roster(&[seed("default", "default", None)]),
+            Err(GroupRosterError::TooFew)
+        );
+        let many: Vec<_> = ["a", "b", "c", "d", "e", "f", "g"]
+            .into_iter()
+            .map(|name| seed(name, name, None))
+            .collect();
+        assert_eq!(
+            build_local_group_roster(&many),
+            Err(GroupRosterError::TooMany)
+        );
+        assert_eq!(
+            build_local_group_roster(&[seed("  ", "", None), seed("research", "research", None)]),
+            Err(GroupRosterError::EmptyProfile)
+        );
+        for reserved in ["all", "@all", "ALL", "@Everyone", "everyone"] {
+            assert!(
+                matches!(
+                    build_local_group_roster(&[
+                        seed("default", reserved, None),
+                        seed("research", "research", None),
+                    ]),
+                    Err(GroupRosterError::ReservedHandle(_))
+                ),
+                "reserved handle {reserved}"
+            );
+        }
+        for duplicate in [
+            [seed("Default", "one", None), seed("default", "two", None)],
+            [seed("default", "One", None), seed("research", "one", None)],
+        ] {
+            assert!(matches!(
+                build_local_group_roster(&duplicate),
+                Err(GroupRosterError::DuplicateMemberId(_) | GroupRosterError::DuplicateHandle(_))
+            ));
+        }
+        let dup_profile = [seed("same", "one", None), seed("same", "two", None)];
+        assert!(matches!(
+            build_local_group_roster(&dup_profile),
+            Err(GroupRosterError::DuplicateMemberId(_) | GroupRosterError::DuplicateProfile(_))
+        ));
+
+        let members = roster;
+        let payload = groups_create_params("default", "room-fixed", "Release room", &members);
+        assert_eq!(
+            payload,
+            groups_create_params("default", "room-fixed", "Release room", &members)
+        );
+        assert_eq!(payload["profile"], json!("default"));
+        assert_eq!(payload["room_id"], json!("room-fixed"));
+        assert_eq!(payload["name"], json!("Release room"));
+        assert_eq!(payload["members"].as_array().unwrap().len(), 2);
+        assert!(!payload.to_string().contains("null"));
+        assert_eq!(payload["members"][0]["target"]["kind"], json!("local"));
     }
 }

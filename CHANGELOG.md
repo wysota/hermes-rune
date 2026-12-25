@@ -59,6 +59,23 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Gateway group chat creation dialog and idempotent create flow: **New group chat** now opens a
+  modal with a searchable picker of 2–6 bots on the current connection (filtered by
+  `seatable_profiles`, with a clear note that bots on other computers/peer support are coming),
+  a required name (max 200 chars), selection counter, local roster validation (case-insensitive
+  unique member ids/handles/profiles, reserved `@all`/`@everyone`, off-connection/non-seatable
+  rejection, local `target: {kind:"local"}` members) and concrete inline reasons. Creation freezes
+  one `groups.create` payload per route+name+bots (same `room_id`/members retried after an
+  uncertain lost/timeout response; coded refusals end the intent and map roster `data.detail` plus
+  known `room_id` conflicts to safe messages; a refused retry of an uncertain intent blocks new
+  creates until the list is refreshed/reopened), re-reads `groups.capabilities` before the first
+  write and requires a fresh Create click when the plan changed or became unavailable, blocks
+  double-submit/loading edits, preserves the draft on plan/unavailable errors with Retry, and on
+  success persists a non-secret local owner record `(connection, profile, room id, name)` and
+  opens the returned `room_id` in the room list/selection. Includes protocol `groups_create`
+  roster/builder tests, state mock-gateway lost-response-retry and coded-refusal tests, local
+  validation/revalidation/demo tests, headless dialog tests and the `groups-create` demo scene;
+  workspace transcript/log sync, posting and peer setup remain later tasks.
 - Gateway group chat room list and sidebar section: the left sidebar now shows **Group chats**
   beside sessions for the active route, with **New group chat** placeholder entry point, room rows
   (initial avatar, name, member count), and explicit loading, empty, error + Retry states. The list

@@ -242,6 +242,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         );
     }
     root = root.child(full_page);
+    if state.group_create_dialog_open {
+        root = root.child(group_create_dialog(state, &p));
+    }
     if state.screenshot_area_selecting {
         root = root.child(screenshot_area_overlay(state, &p));
     }
@@ -276,6 +279,406 @@ pub(crate) fn apply_palette_effect(state: &mut State, effect: PaletteEffect, tx:
             });
         }
     }
+}
+
+fn group_create_dialog(state: &State, p: &Palette) -> El {
+    let busy = state.group_create_busy;
+    let plan_error = state.group_create_plan_error();
+    let validation_error = state.group_create_validation().err();
+    let can_submit = state.can_submit_group_create();
+    let profiles = state.filtered_group_create_profiles();
+    let selected_count = state.group_create_selected.len();
+    let mut content = col()
+        .key("group-create-dialog")
+        .role("dialog")
+        .label("New group chat")
+        .w(560.0)
+        .max_w(560.0)
+        .max_h(680.0)
+        .gap(9.0)
+        .padding(16.0)
+        .radius(14.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .shadow(
+            18.0,
+            36.0,
+            Color {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.42,
+            },
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text("New group chat".to_owned())
+                        .key("group-create-title")
+                        .font(H2)
+                        .color(p.text),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    text(format!("Profile · {}", state.profile_label()))
+                        .key("group-create-route")
+                        .font(SMALL)
+                        .color(p.text_faint),
+                ),
+        )
+        .child(
+            text("Uses the gateway's group driver (never a Desktop-driven chat). Bots on other computers are not supported yet: peer support is coming, so switch to the connection where those bots run to create a group chat there."
+                .to_owned())
+                .key("group-create-peer-note")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        )
+        .child(
+            text_input(
+                &state.group_create_name,
+                TextStyle::new(13.0, 400.0).lh(18.0),
+            )
+            .key("group-create-name")
+            .label("Group name")
+            .placeholder("Group name", p.text_faint)
+            .single_line()
+            .disabled(busy)
+            .color(if busy { p.text_faint } else { p.text })
+            .selection_color(p.selection)
+            .w_full()
+            .h(36.0)
+            .px(10.0)
+            .py(7.0)
+            .radius(9.0)
+            .fill(p.panel_alt)
+            .border(1.0, p.border_soft)
+            .focus_border(p.accent)
+            .on_edit(|s: &mut State| &mut s.group_create_name)
+            .on_input_change(|s: &mut State, tx: &mut rune::Tx| {
+                s.group_create_input_changed();
+                tx.instant();
+            }),
+        )
+        .child(
+            text_input(
+                &state.group_create_search,
+                TextStyle::new(12.5, 400.0).lh(18.0),
+            )
+            .key("group-create-search")
+            .label("Search bots")
+            .placeholder("Search bots…", p.text_faint)
+            .single_line()
+            .disabled(busy)
+            .color(if busy { p.text_faint } else { p.text })
+            .selection_color(p.selection)
+            .w_full()
+            .h(34.0)
+            .px(10.0)
+            .py(7.0)
+            .radius(9.0)
+            .fill(p.panel_alt)
+            .border(1.0, p.border_soft)
+            .focus_border(p.accent)
+            .on_edit(|s: &mut State| &mut s.group_create_search)
+            .on_input_change(|s: &mut State, tx: &mut rune::Tx| {
+                s.group_create_input_changed();
+                tx.instant();
+            }),
+        )
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    text(format!("{selected_count} / 6 selected · choose 2–6 bots"))
+                        .key("group-create-count")
+                        .font(SMALL_STRONG)
+                        .color(if !(2..=6).contains(&selected_count) {
+                            p.text_muted
+                        } else {
+                            p.success
+                        }),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    text("Only bots on this connection".to_owned())
+                        .font(SMALL)
+                        .color(p.text_faint),
+                ),
+        );
+    let mut picker = col()
+        .key("group-create-bot-list")
+        .w_full()
+        .gap(3.0)
+        .max_h(220.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_bar_styled(avatar_scroll_bar(p));
+    if profiles.is_empty() {
+        picker = picker.child(
+            text(if state.profiles.is_empty() {
+                "No bots are available on this connection yet.".to_owned()
+            } else {
+                "No bots match this search.".to_owned()
+            })
+            .key("group-create-bot-empty")
+            .w_full()
+            .wrap()
+            .px(8.0)
+            .py(10.0)
+            .font(SMALL)
+            .color(p.text_faint),
+        );
+    } else {
+        for profile in profiles {
+            let name = profile.name.clone();
+            let label = profile_label_for(profile);
+            let selected = state.group_create_selected.iter().any(|item| item == &name);
+            let mut row_el = row()
+                .key(format!("group-create-bot-{name}"))
+                .role("checkbox")
+                .label(format!("Select bot {label}"))
+                .checked(selected)
+                .focusable(!busy)
+                .press_on_return()
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .gap(8.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(if selected {
+                    p.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(
+                    1.0,
+                    if selected {
+                        p.border
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .child(
+                    el().size(22.0, 22.0)
+                        .radius(6.0)
+                        .fill(if selected { p.accent } else { p.panel_alt })
+                        .border(1.0, if selected { p.accent } else { p.border_soft })
+                        .center()
+                        .child(
+                            text(if selected {
+                                "✓".to_owned()
+                            } else {
+                                String::new()
+                            })
+                            .font(SMALL_STRONG)
+                            .color(p.accent_text),
+                        ),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(label)
+                                .w_full()
+                                .truncate()
+                                .font(if selected { SMALL_STRONG } else { BODY })
+                                .color(if busy { p.text_faint } else { p.text }),
+                        )
+                        .child(
+                            text(profile.name.clone())
+                                .w_full()
+                                .truncate()
+                                .font(SMALL)
+                                .color(p.text_faint),
+                        ),
+                );
+            if busy {
+                row_el = row_el.disabled(true);
+            } else {
+                row_el = row_el.on_press(move |s: &mut State| {
+                    s.toggle_group_create_profile(&name);
+                });
+            }
+            picker = picker.child(row_el);
+        }
+    }
+    content = content.child(picker).child(
+        row().w_full().items_center().gap(6.0).child(
+            text(format!("{} selected", selected_count))
+                .key("group-create-selection-count")
+                .font(SMALL)
+                .color(p.text_muted),
+        ),
+    );
+    if let Some(error) = &plan_error {
+        content = content.child(
+            col()
+                .key("group-create-plan-error-card")
+                .w_full()
+                .gap(5.0)
+                .px(10.0)
+                .py(8.0)
+                .radius(9.0)
+                .fill(p.panel_alt)
+                .border(1.0, p.border_soft)
+                .child(
+                    text(error.clone())
+                        .key("group-create-plan-error")
+                        .role("alert")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.danger),
+                )
+                .child(agent_action_button(
+                    "group-create-retry",
+                    "Retry",
+                    !busy,
+                    p,
+                    |s| s.refresh_group_capabilities(),
+                )),
+        );
+    } else if let Some(error) = &validation_error {
+        content = content.child(
+            text(error.clone())
+                .key("group-create-validation")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.danger),
+        );
+    }
+    if let Some(error) = &state.group_create_error {
+        content = content.child(
+            text(error.clone())
+                .key("group-create-error")
+                .role("alert")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.danger),
+        );
+    }
+    if let Some(notice) = &state.group_create_notice {
+        content = content.child(
+            text(notice.clone())
+                .key("group-create-notice")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.warning),
+        );
+    }
+    if busy {
+        content = content.child(
+            text(state.group_create_busy_text.clone())
+                .key("group-create-busy")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        );
+    }
+    let mut submit = row()
+        .key("group-create-submit")
+        .role("button")
+        .label(if state.group_create_retrying() {
+            "Retry create"
+        } else {
+            "Create group"
+        })
+        .focusable(can_submit)
+        .press_on_return()
+        .h(32.0)
+        .px(12.0)
+        .center()
+        .radius(8.0)
+        .fill(if can_submit { p.accent } else { p.panel_alt })
+        .border(1.0, if can_submit { p.accent } else { p.border_soft })
+        .child(
+            text(if state.group_create_retrying() {
+                "Retry create".to_owned()
+            } else {
+                "Create group".to_owned()
+            })
+            .font(SMALL_STRONG)
+            .color(if can_submit {
+                p.accent_text
+            } else {
+                p.text_faint
+            }),
+        );
+    if can_submit {
+        submit = submit
+            .hover_fill(p.accent)
+            .on_press(|s: &mut State| s.submit_group_create());
+    } else {
+        submit = submit.disabled(true);
+    }
+    let mut cancel = mini_action_button("group-create-cancel", "Cancel", p);
+    if busy {
+        cancel = cancel.disabled(true);
+    } else {
+        cancel = cancel.on_press(|s: &mut State| s.close_group_create_dialog());
+    }
+    content = content.child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(el().grow(1.0))
+            .child(cancel)
+            .child(submit),
+    );
+    let scrim = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.45,
+    };
+    col()
+        .key("group-create-overlay")
+        .role("dialog")
+        .label("New group chat")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .items_center()
+        .pt(60.0)
+        .focusable(true)
+        .no_focus_ring()
+        .modal(true, State::close_group_create_dialog)
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_group_create_dialog())
+        .focus_return("sidebar-groups-new")
+        .child(
+            el().key("group-create-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(scrim)
+                .on_background_press(|s: &mut State, _tx: &mut rune::Tx| {
+                    s.close_group_create_dialog();
+                })
+                .a11y_hidden(),
+        )
+        .child(content)
 }
 
 fn command_palette_overlay(state: &State, p: &Palette) -> El {

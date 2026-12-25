@@ -80,6 +80,20 @@ pub struct SavedConnection {
     pub default_profile: Option<String>,
 }
 
+/// Non-secret gateway-owned group room owner identity persisted locally so a room created by
+/// this client keeps its `(connection, profile, room id, name)` record across restarts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedGroupRoom {
+    #[serde(default)]
+    pub connection_id: String,
+    #[serde(default)]
+    pub profile: String,
+    #[serde(default)]
+    pub room_id: String,
+    #[serde(default)]
+    pub name: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preferences {
     #[serde(default)]
@@ -137,6 +151,9 @@ pub struct Preferences {
     /// Per-profile recent command-palette static command ids (safe metadata only, max 8).
     #[serde(default)]
     pub palette_recent: BTreeMap<String, Vec<String>>,
+    /// Local owner records for group rooms created by this client (no secrets).
+    #[serde(default)]
+    pub group_room_owners: Vec<SavedGroupRoom>,
 }
 
 pub fn default_auto_check() -> bool {
@@ -180,6 +197,7 @@ impl Default for Preferences {
             active_connection: None,
             pinned_sessions: BTreeMap::new(),
             palette_recent: BTreeMap::new(),
+            group_room_owners: Vec::new(),
         }
     }
 }
@@ -226,6 +244,7 @@ impl Preferences {
             active_connection: None,
             pinned_sessions: BTreeMap::new(),
             palette_recent: BTreeMap::new(),
+            group_room_owners: Vec::new(),
         }
     }
 }

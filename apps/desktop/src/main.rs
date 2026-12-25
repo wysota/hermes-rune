@@ -386,6 +386,7 @@ fn main() {
             ("groups-sidebar-error", |s| {
                 *s = State::demo_scene("groups-sidebar-error")
             }),
+            ("groups-create", |s| *s = State::demo_scene("groups-create")),
         ],
         on_key: Some(on_key),
         ..AppSpec::new(

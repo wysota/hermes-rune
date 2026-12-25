@@ -7847,15 +7847,13 @@ fn group_room_list_sidebar_renders_rooms_empty_error_loading_and_selection() {
     assert!(rt.find("sidebar-groups-empty").is_none());
     assert!(rt.find("sidebar-groups-error").is_none());
 
-    // New group chat is an explicit placeholder entry point (creation is a later task).
+    // New group chat opens the creation dialog; Cancel closes it without changing the list.
     click(&mut rt, "sidebar-groups-new");
-    assert!(
-        rt.state
-            .note
-            .as_deref()
-            .unwrap_or("")
-            .contains("Creating group chats is not available yet")
-    );
+    assert!(rt.find("group-create-dialog").is_some());
+    assert_eq!(rt.state.group_create_name.text, "");
+    click(&mut rt, "group-create-cancel");
+    assert!(rt.find("group-create-dialog").is_none());
+    assert!(rt.state.group_create_error.is_none());
 
     // Clicking a room binds its exact identity and opens the workspace placeholder; returning
     // keeps the selected binding and row highlight.
@@ -7971,4 +7969,211 @@ fn group_room_list_sidebar_renders_rooms_empty_error_loading_and_selection() {
     assert!(rt.find("sidebar-groups-checking").is_some());
     assert!(rt.find("sidebar-groups-new").is_none());
     assert!(rt.find("group-room-0").is_none());
+}
+
+#[test]
+fn group_create_dialog_validates_filters_busy_states_and_creates_in_demo() {
+    use crate::state::{GroupCapabilitiesFailure, GroupCapabilitiesStatus};
+
+    // Demo creation scene: prefilled valid draft, peer note, selection counter and Create.
+    let mut rt = runtime(State::demo_scene("groups-create"), true);
+    for key in [
+        "group-create-dialog",
+        "group-create-title",
+        "group-create-route",
+        "group-create-peer-note",
+        "group-create-name",
+        "group-create-search",
+        "group-create-count",
+        "group-create-bot-default",
+        "group-create-bot-research",
+        "group-create-bot-list",
+        "group-create-selection-count",
+        "group-create-submit",
+        "group-create-cancel",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    assert!(rt.find("group-create-validation").is_none());
+    assert!(rt.find("group-create-plan-error").is_none());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Bots on other computers are not supported yet"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("2 / 6 selected · choose 2–6 bots"),
+        "{rendered}"
+    );
+    click(&mut rt, "group-create-submit");
+    assert!(rt.find("group-create-dialog").is_none());
+    assert!(rt.find("groups-panel").is_some());
+    assert!(rt.find("group-room-selection").is_some());
+    let binding = rt
+        .state
+        .selected_group_room
+        .clone()
+        .expect("created room selected");
+    assert_eq!(binding.connection_id, "demo");
+    assert_eq!(binding.profile, "default");
+    assert!(binding.room_id.starts_with("group-room-"));
+    assert_eq!(rt.state.group_room_owners.len(), 1);
+    assert_eq!(rt.state.group_room_owners[0].name, "Release planning");
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Open group chat: Release planning"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(&format!("default · demo · {}", binding.room_id)),
+        "{rendered}"
+    );
+    click(&mut rt, "groups-back-to-app");
+    assert!(rt.find("groups-panel").is_none());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("Release planning"), "{rendered}");
+    assert!(rt.state.group_room_owners[0].name == "Release planning");
+
+    // Empty dialog shows the local name error; search filters the picker; picking two bots
+    // clears the validation error and closes via Cancel without creating anything.
+    let mut state = State::demo_scene("groups-sidebar");
+    state.request_new_group_chat();
+    let mut rt = runtime(state, true);
+    assert!(rt.find("group-create-validation").is_some());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("Enter a group name."), "{rendered}");
+    rt.update(|s, tx| {
+        s.group_create_name = rune::TextEdit::new("My room");
+        s.group_create_search = rune::TextEdit::new("research");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("group-create-bot-research").is_some());
+    assert!(rt.find("group-create-bot-default").is_none());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Select at least 2 bots for a group chat."),
+        "{rendered}"
+    );
+    click(&mut rt, "group-create-bot-research");
+    assert_eq!(rt.state.group_create_selected, ["research"]);
+    rt.update(|s, tx| {
+        s.group_create_search = rune::TextEdit::new("");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("group-create-bot-default").is_some());
+    click(&mut rt, "group-create-bot-default");
+    assert_eq!(rt.state.group_create_selected, ["research", "default"]);
+    assert!(rt.find("group-create-validation").is_none());
+    click(&mut rt, "group-create-cancel");
+    assert!(rt.find("group-create-dialog").is_none());
+    assert!(rt.state.group_room_owners.is_empty());
+
+    // Off-connection selection is rejected locally with the peer-support message and a
+    // disabled Create button.
+    let mut off = State::demo_scene("groups-sidebar");
+    off.request_new_group_chat();
+    off.group_create_name = rune::TextEdit::new("Mixed room");
+    off.group_create_selected = vec!["default".to_owned(), "other-computer".to_owned()];
+    let rt = runtime(off, true);
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Bots on other computers are not supported yet"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("Switch to the connection where those bots run"),
+        "{rendered}"
+    );
+    assert!(!rt.state.can_submit_group_create());
+
+    // Busy form is locked: shows progress, ignores repeated submit, and Cancel cannot close it.
+    let mut busy = State::demo_scene("groups-create");
+    busy.group_create_busy = true;
+    busy.group_create_busy_text = "Creating group chat…".to_owned();
+    let mut rt = runtime(busy, true);
+    assert!(rt.find("group-create-busy").is_some());
+    click(&mut rt, "group-create-cancel");
+    assert!(rt.state.group_create_dialog_open);
+    rt.update(|s, tx| {
+        s.submit_group_create();
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.group_create_busy);
+
+    // Unavailable plan keeps draft, disables Create, shows reason + Retry.
+    let mut unavailable = State::demo_scene("groups-sidebar");
+    unavailable.groups_open = false;
+    unavailable.seed_group_capabilities_status_for_test(GroupCapabilitiesStatus::Unavailable(
+        GroupCapabilitiesFailure::TooOld,
+    ));
+    unavailable.request_new_group_chat();
+    unavailable.group_create_name = rune::TextEdit::new("Keep my draft");
+    unavailable.group_create_selected = vec!["default".to_owned(), "research".to_owned()];
+    let rt = runtime(unavailable, true);
+    assert!(rt.find("group-create-plan-error").is_some());
+    assert!(rt.find("group-create-retry").is_some());
+    assert!(!rt.state.can_submit_group_create());
+    assert_eq!(rt.state.group_create_name.text, "Keep my draft");
+    assert_eq!(rt.state.group_create_selected, ["default", "research"]);
+
+    // Error + notice states render explicitly (e.g. refusal detail and uncertain retry notice).
+    let mut failed = State::demo_scene("groups-create");
+    failed.group_create_error =
+        Some("Could not create group chat: member 1 profile 'beta' is parked".to_owned());
+    failed.group_create_notice = Some("Could not confirm whether the group chat was created. Retry sends the same request safely.".to_owned());
+    let rt = runtime(failed, true);
+    assert!(rt.find("group-create-error").is_some());
+    assert!(rt.find("group-create-notice").is_some());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("member 1 profile 'beta' is parked"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("Retry sends the same request safely"),
+        "{rendered}"
+    );
+
+    // Light theme renders the dialog too.
+    let light = runtime(State::demo_scene("groups-create"), false);
+    assert!(light.find("group-create-dialog").is_some());
+    assert!(light.find("group-create-submit").is_some());
 }
