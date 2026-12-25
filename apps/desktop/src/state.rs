@@ -1049,6 +1049,12 @@ struct ProfileWorkspace {
     connection_instance: Option<u64>,
 }
 
+#[derive(Clone, Default)]
+struct ConnectionSecrets {
+    token: Option<String>,
+    headers: BTreeMap<String, String>,
+}
+
 pub struct State {
     pub endpoint: Endpoint,
     pub demo: bool,
@@ -1219,6 +1225,21 @@ pub struct State {
     /// Connection request headers are edited in memory only; values are never persisted.
     pub connection_headers_draft: TextEdit,
     pub connection_headers_error: Option<String>,
+    pub saved_connections: Vec<crate::preferences::SavedConnection>,
+    pub active_connection_id: Option<String>,
+    connection_secrets: HashMap<String, ConnectionSecrets>,
+    pub connection_dialog_open: bool,
+    pub connection_editing_id: Option<String>,
+    pub connection_form_label: TextEdit,
+    pub connection_form_url: TextEdit,
+    pub connection_form_kind: String,
+    pub connection_form_auth: String,
+    pub connection_form_token: TextEdit,
+    pub connection_form_headers: TextEdit,
+    pub connection_form_profile: TextEdit,
+    pub connection_form_error: Option<String>,
+    pub connection_status: Option<String>,
+    pub connection_error: Option<String>,
     pub settings_model_open: bool,
     pub settings_model_search: TextEdit,
     // ── agents / bot appearance ─────────────────────────────────────────────────────────────
@@ -1538,6 +1559,23 @@ fn reconnect_backoff(attempt: u32, client_seed: u64) -> Duration {
     Duration::from_millis(base + jitter)
 }
 
+fn saved_connection_slug(label: &str) -> String {
+    let mut slug = String::new();
+    for ch in label.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+        } else if !slug.ends_with('-') && !slug.is_empty() {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-').to_owned();
+    if slug.is_empty() {
+        "connection".to_owned()
+    } else {
+        slug
+    }
+}
+
 fn default_backup_path() -> String {
     crate::preferences::default_path()
         .and_then(|path| path.parent().map(|dir| dir.join("hermes-rune-backup.hrb")))
@@ -1660,6 +1698,21 @@ impl State {
             settings_search: TextEdit::new(""),
             connection_headers_draft: TextEdit::new(""),
             connection_headers_error: None,
+            saved_connections: Vec::new(),
+            active_connection_id: None,
+            connection_secrets: HashMap::new(),
+            connection_dialog_open: false,
+            connection_editing_id: None,
+            connection_form_label: TextEdit::new(""),
+            connection_form_url: TextEdit::new(""),
+            connection_form_kind: "remote".to_owned(),
+            connection_form_auth: "token".to_owned(),
+            connection_form_token: TextEdit::new("").secure(),
+            connection_form_headers: TextEdit::new("").secure(),
+            connection_form_profile: TextEdit::new(""),
+            connection_form_error: None,
+            connection_status: None,
+            connection_error: None,
             settings_model_open: false,
             settings_model_search: TextEdit::new(""),
             agents_open: false,
@@ -2472,6 +2525,16 @@ impl State {
         self.keybinding_editing = None;
         self.keybinding_draft = TextEdit::new("");
         self.keybinding_error = None;
+        self.saved_connections = prefs.connections.clone();
+        self.active_connection_id = prefs.active_connection.clone();
+        if let Some(active) = self
+            .active_connection_id
+            .as_deref()
+            .and_then(|id| self.saved_connections.iter().find(|saved| saved.id == id))
+            .cloned()
+        {
+            self.endpoint = self.endpoint_for_saved_connection(&active);
+        }
         self.updater.set_auto_check_pref(prefs.auto_check);
     }
 
@@ -2511,6 +2574,8 @@ impl State {
         prefs.usage_alerts = self.usage_alerts;
         prefs.cloud_region = self.cloud_region.clone();
         prefs.keybindings = self.keybinding_overrides();
+        prefs.connections = self.saved_connections.clone();
+        prefs.active_connection = self.active_connection_id.clone();
         prefs
     }
 
@@ -7028,6 +7093,349 @@ impl State {
     /// True while waiting between automatic reconnect attempts for a previously selected session.
     pub fn is_waiting_to_reconnect(&self) -> bool {
         self.phase == Phase::Connecting && self.pending_resume && !self.demo
+    }
+
+    fn endpoint_for_saved_connection(
+        &self,
+        saved: &crate::preferences::SavedConnection,
+    ) -> Endpoint {
+        if saved.kind == "local" {
+            return Endpoint::LocalAttach { hermes_bin: None };
+        }
+        let secrets = self.connection_secrets.get(&saved.id);
+        Endpoint::Remote {
+            url: saved.url.clone().unwrap_or_default(),
+            token: secrets.and_then(|secrets| secrets.token.clone()),
+            headers: secrets
+                .map(|secrets| secrets.headers.clone())
+                .unwrap_or_default(),
+        }
+    }
+
+    pub fn open_add_connection(&mut self) {
+        self.connection_dialog_open = true;
+        self.connection_editing_id = None;
+        self.connection_form_label = TextEdit::new("");
+        self.connection_form_url = TextEdit::new("");
+        self.connection_form_kind = "remote".to_owned();
+        self.connection_form_auth = "token".to_owned();
+        self.connection_form_token = TextEdit::new("").secure();
+        self.connection_form_headers = TextEdit::new("").secure();
+        self.connection_form_profile = TextEdit::new("");
+        self.connection_form_error = None;
+        self.connection_status = None;
+        self.connection_error = None;
+    }
+
+    pub fn open_edit_connection(&mut self, id: &str) {
+        let Some(saved) = self
+            .saved_connections
+            .iter()
+            .find(|saved| saved.id == id)
+            .cloned()
+        else {
+            self.connection_error = Some("That saved connection no longer exists.".to_owned());
+            return;
+        };
+        self.connection_dialog_open = true;
+        self.connection_editing_id = Some(saved.id);
+        self.connection_form_label = TextEdit::new(saved.label);
+        self.connection_form_url = TextEdit::new(saved.url.unwrap_or_default());
+        self.connection_form_kind = saved.kind;
+        self.connection_form_auth = if saved.auth_mode.is_empty() {
+            "password".to_owned()
+        } else {
+            saved.auth_mode
+        };
+        // Secrets are never shown back into the form; leaving them blank keeps the in-memory value.
+        self.connection_form_token = TextEdit::new("").secure();
+        self.connection_form_headers = TextEdit::new("").secure();
+        self.connection_form_profile = TextEdit::new(saved.default_profile.unwrap_or_default());
+        self.connection_form_error = None;
+        self.connection_status = None;
+        self.connection_error = None;
+    }
+
+    pub fn cancel_connection_dialog(&mut self) {
+        self.connection_dialog_open = false;
+        self.connection_editing_id = None;
+        self.connection_form_token = TextEdit::new("").secure();
+        self.connection_form_headers = TextEdit::new("").secure();
+        self.connection_form_error = None;
+    }
+
+    pub fn set_connection_form_kind(&mut self, kind: &str) {
+        self.connection_form_kind = if kind.eq_ignore_ascii_case("local") {
+            "local".to_owned()
+        } else {
+            "remote".to_owned()
+        };
+        self.connection_form_error = None;
+    }
+
+    pub fn set_connection_form_auth(&mut self, auth: &str) {
+        self.connection_form_auth = match auth.trim().to_ascii_lowercase().as_str() {
+            "password" | "login" => "password".to_owned(),
+            "oauth" => "oauth".to_owned(),
+            _ => "token".to_owned(),
+        };
+        self.connection_form_error = None;
+    }
+
+    pub fn save_connection_form(&mut self) {
+        let label = self.connection_form_label.text.trim().to_owned();
+        if label.is_empty() {
+            self.connection_form_error = Some("Enter a connection label.".to_owned());
+            return;
+        }
+        let kind = if self.connection_form_kind == "local" {
+            "local"
+        } else {
+            "remote"
+        }
+        .to_owned();
+        let url = self.connection_form_url.text.trim().to_owned();
+        let auth_mode = if kind == "local" {
+            String::new()
+        } else {
+            match self.connection_form_auth.as_str() {
+                "password" => "password",
+                "oauth" => "oauth",
+                _ => "token",
+            }
+            .to_owned()
+        };
+        if kind == "remote" {
+            if url.is_empty() {
+                self.connection_form_error = Some("Enter the gateway URL.".to_owned());
+                return;
+            }
+            if let Err(error) = hermes_protocol::http_base(&url) {
+                self.connection_form_error = Some(format!("Invalid gateway URL: {error}"));
+                return;
+            }
+        }
+        let editing_id = self.connection_editing_id.clone();
+        let existing_secrets = editing_id
+            .as_ref()
+            .and_then(|id| self.connection_secrets.get(id))
+            .cloned();
+        let mut secrets = ConnectionSecrets {
+            token: existing_secrets
+                .as_ref()
+                .and_then(|secrets| secrets.token.clone()),
+            headers: existing_secrets
+                .as_ref()
+                .map(|secrets| secrets.headers.clone())
+                .unwrap_or_default(),
+        };
+        let raw_token = self.connection_form_token.text.trim().to_owned();
+        if !raw_token.is_empty() {
+            secrets.token = Some(raw_token);
+        }
+        if kind == "remote" && auth_mode == "token" && secrets.token.is_none() {
+            self.connection_form_error =
+                Some("Enter a session token for token authentication.".to_owned());
+            return;
+        }
+        let raw_headers = self.connection_form_headers.text.trim().to_owned();
+        if !raw_headers.is_empty() {
+            let mut pairs = Vec::new();
+            for (index, raw_line) in raw_headers.lines().enumerate() {
+                let line = raw_line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                let Some((name, value)) = line.split_once(':') else {
+                    self.connection_form_error = Some(format!(
+                        "Expected `Name: value` on header line {}.",
+                        index + 1
+                    ));
+                    return;
+                };
+                pairs.push((name.trim().to_owned(), value.trim().to_owned()));
+            }
+            match normalize_remote_headers(pairs) {
+                Ok(headers) => secrets.headers = headers,
+                Err(error) => {
+                    self.connection_form_error = Some(format!("Invalid headers: {error}"));
+                    return;
+                }
+            }
+        }
+        let default_profile = {
+            let profile = self.connection_form_profile.text.trim().to_owned();
+            if profile.is_empty() {
+                None
+            } else {
+                Some(profile)
+            }
+        };
+        let id = editing_id.unwrap_or_else(|| {
+            let base = saved_connection_slug(&label);
+            let mut candidate = base.clone();
+            let mut suffix = 2;
+            while self
+                .saved_connections
+                .iter()
+                .any(|saved| saved.id == candidate)
+            {
+                candidate = format!("{base}-{suffix}");
+                suffix += 1;
+            }
+            candidate
+        });
+        let saved = crate::preferences::SavedConnection {
+            id: id.clone(),
+            label,
+            kind: kind.clone(),
+            url: (kind == "remote" && !url.is_empty()).then_some(url),
+            auth_mode,
+            default_profile,
+        };
+        if let Some(existing) = self
+            .saved_connections
+            .iter_mut()
+            .find(|existing| existing.id == id)
+        {
+            *existing = saved;
+        } else {
+            self.saved_connections.push(saved);
+        }
+        if kind == "remote" && (secrets.token.is_some() || !secrets.headers.is_empty()) {
+            self.connection_secrets.insert(id, secrets);
+        } else {
+            self.connection_secrets.remove(&id);
+        }
+        self.connection_form_token = TextEdit::new("").secure();
+        self.connection_form_headers = TextEdit::new("").secure();
+        self.connection_form_error = None;
+        self.connection_dialog_open = false;
+        self.connection_editing_id = None;
+        self.connection_error = None;
+        self.connection_status = Some(format!(
+            "Saved connection `{}`.",
+            self.connection_form_label.text.trim()
+        ));
+        self.persist_preferences();
+    }
+
+    pub fn delete_saved_connection(&mut self, id: &str) {
+        let before = self.saved_connections.len();
+        self.saved_connections.retain(|saved| saved.id != id);
+        if self.saved_connections.len() == before {
+            return;
+        }
+        self.connection_secrets.remove(id);
+        if self.active_connection_id.as_deref() == Some(id) {
+            self.active_connection_id = None;
+        }
+        if self.connection_editing_id.as_deref() == Some(id) {
+            self.cancel_connection_dialog();
+        }
+        self.connection_error = None;
+        self.connection_status = Some("Saved connection removed (secrets discarded).".to_owned());
+        self.persist_preferences();
+    }
+
+    pub fn switch_saved_connection(&mut self, id: &str) {
+        let Some(saved) = self
+            .saved_connections
+            .iter()
+            .find(|saved| saved.id == id)
+            .cloned()
+        else {
+            self.connection_error = Some("That saved connection no longer exists.".to_owned());
+            return;
+        };
+        if saved.kind == "remote" && saved.url.as_deref().is_none_or(|url| url.trim().is_empty()) {
+            self.connection_error = Some("Saved connection has no gateway URL.".to_owned());
+            return;
+        }
+        self.endpoint = self.endpoint_for_saved_connection(&saved);
+        self.active_connection_id = Some(saved.id.clone());
+        self.connection_error = None;
+        self.connection_status = Some(format!("Switching to connection `{}`…", saved.label));
+        self.persist_preferences();
+        if !self.demo && self.handle.is_some() {
+            if self.selected.is_some() {
+                self.pending_resume = true;
+            }
+            self.start_connect();
+        } else {
+            self.note = Some(format!("Active connection: {}", saved.label));
+        }
+    }
+
+    pub fn import_gateway_connections(&mut self) {
+        let Some(path) = hermes_protocol::default_registry_path() else {
+            self.connection_error = Some("Could not locate gateway-connections.json.".to_owned());
+            return;
+        };
+        self.import_gateway_connections_from(&path);
+    }
+
+    pub(crate) fn import_gateway_connections_from(&mut self, path: &std::path::Path) {
+        match hermes_protocol::load_registry_connections(path) {
+            Ok(import) => {
+                let imported = import.connections.len();
+                for connection in import.connections {
+                    let saved = crate::preferences::SavedConnection {
+                        id: connection.id.clone(),
+                        label: connection.label,
+                        kind: connection.kind,
+                        url: connection.url,
+                        auth_mode: connection.auth_mode,
+                        default_profile: connection.default_profile,
+                    };
+                    if let Some(existing) = self
+                        .saved_connections
+                        .iter_mut()
+                        .find(|existing| existing.id == saved.id)
+                    {
+                        *existing = saved;
+                    } else {
+                        self.saved_connections.push(saved);
+                    }
+                    let mut secrets = ConnectionSecrets {
+                        token: connection.token,
+                        headers: connection.headers,
+                    };
+                    if secrets.token.is_none() && secrets.headers.is_empty() {
+                        // Keep any in-memory secrets from a previous import/edit.
+                    } else {
+                        if secrets.token.is_none() {
+                            secrets.token = self
+                                .connection_secrets
+                                .get(&connection.id)
+                                .and_then(|existing| existing.token.clone());
+                        }
+                        if secrets.headers.is_empty() {
+                            secrets.headers = self
+                                .connection_secrets
+                                .get(&connection.id)
+                                .map(|existing| existing.headers.clone())
+                                .unwrap_or_default();
+                        }
+                        self.connection_secrets.insert(connection.id, secrets);
+                    }
+                }
+                self.connection_status = Some(format!(
+                    "Imported {imported} connection(s) from {}; secrets stay in memory only.",
+                    path.display()
+                ));
+                self.connection_error = if import.warnings.is_empty() {
+                    None
+                } else {
+                    Some(import.warnings.join(" "))
+                };
+                self.persist_preferences();
+            }
+            Err(error) => {
+                self.connection_status = None;
+                self.connection_error = Some(error);
+            }
+        }
     }
 
     pub fn start_connect(&mut self) {
@@ -22039,5 +22447,185 @@ mod tests {
         let system = state.system_data.as_ref().expect("system fixture");
         assert!(system.get("runtime.describe").is_some());
         assert!(system.get("logs.list").is_some());
+    }
+    #[test]
+    fn saved_connections_add_edit_switch_delete_and_keep_secrets_in_memory() {
+        let mut state = State::demo_scene("empty");
+        state.open_add_connection();
+        assert!(state.connection_dialog_open);
+        state.connection_form_label = TextEdit::new("Office Gateway");
+        state.connection_form_url = TextEdit::new("https://office.example/hermes");
+        state.set_connection_form_kind("remote");
+        state.set_connection_form_auth("token");
+        state.connection_form_token = TextEdit::new("office-super-secret").secure();
+        state.connection_form_headers =
+            TextEdit::new("X-Office-Proxy: header-super-secret").secure();
+        state.connection_form_profile = TextEdit::new("work");
+        state.save_connection_form();
+        assert!(
+            state.connection_form_error.is_none(),
+            "{:?}",
+            state.connection_form_error
+        );
+        assert!(!state.connection_dialog_open);
+        assert_eq!(state.saved_connections.len(), 1);
+        let saved = state.saved_connections[0].clone();
+        assert_eq!(saved.id, "office-gateway");
+        assert_eq!(saved.label, "Office Gateway");
+        assert_eq!(saved.kind, "remote");
+        assert_eq!(saved.url.as_deref(), Some("https://office.example/hermes"));
+        assert_eq!(saved.auth_mode, "token");
+        assert_eq!(saved.default_profile.as_deref(), Some("work"));
+        assert!(state.connection_form_token.text.is_empty());
+        assert!(state.connection_form_headers.text.is_empty());
+
+        // Preferences contain only safe fields; no token/header value is serialized.
+        let prefs = state.build_preferences(false);
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(!json.contains("office-super-secret"));
+        assert!(!json.contains("header-super-secret"));
+        assert!(json.contains("Office Gateway"));
+        assert_eq!(prefs.connections.len(), 1);
+
+        // Switch uses in-memory secrets without displaying or persisting them.
+        state.switch_saved_connection("office-gateway");
+        assert_eq!(
+            state.active_connection_id.as_deref(),
+            Some("office-gateway")
+        );
+        match &state.endpoint {
+            Endpoint::Remote {
+                url,
+                token,
+                headers,
+            } => {
+                assert_eq!(url, "https://office.example/hermes");
+                assert_eq!(token.as_deref(), Some("office-super-secret"));
+                assert_eq!(
+                    headers.get("X-Office-Proxy").map(String::as_str),
+                    Some("header-super-secret")
+                );
+            }
+            other => panic!("unexpected endpoint: {other:?}"),
+        }
+        let debug = format!("{:?}", state.endpoint);
+        assert!(!debug.contains("office-super-secret"));
+        assert!(!debug.contains("header-super-secret"));
+
+        // Editing keeps existing secret when token/headers inputs are left blank.
+        state.open_edit_connection("office-gateway");
+        assert!(state.connection_form_token.text.is_empty());
+        assert!(state.connection_form_token.is_secure());
+        state.connection_form_label = TextEdit::new("Office Gateway 2");
+        state.save_connection_form();
+        assert_eq!(state.saved_connections[0].label, "Office Gateway 2");
+        state.switch_saved_connection("office-gateway");
+        assert!(matches!(
+            &state.endpoint,
+            Endpoint::Remote { token: Some(token), .. } if token == "office-super-secret"
+        ));
+
+        // Validation errors keep the dialog open and do not save.
+        state.open_add_connection();
+        state.connection_form_label = TextEdit::new("Bad");
+        state.connection_form_url = TextEdit::new("not a url");
+        state.connection_form_token = TextEdit::new("token").secure();
+        state.save_connection_form();
+        assert!(
+            state
+                .connection_form_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Invalid gateway URL")
+        );
+        assert_eq!(state.saved_connections.len(), 1);
+        state.set_connection_form_kind("local");
+        state.save_connection_form();
+        assert_eq!(state.saved_connections.len(), 2);
+        let local_id = state
+            .saved_connections
+            .iter()
+            .find(|saved| saved.label == "Bad")
+            .unwrap()
+            .id
+            .clone();
+        assert_eq!(
+            state
+                .saved_connections
+                .iter()
+                .find(|saved| saved.id == local_id)
+                .unwrap()
+                .kind,
+            "local"
+        );
+        state.switch_saved_connection(&local_id);
+        assert!(matches!(state.endpoint, Endpoint::LocalAttach { .. }));
+
+        state.delete_saved_connection("office-gateway");
+        assert_eq!(state.saved_connections.len(), 1);
+        assert_eq!(
+            state.active_connection_id.as_deref(),
+            Some(local_id.as_str())
+        );
+        assert!(!state.connection_secrets.contains_key("office-gateway"));
+        state.delete_saved_connection(&local_id);
+        assert!(state.saved_connections.is_empty());
+        assert!(state.active_connection_id.is_none());
+    }
+
+    #[test]
+    fn import_gateway_connections_stores_secrets_in_memory_and_reports_warnings() {
+        let path = std::env::temp_dir().join(format!(
+            "hermes-rune-state-connections-{}.json",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            r#"{
+              "version": 2,
+              "primary": "lab",
+              "connections": [
+                {"id": "local", "kind": "local", "label": "This device"},
+                {"id": "lab", "kind": "remote", "label": "Lab", "url": "https://lab.example/hermes/", "authMode": "token", "token": {"encoding": "plain", "value": "lab-secret-token"}, "headers": {"X-Lab": "lab-header-secret"}},
+                {"id": "vault", "kind": "remote", "label": "Vault", "url": "https://vault.example", "authMode": "token", "token": {"encoding": "safeStorage", "value": "opaque"}},
+                {"id": "ssh", "kind": "ssh", "label": "Bastion"}
+              ]
+            }"#,
+        )
+        .unwrap();
+        let mut state = State::demo_scene("empty");
+        state.import_gateway_connections_from(&path);
+        assert_eq!(state.saved_connections.len(), 3);
+        assert!(
+            state
+                .connection_status
+                .as_deref()
+                .unwrap_or("")
+                .contains("Imported 3 connection(s)")
+        );
+        let warning = state.connection_error.as_deref().unwrap_or("");
+        assert!(warning.contains("encrypted token"), "{warning}");
+        assert!(warning.contains("unsupported kind `ssh`"), "{warning}");
+        let lab = state
+            .saved_connections
+            .iter()
+            .find(|saved| saved.id == "lab")
+            .unwrap();
+        assert_eq!(lab.auth_mode, "token");
+        let prefs_json = serde_json::to_string(&state.build_preferences(false)).unwrap();
+        assert!(!prefs_json.contains("lab-secret-token"));
+        assert!(!prefs_json.contains("lab-header-secret"));
+        state.switch_saved_connection("lab");
+        match &state.endpoint {
+            Endpoint::Remote { token, headers, .. } => {
+                assert_eq!(token.as_deref(), Some("lab-secret-token"));
+                assert_eq!(
+                    headers.get("X-Lab").map(String::as_str),
+                    Some("lab-header-secret")
+                );
+            }
+            other => panic!("unexpected endpoint: {other:?}"),
+        }
+        let _ = std::fs::remove_file(path);
     }
 }

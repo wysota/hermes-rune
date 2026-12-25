@@ -12199,7 +12199,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                                 }),
                         ),
                 );
-            settings_card(
+            let connection_card = settings_card(
                 "settings-card-connection",
                 "Connection",
                 vec![
@@ -12243,7 +12243,345 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                     ),
                 ],
                 p,
-            )
+            );
+
+            let mut connection_rows = vec![
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .flex_wrap()
+                    .child(agent_action_button(
+                        "connection-add",
+                        "Add connection",
+                        true,
+                        p,
+                        |s| s.open_add_connection(),
+                    ))
+                    .child(agent_action_button(
+                        "connection-import",
+                        "Import gateway-connections.json",
+                        true,
+                        p,
+                        |s| s.import_gateway_connections(),
+                    ))
+                    .child(
+                        text("Labels, URLs and auth modes are saved; tokens and header values stay in memory only.")
+                            .grow(1.0)
+                            .min_w(160.0)
+                            .wrap()
+                            .font(SMALL)
+                            .color(p.text_faint),
+                    ),
+            ];
+            if state.saved_connections.is_empty() {
+                connection_rows.push(
+                    text(
+                        "No saved connections yet. Add one or import the Hermes Desktop registry.",
+                    )
+                    .key("connection-empty")
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.text_faint),
+                );
+            }
+            for saved in &state.saved_connections {
+                let active = state.active_connection_id.as_deref() == Some(saved.id.as_str());
+                let id = saved.id.clone();
+                let detail = if saved.kind == "local" {
+                    "Local gateway attach".to_owned()
+                } else {
+                    format!(
+                        "Remote · {} · auth {}",
+                        saved.url.as_deref().unwrap_or("(no URL)"),
+                        if saved.auth_mode.is_empty() {
+                            "password"
+                        } else {
+                            saved.auth_mode.as_str()
+                        }
+                    )
+                };
+                let controls = row()
+                    .items_center()
+                    .gap(6.0)
+                    .child(agent_action_button(
+                        &format!("connection-switch-{}", saved.id),
+                        if active { "Active" } else { "Use" },
+                        !active,
+                        p,
+                        move |s| s.switch_saved_connection(&id),
+                    ))
+                    .child(agent_action_button(
+                        &format!("connection-edit-{}", saved.id),
+                        "Edit",
+                        true,
+                        p,
+                        {
+                            let id = saved.id.clone();
+                            move |s| s.open_edit_connection(&id)
+                        },
+                    ))
+                    .child(agent_action_button(
+                        &format!("connection-delete-{}", saved.id),
+                        "Delete",
+                        true,
+                        p,
+                        {
+                            let id = saved.id.clone();
+                            move |s| s.delete_saved_connection(&id)
+                        },
+                    ));
+                connection_rows.push(settings_row(&saved.label, &detail, controls, p));
+            }
+            if let Some(error) = &state.connection_error {
+                connection_rows.push(
+                    text(error.clone())
+                        .key("connection-error")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.danger),
+                );
+            }
+            if let Some(status) = &state.connection_status {
+                connection_rows.push(
+                    text(status.clone())
+                        .key("connection-status")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.success),
+                );
+            }
+            let connections_card = settings_card(
+                "settings-card-connections",
+                "Saved connections",
+                connection_rows,
+                p,
+            );
+
+            let mut stack = col()
+                .w_full()
+                .gap(18.0)
+                .child(connection_card)
+                .child(connections_card);
+            if state.connection_dialog_open {
+                let kind_control = row()
+                    .items_center()
+                    .gap(6.0)
+                    .child(settings_choice_button(
+                        "connection-kind-local",
+                        "Local",
+                        state.connection_form_kind == "local",
+                        p,
+                        |s| s.set_connection_form_kind("local"),
+                    ))
+                    .child(settings_choice_button(
+                        "connection-kind-remote",
+                        "Remote",
+                        state.connection_form_kind == "remote",
+                        p,
+                        |s| s.set_connection_form_kind("remote"),
+                    ));
+                let auth_control = row()
+                    .items_center()
+                    .gap(6.0)
+                    .child(settings_choice_button(
+                        "connection-auth-token",
+                        "Token",
+                        state.connection_form_auth == "token",
+                        p,
+                        |s| s.set_connection_form_auth("token"),
+                    ))
+                    .child(settings_choice_button(
+                        "connection-auth-password",
+                        "Login",
+                        state.connection_form_auth == "password",
+                        p,
+                        |s| s.set_connection_form_auth("password"),
+                    ))
+                    .child(settings_choice_button(
+                        "connection-auth-oauth",
+                        "OAuth",
+                        state.connection_form_auth == "oauth",
+                        p,
+                        |s| s.set_connection_form_auth("oauth"),
+                    ));
+                let field = |key: &str,
+                             label: &str,
+                             placeholder: &str,
+                             draft: &TextEdit,
+                             on_edit: fn(&mut State) -> &mut TextEdit,
+                             p: &Palette| {
+                    text_input(draft, TextStyle::new(13.0, 400.0).lh(18.0))
+                        .key(key)
+                        .label(label)
+                        .placeholder(placeholder, p.text_faint)
+                        .single_line()
+                        .color(p.text)
+                        .selection_color(p.selection)
+                        .w_full()
+                        .h(34.0)
+                        .px(9.0)
+                        .py(6.0)
+                        .radius(8.0)
+                        .fill(p.panel)
+                        .border(1.0, p.border_soft)
+                        .focus_border(p.accent)
+                        .on_edit(on_edit)
+                };
+                let mut dialog = col()
+                    .key("connection-dialog")
+                    .w_full()
+                    .gap(10.0)
+                    .child(
+                        text("Add or edit connection")
+                            .font(H2)
+                            .color(p.text),
+                    )
+                    .child(settings_row(
+                        "Label",
+                        "Shown in the saved connection switcher.",
+                        field(
+                            "connection-form-label",
+                            "Connection label",
+                            "Office gateway",
+                            &state.connection_form_label,
+                            |s| &mut s.connection_form_label,
+                            p,
+                        ),
+                        p,
+                    ))
+                    .child(settings_row(
+                        "Mode",
+                        "Local attaches to this machine's gateway; Remote dials a URL.",
+                        kind_control,
+                        p,
+                    ))
+                    .child(settings_row(
+                        "Gateway URL",
+                        "HTTP(S) or WS(S) base URL for a remote gateway.",
+                        field(
+                            "connection-form-url",
+                            "Gateway URL",
+                            "https://gateway.example/hermes",
+                            &state.connection_form_url,
+                            |s| &mut s.connection_form_url,
+                            p,
+                        ),
+                        p,
+                    ))
+                    .child(settings_row(
+                        "Authentication",
+                        "Token uses an in-memory session token; Login/OAuth show the sign-in or device card.",
+                        auth_control,
+                        p,
+                    ))
+                    .child(settings_row(
+                        "Session token",
+                        "Optional when editing; never displayed or written to preferences.",
+                        field(
+                            "connection-form-token",
+                            "Token",
+                            "Leave blank to keep existing in-memory token",
+                            &state.connection_form_token,
+                            |s| &mut s.connection_form_token,
+                            p,
+                        ),
+                        p,
+                    ))
+                    .child(settings_row(
+                        "Default profile",
+                        "Optional Hermes profile for this connection.",
+                        field(
+                            "connection-form-profile",
+                            "Profile",
+                            "default",
+                            &state.connection_form_profile,
+                            |s| &mut s.connection_form_profile,
+                            p,
+                        ),
+                        p,
+                    ))
+                    .child(settings_row(
+                        "Request headers",
+                        "One Name: value per line; kept only in memory for this connection.",
+                        {
+                            let headers = text_input(
+                                &state.connection_form_headers,
+                                TextStyle::new(12.0, 400.0).lh(17.0).mono(),
+                            )
+                            .key("connection-form-headers")
+                            .label("Connection headers")
+                            .placeholder("X-Proxy-Header: value", p.text_faint)
+                            .color(p.text)
+                            .selection_color(p.selection)
+                            .w_full()
+                            .min_h(60.0)
+                            .max_h(110.0)
+                            .px(9.0)
+                            .py(7.0)
+                            .radius(8.0)
+                            .fill(p.panel)
+                            .border(1.0, p.border_soft)
+                            .on_edit(|s: &mut State| &mut s.connection_form_headers);
+                            col()
+                                .w_full()
+                                .max_w(360.0)
+                                .gap(6.0)
+                                .child(headers)
+                                .child(
+                                    text("Leave blank when editing to keep existing in-memory headers.")
+                                        .w_full()
+                                        .wrap()
+                                        .font(SMALL)
+                                        .color(p.text_faint),
+                                )
+                        },
+                        p,
+                    ));
+                if let Some(error) = &state.connection_form_error {
+                    dialog = dialog.child(
+                        text(error.clone())
+                            .key("connection-form-error")
+                            .w_full()
+                            .wrap()
+                            .font(SMALL)
+                            .color(p.danger),
+                    );
+                }
+                dialog = dialog.child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(8.0)
+                        .child(agent_action_button(
+                            "connection-form-save",
+                            "Save connection",
+                            true,
+                            p,
+                            |s| s.save_connection_form(),
+                        ))
+                        .child(agent_action_button(
+                            "connection-form-cancel",
+                            "Cancel",
+                            true,
+                            p,
+                            |s| s.cancel_connection_dialog(),
+                        )),
+                );
+                stack = stack.child(
+                    col()
+                        .w_full()
+                        .padding(18.0)
+                        .radius(12.0)
+                        .fill(p.panel)
+                        .border(1.0, p.border)
+                        .child(dialog),
+                );
+            }
+            stack
         }
         SettingsSection::Models => {
             let model_control = settings_model_control(state, p);

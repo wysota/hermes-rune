@@ -43,6 +43,11 @@ GitHub and shown inside the app are extracted from the matching version section.
   installing a new unique `instance` so stale notices stay on the old instance), independent of
   other entries, plus profile-preserving manual `reconnect` and clean shutdown of supervisors and
   forwarders on remove/clear.
+- Settings → Connection saved connection manager: add/edit/delete local or remote connections
+  (label, URL, token/login/OAuth mode, in-memory headers, optional default profile), switch the
+  active connection, and import Hermes Desktop `gateway-connections.json` entries with clear
+  warnings for unsupported kinds, encrypted `safeStorage` credentials or invalid URLs. Secrets
+  stay in memory and never enter preferences, backups, UI text or preferences JSON.
 - Extended Settings sections for notification sound, compact keybindings, interface language,
   encrypted backup preference, plugins and usage/billing alerts, stored as non-secret
   preferences with headless UI coverage.

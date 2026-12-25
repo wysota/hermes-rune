@@ -43,7 +43,8 @@ pub use client::{
 };
 pub use error::ProtocolError;
 pub use hermes_config::{
-    HermesLaunchTarget, default_registry_path, load_hermes_launch_target, load_launch_target_from,
+    HermesLaunchTarget, RegistryImport, RegistryImportedConnection, default_registry_path,
+    load_hermes_launch_target, load_launch_target_from, load_registry_connections,
 };
 pub use model::{
     AdmissionRef, AdmissionStatus, ApprovalJob, ApprovalRequest, AttachInfo, AttachedImageResult,

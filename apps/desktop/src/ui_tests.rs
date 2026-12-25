@@ -5667,3 +5667,88 @@ fn settings_billing_and_system_pages_render_operational_modules() {
     let rt = runtime(failed, true);
     assert!(rt.find("system-error").is_some());
 }
+
+#[test]
+fn connection_dialog_adds_switches_and_deletes_without_showing_secrets() {
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.settings_section = crate::state::SettingsSection::Connection;
+    let mut rt = runtime_with_size(state, true, (1240.0, 3200.0));
+    assert!(rt.find("settings-card-connections").is_some());
+    assert!(rt.find("connection-empty").is_some());
+    assert!(rt.find("connection-add").is_some());
+    assert!(rt.find("connection-import").is_some());
+
+    click(&mut rt, "connection-add");
+    assert!(rt.find("connection-dialog").is_some());
+    for key in [
+        "connection-form-label",
+        "connection-form-url",
+        "connection-kind-local",
+        "connection-kind-remote",
+        "connection-auth-token",
+        "connection-auth-password",
+        "connection-auth-oauth",
+        "connection-form-token",
+        "connection-form-headers",
+        "connection-form-profile",
+        "connection-form-save",
+        "connection-form-cancel",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    rt.state.connection_form_label = rune::TextEdit::new("Office Gateway");
+    rt.state.connection_form_url = rune::TextEdit::new("https://office.example/hermes");
+    rt.state.connection_form_token = rune::TextEdit::new("ui-secret-token").secure();
+    rt.state.connection_form_headers = rune::TextEdit::new("X-Proxy: ui-secret-header").secure();
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "connection-form-save");
+    assert!(
+        !rt.state.connection_dialog_open,
+        "form error: {:?}",
+        rt.state.connection_form_error
+    );
+    assert!(rt.find("connection-dialog").is_none());
+    assert!(rt.find("connection-switch-office-gateway").is_some());
+    assert!(rt.find("connection-edit-office-gateway").is_some());
+    assert!(rt.find("connection-delete-office-gateway").is_some());
+    assert!(rt.find("connection-status").is_some());
+    // Secrets never appear in any rendered UI text and the form was cleared.
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!rendered.contains("ui-secret-token"));
+    assert!(!rendered.contains("ui-secret-header"));
+    assert!(rt.state.connection_form_token.text.is_empty());
+    assert!(rt.state.connection_form_token.is_secure());
+
+    click(&mut rt, "connection-switch-office-gateway");
+    assert_eq!(
+        rt.state.active_connection_id.as_deref(),
+        Some("office-gateway")
+    );
+    match &rt.state.endpoint {
+        hermes_protocol::Endpoint::Remote { token, headers, .. } => {
+            assert_eq!(token.as_deref(), Some("ui-secret-token"));
+            assert_eq!(
+                headers.get("X-Proxy").map(String::as_str),
+                Some("ui-secret-header")
+            );
+        }
+        other => panic!("unexpected endpoint: {other:?}"),
+    }
+
+    click(&mut rt, "connection-edit-office-gateway");
+    assert!(rt.find("connection-dialog").is_some());
+    assert!(rt.state.connection_form_token.text.is_empty());
+    assert!(rt.state.connection_form_token.is_secure());
+    click(&mut rt, "connection-form-cancel");
+    assert!(rt.find("connection-dialog").is_none());
+
+    click(&mut rt, "connection-delete-office-gateway");
+    assert!(rt.state.saved_connections.is_empty());
+    assert!(rt.find("connection-empty").is_some());
+}

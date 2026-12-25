@@ -30,6 +30,27 @@ pub enum ToolActionPreview {
     Inline,
 }
 
+/// Safe, non-secret connection descriptor persisted in preferences. Tokens and header values are
+/// never stored here; they stay in memory for the running app only.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedConnection {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    /// `local` or `remote`.
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    /// `token`, `password` or `oauth` (remote only; informational preference).
+    #[serde(default)]
+    pub auth_mode: String,
+    /// Optional default Hermes profile for this connection.
+    #[serde(default)]
+    pub default_profile: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preferences {
     #[serde(default)]
@@ -72,6 +93,12 @@ pub struct Preferences {
     /// Overrides for configurable global shortcuts (action id -> canonical chord).
     #[serde(default)]
     pub keybindings: BTreeMap<String, String>,
+    /// Saved connections (labels/URLs/kinds only; secrets stay in memory).
+    #[serde(default)]
+    pub connections: Vec<SavedConnection>,
+    /// Active saved connection id.
+    #[serde(default)]
+    pub active_connection: Option<String>,
 }
 
 pub fn default_auto_check() -> bool {
@@ -110,6 +137,8 @@ impl Default for Preferences {
             usage_alerts: true,
             cloud_region: default_cloud_region(),
             keybindings: BTreeMap::new(),
+            connections: Vec::new(),
+            active_connection: None,
         }
     }
 }
@@ -151,6 +180,8 @@ impl Preferences {
             usage_alerts: true,
             cloud_region: default_cloud_region(),
             keybindings: BTreeMap::new(),
+            connections: Vec::new(),
+            active_connection: None,
         }
     }
 }
