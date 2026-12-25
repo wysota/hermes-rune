@@ -15528,6 +15528,12 @@ fn settings_row(title: &str, description: &str, control: El, p: &Palette) -> El 
         .child(control)
 }
 
+/// Padding for a card body that is not a `settings_row` (rows built from raw elements), so its
+/// text keeps the same inset as settings rows instead of touching the card border.
+fn settings_card_body(child: El) -> El {
+    col().w_full().min_w(0.0).px(18.0).py(16.0).child(child)
+}
+
 fn settings_divider(p: &Palette) -> El {
     row()
         .w_full()
@@ -16287,7 +16293,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 p,
             );
 
-            let mut connection_rows = vec![
+            let mut connection_rows = vec![settings_card_body(
                 row()
                     .w_full()
                     .items_center()
@@ -16314,10 +16320,10 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                             .wrap()
                             .font(SMALL)
                             .color(p.text_faint),
-                    ),
+                    )),
             ];
             if state.saved_connections.is_empty() {
-                connection_rows.push(
+                connection_rows.push(settings_card_body(
                     text(
                         "No saved connections yet. Add one or import the Hermes Desktop registry.",
                     )
@@ -16326,7 +16332,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                     .wrap()
                     .font(SMALL)
                     .color(p.text_faint),
-                );
+                ));
             }
             for saved in &state.saved_connections {
                 let active = state.active_connection_id.as_deref() == Some(saved.id.as_str());
@@ -16388,7 +16394,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 );
             }
             if let Some(status) = &state.connection_status {
-                connection_rows.push(
+                connection_rows.push(settings_card_body(
                     text(status.clone())
                         .key("connection-status")
                         .role("status")
@@ -16396,7 +16402,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                         .wrap()
                         .font(SMALL)
                         .color(p.success),
-                );
+                ));
             }
             let connections_card = settings_card(
                 "settings-card-connections",
@@ -17181,8 +17187,8 @@ fn settings_popup(state: &State, p: &Palette) -> El {
             let mut body = col()
                 .w_full()
                 .min_w(0.0)
-                .px(12.0)
-                .py(12.0)
+                .px(18.0)
+                .py(16.0)
                 .gap(8.0)
                 .child(tabs)
                 .child(
@@ -17524,7 +17530,12 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 &state.billing_data,
                 p,
             ));
-            settings_card("settings-card-billing", "Billing & usage", rows, p)
+            settings_card(
+                "settings-card-billing",
+                "Billing & usage",
+                rows.into_iter().map(settings_card_body).collect(),
+                p,
+            )
         }
         SettingsSection::System => {
             let rows = vec![
@@ -17555,7 +17566,12 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                     p,
                 ),
             ];
-            settings_card("settings-card-system", "System & gateway", rows, p)
+            settings_card(
+                "settings-card-system",
+                "System & gateway",
+                rows.into_iter().map(settings_card_body).collect(),
+                p,
+            )
         }
         SettingsSection::Privacy => {
             let prefs_path = crate::preferences::default_path()

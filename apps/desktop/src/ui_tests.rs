@@ -8269,3 +8269,66 @@ fn usage_billing_summary_cards_fill_row_with_equal_heights() {
         }
     }
 }
+
+#[test]
+fn settings_card_text_keeps_an_inset_from_card_edges() {
+    use crate::state::SettingsSection;
+
+    const SECTIONS: [SettingsSection; 11] = [
+        SettingsSection::Preferences,
+        SettingsSection::Connection,
+        SettingsSection::Models,
+        SettingsSection::Updates,
+        SettingsSection::Privacy,
+        SettingsSection::KeybindingsNotifications,
+        SettingsSection::LanguageBackup,
+        SettingsSection::PluginsBilling,
+        SettingsSection::Operations,
+        SettingsSection::Billing,
+        SettingsSection::System,
+    ];
+    const INSET: f32 = 8.0;
+    let mut violations = Vec::new();
+    for size in [(1240.0_f32, 800.0_f32), (1024.0, 720.0)] {
+        for section in SECTIONS {
+            let mut state = State::demo_scene("empty");
+            state.settings_open = true;
+            state.set_settings_section(section);
+            let rt = runtime_with_size(state, true, size);
+            let elements = rt.elements();
+            let cards: Vec<_> = elements
+                .iter()
+                .filter(|element| {
+                    element
+                        .key
+                        .as_deref()
+                        .is_some_and(|key| key.starts_with("settings-card-"))
+                })
+                .collect();
+            for card in cards {
+                let [cx, cy, cw, ch] = card.rect;
+                let prefix = format!("{}/", card.path);
+                for element in elements.iter().filter(|element| {
+                    element.path.starts_with(&prefix)
+                        && element.text.as_deref().is_some_and(|text| !text.is_empty())
+                }) {
+                    let [x, y, w, h] = element.rect;
+                    let text = element.text.clone().unwrap_or_default();
+                    if x < cx + INSET || x + w > cx + cw - INSET || y < cy + 4.0 || y + h > cy + ch
+                    {
+                        violations.push(format!(
+                            "{size:?} {section:?} {:?} text {text:?} rect={:?} card={:?}",
+                            card.key, element.rect, card.rect
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        violations.is_empty(),
+        "{} settings text(s) touch card edges:\n{}",
+        violations.len(),
+        violations.join("\n")
+    );
+}

@@ -11,6 +11,9 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Fixed
 
+- Settings cards for Billing & usage, System, Saved connections and Operations now use the same
+  inner padding as settings rows, so their text no longer touches the card border. A headless audit
+  checks every settings section at 1240×800 and 1024×720.
 - Connection supervision now has one owner per active profile: the desktop app registers its active
   connection with registry supervision explicitly disabled (`register_with_policy` /
   `set_auto_reconnect`), so State's backoff/retry loop and the registry supervisor cannot dial
