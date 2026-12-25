@@ -1478,3 +1478,84 @@ fn archive_list_and_fenced_restore_helpers_use_profile_scoped_rest_and_hide_toke
     server.join().expect("mock server");
     assert_eq!(calls.load(Ordering::SeqCst), 5);
 }
+
+#[test]
+fn workspace_fs_helpers_encode_profile_and_parse_mock_http() {
+    use hermes_protocol::{Endpoint, fetch_workspace_file_preview, fetch_workspace_listing};
+
+    let (base, requests, server) = spawn_mock(2, move |request| {
+        assert_eq!(request.method, "GET");
+        assert_eq!(
+            request
+                .headers
+                .get("x-hermes-session-token")
+                .map(String::as_str),
+            Some("workspace-token")
+        );
+        if request.path.starts_with("/api/fs/list?") {
+            assert!(
+                request.path.contains("path=%2Fwork%2Fproject%2Fsrc"),
+                "{}",
+                request.path
+            );
+            assert!(request.path.contains("profile=work"), "{}", request.path);
+            MockResponse::json(
+                200,
+                r#"{"entries":[{"name":"src","path":"/work/project/src","isDirectory":true},{"name":"main.rs","path":"/work/project/src/main.rs","isDirectory":false}]}"#,
+            )
+        } else if request.path.starts_with("/api/fs/read-text?") {
+            assert!(
+                request
+                    .path
+                    .contains("path=%2Fwork%2Fproject%2Fsrc%2Fmain.rs"),
+                "{}",
+                request.path
+            );
+            assert!(request.path.contains("profile=work"), "{}", request.path);
+            assert!(
+                request.path.contains("session_id=sess-1"),
+                "{}",
+                request.path
+            );
+            MockResponse::json(
+                200,
+                r#"{"binary":false,"byteSize":12,"language":"rust","mimeType":"text/plain","path":"/work/project/src/main.rs","text":"fn main() {}","truncated":false}"#,
+            )
+        } else {
+            MockResponse::json(500, "unexpected")
+        }
+    });
+    let endpoint = Endpoint::Remote {
+        url: base,
+        token: Some("workspace-token".to_owned()),
+        headers: Default::default(),
+    };
+    let listing = fetch_workspace_listing(&endpoint, None, None, "/work/project", "src", "work")
+        .expect("workspace listing");
+    assert_eq!(listing.entries.len(), 2);
+    assert!(listing.entries[0].is_directory);
+    assert_eq!(listing.entries[1].name, "main.rs");
+    let preview = fetch_workspace_file_preview(
+        &endpoint,
+        None,
+        None,
+        "/work/project",
+        "src/main.rs",
+        "work",
+        Some("sess-1"),
+    )
+    .expect("file preview");
+    assert_eq!(preview.language, "rust");
+    assert_eq!(preview.text, "fn main() {}");
+    assert_eq!(preview.byte_size, 12);
+    let error =
+        fetch_workspace_listing(&endpoint, None, None, "/work/project", "../escape", "work")
+            .expect_err("traversal must be rejected before any HTTP call");
+    assert!(
+        error.to_string().contains("escapes the project root"),
+        "{error}"
+    );
+    assert!(!error.to_string().contains("workspace-token"));
+    server.join().expect("mock gateway");
+    assert_eq!(requests.lock().expect("lock").len(), 2);
+}

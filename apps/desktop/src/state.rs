@@ -1000,6 +1000,9 @@ pub enum RightSidebarTab {
         /// Original Mermaid source (rendered on demand, never persisted).
         source: String,
     },
+    Files {
+        id: u64,
+    },
 }
 
 /// App-level context menu opened on a chat image, anchored to the image element.
@@ -1009,6 +1012,18 @@ pub struct ImageContextMenu {
     pub matched: String,
     /// True for a Mermaid diagram card, false for an image.
     pub diagram: bool,
+}
+
+/// Right-sidebar project file browser state (active profile/session scoped).
+#[derive(Debug, Clone, Default)]
+pub struct WorkspaceFilesState {
+    pub root: String,
+    pub current_path: String,
+    pub entries: Vec<hermes_protocol::WorkspaceEntry>,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub truncated: bool,
+    pub seq: u64,
 }
 
 /// One per-session result of a bulk sidebar action (partial failures stay visible).
@@ -1184,6 +1199,8 @@ pub struct State {
     right_sidebar_tabs: Vec<RightSidebarTab>,
     right_sidebar_active: usize,
     next_right_sidebar_tab_id: u64,
+    /// Right-sidebar project file browser (bounded, profile-scoped, validated paths).
+    pub files: WorkspaceFilesState,
     /// Context menu for a chat image, if open.
     pub image_context_menu: Option<ImageContextMenu>,
     pub phase: Phase,
@@ -1753,6 +1770,7 @@ impl State {
             right_sidebar_tabs: vec![RightSidebarTab::Agent],
             right_sidebar_active: 0,
             next_right_sidebar_tab_id: 1,
+            files: WorkspaceFilesState::default(),
             image_context_menu: None,
             phase: Phase::Connecting,
             host: "Connecting…".to_owned(),
@@ -2551,6 +2569,7 @@ impl State {
         }
         self.history_seq = self.history_seq.wrapping_add(1);
         self.replay_gap_refreshes = 0;
+        self.reset_files_for_workspace_change();
         self.profile = name.to_owned();
         self.profile_picker_open = false;
         self.selected = None;
@@ -3599,6 +3618,261 @@ impl State {
         self.right_sidebar_open = false;
     }
 
+    /// Open/activate the project-files tab and load its current directory.
+    pub fn open_files_tab(&mut self) {
+        if let Some(index) = self
+            .right_sidebar_tabs
+            .iter()
+            .position(|tab| matches!(tab, RightSidebarTab::Files { .. }))
+        {
+            self.right_sidebar_open = true;
+            self.right_sidebar_active = index;
+            if self.files.root.trim().is_empty()
+                || (self.files.entries.is_empty()
+                    && !self.files.loading
+                    && self.files.error.is_none())
+            {
+                self.ensure_files_root();
+                self.load_workspace_directory();
+            }
+            return;
+        }
+        let id = self.next_right_sidebar_tab_id;
+        self.next_right_sidebar_tab_id = self.next_right_sidebar_tab_id.wrapping_add(1);
+        self.right_sidebar_tabs.push(RightSidebarTab::Files { id });
+        self.right_sidebar_active = self.right_sidebar_tabs.len() - 1;
+        self.right_sidebar_open = true;
+        self.files = WorkspaceFilesState::default();
+        self.ensure_files_root();
+        self.load_workspace_directory();
+    }
+
+    fn files_default_root(&self) -> String {
+        if let Some(cwd) = self
+            .selected
+            .as_deref()
+            .and_then(|id| self.sessions.iter().find(|row| row.id == id))
+            .and_then(|row| row.cwd.as_deref())
+            .map(str::trim)
+            .filter(|cwd| !cwd.is_empty())
+        {
+            return cwd.to_owned();
+        }
+        if self.demo {
+            return "/demo/project".to_owned();
+        }
+        if let Some(path) = self
+            .profiles
+            .iter()
+            .find(|profile| profile.name == self.profile)
+            .map(|profile| profile.path.trim())
+            .filter(|path| !path.is_empty())
+        {
+            return path.to_owned();
+        }
+        "/workspace".to_owned()
+    }
+
+    fn ensure_files_root(&mut self) {
+        if self.files.root.trim().is_empty() {
+            self.files.root = self.files_default_root();
+            self.files.current_path.clear();
+        }
+    }
+
+    pub fn reset_files_for_workspace_change(&mut self) {
+        self.files = WorkspaceFilesState::default();
+        let mut index = 0;
+        while index < self.right_sidebar_tabs.len() {
+            if matches!(
+                self.right_sidebar_tabs[index],
+                RightSidebarTab::Files { .. }
+            ) {
+                self.right_sidebar_tabs.remove(index);
+                if self.right_sidebar_active > index {
+                    self.right_sidebar_active -= 1;
+                } else if self.right_sidebar_active == index {
+                    self.right_sidebar_active = self.right_sidebar_active.saturating_sub(1);
+                }
+            } else {
+                index += 1;
+            }
+        }
+        if self.right_sidebar_tabs.is_empty() {
+            self.right_sidebar_tabs.push(RightSidebarTab::Agent);
+        }
+        let last = self.right_sidebar_tabs.len().saturating_sub(1);
+        self.right_sidebar_active = self.right_sidebar_active.min(last);
+    }
+
+    pub fn refresh_workspace_files(&mut self) {
+        self.ensure_files_root();
+        self.load_workspace_directory();
+    }
+
+    pub fn open_workspace_directory(&mut self, relative: String) {
+        let normalized = match hermes_protocol::validate_workspace_relative_path(&relative) {
+            Ok(path) => path.to_string_lossy().replace('\\', "/"),
+            Err(error) => {
+                self.files.error = Some(friendly_error(&error));
+                return;
+            }
+        };
+        self.files.current_path = normalized;
+        self.files.error = None;
+        self.ensure_files_root();
+        self.load_workspace_directory();
+    }
+
+    pub fn open_workspace_child_dir(&mut self, name: &str) {
+        let child = if self.files.current_path.trim().is_empty() {
+            name.to_owned()
+        } else {
+            format!("{}/{}", self.files.current_path.trim_end_matches('/'), name)
+        };
+        self.open_workspace_directory(child);
+    }
+
+    pub fn workspace_go_up(&mut self) {
+        let current = self.files.current_path.trim_matches('/');
+        if current.is_empty() {
+            return;
+        }
+        let parent = current
+            .rsplit_once('/')
+            .map(|(parent, _)| parent.to_owned())
+            .unwrap_or_default();
+        self.files.current_path = parent;
+        self.files.error = None;
+        self.load_workspace_directory();
+    }
+
+    pub fn workspace_root_label(&self) -> String {
+        if self.files.root.trim().is_empty() {
+            self.files_default_root()
+        } else {
+            self.files.root.clone()
+        }
+    }
+
+    fn load_workspace_directory(&mut self) {
+        self.ensure_files_root();
+        let root = self.files.root.clone();
+        let relative = self.files.current_path.clone();
+        let profile = self.profile.clone();
+        let generation = self.connect_gen;
+        let key = self.active_connection_key();
+        self.files.seq = self.files.seq.wrapping_add(1);
+        let seq = self.files.seq;
+        self.files.loading = true;
+        self.files.error = None;
+        self.files.entries.clear();
+        self.files.truncated = false;
+        if self.demo {
+            let result = demo_workspace_listing(&relative);
+            self.apply_workspace_listing_result(seq, &profile, generation, key.as_deref(), result);
+            return;
+        }
+        let Some(route) = self.route_for_profile(&profile) else {
+            self.files.loading = false;
+            self.files.error = Some("Connect to a gateway to browse project files.".to_owned());
+            return;
+        };
+        let profile_home = self
+            .profiles
+            .iter()
+            .find(|row| row.name == profile)
+            .map(|row| row.path.trim().to_owned())
+            .filter(|path| !path.is_empty());
+        let Some(handle) = self.handle.clone() else {
+            let result = hermes_protocol::fetch_workspace_listing(
+                route.endpoint(),
+                route.local_http(),
+                profile_home.as_deref(),
+                &root,
+                &relative,
+                &profile,
+            );
+            self.apply_workspace_listing_result(seq, &profile, generation, key.as_deref(), result);
+            return;
+        };
+        let _ = rune::task::spawn("hermes workspace files", move || {
+            let result = hermes_protocol::fetch_workspace_listing(
+                route.endpoint(),
+                route.local_http(),
+                profile_home.as_deref(),
+                &root,
+                &relative,
+                &profile,
+            );
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.profile != profile
+                    || s.files.seq != seq
+                    || key
+                        .as_deref()
+                        .is_some_and(|key| s.active_connection_key().as_deref() != Some(key))
+                {
+                    return;
+                }
+                s.files.loading = false;
+                match result {
+                    Ok(listing) => {
+                        if let Some(error) = listing.error {
+                            s.files.entries.clear();
+                            s.files.error = Some(format!("Could not list folder: {error}"));
+                        } else {
+                            s.files.entries = listing.entries;
+                            s.files.truncated = listing.truncated;
+                            s.files.error = None;
+                        }
+                    }
+                    Err(error) => {
+                        s.files.entries.clear();
+                        s.files.error =
+                            Some(format!("Could not list folder: {}", friendly_error(&error)));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    fn apply_workspace_listing_result(
+        &mut self,
+        seq: u64,
+        profile: &str,
+        generation: u64,
+        key: Option<&str>,
+        result: Result<hermes_protocol::WorkspaceListing, ProtocolError>,
+    ) {
+        if self.connect_gen != generation
+            || self.profile != profile
+            || self.files.seq != seq
+            || key.is_some_and(|key| self.active_connection_key().as_deref() != Some(key))
+        {
+            return;
+        }
+        self.files.loading = false;
+        match result {
+            Ok(listing) => {
+                if let Some(error) = listing.error {
+                    self.files.entries.clear();
+                    self.files.error = Some(format!("Could not list folder: {error}"));
+                } else {
+                    self.files.entries = listing.entries;
+                    self.files.truncated = listing.truncated;
+                    self.files.error = None;
+                }
+            }
+            Err(error) => {
+                self.files.entries.clear();
+                self.files.error =
+                    Some(format!("Could not list folder: {}", friendly_error(&error)));
+            }
+        }
+    }
+
     pub fn right_sidebar_tabs(&self) -> &[RightSidebarTab] {
         &self.right_sidebar_tabs
     }
@@ -3620,12 +3894,17 @@ impl State {
             || index >= self.right_sidebar_tabs.len()
             || !matches!(
                 self.right_sidebar_tabs[index],
-                RightSidebarTab::Image { .. } | RightSidebarTab::Diagram { .. }
+                RightSidebarTab::Image { .. }
+                    | RightSidebarTab::Diagram { .. }
+                    | RightSidebarTab::Files { .. }
             )
         {
             return false;
         }
-        self.right_sidebar_tabs.remove(index);
+        let removed = self.right_sidebar_tabs.remove(index);
+        if matches!(removed, RightSidebarTab::Files { .. }) {
+            self.files = WorkspaceFilesState::default();
+        }
         let last = self.right_sidebar_tabs.len().saturating_sub(1);
         if self.right_sidebar_active > index {
             self.right_sidebar_active -= 1;
@@ -8810,6 +9089,7 @@ impl State {
         self.client = None;
         self.connection_instance = None;
         self.clear_session_bulk_state();
+        self.reset_files_for_workspace_change();
         self.phase = Phase::Connecting;
         self.host = "Connecting…".to_owned();
         self.error = None;
@@ -11079,6 +11359,7 @@ impl State {
         self.busy = false;
         self.can_stop = false;
         self.clear_session_bulk_selection();
+        self.reset_files_for_workspace_change();
         self.close_completions();
         self.pending_approval = None;
         self.clear_clarify_prompts();
@@ -11213,6 +11494,7 @@ impl State {
         self.auto_reconnect = false;
         self.session_archive_view = false;
         self.clear_session_bulk_state();
+        self.reset_files_for_workspace_change();
         self.confirm_restore_session = None;
         self.pending_branch_message = None;
         self.branch_busy = false;
@@ -17451,6 +17733,13 @@ impl State {
                 _ => {}
             }
         }
+        if name == "files" {
+            state.selected = Some("demo-rust".to_owned());
+            state.title = "Project files demo".to_owned();
+            state.timeline = demo_timeline();
+            state.draft = TextEdit::new("Explain the approval bridge");
+            state.open_files_tab();
+        }
         if name == "palette" || name == "palette-light" {
             state.selected = Some("demo-rust".to_owned());
             state.title = "Command palette demo".to_owned();
@@ -19016,6 +19305,45 @@ pub fn demo_archived_sessions() -> Vec<SessionRow> {
         archived: true,
         ..SessionRow::default()
     }]
+}
+
+fn demo_workspace_listing(
+    relative: &str,
+) -> Result<hermes_protocol::WorkspaceListing, ProtocolError> {
+    let normalized = hermes_protocol::validate_workspace_relative_path(relative)?;
+    let key = normalized.to_string_lossy().replace('\\', "/");
+    let entry = |name: &str, is_directory: bool| hermes_protocol::WorkspaceEntry {
+        name: name.to_owned(),
+        path: format!("/demo/project/{}", name),
+        is_directory,
+    };
+    let mut entries = match key.as_str() {
+        "" => vec![
+            entry("assets", true),
+            entry("src", true),
+            entry("Cargo.toml", false),
+            entry("README.md", false),
+            entry("large.log", false),
+        ],
+        "src" => vec![entry("lib.rs", false), entry("main.rs", false)],
+        "assets" => vec![entry("logo.png", false)],
+        _ => {
+            return Err(ProtocolError::Config(
+                "Folder was not found in the demo workspace.".to_owned(),
+            ));
+        }
+    };
+    entries.sort_by(|left, right| {
+        right
+            .is_directory
+            .cmp(&left.is_directory)
+            .then_with(|| left.name.cmp(&right.name))
+    });
+    Ok(hermes_protocol::WorkspaceListing {
+        entries,
+        error: None,
+        truncated: false,
+    })
 }
 
 fn demo_clarify() -> PendingClarify {
@@ -21464,6 +21792,91 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(1),
             "empty query took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn workspace_files_browser_validates_paths_lists_demo_and_resets_on_session_change() {
+        let mut state = State::demo_scene("demo");
+        state.selected = Some("demo-rust".to_owned());
+        state.open_files_tab();
+        assert!(state.right_sidebar_open());
+        assert_eq!(state.files.root, "/demo/project");
+        assert_eq!(state.files.current_path, "");
+        assert!(!state.files.loading);
+        assert!(state.files.error.is_none());
+        let names: Vec<&str> = state
+            .files
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(
+            names,
+            ["assets", "src", "Cargo.toml", "README.md", "large.log"]
+        );
+        assert!(
+            state
+                .right_sidebar_tabs()
+                .iter()
+                .any(|tab| matches!(tab, RightSidebarTab::Files { .. }))
+        );
+
+        state.open_workspace_child_dir("src");
+        assert_eq!(state.files.current_path, "src");
+        let names: Vec<&str> = state
+            .files
+            .entries
+            .iter()
+            .map(|entry| entry.name.as_str())
+            .collect();
+        assert_eq!(names, ["lib.rs", "main.rs"]);
+        state.workspace_go_up();
+        assert_eq!(state.files.current_path, "");
+        assert!(
+            state
+                .files
+                .entries
+                .iter()
+                .any(|entry| entry.name == "README.md")
+        );
+
+        // Traversal paths fail clearly without changing the current folder.
+        state.open_workspace_directory("../secret".to_owned());
+        let error = state.files.error.as_deref().unwrap_or("");
+        assert!(error.contains("escapes the project root"), "{error}");
+        assert!(!error.contains("secret"));
+        assert_eq!(state.files.current_path, "");
+        state.open_workspace_directory("/etc".to_owned());
+        assert!(state.files.error.is_some());
+        assert_eq!(state.files.current_path, "");
+
+        // Closing the Files tab clears the browser state.
+        let index = state
+            .right_sidebar_tabs()
+            .iter()
+            .position(|tab| matches!(tab, RightSidebarTab::Files { .. }))
+            .unwrap();
+        assert!(state.close_right_sidebar_tab(index));
+        assert!(state.files.entries.is_empty());
+        assert!(state.files.root.is_empty());
+
+        // Session/profile change cancels the list and drops the Files tab so nothing mixes.
+        state.open_files_tab();
+        state.sessions.push(SessionRow {
+            id: "other-session".to_owned(),
+            title: "Other".to_owned(),
+            cwd: Some("/tmp/other".to_owned()),
+            ..SessionRow::default()
+        });
+        state.select_session("other-session");
+        assert!(state.files.entries.is_empty());
+        assert!(state.files.root.is_empty());
+        assert!(
+            state
+                .right_sidebar_tabs()
+                .iter()
+                .all(|tab| !matches!(tab, RightSidebarTab::Files { .. }))
         );
     }
 

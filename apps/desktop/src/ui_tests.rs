@@ -1066,6 +1066,64 @@ fn operations_cron_panel_renders_schedule_jobs_and_empty_state() {
 }
 
 #[test]
+fn workspace_file_browser_lists_folders_breadcrumbs_and_states() {
+    let mut state = State::demo_scene("demo");
+    state.open_files_tab();
+    let mut rt = runtime(state, true);
+    for key in [
+        "right-sidebar-open-files",
+        "right-sidebar-files",
+        "files-breadcrumb",
+        "files-up",
+        "files-refresh",
+        "files-entry-0",
+        "files-entry-1",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    let texts = |rt: &Runtime<State>| {
+        rt.elements()
+            .iter()
+            .filter_map(|element| element.text.clone())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let rendered = texts(&rt);
+    assert!(rendered.contains("src"), "{rendered}");
+    assert!(rendered.contains("README.md"), "{rendered}");
+    // assets (0), src (1), Cargo.toml, README.md, large.log
+    click(&mut rt, "files-entry-1");
+    assert_eq!(rt.state.files.current_path, "src");
+    let rendered = texts(&rt);
+    assert!(rendered.contains("main.rs"), "{rendered}");
+    assert!(rendered.contains("lib.rs"), "{rendered}");
+    assert!(
+        rendered.contains("src"),
+        "breadcrumb should show current folder"
+    );
+    click(&mut rt, "files-up");
+    assert_eq!(rt.state.files.current_path, "");
+    assert_eq!(rt.state.files.entries.len(), 5);
+
+    for (key, apply) in [
+        (
+            "files-loading",
+            (|s: &mut State| s.files.loading = true) as fn(&mut State),
+        ),
+        ("files-error", |s: &mut State| {
+            s.files.error = Some("gateway refused".to_owned())
+        }),
+        ("files-empty", |s: &mut State| s.files.entries.clear()),
+    ] {
+        let mut state = State::demo_scene("demo");
+        state.open_files_tab();
+        apply(&mut state);
+        let rt = runtime(state, true);
+        assert!(rt.find(key).is_some(), "missing `{key}` state");
+    }
+}
+
+#[test]
 fn server_request_card_renders_and_submits_from_the_ui() {
     let mut state = State::demo_scene("empty");
     state.selected = Some("demo-rust".to_owned());

@@ -22,6 +22,7 @@ pub mod requests;
 pub mod server_requests;
 pub mod session_archive;
 pub mod timeline;
+pub mod workspace_files;
 
 pub use attach::{
     Endpoint, GatewayTarget, LocalGatewayAccess, attach_local, normalize_remote_headers,
@@ -135,3 +136,10 @@ pub use session_archive::{
     restore_session_patch_body, restore_session_patch_path, restore_session_snapshot_path,
 };
 pub use timeline::{Entry, EntryNotice, EntryRole, EntryStatus, Timeline, ToolGroup};
+pub use workspace_files::{
+    MAX_WORKSPACE_ENTRIES, MAX_WORKSPACE_PREVIEW_BYTES, WorkspaceEntry, WorkspaceFilePreview,
+    WorkspaceListing, fetch_workspace_file_preview, fetch_workspace_listing,
+    join_workspace_full_path, list_local_workspace_dir, parse_workspace_file_preview,
+    parse_workspace_listing, read_local_workspace_preview, resolve_local_workspace_path,
+    validate_workspace_relative_path, workspace_language_for_path,
+};

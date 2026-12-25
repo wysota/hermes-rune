@@ -681,6 +681,28 @@ fn right_sidebar_shell(state: &State, p: &Palette, max_width: f32) -> El {
         )
         .child(
             row()
+                .key("right-sidebar-open-files")
+                .role("button")
+                .label("Open project files")
+                .focusable(true)
+                .press_on_return()
+                .items_center()
+                .gap(4.0)
+                .h(28.0)
+                .px(8.0)
+                .radius(7.0)
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .child(
+                    icon(&glyphs::FOLDER, 13.0)
+                        .color(p.text_muted)
+                        .a11y_hidden(),
+                )
+                .child(text("Files").font(SMALL).color(p.text_muted))
+                .on_press(|s: &mut State| s.open_files_tab()),
+        )
+        .child(
+            row()
                 .key("right-sidebar-close")
                 .role("button")
                 .label("Close right sidebar")
@@ -716,6 +738,7 @@ fn right_sidebar_shell(state: &State, p: &Palette, max_width: f32) -> El {
         Some(crate::state::RightSidebarTab::Diagram { source, .. }) => {
             right_sidebar_diagram_view(active, source, effective_width, p)
         }
+        Some(crate::state::RightSidebarTab::Files { .. }) => right_sidebar_files_view(state, p),
     };
 
     row()
@@ -776,6 +799,12 @@ fn right_sidebar_tab_chip(
             "Diagram".to_owned(),
             "Mermaid diagram".to_owned(),
             &glyphs::INFO,
+            true,
+        ),
+        crate::state::RightSidebarTab::Files { .. } => (
+            "Files".to_owned(),
+            "Project files".to_owned(),
+            &glyphs::FOLDER,
             true,
         ),
     };
@@ -850,6 +879,161 @@ fn sidebar_agent_status(state: &State, p: &Palette) -> (Color, &'static str) {
         Phase::SignInRequired => (p.warning, "Sign in required"),
         Phase::Disconnected => (p.danger, "Offline"),
     }
+}
+
+fn right_sidebar_files_view(state: &State, p: &Palette) -> El {
+    let root = state.workspace_root_label();
+    let current = state.files.current_path.trim_matches('/');
+    let breadcrumb = if current.is_empty() {
+        root.clone()
+    } else {
+        format!("{}/{}", root.trim_end_matches('/'), current)
+    };
+    let mut body = col()
+        .key("right-sidebar-files")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .px(RIGHT_SIDEBAR_PADDING)
+        .pt(14.0)
+        .pb(24.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("Project files".to_owned())
+                                .font(SMALL_STRONG)
+                                .color(p.text),
+                        )
+                        .child(
+                            text(clip(&breadcrumb, 160))
+                                .key("files-breadcrumb")
+                                .w_full()
+                                .truncate()
+                                .font(CODE_LABEL)
+                                .color(p.text_faint),
+                        ),
+                )
+                .child(agent_action_button(
+                    "files-up",
+                    "Up",
+                    !state.files.loading && !state.files.current_path.trim().is_empty(),
+                    p,
+                    |s| s.workspace_go_up(),
+                ))
+                .child(agent_action_button(
+                    "files-refresh",
+                    "Refresh",
+                    !state.files.loading,
+                    p,
+                    |s| s.refresh_workspace_files(),
+                )),
+        );
+    if state.files.loading {
+        body = body.child(
+            text("Loading folder…".to_owned())
+                .key("files-loading")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        );
+    } else if let Some(error) = &state.files.error {
+        body = body.child(
+            text(error.clone())
+                .key("files-error")
+                .role("alert")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.danger),
+        );
+    } else if state.files.entries.is_empty() {
+        body = body.child(
+            text("This folder is empty.".to_owned())
+                .key("files-empty")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+    } else {
+        let mut list = col().key("files-list").w_full().gap(2.0);
+        for (index, entry) in state.files.entries.iter().enumerate() {
+            let name = entry.name.clone();
+            let is_dir = entry.is_directory;
+            let label = if is_dir {
+                format!("Open folder {name}")
+            } else {
+                format!("File {name}")
+            };
+            let mut row_el = row()
+                .key(format!("files-entry-{index}"))
+                .role("button")
+                .label(label)
+                .focusable(true)
+                .press_on_return()
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .gap(7.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(7.0)
+                .fill(p.panel_alt)
+                .border(1.0, p.border_soft)
+                .child(
+                    icon(
+                        if is_dir {
+                            &glyphs::FOLDER
+                        } else {
+                            &glyphs::FILE
+                        },
+                        13.0,
+                    )
+                    .color(if is_dir { p.accent } else { p.text_faint })
+                    .a11y_hidden(),
+                )
+                .child(
+                    text(name.clone())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(SMALL)
+                        .color(p.text),
+                );
+            if is_dir {
+                let folder = name.clone();
+                row_el = row_el
+                    .hover_fill(p.hover)
+                    .press_fill(p.selected)
+                    .on_press(move |s: &mut State| s.open_workspace_child_dir(&folder));
+            }
+            list = list.child(row_el);
+        }
+        body = body.child(list);
+        if state.files.truncated {
+            body = body.child(
+                text(format!(
+                    "Showing the first {} entries; open a subfolder to narrow the list.",
+                    hermes_protocol::MAX_WORKSPACE_ENTRIES
+                ))
+                .key("files-truncated")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.warning),
+            );
+        }
+    }
+    body
 }
 
 fn right_sidebar_agent_view(state: &State, p: &Palette) -> El {

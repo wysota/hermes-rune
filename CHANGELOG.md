@@ -59,6 +59,14 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Right-sidebar project file browser (`Files` tab from the sidebar header): loads folders lazily
+  through the authenticated profile-scoped `/api/fs/list` REST route (or loopback local gateway),
+  shows a bounded sorted folder/file list (max 500 entries with truncation notice), breadcrumb/root,
+  Up/Refresh controls and explicit loading/empty/error states. Relative paths reject `..`, absolute
+  paths and NUL; local helpers canonicalize root and target so escaping symlinks are rejected and
+  hidden from listings; session/profile/connection changes cancel in-flight loads and clear the
+  browser. Includes protocol mock-HTTP/local filesystem tests, a deterministic `files` demo scene
+  and headless UI tests.
 - Command-palette quality pass: deterministic fuzzy ranking with Polish diacritic folding,
   multi-token matching and stable category/title/id tie-breaks; per-profile recent commands
   (max 8 static safe `cmd.*`/`settings.*` ids, secrets/dynamic ids rejected, persisted in
