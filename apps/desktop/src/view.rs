@@ -7421,7 +7421,161 @@ fn code_block(key: &str, lang: &str, code: &str, p: &Palette) -> El {
     } else {
         lang.trim().to_owned()
     };
-    let syntax = highlight_code(&label, code);
+    if label.eq_ignore_ascii_case("mermaid") {
+        return match crate::mermaid::parse_cached(code) {
+            Ok(diagram) => mermaid_diagram(key, &diagram, p),
+            Err(error) => mermaid_fallback(key, code, &error, p),
+        };
+    }
+    code_block_view(key, &label, code, p)
+}
+
+fn mermaid_fallback(key: &str, code: &str, error: &str, p: &Palette) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .gap(4.0)
+        .child(
+            text(format!(
+                "Mermaid safe preview unavailable: {error}. Showing the source block."
+            ))
+            .key(format!("{key}-mermaid-fallback"))
+            .w_full()
+            .wrap()
+            .font(SMALL)
+            .color(p.danger),
+        )
+        .child(code_block_view(&format!("{key}-code"), "mermaid", code, p))
+}
+
+fn mermaid_ranks(diagram: &crate::mermaid::MermaidDiagram) -> Vec<Vec<usize>> {
+    use std::collections::HashMap;
+    let mut ranks: HashMap<&str, usize> = HashMap::new();
+    for node in &diagram.nodes {
+        ranks.insert(node.id.as_str(), 0);
+    }
+    let limit = diagram.nodes.len().max(1);
+    for _ in 0..limit {
+        let mut changed = false;
+        for edge in &diagram.edges {
+            let from_rank = ranks.get(edge.from.as_str()).copied().unwrap_or(0);
+            let to_entry = ranks.entry(edge.to.as_str()).or_insert(0);
+            if edge.from != edge.to && *to_entry < from_rank + 1 && from_rank < limit {
+                *to_entry = from_rank + 1;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    let max_rank = ranks.values().copied().max().unwrap_or(0);
+    let mut layers = vec![Vec::new(); max_rank + 1];
+    for (index, node) in diagram.nodes.iter().enumerate() {
+        let rank = ranks.get(node.id.as_str()).copied().unwrap_or(0);
+        layers[rank].push(index);
+    }
+    layers
+}
+
+fn mermaid_diagram(key: &str, diagram: &crate::mermaid::MermaidDiagram, p: &Palette) -> El {
+    let layers = mermaid_ranks(diagram);
+    let mut card = col()
+        .key(key)
+        .w_full()
+        .gap(8.0)
+        .padding(10.0)
+        .radius(10.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(format!(
+                        "Mermaid · {} {}",
+                        diagram.kind,
+                        diagram.direction.id()
+                    ))
+                    .font(SMALL_STRONG)
+                    .color(p.text),
+                )
+                .child(
+                    text("Safe preview · plain boxes/arrows · no scripts or network")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text_faint),
+                ),
+        );
+    let mut body = col()
+        .key(format!("{key}-mermaid-diagram"))
+        .w_full()
+        .gap(8.0);
+    for (rank, layer) in layers.iter().enumerate() {
+        let mut row_el = row()
+            .key(format!("{key}-mermaid-layer-{rank}"))
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .flex_wrap();
+        for index in layer {
+            let node = &diagram.nodes[*index];
+            row_el = row_el.child(
+                col()
+                    .key(format!("{key}-mermaid-node-{index}"))
+                    .max_w(190.0)
+                    .gap(2.0)
+                    .px(10.0)
+                    .py(7.0)
+                    .radius(8.0)
+                    .fill(p.panel)
+                    .border(1.0, p.accent)
+                    .child(
+                        text(node.id.clone())
+                            .font(TextStyle::new(10.0, 500.0).lh(13.0).mono())
+                            .color(p.text_faint),
+                    )
+                    .child(
+                        text(node.label.clone())
+                            .w_full()
+                            .wrap()
+                            .font(SMALL_STRONG)
+                            .color(p.text),
+                    ),
+            );
+        }
+        body = body.child(row_el);
+    }
+    if !diagram.edges.is_empty() {
+        let mut edges = col().key(format!("{key}-mermaid-edges")).w_full().gap(3.0);
+        for (index, edge) in diagram.edges.iter().enumerate() {
+            let arrow = if edge.dashed { "⇢" } else { "→" };
+            let label = edge
+                .label
+                .as_ref()
+                .map(|label| format!(" [{label}]"))
+                .unwrap_or_default();
+            edges = edges.child(
+                text(format!("{} {arrow} {}{label}", edge.from, edge.to))
+                    .key(format!("{key}-mermaid-edge-{index}"))
+                    .w_full()
+                    .wrap()
+                    .font(TextStyle::new(12.0, 400.0).lh(17.0).mono())
+                    .color(p.text_muted),
+            );
+        }
+        body = body.child(edges);
+    }
+    card = card.child(body);
+    card
+}
+
+fn code_block_view(key: &str, label: &str, code: &str, p: &Palette) -> El {
+    let syntax = highlight_code(label, code);
     let body: El = if syntax.is_empty() {
         text(code.to_owned())
             .w_full()
@@ -13283,6 +13437,19 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                             .items_center()
                             .gap(6.0)
                             .child(text("In memory only").font(SMALL_STRONG).color(p.success)),
+                        p,
+                    ),
+                    settings_row(
+                        "Markdown HTML policy",
+                        crate::markdown::HTML_POLICY,
+                        settings_value(
+                            format!(
+                                "{} tags / {} attrs allowed",
+                                crate::markdown::HTML_ALLOWED_TAGS.len(),
+                                crate::markdown::HTML_ALLOWED_ATTRS.len()
+                            ),
+                            p,
+                        ),
                         p,
                     ),
                     settings_row(

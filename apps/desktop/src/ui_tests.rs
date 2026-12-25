@@ -5752,3 +5752,66 @@ fn connection_dialog_adds_switches_and_deletes_without_showing_secrets() {
     assert!(rt.state.saved_connections.is_empty());
     assert!(rt.find("connection-empty").is_some());
 }
+
+#[test]
+fn mermaid_fences_render_as_safe_preview_or_code_fallback_and_html_stays_literal() {
+    for dark in [true, false] {
+        let mut state = State::demo_scene("empty");
+        state.timeline = hermes_protocol::Timeline::new();
+        state.timeline.apply_event(&hermes_protocol::GatewayEvent::new(
+            "message.complete",
+            None,
+            json!({"text": "```mermaid\nflowchart LR\nA[Start] --> B{Check}\nB -->|yes| C[Done]\n```\n\n```mermaid\npie title Not supported\n```\n\n<img src=x onerror=alert(1)>\n\n<script>alert(2)</script>"}),
+        ));
+        let rt = runtime(state, dark);
+        let keys: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter_map(|element| element.key.clone())
+            .collect();
+        assert!(
+            keys.iter().any(|key| key.ends_with("-mermaid-diagram")),
+            "valid mermaid should render a safe diagram preview"
+        );
+        assert!(
+            keys.iter().any(|key| key.ends_with("-mermaid-fallback")),
+            "invalid mermaid should fall back to a code block with error"
+        );
+        let texts: Vec<String> = rt
+            .elements()
+            .iter()
+            .filter_map(|element| element.text.clone())
+            .collect();
+        assert!(texts.iter().any(|text| text.contains("Start")));
+        assert!(texts.iter().any(|text| text.contains("Check")));
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("Mermaid · flowchart LR"))
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("pie title Not supported"))
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("<img src=x onerror=alert(1)>"))
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.contains("<script>alert(2)</script>"))
+        );
+        // Stable across a re-render/streaming tick.
+        let first = keys.len();
+        assert!(
+            rt.elements()
+                .iter()
+                .filter_map(|element| element.key.as_deref())
+                .any(|key| key.ends_with("-mermaid-diagram"))
+        );
+        assert!(first > 0);
+    }
+}

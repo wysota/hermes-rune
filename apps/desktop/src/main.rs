@@ -13,6 +13,7 @@ mod changelog;
 mod keybindings;
 mod markdown;
 mod media;
+mod mermaid;
 mod preferences;
 mod session_source;
 mod state;

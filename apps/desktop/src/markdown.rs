@@ -9,6 +9,14 @@ use rune_highlights::{Highlighter, Lang, Token};
 
 use crate::media::{LinePart, split_media_line};
 
+/// Explicit HTML policy: no raw HTML tag or attribute is trusted or executed. Everything is kept
+/// as literal text (safe fallback); link targets accept only http(s), mailto, local paths and
+/// internal `#...` targets, so `javascript:`/`data:text/html` links stay plain text.
+pub const HTML_POLICY: &str =
+    "Raw HTML is rendered as literal text; no tags, attributes, event handlers or scripts execute.";
+pub const HTML_ALLOWED_TAGS: &[&str] = &[];
+pub const HTML_ALLOWED_ATTRS: &[&str] = &[];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TableAlign {
     Left,
@@ -2562,5 +2570,34 @@ mod tests {
         );
         let inline = parse_inline("Text <b>bold</b>");
         assert_eq!(inline.text, "Text <b>bold</b>");
+
+        // Explicit deny-all HTML policy: no tag/attribute is trusted or executed.
+        assert!(HTML_ALLOWED_TAGS.is_empty() && HTML_ALLOWED_ATTRS.is_empty());
+        for forbidden in ["script", "img", "b", "svg"] {
+            assert!(!HTML_ALLOWED_TAGS.contains(&forbidden));
+        }
+        for forbidden in ["onerror", "onload", "onclick"] {
+            assert!(!HTML_ALLOWED_ATTRS.contains(&forbidden));
+        }
+
+        let xss = parse_blocks(
+            "<img src=x onerror=alert(1)>\n\n<svg onload=alert(2)><script>x</script></svg>\n\n[click](javascript:alert(3)) [data](data:text/html,<script>alert(4)</script>)",
+        );
+        assert!(matches!(&xss[0], Block::Paragraph(text) if text.contains("onerror=alert(1)")));
+        assert!(
+            matches!(&xss[1], Block::Paragraph(text) if text.contains("<svg onload=alert(2)>"))
+        );
+        let inline = parse_inline(
+            "[click](javascript:alert(3)) [data](data:text/html,<script>alert(4)</script>)",
+        );
+        assert!(
+            inline.links.is_empty(),
+            "javascript/data:text/html links must not become clickable: {:?}",
+            inline.links
+        );
+        let blocks = parse_blocks("```mermaid\ngraph TD; A-->B;\n```");
+        assert!(
+            matches!(&blocks[0], Block::Code { lang, code } if lang == "mermaid" && code.contains("A-->B"))
+        );
     }
 }
