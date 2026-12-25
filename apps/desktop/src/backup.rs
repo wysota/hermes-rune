@@ -127,6 +127,17 @@ pub fn decrypt_preferences(envelope_text: &str, passphrase: &str) -> Result<Pref
         .map_err(|_| "Decrypted backup is not valid preferences.".to_owned())
 }
 
+/// Re-encrypt an existing backup under a new passphrase with a fresh salt and nonce.
+pub fn rewrap_backup(
+    envelope_text: &str,
+    old_passphrase: &str,
+    new_passphrase: &str,
+) -> Result<String, String> {
+    validate_passphrase(new_passphrase)?;
+    let prefs = decrypt_preferences(envelope_text, old_passphrase)?;
+    encrypt_preferences(&prefs, new_passphrase)
+}
+
 fn validate_passphrase(passphrase: &str) -> Result<(), String> {
     if passphrase.trim().len() < 8 {
         return Err("Backup passphrase must be at least 8 characters.".to_owned());
@@ -184,5 +195,21 @@ mod tests {
         bytes[mid] = if bytes[mid] == b'A' { b'B' } else { b'A' };
         value["ciphertext"] = serde_json::Value::String(String::from_utf8(bytes).unwrap());
         assert!(decrypt_preferences(&value.to_string(), "correct horse battery").is_err());
+    }
+    #[test]
+    fn rewrap_backup_rotates_salt_nonce_and_passphrase() {
+        let prefs = sample_preferences();
+        let original = encrypt_preferences(&prefs, "correct horse battery").unwrap();
+        assert!(rewrap_backup(&original, "wrong pass", "new passphrase").is_err());
+        assert!(rewrap_backup(&original, "correct horse battery", "short").is_err());
+        let rotated = rewrap_backup(&original, "correct horse battery", "new passphrase").unwrap();
+        assert_ne!(original, rotated);
+        assert!(decrypt_preferences(&rotated, "correct horse battery").is_err());
+        let restored = decrypt_preferences(&rotated, "new passphrase").unwrap();
+        assert_eq!(restored, prefs);
+        let old_json: serde_json::Value = serde_json::from_str(&original).unwrap();
+        let new_json: serde_json::Value = serde_json::from_str(&rotated).unwrap();
+        assert_ne!(old_json["salt"], new_json["salt"]);
+        assert_ne!(old_json["nonce"], new_json["nonce"]);
     }
 }

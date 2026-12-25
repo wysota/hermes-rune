@@ -1312,6 +1312,7 @@ pub struct State {
     pub keybinding_status: Option<String>,
     pub backup_path_draft: TextEdit,
     pub backup_passphrase_draft: TextEdit,
+    pub backup_new_passphrase_draft: TextEdit,
     pub backup_status: Option<String>,
     pub backup_error: Option<String>,
     pub billing_loading: bool,
@@ -1456,15 +1457,14 @@ fn run_gateway_slash_command(
 
 /// Call one module's read methods (guarded by `request_operation`), combining successful values
 /// and surfacing non-missing errors while tolerating older gateways that omit optional methods.
-fn collect_operation_methods(
+fn collect_operation_requests(
     client: &GatewayClient,
-    module: OperationalModule,
-    methods: &[&str],
+    requests: &[(OperationalModule, &str)],
 ) -> Result<Value, ProtocolError> {
     let mut out = serde_json::Map::new();
     let mut last_error = None;
-    for method in methods {
-        match request_operation(client, module, method, json!({})) {
+    for (module, method) in requests {
+        match request_operation(client, *module, method, json!({})) {
             Ok(mut value) => {
                 redact_operation_value(&mut value);
                 out.insert((*method).to_owned(), value);
@@ -1475,10 +1475,7 @@ fn collect_operation_methods(
     }
     if out.is_empty() {
         return Err(last_error.unwrap_or_else(|| {
-            ProtocolError::Rejected(format!(
-                "The gateway did not report any {} data.",
-                module.title()
-            ))
+            ProtocolError::Rejected("The gateway did not report operational data.".to_owned())
         }));
     }
     Ok(Value::Object(out))
@@ -1490,17 +1487,20 @@ fn redact_operation_value(value: &mut Value) {
         Value::Object(map) => {
             for (key, item) in map.iter_mut() {
                 let lower = key.to_ascii_lowercase();
-                if [
-                    "token",
-                    "secret",
-                    "password",
-                    "authorization",
-                    "cookie",
-                    "api_key",
-                    "apikey",
-                ]
-                .iter()
-                .any(|needle| lower.contains(needle))
+                let counter_key =
+                    lower == "tokens" || lower.ends_with("_tokens") || lower.ends_with("_count");
+                if !counter_key
+                    && [
+                        "token",
+                        "secret",
+                        "password",
+                        "authorization",
+                        "cookie",
+                        "api_key",
+                        "apikey",
+                    ]
+                    .iter()
+                    .any(|needle| lower.contains(needle))
                 {
                     *item = Value::String("••••".to_owned());
                 } else {
@@ -1784,6 +1784,7 @@ impl State {
             keybinding_status: None,
             backup_path_draft: TextEdit::new(default_backup_path()),
             backup_passphrase_draft: TextEdit::new("").secure(),
+            backup_new_passphrase_draft: TextEdit::new("").secure(),
             backup_status: None,
             backup_error: None,
             billing_loading: false,
@@ -3317,6 +3318,30 @@ impl State {
         })
     }
 
+    /// Live shortcut capture for the keybinding editor: records the normalized chord from a real
+    /// KeyEvent into the draft instead of dispatching the shortcut.
+    pub fn capture_keybinding_event(&mut self, event: &rune::KeyEvent) -> bool {
+        if self.keybinding_editing.is_none() {
+            return false;
+        }
+        match crate::keybindings::chord_from_event(event) {
+            Some(chord) => {
+                self.keybinding_draft = TextEdit::new(chord.clone());
+                self.keybinding_error = None;
+                self.keybinding_status = Some(format!(
+                    "Captured `{chord}`; save to apply or press another chord."
+                ));
+            }
+            None => {
+                self.keybinding_draft = TextEdit::new("");
+                self.keybinding_error =
+                    Some("Press a modifier (cmd/ctrl, alt, shift or super) plus a key.".to_owned());
+                self.keybinding_status = None;
+            }
+        }
+        true
+    }
+
     pub fn export_encrypted_backup(&mut self) {
         let path = self.backup_path_draft.text.trim().to_owned();
         let passphrase = self.backup_passphrase_draft.text.clone();
@@ -3377,10 +3402,51 @@ impl State {
         }
     }
 
+    pub fn rotate_backup_passphrase(&mut self) {
+        let path = self.backup_path_draft.text.trim().to_owned();
+        let old_passphrase = self.backup_passphrase_draft.text.clone();
+        let new_passphrase = self.backup_new_passphrase_draft.text.clone();
+        self.backup_passphrase_draft = TextEdit::new("").secure();
+        self.backup_new_passphrase_draft = TextEdit::new("").secure();
+        if path.is_empty() {
+            self.backup_status = None;
+            self.backup_error = Some("Enter a backup file path.".to_owned());
+            return;
+        }
+        let result = std::fs::read_to_string(&path)
+            .map_err(|error| format!("Could not read backup: {error}"))
+            .and_then(|text| crate::backup::rewrap_backup(&text, &old_passphrase, &new_passphrase))
+            .and_then(|rotated| {
+                let temp = format!("{path}.tmp-{}", std::process::id());
+                std::fs::write(&temp, rotated)
+                    .map_err(|error| format!("Could not write rotated backup: {error}"))?;
+                std::fs::rename(&temp, &path)
+                    .map_err(|error| format!("Could not replace backup: {error}"))
+            });
+        let mut old_passphrase = old_passphrase;
+        let mut new_passphrase = new_passphrase;
+        old_passphrase.clear();
+        new_passphrase.clear();
+        match result {
+            Ok(()) => {
+                self.backup_error = None;
+                self.backup_status = Some(format!(
+                    "Backup passphrase rotated for {path}; new salt and nonce written."
+                ));
+                self.note = self.backup_status.clone();
+            }
+            Err(error) => {
+                self.backup_status = None;
+                self.backup_error = Some(error.clone());
+                self.error = Some(error);
+            }
+        }
+    }
+
     fn refresh_operational_page(
         &mut self,
         module: OperationalModule,
-        methods: &'static [&'static str],
+        requests: &'static [(OperationalModule, &'static str)],
     ) {
         let is_billing = module == OperationalModule::UsageBilling;
         if self.demo {
@@ -3446,7 +3512,7 @@ impl State {
             self.billing_error = None;
             self.billing_data = None;
             let _ = rune::task::spawn("hermes billing page", move || {
-                let result = collect_operation_methods(&client, module, methods);
+                let result = collect_operation_requests(&client, requests);
                 handle.update(move |s, tx| {
                     if s.connect_gen != generation || s.billing_seq != seq {
                         return;
@@ -3475,7 +3541,7 @@ impl State {
             self.system_error = None;
             self.system_data = None;
             let _ = rune::task::spawn("hermes system page", move || {
-                let result = collect_operation_methods(&client, module, methods);
+                let result = collect_operation_requests(&client, requests);
                 handle.update(move |s, tx| {
                     if s.connect_gen != generation || s.system_seq != seq {
                         return;
@@ -3503,14 +3569,22 @@ impl State {
     pub fn refresh_billing_page(&mut self) {
         self.refresh_operational_page(
             OperationalModule::UsageBilling,
-            &["usage.summary", "billing.status", "subscription.status"],
+            &[
+                (OperationalModule::UsageBilling, "usage.summary"),
+                (OperationalModule::UsageBilling, "billing.status"),
+                (OperationalModule::UsageBilling, "subscription.status"),
+            ],
         );
     }
 
     pub fn refresh_system_page(&mut self) {
         self.refresh_operational_page(
             OperationalModule::Capabilities,
-            &["runtime.describe", "logs.list", "starmap.get"],
+            &[
+                (OperationalModule::Capabilities, "runtime.describe"),
+                (OperationalModule::Logs, "logs.list"),
+                (OperationalModule::Starmap, "starmap.get"),
+            ],
         );
     }
 
@@ -22627,5 +22701,234 @@ mod tests {
             other => panic!("unexpected endpoint: {other:?}"),
         }
         let _ = std::fs::remove_file(path);
+    }
+    #[test]
+    fn keybinding_live_capture_normalizes_events_and_requires_modifier() {
+        let mut state = State::demo_scene("empty");
+        state.begin_keybinding_edit(KeybindingAction::NewChat);
+        assert!(state.capture_keybinding_event(&rune::KeyEvent {
+            key: rune::Key::Command('k'),
+            mods: rune::Mods::CMD | rune::Mods::SHIFT,
+        }));
+        assert_eq!(state.keybinding_draft.text, "cmd+shift+k");
+        assert!(state.keybinding_error.is_none());
+        assert!(
+            state
+                .keybinding_status
+                .as_deref()
+                .unwrap_or("")
+                .contains("Captured")
+        );
+        assert!(state.capture_keybinding_event(&rune::KeyEvent {
+            key: rune::Key::Text("x".to_owned()),
+            mods: rune::Mods::NONE,
+        }));
+        assert!(state.keybinding_draft.text.is_empty());
+        assert!(state.keybinding_error.is_some());
+        state.keybinding_draft = TextEdit::new("cmd+alt+k");
+        state.apply_keybinding_edit();
+        assert_eq!(
+            state.keybinding_chord(KeybindingAction::NewChat),
+            "cmd+alt+k"
+        );
+    }
+
+    #[test]
+    fn backup_passphrase_rotation_rewraps_file_and_clears_secrets() {
+        let path =
+            std::env::temp_dir().join(format!("hermes-rune-rotate-{}.hrb", std::process::id()));
+        let mut state = State::demo_scene("empty");
+        state.locale = "pl".to_owned();
+        state.backup_path_draft = TextEdit::new(path.display().to_string());
+        state.backup_passphrase_draft = TextEdit::new("old passphrase").secure();
+        state.export_encrypted_backup();
+        assert!(state.backup_error.is_none(), "{:?}", state.backup_error);
+        let original = std::fs::read_to_string(&path).unwrap();
+
+        state.backup_passphrase_draft = TextEdit::new("old passphrase").secure();
+        state.backup_new_passphrase_draft = TextEdit::new("new passphrase").secure();
+        state.rotate_backup_passphrase();
+        assert!(state.backup_error.is_none(), "{:?}", state.backup_error);
+        assert!(
+            state
+                .backup_status
+                .as_deref()
+                .unwrap_or("")
+                .contains("rotated")
+        );
+        assert!(state.backup_passphrase_draft.text.is_empty());
+        assert!(state.backup_new_passphrase_draft.text.is_empty());
+        assert!(state.backup_passphrase_draft.is_secure());
+        assert!(state.backup_new_passphrase_draft.is_secure());
+        let rotated = std::fs::read_to_string(&path).unwrap();
+        assert_ne!(original, rotated);
+        assert!(crate::backup::decrypt_preferences(&rotated, "old passphrase").is_err());
+
+        state.locale = "en".to_owned();
+        state.backup_passphrase_draft = TextEdit::new("old passphrase").secure();
+        state.import_encrypted_backup();
+        assert!(state.backup_error.is_some());
+        assert_eq!(state.locale, "en");
+        state.backup_passphrase_draft = TextEdit::new("new passphrase").secure();
+        state.import_encrypted_backup();
+        assert!(state.backup_error.is_none(), "{:?}", state.backup_error);
+        assert_eq!(state.locale, "pl");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn billing_and_system_collectors_use_two_mock_gateways_and_redact_secrets() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        async fn next_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        ) -> serde_json::Value {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                    .await
+                    .expect("mock gateway timed out")
+                    .expect("mock socket ended")
+                    .expect("socket error");
+                if let Message::Text(text) = message {
+                    return serde_json::from_str(text.as_str()).unwrap();
+                }
+            }
+        }
+        async fn send_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            value: serde_json::Value,
+        ) {
+            ws.send(Message::Text(value.to_string().into()))
+                .await
+                .unwrap();
+        }
+        async fn spawn_mock(
+            marker: &'static str,
+            responses: Vec<(&'static str, serde_json::Value)>,
+        ) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = accept_async(stream).await.unwrap();
+                send_json(
+                    &mut ws,
+                    json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}}),
+                )
+                .await;
+                let caps = next_json(&mut ws).await;
+                send_json(
+                    &mut ws,
+                    json!({"jsonrpc":"2.0","id":caps["id"],"result":{"server_requests":[]}}),
+                )
+                .await;
+                while let Ok(Some(Ok(Message::Text(text)))) =
+                    tokio::time::timeout(Duration::from_secs(3), ws.next()).await
+                {
+                    let request: serde_json::Value = serde_json::from_str(text.as_str()).unwrap();
+                    let method = request["method"].as_str().unwrap_or("");
+                    let Some((_, payload)) = responses.iter().find(|(name, _)| *name == method)
+                    else {
+                        send_json(
+                            &mut ws,
+                            json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32601,"message":"method not found"}}),
+                        )
+                        .await;
+                        continue;
+                    };
+                    let mut value = payload.clone();
+                    value["gateway"] = json!(marker);
+                    send_json(
+                        &mut ws,
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":value}),
+                    )
+                    .await;
+                }
+            });
+            format!("ws://{addr}")
+        }
+
+        let ws_billing = spawn_mock(
+            "billing-a",
+            vec![
+                (
+                    "usage.summary",
+                    json!({"total_tokens": 1234, "cost_usd": 1.5, "session_token": "billing-secret-token"}),
+                ),
+                (
+                    "billing.status",
+                    json!({"plan": "plus", "api_key": "billing-secret-key"}),
+                ),
+            ],
+        )
+        .await;
+        let ws_system = spawn_mock(
+            "system-b",
+            vec![
+                (
+                    "runtime.describe",
+                    json!({"version": "0.2.0", "secret": "system-secret-token"}),
+                ),
+                (
+                    "logs.list",
+                    json!({"entries": [{"message": "gateway ready"}], "authorization": "system-secret-auth"}),
+                ),
+            ],
+        )
+        .await;
+
+        let connection_a = hermes_protocol::GatewayClient::connect(
+            hermes_protocol::resolve_remote(&ws_billing, None).unwrap(),
+            ClientIdentity::default(),
+        )
+        .unwrap();
+        let connection_b = hermes_protocol::GatewayClient::connect(
+            hermes_protocol::resolve_remote(&ws_system, None).unwrap(),
+            ClientIdentity::default(),
+        )
+        .unwrap();
+        let client_a = connection_a.client.clone();
+        let client_b = connection_b.client.clone();
+        let (billing, system) = tokio::task::spawn_blocking(move || {
+            let billing = collect_operation_requests(
+                &client_a,
+                &[
+                    (OperationalModule::UsageBilling, "usage.summary"),
+                    (OperationalModule::UsageBilling, "billing.status"),
+                    (OperationalModule::UsageBilling, "subscription.status"),
+                ],
+            )
+            .unwrap();
+            let system = collect_operation_requests(
+                &client_b,
+                &[
+                    (OperationalModule::Capabilities, "runtime.describe"),
+                    (OperationalModule::Logs, "logs.list"),
+                    (OperationalModule::Starmap, "starmap.get"),
+                ],
+            )
+            .unwrap();
+            (billing, system)
+        })
+        .await
+        .unwrap();
+        assert_eq!(billing["usage.summary"]["gateway"], "billing-a");
+        assert_eq!(billing["usage.summary"]["total_tokens"], 1234);
+        assert_eq!(billing["usage.summary"]["session_token"], "••••");
+        assert_eq!(billing["billing.status"]["api_key"], "••••");
+        assert!(!billing.to_string().contains("billing-secret"));
+        // Missing optional method was tolerated and did not block other methods.
+        assert!(billing.get("subscription.status").is_none());
+
+        assert_eq!(system["runtime.describe"]["gateway"], "system-b");
+        assert_eq!(system["runtime.describe"]["secret"], "••••");
+        assert_eq!(system["logs.list"]["authorization"], "••••");
+        assert!(!system.to_string().contains("system-secret"));
+        assert!(system.get("starmap.get").is_none());
+        connection_a.join();
+        connection_b.join();
     }
 }

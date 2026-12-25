@@ -194,6 +194,33 @@ impl KeyChord {
     }
 }
 
+/// Canonical chord string for a captured KeyEvent (for live shortcut recording). Returns `None`
+/// when the event carries no supported non-modifier key.
+pub fn chord_from_event(event: &KeyEvent) -> Option<String> {
+    let (key, from_plus) = event_key_token(&event.key)?;
+    let primary = event.mods.cmd || event.mods.ctrl;
+    let alt = event.mods.alt;
+    let shift = if key == "=" && from_plus {
+        false
+    } else {
+        event.mods.shift
+    };
+    let logo = event.mods.logo && !primary;
+    if !primary && !alt && !shift && !logo {
+        return None;
+    }
+    Some(
+        KeyChord {
+            primary,
+            alt,
+            shift,
+            logo,
+            key,
+        }
+        .canonical(),
+    )
+}
+
 fn is_modifier(part: &str) -> bool {
     matches!(
         part,
@@ -364,5 +391,41 @@ mod tests {
             key: Key::Text("f".to_owned()),
             mods: Mods::CTRL,
         }));
+    }
+    #[test]
+    fn conflicts_normalize_cross_platform_modifiers_and_capture_events() {
+        let mut bindings = default_bindings();
+        // cmd/ctrl/primary mean the same platform-primary modifier, so they conflict.
+        let error = rebind(&mut bindings, KeybindingAction::NewChat, "ctrl+r").unwrap_err();
+        assert!(error.contains("Reconnect gateway"), "{error}");
+        assert!(rebind(&mut bindings, KeybindingAction::NewChat, "primary+r").is_err());
+        // Super/logo stays distinct from the primary modifier.
+        assert_eq!(
+            rebind(&mut bindings, KeybindingAction::NewChat, "super+shift+n").unwrap(),
+            "shift+logo+n"
+        );
+        assert_eq!(
+            chord_from_event(&KeyEvent {
+                key: Key::Command('k'),
+                mods: Mods::CMD | Mods::SHIFT,
+            })
+            .as_deref(),
+            Some("cmd+shift+k")
+        );
+        assert_eq!(
+            chord_from_event(&KeyEvent {
+                key: Key::Text("+".to_owned()),
+                mods: Mods::CMD | Mods::SHIFT,
+            })
+            .as_deref(),
+            Some("cmd+=")
+        );
+        assert_eq!(
+            chord_from_event(&KeyEvent {
+                key: Key::Text("k".to_owned()),
+                mods: Mods::NONE,
+            }),
+            None
+        );
     }
 }

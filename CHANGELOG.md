@@ -54,14 +54,18 @@ GitHub and shown inside the app are extracted from the matching version section.
   encrypted backup preference, plugins and usage/billing alerts, stored as non-secret
   preferences with headless UI coverage.
 - Configurable global shortcuts editor (`new_chat`, `transcript_search`, `zoom_in`,
-  `zoom_out`, `zoom_reset`, `reconnect`): chord validation, conflict rejection, reset one/all,
-  preference overrides and event matching driven from the settings UI.
-- Encrypted backup export/import in Settings → Language & backup: AES-256-GCM with
-  PBKDF2-HMAC-SHA256 over only the non-secret preferences document, passphrase cleared after
-  use and never persisted; tests cover roundtrip, wrong passphrase, tampering and redaction.
+  `zoom_out`, `zoom_reset`, `reconnect`): chord validation, cross-platform modifier conflict
+  normalization, live KeyEvent capture into the draft, reset one/all, preference overrides,
+  event matching and alert/status ARIA roles for validation feedback.
+- Encrypted backup export/import and passphrase rotation in Settings → Language & backup:
+  AES-256-GCM with PBKDF2-HMAC-SHA256 over only the non-secret preferences document; rotation
+  re-encrypts with a fresh salt/nonce and writes atomically, passphrase fields are cleared after
+  use and never persisted; tests cover roundtrip, wrong passphrase, tampering, rewrap and
+  redaction.
 - Billing & usage and System settings pages backed by guarded operational modules
   (`usage.*`/`billing.*`/`subscription.*`, `runtime.*`/`logs.*`/`starmap.*`) with redacted
-  structured values, loading/error/empty states and demo fixtures.
+  structured values (counter fields like `total_tokens` preserved), loading/error/empty ARIA
+  states, demo fixtures and tests against two mock gateways.
 - Markdown transcript support for GFM task-list checkboxes, indented nested lists, footnote
   definition blocks, literal-safe HTML text and safe Mermaid previews: in-process flowchart/graph
   and simple sequence parsing rendered as plain text boxes/arrows with a bounded cache, source

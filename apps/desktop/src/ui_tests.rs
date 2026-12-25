@@ -5619,8 +5619,10 @@ fn settings_backup_controls_export_an_encrypted_file() {
         "settings-card-language-backup",
         "settings-backup-path",
         "settings-backup-passphrase",
+        "settings-backup-new-passphrase",
         "settings-backup-export",
         "settings-backup-import",
+        "settings-backup-rotate",
     ] {
         assert!(rt.find(key).is_some(), "missing `{key}`");
     }
@@ -5814,4 +5816,68 @@ fn mermaid_fences_render_as_safe_preview_or_code_fallback_and_html_stays_literal
         );
         assert!(first > 0);
     }
+}
+
+#[test]
+fn keybinding_editor_captures_live_shortcuts_and_exposes_error_aria() {
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.settings_section = crate::state::SettingsSection::KeybindingsNotifications;
+    let mut rt = runtime_with_size(state, true, (1240.0, 2200.0));
+    rt.on_key = Some(crate::on_key);
+    click(&mut rt, "keybinding-edit-new_chat");
+    assert_eq!(
+        rt.state.keybinding_editing,
+        Some(crate::keybindings::KeybindingAction::NewChat)
+    );
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Command('k'),
+        mods: rune::Mods::CMD | rune::Mods::SHIFT,
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.keybinding_draft.text, "cmd+shift+k");
+    assert!(
+        rt.state
+            .keybinding_status
+            .as_deref()
+            .unwrap_or("")
+            .contains("Captured")
+    );
+    // A modifier-less capture shows an alert role error without dispatching actions.
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Text("x".to_owned()),
+        mods: rune::Mods::NONE,
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.elements().iter().any(|element| {
+            element.role == "alert"
+                && element
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.contains("modifier"))
+        }),
+        "missing alert-role capture error"
+    );
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Command('k'),
+        mods: rune::Mods::CMD | rune::Mods::ALT,
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "keybinding-apply");
+    assert_eq!(
+        rt.state
+            .keybinding_chord(crate::keybindings::KeybindingAction::NewChat),
+        "cmd+alt+k"
+    );
+    // Cancel discards the capture without touching the saved shortcut.
+    click(&mut rt, "keybinding-edit-new_chat");
+    assert!(rt.state.keybinding_editing.is_some());
+    click(&mut rt, "keybinding-cancel");
+    assert!(rt.state.keybinding_editing.is_none());
+    assert_eq!(
+        rt.state
+            .keybinding_chord(crate::keybindings::KeybindingAction::NewChat),
+        "cmd+alt+k"
+    );
 }

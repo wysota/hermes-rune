@@ -210,6 +210,15 @@ fn print_help() {
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if state.keybinding_editing.is_some() {
+        if matches!(&event.key, Key::Escape) {
+            state.cancel_keybinding_edit();
+        } else {
+            state.capture_keybinding_event(event);
+        }
+        tx.instant();
+        return true;
+    }
     if let Some(action) = state.keybinding_action_for_event(event) {
         match action {
             crate::keybindings::KeybindingAction::TranscriptSearch => {

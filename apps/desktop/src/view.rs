@@ -11596,6 +11596,7 @@ fn operational_page_rows(
     if let Some(error) = error {
         return text(error.clone())
             .key(format!("{prefix}-error"))
+            .role("alert")
             .w_full()
             .wrap()
             .font(SMALL)
@@ -12492,6 +12493,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 connection_rows.push(
                     text(error.clone())
                         .key("connection-error")
+                        .role("alert")
                         .w_full()
                         .wrap()
                         .font(SMALL)
@@ -12502,6 +12504,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 connection_rows.push(
                     text(status.clone())
                         .key("connection-status")
+                        .role("status")
                         .w_full()
                         .wrap()
                         .font(SMALL)
@@ -12699,6 +12702,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                     dialog = dialog.child(
                         text(error.clone())
                             .key("connection-form-error")
+                            .role("alert")
                             .w_full()
                             .wrap()
                             .font(SMALL)
@@ -12921,7 +12925,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                     )
                     .key("keybinding-draft-input")
                     .label("New shortcut")
-                    .placeholder("cmd+shift+k", p.text_faint)
+                    .placeholder("Press a shortcut or type cmd+shift+k", p.text_faint)
                     .single_line()
                     .color(p.text)
                     .selection_color(p.selection)
@@ -12987,6 +12991,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 rows.push(
                     text(error.clone())
                         .key("keybinding-error")
+                        .role("alert")
                         .w_full()
                         .wrap()
                         .font(SMALL)
@@ -12997,6 +13002,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 rows.push(
                     text(status.clone())
                         .key("keybinding-status")
+                        .role("status")
                         .w_full()
                         .wrap()
                         .font(SMALL)
@@ -13118,9 +13124,33 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                     .on_edit(|s: &mut State| &mut s.backup_passphrase_draft),
                 )
                 .child(
+                    text_input(
+                        &state.backup_new_passphrase_draft,
+                        TextStyle::new(12.0, 400.0).lh(17.0).mono(),
+                    )
+                    .key("settings-backup-new-passphrase")
+                    .label("New backup passphrase")
+                    .placeholder(
+                        "New passphrase for rotation (at least 8 characters)",
+                        p.text_faint,
+                    )
+                    .single_line()
+                    .color(p.text)
+                    .selection_color(p.selection)
+                    .w_full()
+                    .h(32.0)
+                    .px(8.0)
+                    .radius(8.0)
+                    .fill(p.panel)
+                    .border(1.0, p.border_soft)
+                    .focus_border(p.accent)
+                    .on_edit(|s: &mut State| &mut s.backup_new_passphrase_draft),
+                )
+                .child(
                     row()
                         .items_center()
                         .gap(6.0)
+                        .flex_wrap()
                         .child(agent_action_button(
                             "settings-backup-export",
                             "Export backup",
@@ -13134,12 +13164,20 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                             true,
                             p,
                             |s| s.import_encrypted_backup(),
+                        ))
+                        .child(agent_action_button(
+                            "settings-backup-rotate",
+                            "Rotate passphrase",
+                            true,
+                            p,
+                            |s| s.rotate_backup_passphrase(),
                         )),
                 );
             if let Some(error) = &state.backup_error {
                 backup_controls = backup_controls.child(
                     text(error.clone())
                         .key("settings-backup-error")
+                        .role("alert")
                         .w_full()
                         .wrap()
                         .font(SMALL)
@@ -13150,6 +13188,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 backup_controls = backup_controls.child(
                     text(status.clone())
                         .key("settings-backup-status")
+                        .role("status")
                         .w_full()
                         .wrap()
                         .font(SMALL)
