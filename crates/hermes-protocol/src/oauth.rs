@@ -2,6 +2,7 @@
 //! token exchange/refresh and the `/auth/native/*` URLs. Tokens stay in memory; this module
 //! never writes them to disk or logs them.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -547,18 +548,31 @@ fn token_endpoint_body(response: reqwest::blocking::Response) -> String {
         .unwrap_or_else(|| trimmed.chars().take(200).collect())
 }
 
-fn post_native_tokens(
-    url: &str,
-    body: Value,
+/// Result of checking the browser authorize URL with the gateway's connection headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeAuthorizeLaunch {
+    /// URL that should be opened in the system browser.
+    pub url: String,
+    /// True when the gateway answered with a redirect to an external identity provider after
+    /// receiving the connection headers; the browser can open that provider URL directly.
+    pub resolved_redirect: bool,
+    /// Set when custom headers are configured but the gateway serves its authorize page itself;
+    /// browsers cannot attach custom headers to that page. The original URL is still returned so
+    /// the user can try, with a clear fallback message.
+    pub browser_limitation: Option<String>,
+}
+
+const NATIVE_AUTHORIZE_REDIRECT_LIMIT: usize = 5;
+
+fn http_client_with_headers(
+    headers: &BTreeMap<String, String>,
     action: &str,
-    headers: impl IntoIterator<Item = (String, String)>,
-) -> Result<OAuthTokens, ProtocolError> {
-    let headers = normalize_remote_headers(headers)?;
+) -> Result<reqwest::blocking::Client, ProtocolError> {
     let mut default_headers = reqwest::header::HeaderMap::new();
     for (name, value) in headers {
         let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
             .map_err(|_| ProtocolError::Config(format!("invalid request header `{name}`")))?;
-        let mut header_value = reqwest::header::HeaderValue::from_str(&value).map_err(|_| {
+        let mut header_value = reqwest::header::HeaderValue::from_str(value).map_err(|_| {
             ProtocolError::Config(format!("invalid value for request header `{name}`"))
         })?;
         header_value.set_sensitive(true);
@@ -572,9 +586,147 @@ fn post_native_tokens(
     if !default_headers.is_empty() {
         builder = builder.default_headers(default_headers);
     }
-    let client = builder.build().map_err(|error| {
-        ProtocolError::Transport(format!("Could not initialize the HTTP client: {error}"))
-    })?;
+    builder.build().map_err(|error| {
+        ProtocolError::Transport(format!(
+            "Could not initialize the HTTP client for {action}: {error}"
+        ))
+    })
+}
+
+fn url_origin(url: &Url) -> (&str, Option<&str>, Option<u16>) {
+    (url.scheme(), url.host_str(), url.port_or_known_default())
+}
+
+fn same_origin(a: &Url, b: &Url) -> bool {
+    url_origin(a) == url_origin(b)
+}
+
+/// Resolve a gateway `/auth/native/authorize` URL before opening the system browser.
+///
+/// Browsers cannot attach custom connection headers (for example Cloudflare Access) to a URL
+/// opened from the desktop app. When headers are configured, this helper performs a GET on the
+/// gateway authorize endpoint with those headers and follows only same-origin redirects. If the
+/// gateway redirects to an external identity provider, that provider URL is returned for the
+/// browser to open. Custom headers are never sent to a different origin.
+///
+/// A 401/403 from the gateway becomes a clear error; a gateway-hosted 2xx authorize page returns
+/// the original URL with [`NativeAuthorizeLaunch::browser_limitation`] explaining the browser
+/// limitation. With no custom headers no network request is made and the URL is returned as-is.
+pub fn resolve_native_authorize_url(
+    base_url: &str,
+    authorize_url: &str,
+    headers: impl IntoIterator<Item = (String, String)>,
+) -> Result<NativeAuthorizeLaunch, ProtocolError> {
+    let headers = normalize_remote_headers(headers)?;
+    let authorize = Url::parse(authorize_url.trim())
+        .map_err(|error| ProtocolError::Config(format!("authorize URL is not valid: {error}")))?;
+    if !matches!(authorize.scheme(), "http" | "https") {
+        return Err(ProtocolError::Config(format!(
+            "authorize URL must be http(s), got `{}`",
+            authorize.scheme()
+        )));
+    }
+    if headers.is_empty() {
+        return Ok(NativeAuthorizeLaunch {
+            url: authorize.to_string(),
+            resolved_redirect: false,
+            browser_limitation: None,
+        });
+    }
+    let gateway = Url::parse(base_url.trim())
+        .map_err(|error| ProtocolError::Config(format!("gateway URL is not valid: {error}")))?;
+    if !same_origin(&gateway, &authorize) {
+        return Err(ProtocolError::Config(
+            "authorize URL does not match the gateway origin; refusing to send connection headers."
+                .to_owned(),
+        ));
+    }
+    let client = http_client_with_headers(&headers, "browser sign-in preflight")?;
+    let mut current = authorize.clone();
+    for _ in 0..=NATIVE_AUTHORIZE_REDIRECT_LIMIT {
+        let response = client.get(current.as_str()).send().map_err(|error| {
+            ProtocolError::Transport(format!(
+                "Could not prepare browser sign-in with connection headers: {error}"
+            ))
+        })?;
+        let status = response.status();
+        let code = status.as_u16();
+        if status.is_redirection() {
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| {
+                    ProtocolError::Auth(format!(
+                        "Gateway browser sign-in redirected without a Location header (HTTP {code})."
+                    ))
+                })?;
+            let target = current.join(location).map_err(|error| {
+                ProtocolError::Auth(format!(
+                    "Gateway browser sign-in returned an invalid redirect: {error}"
+                ))
+            })?;
+            if !matches!(target.scheme(), "http" | "https") {
+                return Err(ProtocolError::Auth(format!(
+                    "Gateway browser sign-in redirected to unsupported scheme `{}`.",
+                    target.scheme()
+                )));
+            }
+            if !same_origin(&gateway, &target) {
+                return Ok(NativeAuthorizeLaunch {
+                    url: target.to_string(),
+                    resolved_redirect: true,
+                    browser_limitation: None,
+                });
+            }
+            current = target;
+            continue;
+        }
+        if code == 401 || code == 403 {
+            return Err(ProtocolError::Auth(format!(
+                "Gateway requires custom connection headers for browser sign-in (HTTP {code}), but \
+                 browsers cannot send them to the authorize page. Sign in with Hermes Desktop, use \
+                 password sign-in, or configure a static deployment token instead."
+            )));
+        }
+        if status.is_success() {
+            return Ok(NativeAuthorizeLaunch {
+                url: authorize.to_string(),
+                resolved_redirect: false,
+                browser_limitation: Some(
+                    "This gateway serves its browser sign-in page directly, and browsers cannot \
+                     attach custom connection headers to it. If the page is blocked, sign in with \
+                     Hermes Desktop, use password sign-in, or configure a static deployment token."
+                        .to_owned(),
+                ),
+            });
+        }
+        let message = token_endpoint_body(response);
+        return Err(if code >= 500 || code == 408 || code == 429 {
+            ProtocolError::Transport(format!(
+                "Gateway is temporarily unavailable during browser sign-in preflight (HTTP {code}): {message}"
+            ))
+        } else {
+            ProtocolError::Auth(format!(
+                "Gateway refused browser sign-in preflight (HTTP {code}): {message}"
+            ))
+        });
+    }
+    Err(ProtocolError::Auth(format!(
+        "Gateway browser sign-in redirected more than {NATIVE_AUTHORIZE_REDIRECT_LIMIT} times."
+    )))
+}
+
+fn post_native_tokens(
+    url: &str,
+    body: Value,
+    action: &str,
+    headers: impl IntoIterator<Item = (String, String)>,
+) -> Result<OAuthTokens, ProtocolError> {
+    let headers = normalize_remote_headers(headers)?;
+    let client = http_client_with_headers(&headers, action)?;
     let response = client
         .post(url)
         .header(reqwest::header::ACCEPT, "application/json")

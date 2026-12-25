@@ -70,12 +70,12 @@ pub use model::{
     count_tree_sessions, flatten_project_sessions,
 };
 pub use oauth::{
-    DEFAULT_LOGIN_TIMEOUT, LoopbackError, NATIVE_FLOW_ID, NativeAuthorizeParams,
-    NativeLoginCallback, PendingNativeLogin, PkcePair, build_native_authorize_url,
-    exchange_native_code, exchange_native_code_with_headers, generate_pkce_pair, generate_state,
-    native_refresh_url, native_token_url, open_browser, parse_loopback_callback,
-    parse_token_response, refresh_native_tokens, refresh_native_tokens_with_headers,
-    start_native_login,
+    DEFAULT_LOGIN_TIMEOUT, LoopbackError, NATIVE_FLOW_ID, NativeAuthorizeLaunch,
+    NativeAuthorizeParams, NativeLoginCallback, PendingNativeLogin, PkcePair,
+    build_native_authorize_url, exchange_native_code, exchange_native_code_with_headers,
+    generate_pkce_pair, generate_state, native_refresh_url, native_token_url, open_browser,
+    parse_loopback_callback, parse_token_response, refresh_native_tokens,
+    refresh_native_tokens_with_headers, resolve_native_authorize_url, start_native_login,
 };
 pub use registry::{ConnectionInfo, ConnectionRegistry, RoutedNotice};
 pub use requests::{

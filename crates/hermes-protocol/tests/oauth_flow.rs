@@ -107,7 +107,10 @@ fn read_request(stream: &TcpStream) -> RecordedRequest {
 fn write_response(mut stream: TcpStream, response: MockResponse) {
     let reason = match response.status {
         200 => "OK",
+        302 => "Found",
         401 => "Unauthorized",
+        403 => "Forbidden",
+        500 => "Internal Server Error",
         _ => "Error",
     };
     let mut head = format!(
@@ -741,4 +744,166 @@ fn oauth_helper_debug_output_redacts_verifier_code_and_state() {
         !debug.contains("secret-verifier-value"),
         "verifier leaked: {debug}"
     );
+}
+
+#[test]
+fn authorize_preflight_with_headers_resolves_external_provider_without_leaking_headers() {
+    let (base, requests, server) = spawn_mock(1, |request| {
+        assert_eq!(request.method, "GET");
+        assert!(
+            request
+                .path
+                .starts_with("/hermes/auth/native/authorize?code_challenge=challenge-1"),
+            "unexpected path {}",
+            request.path
+        );
+        assert_eq!(
+            request
+                .headers
+                .get("cf-access-client-id")
+                .map(String::as_str),
+            Some("cf-id")
+        );
+        assert_eq!(
+            request
+                .headers
+                .get("cf-access-client-secret")
+                .map(String::as_str),
+            Some("cf-secret")
+        );
+        MockResponse::json(302, "").header(
+            "Location",
+            "https://idp.example/oauth/authorize?client_id=hermes&state=abc",
+        )
+    });
+    let gateway = format!("{base}/hermes");
+    let authorize = format!(
+        "{gateway}/auth/native/authorize?code_challenge=challenge-1&redirect_uri=http%3A%2F%2F127.0.0.1%3A9%2Fcallback&state=abc"
+    );
+    let launch = hermes_protocol::resolve_native_authorize_url(
+        &gateway,
+        &authorize,
+        [
+            ("CF-Access-Client-Id".to_owned(), "cf-id".to_owned()),
+            ("CF-Access-Client-Secret".to_owned(), "cf-secret".to_owned()),
+        ],
+    )
+    .expect("preflight resolves external redirect");
+    assert_eq!(
+        launch.url,
+        "https://idp.example/oauth/authorize?client_id=hermes&state=abc"
+    );
+    assert!(launch.resolved_redirect);
+    assert_eq!(launch.browser_limitation, None);
+    server.join().expect("mock server");
+    assert_eq!(requests.lock().expect("lock").len(), 1);
+}
+
+#[test]
+fn authorize_preflight_follows_same_origin_redirects_and_keeps_headers_on_gateway_only() {
+    let (base, requests, server) = spawn_mock(2, |request| {
+        assert_eq!(request.method, "GET");
+        assert_eq!(
+            request
+                .headers
+                .get("cf-access-client-id")
+                .map(String::as_str),
+            Some("cf-id")
+        );
+        match request.path.as_str() {
+            "/hermes/auth/native/authorize?state=s1" => MockResponse::json(302, "")
+                .header("Location", "/hermes/auth/native/authorize/step?state=s1"),
+            "/hermes/auth/native/authorize/step?state=s1" => {
+                MockResponse::json(302, "").header("Location", "https://idp.example/login?state=s1")
+            }
+            other => panic!("unexpected path {other}"),
+        }
+    });
+    let gateway = format!("{base}/hermes");
+    let authorize = format!("{gateway}/auth/native/authorize?state=s1");
+    let launch = hermes_protocol::resolve_native_authorize_url(
+        &gateway,
+        &authorize,
+        [
+            ("CF-Access-Client-Id".to_owned(), "cf-id".to_owned()),
+            ("CF-Access-Client-Secret".to_owned(), "cf-secret".to_owned()),
+        ],
+    )
+    .expect("same-origin redirect chain resolved");
+    assert_eq!(launch.url, "https://idp.example/login?state=s1");
+    assert!(launch.resolved_redirect);
+    server.join().expect("mock server");
+    assert_eq!(requests.lock().expect("lock").len(), 2);
+}
+
+#[test]
+fn authorize_preflight_reports_browser_limitation_or_refusal_clearly() {
+    let (base, _requests, server) = spawn_mock(1, |request| {
+        assert_eq!(
+            request
+                .headers
+                .get("cf-access-client-id")
+                .map(String::as_str),
+            Some("cf-id")
+        );
+        MockResponse::json(200, "<html>consent</html>")
+    });
+    let gateway = format!("{base}/hermes");
+    let authorize = format!("{gateway}/auth/native/authorize?state=s2");
+    let launch = hermes_protocol::resolve_native_authorize_url(
+        &gateway,
+        &authorize,
+        [("CF-Access-Client-Id".to_owned(), "cf-id".to_owned())],
+    )
+    .expect("gateway-hosted page returns fallback");
+    assert_eq!(launch.url, authorize);
+    assert!(!launch.resolved_redirect);
+    let limitation = launch
+        .browser_limitation
+        .expect("browser limitation is reported");
+    assert!(limitation.contains("browsers cannot attach custom connection headers"));
+    assert!(limitation.contains("Hermes Desktop"));
+    server.join().expect("mock server");
+
+    for status in [401, 403] {
+        let (base, _requests, server) = spawn_mock(1, move |_request| {
+            MockResponse::json(status, r#"{"detail":"header required"}"#)
+        });
+        let gateway = format!("{base}/hermes");
+        let authorize = format!("{gateway}/auth/native/authorize?state=s3");
+        let error = hermes_protocol::resolve_native_authorize_url(
+            &gateway,
+            &authorize,
+            [("CF-Access-Client-Id".to_owned(), "cf-id".to_owned())],
+        )
+        .expect_err("header-refused authorize endpoint must not open a broken browser page");
+        let message = error.to_string();
+        assert!(
+            message.contains("browsers cannot send them") && message.contains("Hermes Desktop"),
+            "unexpected error: {message}"
+        );
+        server.join().expect("mock server");
+    }
+}
+
+#[test]
+fn authorize_preflight_without_headers_keeps_url_and_does_not_dial() {
+    let authorize = "http://127.0.0.1:1/hermes/auth/native/authorize?state=offline";
+    let launch = hermes_protocol::resolve_native_authorize_url(
+        "http://127.0.0.1:1/hermes",
+        authorize,
+        std::iter::empty::<(String, String)>(),
+    )
+    .expect("no headers means no network preflight");
+    assert_eq!(launch.url, authorize);
+    assert!(!launch.resolved_redirect);
+    assert_eq!(launch.browser_limitation, None);
+
+    let error = hermes_protocol::resolve_native_authorize_url(
+        "https://gateway.example/hermes",
+        "https://other.example/auth/native/authorize",
+        [("CF-Access-Client-Id".to_owned(), "cf-id".to_owned())],
+    )
+    .expect_err("headers must never be sent to another origin");
+    assert!(error.to_string().contains("gateway origin"));
 }
