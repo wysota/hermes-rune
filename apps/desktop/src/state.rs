@@ -57,7 +57,7 @@ use hermes_protocol::{
     SubagentInterruptResult, SubagentListResult, SubagentSteerResult, SubagentTailResult, Timeline,
     ToolsetEntry, base64_data_url, decode_data_url, encode_base64, encode_path_segment,
     flatten_project_sessions, import_hermes_session_with_headers, is_supported_server_request,
-    normalize_remote_headers, oauth_session_from_tokens_with_headers, open_browser,
+    normalize_remote_headers, oauth_session_from_tokens_with_headers,
     probe_remote_auth_with_headers, read_gateway_media_for, request_operation, resolve_target,
     server_request_answer, sign_in_remote_with_provider_with_headers, start_native_login,
 };
@@ -8917,7 +8917,7 @@ impl State {
                 if !oauth_attempt_current(s, generation, &cancel_for_ui) {
                     return;
                 }
-                let _ = open_browser(&open_url);
+                let _ = open_sign_in_browser(&open_url);
                 if let Some(sign_in) = s.sign_in.as_mut() {
                     sign_in.oauth_url = Some(verification_url);
                     sign_in.device_login = Some(device_for_ui);
@@ -9024,11 +9024,13 @@ impl State {
         self.note = Some("Opening browser for sign-in…".to_owned());
         let generation = self.connect_gen;
         let _ = rune::task::spawn("hermes remote oauth sign in", move || {
+            let preflight_cancel = cancel_for_worker.clone();
             let prepared = start_native_login(&url, provider.as_deref()).and_then(|pending| {
-                let launch = hermes_protocol::resolve_native_authorize_url(
+                let launch = hermes_protocol::resolve_native_authorize_url_with_cancel(
                     &url,
                     &pending.authorize_url,
                     headers.iter().map(|(k, v)| (k.clone(), v.clone())),
+                    Some(preflight_cancel),
                 )?;
                 Ok((pending, launch))
             });
@@ -9067,7 +9069,7 @@ impl State {
                 tx.instant();
             });
 
-            let open_error = open_browser(&authorize_url).err();
+            let open_error = open_sign_in_browser(&authorize_url).err();
             if let Some(error) = open_error {
                 let message = format!(
                     "Could not open a browser automatically ({}). Use the sign-in link below.",
@@ -15648,6 +15650,26 @@ impl State {
 /// Apply the resolved browser authorize URL to the sign-in card. A gateway-hosted authorize
 /// page cannot receive custom headers from the browser, so surface that limitation alongside
 /// the still-usable manual link.
+#[cfg(test)]
+static TEST_OPENED_SIGN_IN_URLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+#[cfg(test)]
+static TEST_OAUTH_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn open_sign_in_browser(url: &str) -> Result<(), ProtocolError> {
+    #[cfg(test)]
+    {
+        TEST_OPENED_SIGN_IN_URLS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(url.to_owned());
+        Ok(())
+    }
+    #[cfg(not(test))]
+    {
+        hermes_protocol::open_browser(url)
+    }
+}
+
 fn apply_oauth_authorize_launch(
     sign_in: &mut SignInState,
     launch: hermes_protocol::NativeAuthorizeLaunch,
@@ -23770,5 +23792,480 @@ mod tests {
         );
         assert!(state.sessions.iter().all(|row| row.id != "demo-rust"));
         assert!(!state.session_archive_view);
+    }
+
+    #[derive(Debug, Clone)]
+    struct MockOAuthRequest {
+        method: String,
+        path: String,
+        headers: HashMap<String, String>,
+        body: String,
+    }
+
+    struct MockOAuthResponse {
+        status: u16,
+        body: String,
+        headers: Vec<(String, String)>,
+    }
+
+    impl MockOAuthResponse {
+        fn json(status: u16, body: &str) -> Self {
+            Self {
+                status,
+                body: body.to_owned(),
+                headers: Vec::new(),
+            }
+        }
+
+        fn header(mut self, name: &str, value: &str) -> Self {
+            self.headers.push((name.to_owned(), value.to_owned()));
+            self
+        }
+    }
+
+    fn spawn_oauth_mock(
+        expected_requests: usize,
+        handler: impl Fn(&MockOAuthRequest) -> MockOAuthResponse + Send + Sync + 'static,
+    ) -> (
+        String,
+        Arc<std::sync::Mutex<Vec<MockOAuthRequest>>>,
+        std::thread::JoinHandle<()>,
+    ) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind oauth mock");
+        let addr = listener.local_addr().expect("oauth mock addr");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = requests.clone();
+        let handler = Arc::new(handler);
+        let handle = std::thread::spawn(move || {
+            for _ in 0..expected_requests {
+                let (stream, _) = listener.accept().expect("accept oauth request");
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .expect("mock timeout");
+                let mut reader = BufReader::new(stream.try_clone().expect("clone mock stream"));
+                let mut line = String::new();
+                reader.read_line(&mut line).expect("request line");
+                let mut parts = line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let path = parts.next().unwrap_or("").to_owned();
+                let mut headers = HashMap::new();
+                loop {
+                    let mut header = String::new();
+                    reader.read_line(&mut header).expect("header line");
+                    if header == "\r\n" || header.is_empty() {
+                        break;
+                    }
+                    if let Some((name, value)) = header.split_once(':') {
+                        headers.insert(name.trim().to_ascii_lowercase(), value.trim().to_owned());
+                    }
+                }
+                let length: usize = headers
+                    .get("content-length")
+                    .and_then(|value| value.parse().ok())
+                    .unwrap_or(0);
+                let mut body = vec![0u8; length];
+                if length > 0 {
+                    reader.read_exact(&mut body).expect("request body");
+                }
+                let request = MockOAuthRequest {
+                    method,
+                    path,
+                    headers,
+                    body: String::from_utf8_lossy(&body).into_owned(),
+                };
+                recorded
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(request.clone());
+                let response = handler(&request);
+                let reason = match response.status {
+                    200 => "OK",
+                    302 => "Found",
+                    401 => "Unauthorized",
+                    403 => "Forbidden",
+                    500 => "Internal Server Error",
+                    _ => "Error",
+                };
+                let mut head = format!(
+                    "HTTP/1.1 {} {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    response.status,
+                    reason,
+                    response.body.len()
+                );
+                for (name, value) in &response.headers {
+                    head.push_str(&format!("{name}: {value}\r\n"));
+                }
+                head.push_str("\r\n");
+                let mut stream = stream;
+                stream.write_all(head.as_bytes()).expect("response head");
+                stream
+                    .write_all(response.body.as_bytes())
+                    .expect("response body");
+            }
+        });
+        (format!("http://{addr}"), requests, handle)
+    }
+
+    fn query_value(path: &str, key: &str) -> Option<String> {
+        let query = path.split_once('?')?.1;
+        for pair in query.split('&') {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            if name == key {
+                let mut out = String::new();
+                let bytes = value.as_bytes();
+                let mut index = 0;
+                while index < bytes.len() {
+                    if bytes[index] == b'%' && index + 2 < bytes.len() {
+                        let hex = std::str::from_utf8(&bytes[index + 1..index + 3]).ok()?;
+                        if let Ok(byte) = u8::from_str_radix(hex, 16) {
+                            out.push(byte as char);
+                            index += 3;
+                            continue;
+                        }
+                    }
+                    out.push(bytes[index] as char);
+                    index += 1;
+                }
+                return Some(out);
+            }
+        }
+        None
+    }
+
+    fn hit_oauth_loopback(redirect_uri: &str, state: &str, code: &str) {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        let url = redirect_uri
+            .strip_prefix("http://")
+            .expect("loopback http url");
+        let (host_port, _path) = url.split_once('/').unwrap_or((url, ""));
+        let mut stream = TcpStream::connect(host_port).expect("connect loopback");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("loopback timeout");
+        let mut encoded_state = String::new();
+        for byte in state.bytes() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.') {
+                encoded_state.push(byte as char);
+            } else {
+                encoded_state.push_str(&format!("%{byte:02X}"));
+            }
+        }
+        write!(
+            stream,
+            "GET /callback?code={code}&state={encoded_state} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+        )
+        .expect("write callback");
+        let mut response = String::new();
+        let _ = stream.read_to_string(&mut response);
+    }
+
+    fn oauth_headless_state(base_url: &str, headers: &[(&str, &str)]) -> State {
+        let mut state = State::demo_scene("signin-oauth");
+        let form = state.sign_in.as_mut().expect("oauth form");
+        form.url = format!("{base_url}/hermes");
+        form.display_host = "mock-gateway".to_owned();
+        form.headers = headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        state
+    }
+
+    fn oauth_headless_runtime(state: State) -> (rune::Runtime<State>, rune::AppHandle<State>) {
+        let spec = rune::AppSpec::<State>::new(
+            "Hermes Rune OAuth Test",
+            (1240.0, 800.0),
+            || unreachable!("init supplies state"),
+            crate::view::view,
+        );
+        let app = rune::App::new(spec);
+        let handle = app.handle();
+        let mut state = state;
+        state.handle = Some(handle.clone());
+        let app = app.init(move || state);
+        let rt = app.headless_runtime(
+            (1240.0, 800.0),
+            rune::Env {
+                scale: 1.0,
+                system_dark: true,
+            },
+        );
+        (rt, handle)
+    }
+
+    fn wait_oauth_state(
+        rt: &mut rune::Runtime<State>,
+        timeout: Duration,
+        condition: impl Fn(&State) -> bool,
+    ) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            rt.frame(1.0 / 60.0);
+            if condition(&rt.state) {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn oauth_worker_with_app_handle_sends_headers_through_external_redirect_token_refresh_and_ticket()
+     {
+        let _serial = TEST_OAUTH_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        use std::sync::Mutex;
+
+        let loopback = Arc::new(Mutex::new(None::<(String, String)>));
+        let capture = loopback.clone();
+        let (base, requests, server) = spawn_oauth_mock(4, move |request| {
+            assert_eq!(
+                request
+                    .headers
+                    .get("cf-access-client-id")
+                    .map(String::as_str),
+                Some("cf-id"),
+                "missing header on {} {}",
+                request.method,
+                request.path
+            );
+            assert_eq!(
+                request
+                    .headers
+                    .get("cf-access-client-secret")
+                    .map(String::as_str),
+                Some("cf-secret")
+            );
+            match (request.method.as_str(), request.path.as_str()) {
+                ("GET", path) if path.starts_with("/hermes/auth/native/authorize?") => {
+                    let redirect = query_value(path, "redirect_uri").expect("redirect_uri");
+                    let state = query_value(path, "state").expect("state");
+                    *capture.lock().unwrap() = Some((redirect.clone(), state.clone()));
+                    MockOAuthResponse::json(302, "").header(
+                        "Location",
+                        &format!(
+                            "https://idp.example/oauth/authorize?client_id=hermes&state={state}"
+                        ),
+                    )
+                }
+                ("POST", "/hermes/auth/native/token") => {
+                    let body: Value = serde_json::from_str(&request.body).expect("token body");
+                    assert_eq!(body["code"], "code-e2e");
+                    MockOAuthResponse::json(
+                        200,
+                        r#"{"access_token":"access-old","refresh_token":"refresh-old","expires_at":1.0,"provider":"nous","user_id":"u-1"}"#,
+                    )
+                }
+                ("POST", "/hermes/auth/native/refresh") => {
+                    let body: Value = serde_json::from_str(&request.body).expect("refresh body");
+                    assert_eq!(body["refresh_token"], "refresh-old");
+                    MockOAuthResponse::json(
+                        200,
+                        r#"{"access_token":"access-new","refresh_token":"refresh-new","expires_at":9999999999,"provider":"nous","user_id":"u-1"}"#,
+                    )
+                }
+                ("POST", "/hermes/api/auth/ws-ticket") => {
+                    assert_eq!(
+                        request.headers.get("authorization").map(String::as_str),
+                        Some("Bearer access-new")
+                    );
+                    MockOAuthResponse::json(200, r#"{"ticket":"ticket-e2e","ttl_seconds":30}"#)
+                }
+                other => panic!("unexpected oauth request {other:?}"),
+            }
+        });
+        TEST_OPENED_SIGN_IN_URLS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        let state = oauth_headless_state(
+            &base,
+            &[
+                ("CF-Access-Client-Id", "cf-id"),
+                ("CF-Access-Client-Secret", "cf-secret"),
+            ],
+        );
+        let (mut rt, handle) = oauth_headless_runtime(state);
+        rt.frame(0.0);
+        handle.update(|s, tx| {
+            s.begin_oauth_sign_in();
+            tx.instant();
+        });
+        assert!(
+            wait_oauth_state(&mut rt, Duration::from_secs(3), |s| {
+                s.sign_in
+                    .as_ref()
+                    .and_then(|form| form.oauth_url.as_deref())
+                    .is_some_and(|url| url.starts_with("https://idp.example/oauth/authorize"))
+            }),
+            "worker did not publish external redirect: {:?}",
+            rt.state.sign_in.as_ref().map(|f| (&f.oauth_url, &f.error))
+        );
+        let external = rt
+            .state
+            .sign_in
+            .as_ref()
+            .and_then(|form| form.oauth_url.clone())
+            .expect("external oauth url");
+        let opened = TEST_OPENED_SIGN_IN_URLS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(opened, vec![external.clone()]);
+        assert!(rt.state.sign_in.as_ref().unwrap().error.is_none());
+
+        let (redirect, oauth_state) = loopback
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("authorize query captured");
+        hit_oauth_loopback(&redirect, &oauth_state, "code-e2e");
+        assert!(
+            wait_oauth_state(&mut rt, Duration::from_secs(5), |s| s.sign_in.is_none()),
+            "worker did not finish sign-in: error={:?} note={:?}",
+            rt.state.error,
+            rt.state.note
+        );
+        assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
+        assert!(
+            rt.state
+                .connections
+                .remote_session(&rt.state.profile)
+                .is_some(),
+            "signed-in session must be retained in memory"
+        );
+        server.join().expect("mock server");
+        assert_eq!(requests.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn oauth_worker_with_app_handle_surfaces_browser_limitation_and_can_cancel() {
+        let _serial = TEST_OAUTH_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (base, _requests, server) = spawn_oauth_mock(2, |request| {
+            if request
+                .headers
+                .get("cf-access-client-id")
+                .map(String::as_str)
+                == Some("cf-id")
+            {
+                MockOAuthResponse::json(200, "<html>gateway consent</html>")
+            } else {
+                MockOAuthResponse::json(403, "<html>header required</html>")
+            }
+        });
+        TEST_OPENED_SIGN_IN_URLS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        let state = oauth_headless_state(&base, &[("CF-Access-Client-Id", "cf-id")]);
+        let (mut rt, handle) = oauth_headless_runtime(state);
+        rt.frame(0.0);
+        handle.update(|s, tx| {
+            s.begin_oauth_sign_in();
+            tx.instant();
+        });
+        assert!(
+            wait_oauth_state(&mut rt, Duration::from_secs(3), |s| {
+                s.sign_in
+                    .as_ref()
+                    .and_then(|form| form.error.as_deref())
+                    .is_some_and(|error| {
+                        error.contains("browsers cannot attach custom connection headers")
+                    })
+            }),
+            "missing limitation message: {:?}",
+            rt.state.sign_in.as_ref().map(|f| (&f.oauth_url, &f.error))
+        );
+        let form = rt.state.sign_in.as_ref().unwrap();
+        assert!(
+            form.oauth_url
+                .as_deref()
+                .is_some_and(|url| url.starts_with(&format!("{base}/hermes/auth/native/authorize")))
+        );
+        let opened = TEST_OPENED_SIGN_IN_URLS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        assert_eq!(opened, vec![form.oauth_url.clone().unwrap()]);
+        server.join().expect("mock server");
+        handle.update(|s, tx| {
+            s.cancel_oauth_sign_in();
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.note.as_deref(), Some("Sign-in cancelled."));
+        assert!(
+            rt.state
+                .sign_in
+                .as_ref()
+                .is_some_and(|form| !form.submitting)
+        );
+    }
+
+    #[test]
+    fn oauth_worker_cancels_slow_preflight_without_opening_browser() {
+        let _serial = TEST_OAUTH_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (base, _requests, server) = spawn_oauth_mock(1, |_request| {
+            std::thread::sleep(Duration::from_millis(600));
+            MockOAuthResponse::json(302, "")
+                .header("Location", "https://idp.example/oauth/authorize?state=slow")
+        });
+        TEST_OPENED_SIGN_IN_URLS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        let state = oauth_headless_state(&base, &[("CF-Access-Client-Id", "cf-id")]);
+        let (mut rt, handle) = oauth_headless_runtime(state);
+        rt.frame(0.0);
+        handle.update(|s, tx| {
+            s.begin_oauth_sign_in();
+            tx.instant();
+        });
+        assert!(wait_oauth_state(&mut rt, Duration::from_secs(2), |s| {
+            s.sign_in.as_ref().is_some_and(|form| form.submitting)
+        }));
+        std::thread::sleep(Duration::from_millis(40));
+        handle.update(|s, tx| {
+            s.cancel_oauth_sign_in();
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.note.as_deref(), Some("Sign-in cancelled."));
+        assert!(
+            rt.state
+                .sign_in
+                .as_ref()
+                .is_some_and(|form| !form.submitting)
+        );
+        // Wait past the mock server's delay; the cancelled preflight must not open a browser.
+        let deadline = std::time::Instant::now() + Duration::from_millis(250);
+        while std::time::Instant::now() < deadline {
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            TEST_OPENED_SIGN_IN_URLS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .is_empty()
+        );
+        assert!(
+            rt.state
+                .sign_in
+                .as_ref()
+                .is_some_and(|form| form.oauth_url.is_none())
+        );
+        server.join().expect("mock server");
     }
 }

@@ -80,7 +80,7 @@ pub use oauth::{
     generate_pkce_pair, generate_state, native_refresh_url, native_token_url, open_browser,
     parse_loopback_callback, parse_token_response, poll_device_token, refresh_native_tokens,
     refresh_native_tokens_with_headers, request_device_code, resolve_native_authorize_url,
-    start_native_login, wait_for_device_token,
+    resolve_native_authorize_url_with_cancel, start_native_login, wait_for_device_token,
 };
 pub use operations::{
     OperationalModule, operational_module, operational_modules, request_operation,

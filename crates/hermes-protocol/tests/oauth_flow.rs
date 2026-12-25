@@ -1115,3 +1115,42 @@ fn device_flow_wait_cancels_promptly_during_a_long_poll_interval() {
     server.join().expect("mock server");
     assert_eq!(requests.lock().expect("lock").len(), 1);
 }
+
+#[test]
+fn authorize_preflight_cancellation_returns_promptly_while_gateway_is_slow() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Instant;
+
+    let (base, _requests, server) = spawn_mock(1, |_request| {
+        std::thread::sleep(Duration::from_millis(600));
+        MockResponse::json(302, "")
+            .header("Location", "https://idp.example/oauth/authorize?state=s1")
+    });
+    let gateway = format!("{base}/hermes");
+    let authorize = format!("{gateway}/auth/native/authorize?state=s1");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_thread = cancel.clone();
+    let canceller = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(30));
+        cancel_thread.store(true, Ordering::Release);
+    });
+    let started = Instant::now();
+    let error = hermes_protocol::resolve_native_authorize_url_with_cancel(
+        &gateway,
+        &authorize,
+        [("CF-Access-Client-Id".to_owned(), "cf-id".to_owned())],
+        Some(cancel),
+    )
+    .expect_err("cancelled preflight must stop");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(300),
+        "cancel should return promptly, took {elapsed:?}"
+    );
+    assert!(
+        error.to_string().contains("cancelled"),
+        "unexpected error: {error}"
+    );
+    canceller.join().expect("canceller");
+    server.join().expect("mock server");
+}

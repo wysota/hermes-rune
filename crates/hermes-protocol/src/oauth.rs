@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -617,7 +618,77 @@ pub fn resolve_native_authorize_url(
     authorize_url: &str,
     headers: impl IntoIterator<Item = (String, String)>,
 ) -> Result<NativeAuthorizeLaunch, ProtocolError> {
+    resolve_native_authorize_url_inner(base_url, authorize_url, headers, None)
+}
+
+/// Cancellable variant used by the interactive sign-in worker. The blocking preflight runs on a
+/// helper thread so cancelling returns promptly even while a gateway request is in flight; the
+/// worker result is ignored once the cancel flag is observed.
+pub fn resolve_native_authorize_url_with_cancel(
+    base_url: &str,
+    authorize_url: &str,
+    headers: impl IntoIterator<Item = (String, String)>,
+    cancel: Option<Arc<AtomicBool>>,
+) -> Result<NativeAuthorizeLaunch, ProtocolError> {
+    let Some(cancel) = cancel else {
+        return resolve_native_authorize_url_inner(base_url, authorize_url, headers, None);
+    };
+    if cancel.load(Ordering::Acquire) {
+        return Err(ProtocolError::Rejected(
+            "Browser sign-in cancelled.".to_owned(),
+        ));
+    }
+    let headers: Vec<(String, String)> = headers.into_iter().collect();
+    let base_url = base_url.to_owned();
+    let authorize_url = authorize_url.to_owned();
+    let thread_cancel = cancel.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("hermes oauth preflight".to_owned())
+        .spawn(move || {
+            let result = resolve_native_authorize_url_inner(
+                &base_url,
+                &authorize_url,
+                headers,
+                Some(&thread_cancel),
+            );
+            let _ = tx.send(result);
+        })
+        .map_err(|error| {
+            ProtocolError::Transport(format!(
+                "Could not start browser sign-in preflight: {error}"
+            ))
+        })?;
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(ProtocolError::Rejected(
+                "Browser sign-in cancelled.".to_owned(),
+            ));
+        }
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(result) => return result,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(ProtocolError::Transport(
+                    "Browser sign-in preflight stopped unexpectedly.".to_owned(),
+                ));
+            }
+        }
+    }
+}
+
+fn resolve_native_authorize_url_inner(
+    base_url: &str,
+    authorize_url: &str,
+    headers: impl IntoIterator<Item = (String, String)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<NativeAuthorizeLaunch, ProtocolError> {
     let headers = normalize_remote_headers(headers)?;
+    if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+        return Err(ProtocolError::Rejected(
+            "Browser sign-in cancelled.".to_owned(),
+        ));
+    }
     let authorize = Url::parse(authorize_url.trim())
         .map_err(|error| ProtocolError::Config(format!("authorize URL is not valid: {error}")))?;
     if !matches!(authorize.scheme(), "http" | "https") {
@@ -644,6 +715,11 @@ pub fn resolve_native_authorize_url(
     let client = http_client_with_headers(&headers, "browser sign-in preflight")?;
     let mut current = authorize.clone();
     for _ in 0..=NATIVE_AUTHORIZE_REDIRECT_LIMIT {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(ProtocolError::Rejected(
+                "Browser sign-in cancelled.".to_owned(),
+            ));
+        }
         let response = client.get(current.as_str()).send().map_err(|error| {
             ProtocolError::Transport(format!(
                 "Could not prepare browser sign-in with connection headers: {error}"

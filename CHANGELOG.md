@@ -11,6 +11,11 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Fixed
 
+- Native browser OAuth sign-in cancellation now returns immediately even while the header-authenticated
+  authorize preflight is waiting on a slow gateway (preflight runs cancellably off the worker), and
+  end-to-end headless tests with a real Rune `AppHandle` cover connection headers on
+  authorize/token/refresh/ticket requests, external redirects, browser-limitation messages and
+  cancelling a slow preflight without opening a browser.
 - Compaction handoff rows no longer render their raw `[CONTEXT COMPACTION — REFERENCE ONLY]` /
   `[CONTEXT SUMMARY]:` model instructions as ordinary chat bubbles: the timeline now mirrors
   Hermes's display projection, hiding pure handoffs and compressor continuation markers while
