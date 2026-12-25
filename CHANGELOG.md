@@ -39,7 +39,8 @@ GitHub and shown inside the app are extracted from the matching version section.
   encrypted backup preference, plugins and usage/billing alerts, stored as non-secret
   preferences with headless UI coverage.
 - Markdown transcript support for GFM task-list checkboxes, indented nested lists, footnote
-  definition blocks, mermaid fenced blocks and literal-safe HTML text.
+  definition blocks, literal-safe HTML text and `mermaid` fences as source-code blocks (no
+  diagram renderer yet).
 - Connection registry entries now expose credential-free profile metadata (REST origin, local
   HTTP availability and remote-session reference) and helpers for profile-scoped REST/media
   routing without storing or logging secrets.
