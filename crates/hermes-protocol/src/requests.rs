@@ -568,6 +568,88 @@ pub fn clarify_lock_params(request_id: &str, question_id: &str, answer: Option<&
     })
 }
 
+/// `session.search` request params (profile scope is added by the client envelope).
+pub fn session_search_params(query: &str, limit: usize) -> Value {
+    json!({"query": query, "limit": limit})
+}
+
+/// `session.export` request params. `format` is sent only when explicitly chosen.
+pub fn session_export_params(session_id: &str, format: Option<&str>) -> Value {
+    let mut params = json!({"session_id": session_id});
+    if let Some(format) = format.map(str::trim).filter(|format| !format.is_empty()) {
+        params["format"] = json!(format);
+    }
+    params
+}
+
+/// `session.info` request params.
+pub fn session_info_params(session_id: &str) -> Value {
+    json!({"session_id": session_id})
+}
+
+/// `session.active_list` request params; `current_session_id` asks which row is current.
+pub fn session_active_list_params(current_session_id: Option<&str>) -> Value {
+    let mut params = json!({});
+    if let Some(current) = current_session_id
+        .map(str::trim)
+        .filter(|current| !current.is_empty())
+    {
+        params["current_session_id"] = json!(current);
+    }
+    params
+}
+
+/// `session.activate` request params (same attach snapshot as `session.resume`).
+pub fn session_activate_params(session_id: &str, omit_messages: Option<bool>) -> Value {
+    let mut params = json!({"session_id": session_id});
+    if let Some(omit) = omit_messages {
+        params["omit_messages"] = json!(omit);
+    }
+    params
+}
+
+/// `session.detach` request params; `end_reason` is optional and documented for the owner.
+pub fn session_detach_params(
+    session_id: &str,
+    subscription_id: &str,
+    end_reason: Option<&str>,
+) -> Value {
+    let mut params = json!({
+        "session_id": session_id,
+        "subscription_id": subscription_id,
+    });
+    if let Some(reason) = end_reason
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+    {
+        params["end_reason"] = json!(reason);
+    }
+    params
+}
+
+/// `session.transcript` paged durable transcript request.
+pub fn session_transcript_params(
+    session_id: &str,
+    cursor: Option<&str>,
+    limit: Option<usize>,
+    order: Option<&str>,
+) -> Value {
+    let mut params = json!({"session_id": session_id});
+    if let Some(cursor) = cursor.map(str::trim).filter(|cursor| !cursor.is_empty()) {
+        params["cursor"] = json!(cursor);
+    }
+    if let Some(limit) = limit {
+        params["limit"] = json!(limit);
+    }
+    if let Some(order) = order
+        .map(str::trim)
+        .filter(|order| matches!(*order, "oldest" | "latest"))
+    {
+        params["order"] = json!(order);
+    }
+    params
+}
+
 /// `commands.catalog` request params. The active profile is added by the client's profile
 /// envelope; `session_id` binds skill discovery to a session's project/workspace when present.
 pub fn commands_catalog_params(session_id: Option<&str>) -> Value {
@@ -624,6 +706,56 @@ pub fn prompt_history_list_params() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_rpc_params_match_the_contract() {
+        assert_eq!(
+            session_search_params("rollback notes", 20),
+            json!({"query": "rollback notes", "limit": 20})
+        );
+        assert_eq!(
+            session_export_params("s1", Some("markdown")),
+            json!({"session_id": "s1", "format": "markdown"})
+        );
+        assert_eq!(
+            session_export_params("s1", None),
+            json!({"session_id": "s1"})
+        );
+        assert_eq!(session_info_params("s1"), json!({"session_id": "s1"}));
+        assert_eq!(session_active_list_params(None), json!({}));
+        assert_eq!(
+            session_active_list_params(Some("rt-1")),
+            json!({"current_session_id": "rt-1"})
+        );
+        assert_eq!(
+            session_activate_params("s1", None),
+            json!({"session_id": "s1"})
+        );
+        assert_eq!(
+            session_activate_params("s1", Some(true)),
+            json!({"session_id": "s1", "omit_messages": true})
+        );
+        assert_eq!(
+            session_detach_params("rt-1", "sub-1", None),
+            json!({"session_id": "rt-1", "subscription_id": "sub-1"})
+        );
+        assert_eq!(
+            session_detach_params("rt-1", "sub-1", Some("switching")),
+            json!({"session_id": "rt-1", "subscription_id": "sub-1", "end_reason": "switching"})
+        );
+        assert_eq!(
+            session_transcript_params("s1", None, None, None),
+            json!({"session_id": "s1"})
+        );
+        assert_eq!(
+            session_transcript_params("s1", Some("cur"), Some(50), Some("latest")),
+            json!({"session_id": "s1", "cursor": "cur", "limit": 50, "order": "latest"})
+        );
+        assert_eq!(
+            session_transcript_params("s1", None, None, Some("bad")),
+            json!({"session_id": "s1"})
+        );
+    }
 
     #[test]
     fn command_and_completion_params_match_the_contract() {

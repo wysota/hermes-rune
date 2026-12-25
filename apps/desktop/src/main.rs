@@ -207,6 +207,12 @@ fn print_help() {
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if crate::view::is_ctrl_f(event) {
+        state.open_transcript_search();
+        tx.focus("transcript-search-input", true);
+        tx.instant();
+        return true;
+    }
     match &event.key {
         Key::Command('=' | '+') => {
             state.zoom_in();

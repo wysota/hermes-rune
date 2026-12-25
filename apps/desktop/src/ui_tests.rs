@@ -4493,3 +4493,120 @@ fn completion_popover_renders_loading_error_and_empty_states() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find("completion-empty").is_some());
 }
+
+#[test]
+fn transcript_search_bar_counts_navigates_highlights_and_closes() {
+    let mut state = State::demo_scene("empty");
+    state.timeline.add_user_message("Hello Rune", None);
+    state.timeline.push_notice("HELLO notice");
+    state.open_transcript_search();
+    state.transcript_search = rune::TextEdit::new("hello");
+    state.transcript_search_changed();
+    let mut rt = runtime(state, true);
+
+    assert!(rt.find("transcript-search-bar").is_some());
+    assert!(rt.find("transcript-search-input").is_some());
+    assert!(rt.find("transcript-search-count").is_some());
+    assert_eq!(rt.state.transcript_search_hits, vec![0, 1]);
+    assert_eq!(rt.state.transcript_search_index, 0);
+    assert_eq!(
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("transcript-search-count"))
+            .and_then(|element| element.text),
+        Some("1/2".to_owned())
+    );
+    assert!(rt.find("transcript-search-hit-0").is_some());
+    assert!(rt.find("transcript-search-hit-1").is_some());
+
+    click(&mut rt, "transcript-search-next");
+    assert_eq!(rt.state.transcript_search_index, 1);
+    assert_eq!(
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("transcript-search-count"))
+            .and_then(|element| element.text),
+        Some("2/2".to_owned())
+    );
+
+    click(&mut rt, "transcript-search-prev");
+    assert_eq!(rt.state.transcript_search_index, 0);
+
+    click(&mut rt, "transcript-search-close");
+    assert!(!rt.state.transcript_search_open);
+    assert!(rt.find("transcript-search-bar").is_none());
+}
+
+#[test]
+fn ctrl_f_opens_transcript_search_and_escape_closes_it() {
+    let mut rt = runtime(State::demo_scene("empty"), true);
+    rt.on_key = Some(crate::on_key);
+    click(&mut rt, "composer");
+    rt.key(KeyEvent {
+        key: Key::Command('f'),
+        mods: Mods {
+            ctrl: true,
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.transcript_search_open);
+    assert!(rt.find("transcript-search-bar").is_some());
+
+    rt.key(KeyEvent {
+        key: Key::Text("h".to_owned()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.transcript_search.text, "h");
+
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.transcript_search_open);
+    assert!(rt.find("transcript-search-bar").is_none());
+
+    click(&mut rt, "left-sidebar-toggle");
+    rt.key(KeyEvent {
+        key: Key::Command('f'),
+        mods: Mods {
+            cmd: true,
+            ..Mods::default()
+        },
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.transcript_search_open);
+    assert!(rt.find("transcript-search-bar").is_some());
+}
+
+#[test]
+fn sidebar_search_loading_and_error_rows_render() {
+    let mut state = State::demo_scene("demo");
+    state.session_search_loading = true;
+    let mut rt = runtime(state, true);
+    assert!(rt.find("session-search-loading").is_some());
+    assert!(rt.find("session-search-error").is_none());
+
+    rt.update(|s, tx| {
+        s.session_search_loading = false;
+        s.session_search_error = Some("boom".to_owned());
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("session-search-loading").is_none());
+    assert!(rt.find("session-search-error").is_some());
+}
+
+#[test]
+fn session_menu_exposes_export_and_copy_transcript_actions() {
+    let mut rt = runtime(State::demo_scene("session-menu"), true);
+    assert!(rt.find("session-menu-popup").is_some());
+    assert!(rt.find("session-menu-copy-transcript").is_some());
+    assert!(rt.find("session-menu-export").is_some());
+    click(&mut rt, "session-menu-copy-transcript");
+    assert!(rt.find("session-menu-popup").is_none());
+    assert!(rt.state.selected.is_some());
+}

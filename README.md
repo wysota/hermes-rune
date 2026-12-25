@@ -242,6 +242,7 @@ HERMES_RUNE_UPDATE_INITIAL_DELAY_MS=500 ~/.local/bin/hermes-rune --local
 - **Linux only today.** The `tar.zst` user install, desktop integration and automatic updates work on Linux. Windows packaging/updating, AppImage, `.deb`/`.rpm` packages and delta updates are not implemented yet.
 - **No embedded browser, editor or terminal.** Previewing HTML/artifacts, browsing files, editing code, diffs and embedded terminals are outside the current scope.
 - **Markdown subset.** Headings, paragraphs, emphasis, inline code, links, blockquotes, lists, rules, pipe tables and fenced code are supported; HTML, Mermaid, footnotes, task lists and nested lists are not.
+- **Session import.** Transcript export is supported through the gateway with a local Markdown fallback. Importing session archives is not offered as an action yet; only export is wired.
 - **Remote sign-in.** Username/password, Hermes Desktop cookie reuse, static tokens and unauthenticated gateways are supported; OAuth/OIDC browser sign-in is not.
 - **One active connection and turn.** Use one gateway profile at a time; session switching waits for an in-flight turn.
 - **Approvals and clarify.** Approval cards are supported; canonical clarify questions are skipped with an empty answer.

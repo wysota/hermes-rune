@@ -52,10 +52,12 @@ pub use model::{
     ProfileModelPin, ProfileRow, ProfilesConfigureApplied, ProfilesConfigureResult,
     ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult,
     ProfilesSetAssetResult, ProjectsTreeResult, PromptHistoryListResult, PromptSubmitResult,
-    SessionCompressResult, SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult,
-    SessionHistoryResult, SessionInfoLite, SessionListResult, SessionMessagesResult,
-    SessionResumeResult, SessionRow, SkillEntry, SlashExecResult, ToolsetEntry, TranscriptMessage,
-    UiMetaConflict, count_tree_sessions, flatten_project_sessions,
+    SessionActivateResult, SessionActiveItem, SessionActiveListResult, SessionCompressResult,
+    SessionCorrectionResult, SessionCreateResult, SessionDetachResult, SessionEventsSinceResult,
+    SessionExportResult, SessionHistoryResult, SessionInfoLite, SessionInfoResult,
+    SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow, SessionSearchHit,
+    SessionSearchResult, SkillEntry, SlashExecResult, StoredTranscriptResult, StoredTranscriptRow,
+    ToolsetEntry, TranscriptMessage, UiMetaConflict, count_tree_sessions, flatten_project_sessions,
 };
 pub use oauth::{
     DEFAULT_LOGIN_TIMEOUT, LoopbackError, NATIVE_FLOW_ID, NativeAuthorizeParams,
@@ -76,7 +78,9 @@ pub use requests::{
     profile_skills_params, profile_toolsets_params, profiles_list_params,
     prompt_history_list_params, reasoning_mutate_params, reattach_session_params,
     rename_mutate_params, resume_session_params, rewind_mutate_params, scoped_params,
-    session_delete_params, session_list_params, show_reasoning_config_set_params,
+    session_activate_params, session_active_list_params, session_delete_params,
+    session_detach_params, session_export_params, session_info_params, session_list_params,
+    session_search_params, session_transcript_params, show_reasoning_config_set_params,
     slash_exec_params, steer_params, submit_prompt_params, submit_prompt_params_with_attachments,
 };
 pub use timeline::{Entry, EntryNotice, EntryRole, EntryStatus, Timeline, ToolGroup};

@@ -497,6 +497,12 @@ fn apply_profile(method: &str, params: Value, profile: Option<&str>) -> Value {
             | "session.list"
             | "session.events.since"
             | "session.info"
+            | "session.search"
+            | "session.export"
+            | "session.active_list"
+            | "session.activate"
+            | "session.detach"
+            | "session.transcript"
             | "session.delete"
             | "session.title"
             | "session.archive"
@@ -932,6 +938,20 @@ mod tests {
             ),
             json!({"request_id": "b", "question_id": "q1", "answer": "x", "profile": "karolina"})
         );
+        for method in [
+            "session.search",
+            "session.export",
+            "session.active_list",
+            "session.activate",
+            "session.detach",
+            "session.transcript",
+        ] {
+            assert_eq!(
+                apply_profile(method, json!({"session_id": "s"}), Some("karolina")),
+                json!({"session_id": "s", "profile": "karolina"}),
+                "profile missing for {method}"
+            );
+        }
         assert_eq!(
             apply_profile("complete.slash", json!({"text": "/he"}), Some("karolina")),
             json!({"text": "/he", "profile": "karolina"})

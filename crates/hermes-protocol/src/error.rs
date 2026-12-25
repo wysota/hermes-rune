@@ -55,11 +55,80 @@ impl ProtocolError {
         matches!(self, Self::Rpc { code: -32601, .. })
     }
 
+    /// Structured refusal reason from a session/session-route RPC error (`not_found`,
+    /// `permission_denied`, `profile_mismatch`, ...). Falls back to the raw message.
+    pub fn gateway_refusal(&self) -> Option<&str> {
+        if let Self::Rpc { message, data, .. } = self {
+            Some(
+                data.as_ref()
+                    .and_then(|value| value.get("reason"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(message.as_str()),
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Human-friendly message for common session refusal reasons.
+    pub fn friendly_refusal_message(&self) -> Option<&'static str> {
+        match self.gateway_refusal()? {
+            "not_found" => Some("That conversation is no longer available on the gateway."),
+            "permission_denied" => {
+                Some("The gateway denied access to that conversation for this profile.")
+            }
+            "profile_mismatch" => Some(
+                "That conversation belongs to a different profile; switch profiles and try again.",
+            ),
+            "session_busy" => Some("The conversation is busy; finish the current turn first."),
+            _ => None,
+        }
+    }
+
     /// Whether retrying the same logical request could succeed.
     pub fn is_transient(&self) -> bool {
         matches!(
             self,
             Self::Timeout | Self::Transport(_) | Self::Disconnected(_)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn session_refusals_map_to_friendly_messages_and_keep_fallback() {
+        let not_found = ProtocolError::rpc(-32000, "not_found", None);
+        assert_eq!(not_found.gateway_refusal(), Some("not_found"));
+        assert_eq!(
+            not_found.friendly_refusal_message(),
+            Some("That conversation is no longer available on the gateway.")
+        );
+        let denied = ProtocolError::rpc(
+            -32003,
+            "refused",
+            Some(json!({"reason": "permission_denied"})),
+        );
+        assert_eq!(
+            denied.friendly_refusal_message(),
+            Some("The gateway denied access to that conversation for this profile.")
+        );
+        let mismatch = ProtocolError::rpc(
+            -32004,
+            "refused",
+            Some(json!({"reason": "profile_mismatch"})),
+        );
+        assert_eq!(
+            mismatch.friendly_refusal_message(),
+            Some(
+                "That conversation belongs to a different profile; switch profiles and try again."
+            )
+        );
+        let other = ProtocolError::rpc(-32000, "mystery", None);
+        assert_eq!(other.friendly_refusal_message(), None);
+        assert_eq!(ProtocolError::Timeout.friendly_refusal_message(), None);
     }
 }

@@ -837,7 +837,7 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
 
     let footer = connection_footer(state, p);
 
-    col()
+    let mut sidebar = col()
         .key("sidebar")
         .grow(1.0)
         .min_w(0.0)
@@ -869,9 +869,43 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
                     .fill(p.panel)
                     .border(1.0, p.border_soft)
                     .focus_border(p.accent)
-                    .on_edit(|s: &mut State| &mut s.session_search),
+                    .on_edit(|s: &mut State| {
+                        s.schedule_session_search();
+                        &mut s.session_search
+                    }),
             ),
-        )
+        );
+    if state.session_search_loading {
+        sidebar = sidebar.child(
+            row()
+                .key("session-search-loading")
+                .w_full()
+                .px(18.0)
+                .pt(6.0)
+                .child(
+                    text("Searching all sessions…")
+                        .font(SMALL)
+                        .color(p.text_faint),
+                ),
+        );
+    }
+    if let Some(error) = &state.session_search_error {
+        sidebar = sidebar.child(
+            row()
+                .key("session-search-error")
+                .w_full()
+                .px(18.0)
+                .pt(6.0)
+                .child(
+                    text(error.clone())
+                        .font(SMALL)
+                        .color(p.danger)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    }
+    sidebar = sidebar
         .child(
             row().w_full().px(18.0).pt(12.0).pb(6.0).child(
                 text("SESSIONS")
@@ -880,7 +914,8 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
             ),
         )
         .child(list)
-        .child(footer)
+        .child(footer);
+    sidebar
 }
 
 fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, dark: bool) -> El {
@@ -1073,14 +1108,18 @@ fn session_meta_row(index: usize, badge: Option<SourceBadge>, meta: &str, p: &Pa
 }
 
 fn session_menu(state: &State, p: &Palette) -> El {
-    let Some(session) = state
-        .selected
-        .as_deref()
-        .and_then(|id| state.sessions.iter().find(|row| row.id == id))
-    else {
+    let Some(session) = state.selected.as_deref().and_then(|id| {
+        state
+            .sessions
+            .iter()
+            .find(|row| row.id == id)
+            .or_else(|| state.session_search_hits.iter().find(|row| row.id == id))
+    }) else {
         return el();
     };
     let id = session.id.clone();
+    let export_name = state.suggested_export_filename();
+    let transcript_markdown = state.transcript_markdown();
     let menu_row = |key: &str, label: &str, danger: bool| {
         row()
             .key(key)
@@ -1149,6 +1188,38 @@ fn session_menu(state: &State, p: &Palette) -> El {
         .child(
             menu_row("session-menu-copy-id", "Copy ID", false)
                 .on_press(move |_: &mut State, tx: &mut rune::Tx| tx.copy(&id)),
+        )
+        .child(
+            menu_row("session-menu-copy-transcript", "Copy transcript", false).on_press(
+                move |s: &mut State, tx: &mut rune::Tx| {
+                    s.close_session_menu();
+                    tx.copy(&transcript_markdown);
+                },
+            ),
+        )
+        .child(
+            menu_row("session-menu-export", "Export transcript…", false).on_press(
+                move |s: &mut State, tx: &mut rune::Tx| {
+                    s.close_session_menu();
+                    let options = FileDialogOptions {
+                        title: "Export transcript".into(),
+                        file_name: Some(export_name.clone()),
+                        confirm_label: Some("Export".into()),
+                        ..Default::default()
+                    };
+                    tx.save_file(options, move |s: &mut State, result, tx| match result {
+                        Ok(Some(path)) => {
+                            s.export_session_to_path(&path);
+                            tx.instant();
+                        }
+                        Ok(None) => {}
+                        Err(error) => {
+                            s.error = Some(format!("Export dialog unavailable: {error}"));
+                            tx.instant();
+                        }
+                    });
+                },
+            ),
         )
         .child(el().w_full().h(1.0).fill(p.border_soft).my(4.0))
         .child(
@@ -1384,6 +1455,9 @@ fn main(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> El {
     }
     if state.pending_model_confirmation.is_some() {
         content = content.child(model_confirm_card(state, p));
+    }
+    if state.transcript_search_open {
+        content = content.child(transcript_search_bar(state, p));
     }
     content = content
         .child(transcript(state, p, dark, reduced_motion))
@@ -2663,6 +2737,12 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
             ToolActionPreview::Separate => 0_u8,
             ToolActionPreview::Inline => 1_u8,
         };
+        let search_active =
+            state.transcript_search_open && !state.transcript_search.text.trim().is_empty();
+        let search_current_hit = state
+            .transcript_search_hits
+            .get(state.transcript_search_index)
+            .copied();
         let mut index = state.transcript_render_start();
         while index < entries.len() {
             let entry = &entries[index];
@@ -2736,7 +2816,7 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
                 );
                 let memo_id = format!("{transcript_key}-tool-group-{first_id}");
                 let widget_key = memo_id.clone();
-                column = column.child(memo(memo_id, version, || {
+                let rendered = memo(memo_id, version, || {
                     tool_group(
                         widget_key,
                         group_state_key,
@@ -2749,7 +2829,24 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
                         dark,
                         reduced_motion,
                     )
-                }));
+                });
+                let group_highlighted = search_active
+                    && state
+                        .transcript_search_hits
+                        .iter()
+                        .any(|hit| *hit >= index && *hit < group.end);
+                column = column.child(if group_highlighted {
+                    let current =
+                        search_current_hit.is_some_and(|hit| hit >= index && hit < group.end);
+                    transcript_search_highlight(
+                        format!("transcript-search-hit-{index}"),
+                        current,
+                        p,
+                        rendered,
+                    )
+                } else {
+                    rendered
+                });
                 index = group.end;
                 continue;
             }
@@ -2801,7 +2898,7 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
                 entry.result.as_ref(),
             );
             let memo_id = format!("{transcript_key}-entry-{index}-{}", entry.id);
-            column = column.child(memo(memo_id, version, || {
+            let rendered = memo(memo_id, version, || {
                 render_entry(
                     index,
                     entry,
@@ -2812,7 +2909,18 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
                     dark,
                     reduced_motion,
                 )
-            }));
+            });
+            let highlighted = search_active && state.transcript_search_hits.contains(&index);
+            column = column.child(if highlighted {
+                transcript_search_highlight(
+                    format!("transcript-search-hit-{index}"),
+                    search_current_hit == Some(index),
+                    p,
+                    rendered,
+                )
+            } else {
+                rendered
+            });
             index += 1;
         }
     }
@@ -2848,6 +2956,169 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
             Curve::tween(0.24, Easing::EASE),
         );
     viewport.scroll_bar_styled(bar)
+}
+
+fn transcript_search_highlight(key: String, current: bool, p: &Palette, child: El) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .px(8.0)
+        .py(6.0)
+        .radius(8.0)
+        .fill(if current { p.accent_soft } else { p.panel })
+        .border(1.0, if current { p.accent } else { p.border_soft })
+        .child(child)
+}
+
+fn transcript_search_button(
+    key: &str,
+    glyph: &str,
+    label: &str,
+    p: &Palette,
+    enabled: bool,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut element = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(enabled)
+        .press_on_return()
+        .size(26.0, 26.0)
+        .center()
+        .radius(7.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .child(
+            text(glyph)
+                .font(TextStyle::new(13.0, 600.0).lh(17.0))
+                .color(if enabled { p.text_muted } else { p.text_faint }),
+        );
+    if enabled {
+        element = element
+            .hover_fill(p.hover)
+            .press_fill(p.selected)
+            .on_press(move |s: &mut State| on_press(s));
+    } else {
+        element = element.disabled(true);
+    }
+    element
+}
+
+fn transcript_search_bar(state: &State, p: &Palette) -> El {
+    let query = state.transcript_search.text.trim();
+    let hits = state.transcript_search_hits.len();
+    let count = if query.is_empty() {
+        String::new()
+    } else if hits == 0 {
+        "0/0".to_owned()
+    } else {
+        format!("{}/{}", state.transcript_search_index + 1, hits)
+    };
+    let has_hits = hits > 0;
+    row()
+        .key("transcript-search-bar")
+        .role("search")
+        .label("Search conversation")
+        .w_full()
+        .px(24.0)
+        .pt(10.0)
+        .pb(2.0)
+        .fill(p.bg)
+        .child(
+            row()
+                .w_full()
+                .max_w(880.0)
+                .self_center()
+                .items_center()
+                .gap(6.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(10.0)
+                .fill(p.panel)
+                .border(1.0, p.border_soft)
+                .child(
+                    text_input(
+                        &state.transcript_search,
+                        TextStyle::new(13.0, 400.0).lh(18.0),
+                    )
+                    .key("transcript-search-input")
+                    .label("Search conversation")
+                    .placeholder("Search in conversation…", p.text_faint)
+                    .single_line()
+                    .color(p.text)
+                    .selection_color(p.selection)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(30.0)
+                    .px(9.0)
+                    .py(6.0)
+                    .radius(8.0)
+                    .fill(p.panel_alt)
+                    .border(1.0, p.border_soft)
+                    .focus_border(p.accent)
+                    .on_edit(|s: &mut State| &mut s.transcript_search)
+                    .on_input_change(|s: &mut State, _tx: &mut rune::Tx| {
+                        s.transcript_search_changed();
+                    })
+                    .on_input_key(
+                        |s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+                            if event.mods.ctrl
+                                || event.mods.cmd
+                                || event.mods.alt
+                                || event.mods.logo
+                            {
+                                return false;
+                            }
+                            match event.key {
+                                rune::Key::Escape => {
+                                    s.close_transcript_search();
+                                    tx.instant();
+                                    true
+                                }
+                                rune::Key::Enter => {
+                                    let delta = if event.mods.shift { -1 } else { 1 };
+                                    s.transcript_search_next(delta);
+                                    tx.instant();
+                                    true
+                                }
+                                _ => false,
+                            }
+                        },
+                    ),
+                )
+                .child(
+                    text(count)
+                        .key("transcript-search-count")
+                        .font(SMALL)
+                        .color(p.text_faint),
+                )
+                .child(transcript_search_button(
+                    "transcript-search-prev",
+                    "↑",
+                    "Previous match",
+                    p,
+                    has_hits,
+                    |s| s.transcript_search_next(-1),
+                ))
+                .child(transcript_search_button(
+                    "transcript-search-next",
+                    "↓",
+                    "Next match",
+                    p,
+                    has_hits,
+                    |s| s.transcript_search_next(1),
+                ))
+                .child(transcript_search_button(
+                    "transcript-search-close",
+                    "×",
+                    "Close search",
+                    p,
+                    true,
+                    |s| s.close_transcript_search(),
+                )),
+        )
 }
 
 fn welcome(state: &State, p: &Palette) -> El {
@@ -10525,6 +10796,12 @@ fn composer(state: &State, p: &Palette) -> El {
         .disabled(!input_enabled)
         .autofocus()
         .on_input_key(|s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+            if is_ctrl_f(event) {
+                s.open_transcript_search();
+                tx.focus("transcript-search-input", true);
+                tx.instant();
+                return true;
+            }
             if is_ctrl_j(event) {
                 s.draft.insert("\n");
                 s.close_completions();
@@ -10883,6 +11160,18 @@ fn whats_new_banner(state: &State, p: &Palette) -> Option<El> {
                 |s| s.dismiss_whats_new(),
             )),
     )
+}
+
+pub(crate) fn is_ctrl_f(event: &rune::KeyEvent) -> bool {
+    if !(event.mods.ctrl || event.mods.cmd) || event.mods.shift || event.mods.alt || event.mods.logo
+    {
+        return false;
+    }
+    match &event.key {
+        rune::Key::Command('f' | 'F') => true,
+        rune::Key::Text(text) => text.eq_ignore_ascii_case("f"),
+        _ => false,
+    }
 }
 
 fn is_ctrl_j(event: &rune::KeyEvent) -> bool {

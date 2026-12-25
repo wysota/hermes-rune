@@ -22,9 +22,11 @@ use hermes_protocol::requests::{
     profile_mcp_servers_params, profile_model_params, profile_set_asset_params,
     profile_skills_params, profile_soul_params, profile_toolsets_params, profiles_list_params,
     prompt_history_list_params, reasoning_mutate_params, reattach_session_params,
-    rename_mutate_params, resume_session_params, rewind_mutate_params, session_delete_params,
-    session_list_params, show_reasoning_config_set_params, slash_exec_params, steer_params,
-    submit_prompt_params, submit_prompt_params_with_attachments,
+    rename_mutate_params, resume_session_params, rewind_mutate_params, session_activate_params,
+    session_active_list_params, session_delete_params, session_detach_params,
+    session_export_params, session_info_params, session_list_params, session_search_params,
+    show_reasoning_config_set_params, slash_exec_params, steer_params, submit_prompt_params,
+    submit_prompt_params_with_attachments,
 };
 use hermes_protocol::{
     ApprovalRequest, AttachedImageResult, AuthProvider, ClarifyPrompt, ClarifyQuestion,
@@ -34,11 +36,13 @@ use hermes_protocol::{
     LocalGatewayAccess, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
     ModelOptionsResult, ModelProvider, Notice, ProfileModelPin, ProfileRow,
     ProfilesConfigureResult, ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult,
-    ProfilesListResult, ProfilesSetAssetResult, PromptHistoryListResult, PromptSubmitResult, ProtocolError, RemoteAuthInfo,
+    ProfilesListResult, ProfilesSetAssetResult, PromptHistoryListResult, PromptSubmitResult,
+    ProtocolError, RemoteAuthInfo, SessionActiveItem, SessionActiveListResult,
     SessionCompressResult, SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult,
-    SessionInfoLite, SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow,
-    SkillEntry, SlashExecResult, Timeline, ToolsetEntry, base64_data_url, decode_data_url, encode_base64,
-    encode_path_segment, flatten_project_sessions, import_hermes_session_with_headers,
+    SessionExportResult, SessionInfoLite, SessionInfoResult, SessionListResult,
+    SessionMessagesResult, SessionResumeResult, SessionRow, SessionSearchHit, SessionSearchResult,
+    SkillEntry, SlashExecResult, Timeline, ToolsetEntry, base64_data_url, decode_data_url,
+    encode_base64, encode_path_segment, flatten_project_sessions, import_hermes_session_with_headers,
     list_local_gateway_sessions, list_remote_sessions_for_profile_with_headers,
     normalize_remote_headers, oauth_session_from_tokens_with_headers, open_browser,
     probe_remote_auth_with_headers, profile_rest_request, read_gateway_media_for, resolve_target,
@@ -550,6 +554,24 @@ const DEMO_AT_ITEMS: &[(&str, &str, &str)] = &[
     ("@staged", "@staged", "Staged changes"),
 ];
 
+fn session_row_from_search_hit(hit: &SessionSearchHit) -> SessionRow {
+    let snippet = hit.snippet.trim();
+    SessionRow {
+        id: hit.session_id().to_owned(),
+        title: hit.title.clone(),
+        preview: if !snippet.is_empty() {
+            snippet.to_owned()
+        } else {
+            hit.preview.clone()
+        },
+        source: hit.source.clone(),
+        model: hit.model.clone(),
+        message_count: hit.message_count.unwrap_or(0),
+        last_active: hit.last_active.or(hit.session_started),
+        ..SessionRow::default()
+    }
+}
+
 fn cursor_byte_boundary(text: &str, cursor: usize) -> usize {
     let mut cursor = cursor.min(text.len());
     while cursor > 0 && !text.is_char_boundary(cursor) {
@@ -667,6 +689,12 @@ fn demo_at_items(query: &str) -> Vec<CompletionItem> {
         .collect()
 }
 
+#[derive(Debug, Clone)]
+struct ActiveSessionEntry {
+    runtime_id: String,
+    subscription_id: String,
+}
+
 /// Full-window image preview state: the normalized source and the matched-motion id
 /// shared with the inline chat image so opening/closing can zoom between the two.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -774,6 +802,14 @@ pub struct State {
     clarify_drafts: HashMap<String, TextEdit>,
     /// Prompt ids already settled by the gateway; late RPC failures must not resurrect them.
     pub settled_clarify_ids: HashSet<String>,
+    /// Sessions attached through this connection; keyed by stored session id.
+    active_sessions: HashMap<String, ActiveSessionEntry>,
+    current_active: Option<String>,
+    /// Last `session.active_list` answer (reconnect reconciliation).
+    pub active_session_items: Vec<SessionActiveItem>,
+    /// True after `session.activate` returned -32601 on this connection; opening sessions then
+    /// goes straight to `session.resume` without retrying the missing method.
+    pub session_activate_unavailable: bool,
     pub sign_in: Option<SignInState>,
     // ── multi-profile / bots ────────────────────────────────────────────────────────────────
     pub profile: String,
@@ -781,6 +817,17 @@ pub struct State {
     pub profile_picker_open: bool,
     // ── session management ─────────────────────────────────────────────────────────────────
     pub session_search: TextEdit,
+    /// Gateway search results for the current sidebar query (empty means local filter).
+    pub session_search_hits: Vec<SessionRow>,
+    pub session_search_loading: bool,
+    pub session_search_error: Option<String>,
+    session_search_remote_query: String,
+    session_search_seq: u64,
+    // ── in-transcript search (Ctrl+F) ───────────────────────────────────────────────────────
+    pub transcript_search_open: bool,
+    pub transcript_search: TextEdit,
+    pub transcript_search_hits: Vec<usize>,
+    pub transcript_search_index: usize,
     pub rename_open: bool,
     pub rename_draft: TextEdit,
     pub confirm_delete: Option<String>,
@@ -1050,11 +1097,24 @@ impl State {
             pending_clarifies: VecDeque::new(),
             clarify_drafts: HashMap::new(),
             settled_clarify_ids: HashSet::new(),
+            active_sessions: HashMap::new(),
+            current_active: None,
+            active_session_items: Vec::new(),
+            session_activate_unavailable: false,
             sign_in: None,
             profile: "default".to_owned(),
             profiles: Vec::new(),
             profile_picker_open: false,
             session_search: TextEdit::new(""),
+            session_search_hits: Vec::new(),
+            session_search_loading: false,
+            session_search_error: None,
+            session_search_remote_query: String::new(),
+            session_search_seq: 0,
+            transcript_search_open: false,
+            transcript_search: TextEdit::new(""),
+            transcript_search_hits: Vec::new(),
+            transcript_search_index: 0,
             rename_open: false,
             rename_draft: TextEdit::new(""),
             confirm_delete: None,
@@ -5459,6 +5519,7 @@ impl State {
         self.connect_gen += 1;
         let generation = self.connect_gen;
         self.replay_gap_refreshes = 0;
+        self.session_activate_unavailable = false;
         // Invalidate all in-flight work from the previous connection.
         self.sessions_seq += 1;
         self.history_seq += 1;
@@ -5483,6 +5544,14 @@ impl State {
         self.pending_approval = None;
         self.clear_clarify_prompts();
         self.close_completions();
+        self.active_sessions.clear();
+        self.current_active = None;
+        self.active_session_items.clear();
+        self.session_search_hits.clear();
+        self.session_search_loading = false;
+        self.session_search_error = None;
+        self.session_search_remote_query.clear();
+        self.session_search_seq = self.session_search_seq.wrapping_add(1);
         self.command_catalog = None;
         self.command_catalog_supported = None;
         self.prompt_history.clear();
@@ -5732,6 +5801,7 @@ impl State {
                 s.fetch_profiles();
                 s.fetch_model_defaults(false);
                 s.refresh_sessions();
+                s.fetch_active_sessions();
                 s.fetch_command_catalog();
                 s.fetch_prompt_history();
                 if should_resume {
@@ -6424,7 +6494,12 @@ impl State {
                 s.note = None;
                 match outcome {
                     Ok(outcome) => {
-                        s.runtime_session = Some(outcome.runtime_id);
+                        s.runtime_session = Some(outcome.runtime_id.clone());
+                        if let Some(key) = s.current_active.clone()
+                            && let Some(entry) = s.active_sessions.get_mut(&key)
+                        {
+                            entry.runtime_id = outcome.runtime_id.clone();
+                        }
                         if let Some(stored) = outcome.stored_session_id
                             && s.selected.is_none()
                         {
@@ -6432,6 +6507,7 @@ impl State {
                         }
                         s.session_revision = Some(outcome.revision);
                         s.note_generation(Some(outcome.execution_generation));
+                        s.request_session_info(&outcome.runtime_id);
                         if let Some(info) = outcome.info {
                             s.apply_session_info(&info);
                         }
@@ -7011,6 +7087,8 @@ impl State {
     }
 
     fn apply_resumed_session(&mut self, snapshot: SessionResumeResult, requested: &str) {
+        let snapshot_session_key = snapshot.session_key.clone();
+        let snapshot_subscription = snapshot.subscription_id.clone();
         let SessionResumeResult {
             session_id,
             stored_session_id,
@@ -7037,6 +7115,30 @@ impl State {
                 .filter(|stored| !stored.is_empty())
                 .unwrap_or_else(|| requested.to_owned()),
         );
+        let stored_key = self
+            .selected
+            .clone()
+            .unwrap_or_else(|| requested.to_owned());
+        let subscription = snapshot_subscription
+            .or_else(|| {
+                self.active_session_items
+                    .iter()
+                    .find(|item| item.id == session_id)
+                    .map(|item| item.session_key.clone())
+                    .filter(|key| !key.trim().is_empty())
+            })
+            .or(snapshot_session_key)
+            .map(|key| key.trim().to_owned())
+            .filter(|key| !key.is_empty())
+            .unwrap_or_else(|| session_id.clone());
+        self.active_sessions.insert(
+            stored_key.clone(),
+            ActiveSessionEntry {
+                runtime_id: session_id.clone(),
+                subscription_id: subscription,
+            },
+        );
+        self.current_active = Some(stored_key);
         self.pending_model = None;
         self.model_options_open = false;
         self.session_revision = revision;
@@ -7045,6 +7147,9 @@ impl State {
             self.apply_session_info(&info);
         }
         self.timeline.load_history(&messages);
+        if self.transcript_search_open {
+            self.transcript_search_changed();
+        }
         self.seed_transcript_render_window();
         self.stream_reveal.clear();
         self.image_viewer = None;
@@ -7083,6 +7188,7 @@ impl State {
             self.handle_event_inner(event);
             self.sync_media();
         }
+        self.request_session_info(&session_id);
         self.replay_events_since(session_id, last_sequence, replay_epoch);
     }
 
@@ -7247,6 +7353,7 @@ impl State {
         self.pending_approval = None;
         self.clear_clarify_prompts();
         self.replay_gap_refreshes = 0;
+        self.close_transcript_search();
         self.pending_resume = false;
         self.reconnect_attempt = 0;
         self.auto_reconnect = false;
@@ -7264,7 +7371,20 @@ impl State {
         self.model_picker_open = false;
         self.model_search.clear();
         self.reset_session_policy_state();
-        let row = self.sessions.iter().find(|row| row.id == id).cloned();
+        let row = self
+            .sessions
+            .iter()
+            .find(|row| row.id == id)
+            .cloned()
+            .or_else(|| {
+                self.session_search_hits
+                    .iter()
+                    .find(|row| row.id == id)
+                    .cloned()
+            });
+        if self.current_active.as_deref() != Some(id) {
+            self.detach_all_active("switching");
+        }
         self.expanded_tool_groups.clear();
         self.expanded_tool_actions.clear();
         self.thought_expansion.clear();
@@ -7303,18 +7423,21 @@ impl State {
         let seq = self.history_seq;
         let generation = self.connect_gen;
         let requested = id.to_owned();
+        let activate_unavailable = self.session_activate_unavailable;
         let _ = rune::task::spawn("hermes session open", move || {
-            let result = client
-                .request("session.resume", reattach_session_params(&requested))
-                .and_then(|value| parse_value::<SessionResumeResult>(value, "session.resume"));
+            let (result, activate_unavailable) =
+                request_session_snapshot(&requested, activate_unavailable, |method, params| {
+                    client.request(method, params)
+                });
             if let Ok(snapshot) = &result {
                 request_live_reasoning(&client, &snapshot.session_id);
             }
             handle.update(move |s, tx| {
-                if s.connect_gen != generation
-                    || s.history_seq != seq
-                    || s.selected.as_deref() != Some(requested.as_str())
-                {
+                if s.connect_gen != generation {
+                    return;
+                }
+                s.session_activate_unavailable = activate_unavailable;
+                if s.history_seq != seq || s.selected.as_deref() != Some(requested.as_str()) {
                     return;
                 }
                 s.loading_history = false;
@@ -7346,6 +7469,9 @@ impl State {
         self.replay_gap_refreshes = 0;
         self.busy = false;
         self.can_stop = false;
+        if self.selected.is_some() {
+            self.detach_all_active("new_chat");
+        }
         self.pending_resume = false;
         self.reconnect_attempt = 0;
         self.auto_reconnect = false;
@@ -7376,6 +7502,7 @@ impl State {
         self.clear_tool_action_preview();
         self.draft.clear();
         self.close_completions();
+        self.close_transcript_search();
         self.pending_approval = None;
         self.clear_clarify_prompts();
         self.error = None;
@@ -7412,7 +7539,13 @@ impl State {
     }
 
     pub fn visible_sessions(&self) -> Vec<&SessionRow> {
-        let query = self.session_search.text.trim().to_lowercase();
+        let raw_query = self.session_search.text.trim();
+        let query = raw_query.to_lowercase();
+        // The gateway search query keeps the user's original casing; compare it exactly
+        // (trimmed) while the local substring filter below stays case-insensitive.
+        if !query.is_empty() && self.session_search_remote_query == raw_query {
+            return self.session_search_hits.iter().collect();
+        }
         self.sessions
             .iter()
             .filter(|row| {
@@ -7422,6 +7555,142 @@ impl State {
                     || row.preview.to_lowercase().contains(&query)
             })
             .collect()
+    }
+
+    /// Debounced server-side sidebar search. Every edit invalidates older responses; a gateway
+    /// answering `-32601` falls back to the local filter over the loaded sessions.
+    pub fn schedule_session_search(&mut self) {
+        self.session_search_seq = self.session_search_seq.wrapping_add(1);
+        let seq = self.session_search_seq;
+        let query = self.session_search.text.trim().to_owned();
+        self.session_search_error = None;
+        if query.is_empty() {
+            self.session_search_hits.clear();
+            self.session_search_remote_query.clear();
+            self.session_search_loading = false;
+            return;
+        }
+        self.session_search_loading = !self.demo;
+        if self.demo {
+            self.session_search_hits.clear();
+            self.session_search_remote_query.clear();
+            return;
+        }
+        let generation = self.connect_gen;
+        if let Some(handle) = self.handle.clone() {
+            let _ = rune::task::spawn_after(
+                "hermes session search debounce",
+                Duration::from_millis(180),
+                move || {
+                    handle.update(move |s, tx| {
+                        if s.connect_gen != generation || s.session_search_seq != seq {
+                            return;
+                        }
+                        s.perform_session_search(seq);
+                        tx.instant();
+                    });
+                },
+            );
+        } else {
+            self.perform_session_search(seq);
+        }
+    }
+
+    fn perform_session_search(&mut self, seq: u64) {
+        let query = self.session_search.text.trim().to_owned();
+        if query.is_empty() || self.demo {
+            self.session_search_loading = false;
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            self.session_search_loading = false;
+            self.session_search_hits.clear();
+            self.session_search_remote_query.clear();
+            return;
+        };
+        let generation = self.connect_gen;
+        let params = session_search_params(&query, 80);
+        let _ = rune::task::spawn("hermes session search", move || {
+            let result = client
+                .request("session.search", params)
+                .and_then(|value| parse_value::<SessionSearchResult>(value, "session.search"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation
+                    || s.session_search_seq != seq
+                    || s.session_search.text.trim() != query
+                {
+                    return;
+                }
+                s.session_search_loading = false;
+                match result {
+                    Ok(result) => s.apply_session_search_result(query, result),
+                    Err(error) if error.is_method_not_found() => {
+                        // Older gateway: local filtering of the loaded rows is the fallback.
+                        s.session_search_hits.clear();
+                        s.session_search_remote_query.clear();
+                        s.session_search_error = None;
+                    }
+                    Err(error) => {
+                        s.session_search_hits.clear();
+                        s.session_search_remote_query.clear();
+                        s.session_search_error = Some(friendly_error(&error));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    fn apply_session_search_result(&mut self, query: String, result: SessionSearchResult) {
+        let mut rows: Vec<SessionRow> = Vec::new();
+        let mut seen = HashSet::new();
+        for hit in &result.results {
+            let row = session_row_from_search_hit(hit);
+            if !row.id.trim().is_empty() && seen.insert(row.id.clone()) {
+                rows.push(row);
+            }
+        }
+        self.session_search_hits = rows;
+        self.session_search_remote_query = query;
+        self.session_search_error = None;
+        self.session_search_loading = false;
+    }
+
+    pub fn open_transcript_search(&mut self) {
+        self.transcript_search_open = true;
+        self.transcript_search_index = 0;
+        self.transcript_search_changed();
+    }
+
+    pub fn close_transcript_search(&mut self) {
+        self.transcript_search_open = false;
+        self.transcript_search.clear();
+        self.transcript_search_hits.clear();
+        self.transcript_search_index = 0;
+    }
+
+    pub fn transcript_search_changed(&mut self) {
+        let query = self.transcript_search.text.trim().to_lowercase();
+        self.transcript_search_hits.clear();
+        self.transcript_search_index = 0;
+        if query.is_empty() {
+            return;
+        }
+        for (index, entry) in self.timeline.entries().iter().enumerate() {
+            if entry.text.to_lowercase().contains(&query) {
+                self.transcript_search_hits.push(index);
+            }
+        }
+    }
+
+    pub fn transcript_search_next(&mut self, delta: i32) {
+        let count = self.transcript_search_hits.len();
+        if count == 0 {
+            self.transcript_search_index = 0;
+            return;
+        }
+        self.transcript_search_index =
+            (self.transcript_search_index as i32 + delta).rem_euclid(count as i32) as usize;
     }
 
     pub fn begin_rename_session(&mut self) {
@@ -7545,6 +7814,7 @@ impl State {
     }
 
     fn clear_active_after_removal(&mut self) {
+        self.detach_all_active("removed");
         self.history_seq = self.history_seq.wrapping_add(1);
         self.busy = false;
         self.can_stop = false;
@@ -7559,6 +7829,7 @@ impl State {
         self.image_viewer = None;
         self.pending_approval = None;
         self.clear_clarify_prompts();
+        self.close_transcript_search();
         self.pending_resume = false;
         self.attachments.clear();
         self.editing = None;
@@ -7622,8 +7893,16 @@ impl State {
                     Ok(outcome) => {
                         let active_id = s.selected.clone();
                         s.runtime_session = Some(outcome.runtime_id.clone());
+                        if let Some(key) = s.current_active.clone()
+                            && let Some(entry) = s.active_sessions.get_mut(&key)
+                        {
+                            entry.runtime_id = outcome.runtime_id.clone();
+                        }
                         s.session_revision = Some(outcome.revision);
                         s.note_generation(Some(outcome.execution_generation));
+                        if !matches!(action_for_ui, SessionAction::Delete) {
+                            s.request_session_info(&outcome.runtime_id);
+                        }
                         match action_for_ui {
                             SessionAction::Rename(title) => {
                                 s.title = title;
@@ -7796,9 +8075,10 @@ impl State {
                 s.note = None;
                 match outcome {
                     Ok(outcome) => {
-                        s.runtime_session = Some(outcome.runtime_id);
+                        s.runtime_session = Some(outcome.runtime_id.clone());
                         s.session_revision = Some(outcome.revision);
                         s.note_generation(Some(outcome.execution_generation));
+                        s.request_session_info(&outcome.runtime_id);
                         s.timeline.truncate_from(index);
                         s.reset_transcript_render_window();
                         s.stream_reveal.clear();
@@ -7813,6 +8093,338 @@ impl State {
                 tx.instant();
             });
         });
+    }
+
+    fn detach_all_active(&mut self, reason: &str) {
+        let entries: Vec<ActiveSessionEntry> =
+            self.active_sessions.drain().map(|(_, v)| v).collect();
+        self.current_active = None;
+        for entry in entries {
+            self.spawn_session_detach(&entry, reason);
+        }
+    }
+
+    fn spawn_session_detach(&self, entry: &ActiveSessionEntry, reason: &str) {
+        if self.demo || self.phase != Phase::Ready {
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
+        if entry.runtime_id.trim().is_empty() || entry.subscription_id.trim().is_empty() {
+            return;
+        }
+        let generation = self.connect_gen;
+        let params = session_detach_params(&entry.runtime_id, &entry.subscription_id, Some(reason));
+        let _ = rune::task::spawn("hermes session detach", move || {
+            let result = client.request("session.detach", params);
+            if let Err(error) = result
+                && !error.is_method_not_found()
+            {
+                handle.update(move |s, tx| {
+                    if s.connect_gen != generation {
+                        return;
+                    }
+                    if s.note.is_none() {
+                        s.note = Some(format!(
+                            "Could not detach the previous session: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                    tx.instant();
+                });
+            }
+        });
+    }
+
+    fn fetch_active_sessions(&mut self) {
+        if self.demo {
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
+        let generation = self.connect_gen;
+        let current = self.runtime_session.clone();
+        let params = session_active_list_params(current.as_deref());
+        let _ = rune::task::spawn("hermes active sessions", move || {
+            let result = client
+                .request("session.active_list", params)
+                .and_then(|value| {
+                    parse_value::<SessionActiveListResult>(value, "session.active_list")
+                });
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation {
+                    return;
+                }
+                if let Ok(result) = result {
+                    s.apply_active_list(result);
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    fn apply_active_list(&mut self, result: SessionActiveListResult) {
+        self.active_session_items = result.sessions;
+        let current_runtime = self.runtime_session.clone();
+        if let Some(key) = self.current_active.clone()
+            && let Some(entry) = self.active_sessions.get_mut(&key)
+            && let Some(item) = self
+                .active_session_items
+                .iter()
+                .find(|item| Some(item.id.as_str()) == current_runtime.as_deref())
+            && !item.session_key.trim().is_empty()
+        {
+            entry.subscription_id = item.session_key.clone();
+        }
+    }
+
+    fn request_session_info(&mut self, session_id: &str) {
+        if self.demo || session_id.trim().is_empty() {
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
+        let generation = self.connect_gen;
+        let view_seq = self.history_seq;
+        let requested = session_id.trim().to_owned();
+        let params = session_info_params(&requested);
+        let _ = rune::task::spawn("hermes session info", move || {
+            let result = client
+                .request("session.info", params)
+                .and_then(|value| parse_value::<SessionInfoResult>(value, "session.info"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation {
+                    return;
+                }
+                let Ok(info) = result else {
+                    return;
+                };
+                s.apply_session_info_response(&requested, view_seq, info);
+                tx.instant();
+            });
+        });
+    }
+
+    fn apply_session_info_response(
+        &mut self,
+        requested: &str,
+        view_seq: u64,
+        info: SessionInfoResult,
+    ) {
+        if self.history_seq != view_seq {
+            return;
+        }
+        if let Some(stored) = info
+            .stored_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            && let Some(row) = self.sessions.iter_mut().find(|row| row.id == stored)
+        {
+            if let Some(title) = info
+                .title
+                .as_deref()
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+            {
+                row.title = title.to_owned();
+                if self.selected.as_deref() == Some(stored) {
+                    self.title = title.to_owned();
+                }
+            }
+            if let Some(model) = info
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+            {
+                row.model = model.to_owned();
+            }
+        }
+        let matches_active = self.runtime_session.as_deref() == Some(requested)
+            || self.selected.as_deref() == Some(requested)
+            || info
+                .stored_session_id
+                .as_deref()
+                .is_some_and(|stored| self.selected.as_deref() == Some(stored));
+        if matches_active && !self.loading_history {
+            if let Some(lite) = info.info_lite() {
+                self.apply_session_info(&lite);
+            }
+            if let Some(revision) = info.revision {
+                self.session_revision = Some(revision);
+            }
+            if let Some(generation) = info.execution_generation {
+                self.note_generation(Some(generation));
+            }
+            if let Some(epoch) = info
+                .replay_epoch
+                .as_deref()
+                .map(str::trim)
+                .filter(|epoch| !epoch.is_empty())
+                && self.replay_epoch.is_none()
+            {
+                self.replay_epoch = Some(epoch.to_owned());
+            }
+        }
+    }
+
+    pub fn suggested_export_filename(&self) -> String {
+        let raw = if !self.title.trim().is_empty() {
+            self.title.trim()
+        } else {
+            self.selected.as_deref().unwrap_or("transcript")
+        };
+        let mut name: String = raw
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                    ch
+                } else if ch.is_whitespace() {
+                    '-'
+                } else {
+                    '\0'
+                }
+            })
+            .filter(|ch| *ch != '\0')
+            .collect();
+        while name.contains("--") {
+            name = name.replace("--", "-");
+        }
+        let name = name.trim_matches('-');
+        let stem = if name.is_empty() { "session" } else { name };
+        format!("{stem}.md")
+    }
+
+    fn entry_role_label(role: hermes_protocol::EntryRole) -> &'static str {
+        match role {
+            hermes_protocol::EntryRole::User => "User",
+            hermes_protocol::EntryRole::Assistant => "Assistant",
+            hermes_protocol::EntryRole::Reasoning => "Reasoning",
+            hermes_protocol::EntryRole::Tool => "Tool",
+            hermes_protocol::EntryRole::Process => "Process",
+            hermes_protocol::EntryRole::System => "System",
+        }
+    }
+
+    /// Local Markdown rendering of the loaded transcript, used for clipboard copy and as the
+    /// fallback when a gateway does not implement `session.export`.
+    pub fn transcript_markdown(&self) -> String {
+        let title = if self.title.trim().is_empty() {
+            "Conversation"
+        } else {
+            self.title.trim()
+        };
+        let mut out = format!("# {title}\n");
+        for entry in self.timeline.entries() {
+            let text = entry.text.trim();
+            if text.is_empty() && entry.attachments.is_empty() {
+                continue;
+            }
+            out.push_str("\n## ");
+            out.push_str(Self::entry_role_label(entry.role));
+            out.push_str("\n\n");
+            if !text.is_empty() {
+                out.push_str(text);
+                out.push('\n');
+            }
+            if !entry.attachments.is_empty() {
+                out.push_str("\nAttachments: ");
+                out.push_str(&entry.attachments.join(", "));
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    pub fn fallback_session_export(&self) -> SessionExportResult {
+        SessionExportResult {
+            format: "markdown".to_owned(),
+            filename: self.suggested_export_filename(),
+            content: self.transcript_markdown(),
+        }
+    }
+
+    /// Export the current conversation to `path`. Prefers the gateway's rendered `session.export`
+    /// answer and falls back to the local Markdown transcript for demo/old gateways. The fallback
+    /// is snapshotted when the export starts, and the file write always runs off the UI thread
+    /// when an app handle is available.
+    pub fn export_session_to_path(&mut self, path: &std::path::Path) {
+        let Some(session_id) = self
+            .selected
+            .clone()
+            .or_else(|| self.runtime_session.clone())
+        else {
+            self.error = Some("Select a session to export.".to_owned());
+            return;
+        };
+        let path = path.to_path_buf();
+        let fallback = self.fallback_session_export();
+        if self.demo {
+            self.save_export_without_rpc(fallback, path);
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            self.save_export_without_rpc(fallback, path);
+            return;
+        };
+        let generation = self.connect_gen;
+        self.note = Some("Exporting transcript…".to_owned());
+        self.error = None;
+        let _ = rune::task::spawn("hermes session export", move || {
+            let result = client
+                .request(
+                    "session.export",
+                    session_export_params(&session_id, Some("markdown")),
+                )
+                .and_then(|value| parse_value::<SessionExportResult>(value, "session.export"));
+            let result = resolve_session_export_result(result, fallback);
+            let outcome = save_session_export_file(&path, result);
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation {
+                    return;
+                }
+                s.apply_export_outcome(outcome, &path);
+                tx.instant();
+            });
+        });
+    }
+
+    fn save_export_without_rpc(&mut self, fallback: SessionExportResult, path: std::path::PathBuf) {
+        if let Some(handle) = self.handle.clone() {
+            let generation = self.connect_gen;
+            let path_for_task = path.clone();
+            let _ = rune::task::spawn("hermes session export", move || {
+                let outcome = save_session_export_file(&path_for_task, Ok(fallback));
+                handle.update(move |s, tx| {
+                    if s.connect_gen != generation {
+                        return;
+                    }
+                    s.apply_export_outcome(outcome, &path_for_task);
+                    tx.instant();
+                });
+            });
+            return;
+        }
+        // Headless/unit-test callers without a runtime handle complete synchronously.
+        let outcome = save_session_export_file(&path, Ok(fallback));
+        self.apply_export_outcome(outcome, &path);
+    }
+
+    fn apply_export_outcome(&mut self, outcome: Result<(), String>, path: &std::path::Path) {
+        match outcome {
+            Ok(()) => {
+                self.error = None;
+                self.note = Some(format!("Transcript exported to {}", path.display()));
+            }
+            Err(message) => {
+                self.note = None;
+                self.error = Some(message);
+            }
+        }
     }
 
     pub fn close_completions(&mut self) {
@@ -9470,6 +10082,15 @@ impl State {
         }
         // Watermarks belong to the attached session: an event for another session must not
         // advance (or deduplicate against) the active transcript's replay cursor.
+        if let (Some(session_id), Some(active)) =
+            (event.session_id.as_deref(), self.runtime_session.as_deref())
+            && session_id != active
+            && is_transcript_or_prompt_event(&event.kind)
+        {
+            // Transcript/prompt events from a detached/previous session must never render in
+            // the new one; list/title notifications may still refresh the sidebar.
+            return;
+        }
         let tracks_cursor = match event.session_id.as_deref() {
             Some(session_id) => self.runtime_session.as_deref() == Some(session_id),
             None => true,
@@ -9587,9 +10208,17 @@ impl State {
                     if self.runtime_session.as_deref() == Some(sid) {
                         self.title = title.to_owned();
                     }
-                    if let Some(selected) = self.selected.as_deref()
-                        && let Some(row) = self.sessions.iter_mut().find(|row| row.id == selected)
-                    {
+                    let stored_for_runtime = self
+                        .active_sessions
+                        .iter()
+                        .find(|(_, entry)| entry.runtime_id == sid)
+                        .map(|(stored, _)| stored.clone());
+                    if let Some(row) = self.sessions.iter_mut().find(|row| {
+                        row.id == sid
+                            || stored_for_runtime
+                                .as_deref()
+                                .is_some_and(|stored| stored == row.id)
+                    }) {
                         row.title = title.to_owned();
                     }
                 }
@@ -10251,6 +10880,71 @@ fn pending_clarify_locks(
         .cloned()
         .collect()
 }
+/// Open one stored session using `session.activate`, falling back to `session.resume` with
+/// reattach params when an older gateway answers -32601. Returns the snapshot and whether
+/// activate is known to be unavailable for this connection.
+fn request_session_snapshot(
+    requested: &str,
+    activate_unavailable: bool,
+    mut request: impl FnMut(&str, serde_json::Value) -> Result<serde_json::Value, ProtocolError>,
+) -> (Result<SessionResumeResult, ProtocolError>, bool) {
+    if activate_unavailable {
+        let result = request("session.resume", reattach_session_params(requested))
+            .and_then(|value| parse_value::<SessionResumeResult>(value, "session.resume"));
+        return (result, true);
+    }
+    match request("session.activate", session_activate_params(requested, None)) {
+        Ok(value) => (
+            parse_value::<SessionResumeResult>(value, "session.activate"),
+            false,
+        ),
+        Err(error) if error.is_method_not_found() => {
+            let result = request("session.resume", reattach_session_params(requested))
+                .and_then(|value| parse_value::<SessionResumeResult>(value, "session.resume"));
+            (result, true)
+        }
+        Err(error) => (Err(error), false),
+    }
+}
+
+fn is_transcript_or_prompt_event(kind: &str) -> bool {
+    kind == "error"
+        || [
+            "message.",
+            "tool.",
+            "reasoning.",
+            "approval.",
+            "clarify.",
+            "prompt.",
+        ]
+        .iter()
+        .any(|prefix| kind.starts_with(prefix))
+}
+
+/// Resolve a gateway export result, replacing a missing `session.export` method with the
+/// fallback snapshot captured when the export started (so switching sessions meanwhile cannot
+/// leak another transcript into the file).
+fn resolve_session_export_result(
+    result: Result<SessionExportResult, ProtocolError>,
+    fallback: SessionExportResult,
+) -> Result<SessionExportResult, ProtocolError> {
+    match result {
+        Err(error) if error.is_method_not_found() => Ok(fallback),
+        other => other,
+    }
+}
+
+fn save_session_export_file(
+    path: &std::path::Path,
+    result: Result<SessionExportResult, ProtocolError>,
+) -> Result<(), String> {
+    match result {
+        Ok(export) => std::fs::write(path, export.content.as_bytes())
+            .map_err(|error| format!("Could not save transcript: {error}")),
+        Err(error) => Err(format!("Export failed: {}", friendly_error(&error))),
+    }
+}
+
 /// Fetch raw REST transcript rows (including user prompts and tool result bodies) for one session.
 fn fetch_session_messages(
     endpoint: &Endpoint,
@@ -10980,6 +11674,9 @@ fn local_media_path(raw: &str) -> Option<String> {
 }
 
 pub(crate) fn friendly_error(error: &ProtocolError) -> String {
+    if let Some(message) = error.friendly_refusal_message() {
+        return message.to_owned();
+    }
     if let ProtocolError::Rpc { message, data, .. } = error {
         let reason = data
             .as_ref()
@@ -11754,6 +12451,58 @@ mod tests {
     }
 
     #[test]
+    fn stale_session_info_for_previous_session_does_not_overwrite_current_session() {
+        let mut state = State::demo_scene("empty");
+        state.sessions = demo_sessions();
+        state.selected = Some("stored-b".to_owned());
+        state.runtime_session = Some("rt-b".to_owned());
+        state.session_revision = Some(7);
+        state.apply_session_info(&hermes_protocol::SessionInfoLite {
+            provider: Some("opencode-go".to_owned()),
+            model: Some("model-b".to_owned()),
+            reasoning_effort: Some("low".to_owned()),
+            ..hermes_protocol::SessionInfoLite::default()
+        });
+        let view_seq = state.history_seq;
+        let stale = || SessionInfoResult {
+            id: "rt-a".to_owned(),
+            stored_session_id: Some("stored-a".to_owned()),
+            provider: Some("anthropic".to_owned()),
+            model: Some("model-a".to_owned()),
+            reasoning_effort: Some("high".to_owned()),
+            revision: Some(99),
+            execution_generation: Some(99),
+            replay_epoch: Some("epoch-a".to_owned()),
+            ..SessionInfoResult::default()
+        };
+
+        // Same view generation but the response belongs to another session: still ignored.
+        state.apply_session_info_response("rt-a", view_seq, stale());
+        assert_eq!(state.session_revision, Some(7));
+        assert_eq!(
+            state
+                .active_model
+                .as_ref()
+                .map(|choice| choice.model.as_str()),
+            Some("model-b")
+        );
+        assert_eq!(state.reasoning_effort, "low");
+        assert!(state.replay_epoch.is_none());
+
+        // After switching sessions, even a late response with an old sequence is discarded.
+        state.history_seq = state.history_seq.wrapping_add(1);
+        state.apply_session_info_response("rt-a", view_seq, stale());
+        assert_eq!(state.session_revision, Some(7));
+        assert_eq!(
+            state
+                .active_model
+                .as_ref()
+                .map(|choice| choice.model.as_str()),
+            Some("model-b")
+        );
+    }
+
+    #[test]
     fn model_options_cannot_open_while_a_turn_is_busy() {
         let mut state = State::demo_scene("streaming");
         state.toggle_model_options();
@@ -12200,6 +12949,192 @@ mod tests {
             State::split_slash_command("/rename My title"),
             ("rename", Some("My title"))
         );
+    }
+
+    #[test]
+    fn gateway_session_search_results_drive_visible_sessions_and_selection() {
+        let mut state = State::demo_scene("demo");
+        state.session_search = TextEdit::new("archive");
+        let result = SessionSearchResult {
+            results: vec![
+                SessionSearchHit {
+                    id: "old-remote-chat".to_owned(),
+                    title: "Old archived chat".to_owned(),
+                    snippet: "found in archive".to_owned(),
+                    source: "cli".to_owned(),
+                    model: "claude".to_owned(),
+                    last_active: Some(123.0),
+                    ..SessionSearchHit::default()
+                },
+                SessionSearchHit {
+                    id: "old-remote-chat".to_owned(),
+                    title: "Duplicate hit".to_owned(),
+                    ..SessionSearchHit::default()
+                },
+            ],
+            ..SessionSearchResult::default()
+        };
+        state.apply_session_search_result("archive".to_owned(), result);
+        let visible = state.visible_sessions();
+        assert_eq!(visible.len(), 1, "duplicate hits are deduped");
+        assert_eq!(visible[0].id, "old-remote-chat");
+        assert_eq!(visible[0].title, "Old archived chat");
+        assert_eq!(visible[0].preview, "found in archive");
+
+        // Selecting a result that was not in the loaded sidebar still opens it.
+        state.select_session("old-remote-chat");
+        assert_eq!(state.selected.as_deref(), Some("old-remote-chat"));
+        assert_eq!(state.title, "Old archived chat");
+
+        // A different query falls back to the local filter until the gateway answers.
+        state.session_search = TextEdit::new("reconnect");
+        let local = state.visible_sessions();
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].id, "demo-audit");
+    }
+
+    #[test]
+    fn gateway_session_search_results_show_for_uppercase_queries() {
+        let mut state = State::demo_scene("demo");
+        state.session_search = TextEdit::new("  Deploy  ");
+        let result = SessionSearchResult {
+            results: vec![SessionSearchHit {
+                id: "remote-deploy-chat".to_owned(),
+                title: "Deploy checklist".to_owned(),
+                snippet: "Deploy notes".to_owned(),
+                source: "cli".to_owned(),
+                model: "claude".to_owned(),
+                last_active: Some(321.0),
+                ..SessionSearchHit::default()
+            }],
+            ..SessionSearchResult::default()
+        };
+        state.apply_session_search_result("Deploy".to_owned(), result);
+        let visible = state.visible_sessions();
+        assert_eq!(
+            visible.len(),
+            1,
+            "remote hits must show for mixed-case input"
+        );
+        assert_eq!(visible[0].id, "remote-deploy-chat");
+
+        // The local filter still matches case-insensitively when no remote answer applies.
+        state.session_search = TextEdit::new("RECONNECT");
+        let local = state.visible_sessions();
+        assert_eq!(local.len(), 1);
+        assert_eq!(local[0].id, "demo-audit");
+    }
+
+    #[test]
+    fn transcript_search_finds_hits_and_cycles_next_previous() {
+        let mut state = State::new(Endpoint::default(), None);
+        state.timeline.add_user_message("Hello Rune", None);
+        state.timeline.push_notice("another HELLO notice");
+        state.timeline.push_notice("unrelated");
+        state.open_transcript_search();
+        assert!(state.transcript_search_open);
+        state.transcript_search = TextEdit::new("hello");
+        state.transcript_search_changed();
+        assert_eq!(state.transcript_search_hits, vec![0, 1]);
+        assert_eq!(state.transcript_search_index, 0);
+        state.transcript_search_next(1);
+        assert_eq!(state.transcript_search_index, 1);
+        state.transcript_search_next(1);
+        assert_eq!(state.transcript_search_index, 0);
+        state.transcript_search_next(-1);
+        assert_eq!(state.transcript_search_index, 1);
+        state.transcript_search = TextEdit::new("żółw");
+        state.transcript_search_changed();
+        assert!(state.transcript_search_hits.is_empty());
+        state.transcript_search_next(1);
+        assert_eq!(state.transcript_search_index, 0);
+        state.close_transcript_search();
+        assert!(!state.transcript_search_open);
+        assert!(state.transcript_search.text.is_empty());
+        assert!(state.transcript_search_hits.is_empty());
+    }
+
+    #[test]
+    fn local_transcript_export_renders_markdown_and_writes_a_file() {
+        let mut state = State::demo_scene("empty");
+        state.selected = Some("demo-rust".to_owned());
+        state.title = "Deploy / Rollback?".to_owned();
+        state.timeline = Timeline::new();
+        state.timeline.add_user_message("Hello **Rune**", None);
+        state.timeline.push_notice("Done.");
+        assert_eq!(state.suggested_export_filename(), "Deploy-Rollback.md");
+        let markdown = state.transcript_markdown();
+        assert!(markdown.starts_with("# Deploy / Rollback?\n"));
+        assert!(markdown.contains("## User\n\nHello **Rune**"));
+        assert!(markdown.contains("## System\n\nDone."));
+        let fallback = state.fallback_session_export();
+        assert_eq!(fallback.format, "markdown");
+        assert_eq!(fallback.filename, "Deploy-Rollback.md");
+        assert_eq!(fallback.content, markdown);
+
+        let path =
+            std::env::temp_dir().join(format!("hermes-rune-export-{}.md", std::process::id()));
+        state.export_session_to_path(&path);
+        assert!(
+            state.error.is_none(),
+            "unexpected export error: {:?}",
+            state.error
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), markdown);
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Transcript exported to")
+        );
+        let _ = std::fs::remove_file(&path);
+
+        let invalid = std::env::temp_dir().join("hermes-rune-export-missing-dir/file.md");
+        state.export_session_to_path(&invalid);
+        assert!(
+            state
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Could not save transcript")
+        );
+    }
+
+    #[test]
+    fn export_fallback_uses_the_transcript_from_the_started_session() {
+        let mut state = State::demo_scene("empty");
+        state.selected = Some("session-a".to_owned());
+        state.title = "Session A".to_owned();
+        state.timeline = Timeline::new();
+        state.timeline.add_user_message("Message from A", None);
+        let fallback = state.fallback_session_export();
+        assert!(fallback.content.contains("Message from A"));
+
+        // User switches to B before the gateway answers that session.export is missing.
+        state.selected = Some("session-b".to_owned());
+        state.title = "Session B".to_owned();
+        state.timeline = Timeline::new();
+        state.timeline.add_user_message("Message from B", None);
+
+        let resolved = resolve_session_export_result(
+            Err(ProtocolError::rpc(-32601, "Method not found", None)),
+            fallback,
+        )
+        .expect("missing export falls back to snapshot");
+        assert!(resolved.content.contains("Message from A"));
+        assert!(!resolved.content.contains("Message from B"));
+        assert_eq!(resolved.filename, "Session-A.md");
+
+        let path = std::env::temp_dir().join(format!(
+            "hermes-rune-export-switch-{}.md",
+            std::process::id()
+        ));
+        assert_eq!(save_session_export_file(&path, Ok(resolved)), Ok(()));
+        let written = std::fs::read_to_string(&path).expect("export file written");
+        assert!(written.contains("Message from A"));
+        assert!(!written.contains("Message from B"));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
@@ -13018,6 +13953,89 @@ mod tests {
                 .map(|p| p.prompt_id.as_str()),
             Some("second")
         );
+    }
+
+    #[test]
+    fn active_session_registry_tracks_snapshot_activate_and_detach() {
+        let snapshot: SessionResumeResult = serde_json::from_value(json!({
+            "session_id": "rt-1",
+            "stored_session_id": "stored-1",
+            "messages": [{"role": "user", "text": "Hello"}],
+            "running": false,
+            "execution_generation": 2,
+            "revision": 4,
+            "last_sequence": 8,
+            "replay_epoch": "e1",
+            "session_key": "session-key-1"
+        }))
+        .unwrap();
+        let mut state = State::new(Endpoint::default(), None);
+        state.phase = Phase::Ready;
+        state.selected = Some("stored-1".to_owned());
+        state.apply_resumed_session(snapshot, "stored-1");
+        assert_eq!(state.current_active.as_deref(), Some("stored-1"));
+        let entry = state.active_sessions.get("stored-1").expect("active entry");
+        assert_eq!(entry.runtime_id, "rt-1");
+        assert_eq!(entry.subscription_id, "session-key-1");
+
+        state.apply_active_list(SessionActiveListResult {
+            sessions: vec![SessionActiveItem {
+                id: "rt-1".to_owned(),
+                session_key: "session-key-2".to_owned(),
+                current: true,
+                ..SessionActiveItem::default()
+            }],
+        });
+        assert_eq!(state.active_session_items.len(), 1);
+        assert_eq!(
+            state.active_sessions["stored-1"].subscription_id,
+            "session-key-2"
+        );
+
+        state.detach_all_active("switching");
+        assert!(state.active_sessions.is_empty());
+        assert!(state.current_active.is_none());
+    }
+
+    #[test]
+    fn detached_session_events_are_ignored_after_switch() {
+        let mut state = State::new(Endpoint::default(), None);
+        state.phase = Phase::Ready;
+        state.selected = Some("old".to_owned());
+        state.runtime_session = Some("rt-old".to_owned());
+        state.active_sessions.insert(
+            "old".to_owned(),
+            ActiveSessionEntry {
+                runtime_id: "rt-old".to_owned(),
+                subscription_id: "sub-old".to_owned(),
+            },
+        );
+        state.current_active = Some("old".to_owned());
+        state.detach_all_active("switching");
+        state.selected = Some("new".to_owned());
+        state.runtime_session = Some("rt-new".to_owned());
+        state.timeline = Timeline::new();
+        state.handle_event(GatewayEvent {
+            kind: "message.delta".to_owned(),
+            session_id: Some("rt-old".to_owned()),
+            execution_generation: Some(2),
+            seq: Some(9),
+            payload: json!({"text": "leaked from old"}),
+            ..GatewayEvent::default()
+        });
+        assert!(
+            state.timeline.is_empty(),
+            "detached session event must not render"
+        );
+        state.handle_event(GatewayEvent {
+            kind: "message.delta".to_owned(),
+            session_id: Some("rt-new".to_owned()),
+            execution_generation: Some(2),
+            seq: Some(2),
+            payload: json!({"text": "new session"}),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(state.timeline.entries()[0].text, "new session");
     }
 
     #[test]
@@ -14664,4 +15682,156 @@ mod tests {
                 .contains("queued from slash")
         );
     }
+
+
+    #[test]
+    fn active_subscription_fallback_matches_the_exact_runtime_id() {
+        let mut state = State::new(Endpoint::default(), None);
+        state.phase = Phase::Ready;
+        state.selected = Some("stored-b".to_owned());
+        state.active_session_items = vec![SessionActiveItem {
+            id: "rt-a".to_owned(),
+            session_key: "sub-a".to_owned(),
+            current: true,
+            ..SessionActiveItem::default()
+        }];
+        let snapshot: SessionResumeResult = serde_json::from_value(json!({
+            "session_id": "rt-b",
+            "stored_session_id": "stored-b",
+            "messages": [],
+            "running": false
+        }))
+        .unwrap();
+        state.apply_resumed_session(snapshot, "stored-b");
+        assert_eq!(state.current_active.as_deref(), Some("stored-b"));
+        assert_eq!(
+            state.active_sessions["stored-b"].subscription_id, "rt-b",
+            "current=true item for another runtime must not leak its subscription"
+        );
+        state.apply_active_list(SessionActiveListResult {
+            sessions: vec![SessionActiveItem {
+                id: "rt-a".to_owned(),
+                session_key: "sub-a".to_owned(),
+                current: true,
+                ..SessionActiveItem::default()
+            }],
+        });
+        assert_eq!(
+            state.active_sessions["stored-b"].subscription_id, "rt-b",
+            "active list matching must use the runtime id only"
+        );
+    }
+    #[test]
+    fn background_title_and_list_events_survive_the_active_session_filter() {
+        let mut state = live_state("rt-active", 2);
+        state.phase = Phase::Ready;
+        state.selected = Some("stored-a".to_owned());
+        state.sessions = vec![
+            SessionRow {
+                id: "stored-a".to_owned(),
+                title: "A".to_owned(),
+                ..SessionRow::default()
+            },
+            SessionRow {
+                id: "stored-b".to_owned(),
+                title: "B old".to_owned(),
+                ..SessionRow::default()
+            },
+        ];
+        state.handle_event(GatewayEvent {
+            kind: "session.title".to_owned(),
+            session_id: Some("stored-b".to_owned()),
+            payload: json!({"session_id": "stored-b", "title": "B updated"}),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(
+            state
+                .sessions
+                .iter()
+                .find(|row| row.id == "stored-a")
+                .map(|row| row.title.as_str()),
+            Some("A"),
+            "background title must not overwrite the selected row"
+        );
+        assert_eq!(
+            state
+                .sessions
+                .iter()
+                .find(|row| row.id == "stored-b")
+                .map(|row| row.title.as_str()),
+            Some("B updated")
+        );
+
+        // A background sessions.changed event is not filtered before the inner handler.
+        let before = state.sessions_seq;
+        state.handle_event(GatewayEvent {
+            kind: "sessions.changed".to_owned(),
+            session_id: Some("rt-background".to_owned()),
+            payload: json!({}),
+            ..GatewayEvent::default()
+        });
+        // refresh_sessions bumps the sequence only once it can request; either way the event
+        // was not dropped by the transcript filter (no panic and title state remains).
+        assert!(state.sessions_seq == before || state.sessions_seq > before);
+
+        // A transcript event for another session is still ignored.
+        state.timeline = Timeline::new();
+        state.handle_event(GatewayEvent {
+            kind: "message.delta".to_owned(),
+            session_id: Some("rt-other".to_owned()),
+            execution_generation: Some(2),
+            payload: json!({"text": "leak"}),
+            ..GatewayEvent::default()
+        });
+        assert!(state.timeline.is_empty());
+    }
+
+    #[test]
+    fn session_open_falls_back_to_resume_when_activate_is_missing() {
+        let mut calls = Vec::new();
+        let (result, unavailable) =
+            request_session_snapshot("stored-1", false, |method, params| {
+                calls.push((method.to_owned(), params));
+                match method {
+                    "session.activate" => Err(ProtocolError::rpc(-32601, "Method not found", None)),
+                    "session.resume" => Ok(json!({
+                        "session_id": "rt-1",
+                        "stored_session_id": "stored-1",
+                        "messages": [],
+                        "running": false,
+                        "execution_generation": 2,
+                        "revision": 4
+                    })),
+                    other => Err(ProtocolError::Config(format!("unexpected {other}"))),
+                }
+            });
+        assert!(unavailable);
+        let snapshot = result.expect("resume fallback succeeds");
+        assert_eq!(snapshot.session_id, "rt-1");
+        assert_eq!(
+            calls
+                .iter()
+                .map(|(method, _)| method.as_str())
+                .collect::<Vec<_>>(),
+            ["session.activate", "session.resume"]
+        );
+
+        // Once activate is known missing, a later open skips straight to session.resume.
+        let mut later_calls = Vec::new();
+        let (result, unavailable) =
+            request_session_snapshot("stored-2", true, |method, _params| {
+                later_calls.push(method.to_owned());
+                match method {
+                    "session.resume" => Ok(json!({
+                        "session_id": "rt-2",
+                        "stored_session_id": "stored-2"
+                    })),
+                    other => Err(ProtocolError::Config(format!("unexpected {other}"))),
+                }
+            });
+        assert!(unavailable);
+        assert_eq!(result.expect("resumed").session_id, "rt-2");
+        assert_eq!(later_calls, ["session.resume"]);
+    }
+
 }

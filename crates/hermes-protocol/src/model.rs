@@ -936,7 +936,268 @@ pub struct SessionResumeResult {
     #[serde(default)]
     pub revision: Option<i64>,
     #[serde(default)]
+    pub session_key: Option<String>,
+    #[serde(default)]
+    pub subscription_id: Option<String>,
+    #[serde(default)]
     pub info: Option<SessionInfoLite>,
+}
+
+/// One hit returned by `session.search` (or the gateway session-search REST endpoint).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionSearchHit {
+    #[serde(default, deserialize_with = "string_default", alias = "session_id")]
+    pub id: String,
+    #[serde(default, alias = "profile")]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub lineage_root: Option<String>,
+    #[serde(default, deserialize_with = "string_default")]
+    pub snippet: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default, deserialize_with = "string_default")]
+    pub source: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub model: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub preview: String,
+    #[serde(default)]
+    pub session_started: Option<f64>,
+    #[serde(default)]
+    pub last_active: Option<f64>,
+    #[serde(default)]
+    pub message_count: Option<i64>,
+    #[serde(default)]
+    pub is_default_profile: Option<bool>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl SessionSearchHit {
+    pub fn session_id(&self) -> &str {
+        self.id.trim()
+    }
+
+    pub fn title_or_id(&self) -> String {
+        if !self.title.trim().is_empty() {
+            self.title.trim().to_owned()
+        } else if !self.preview.trim().is_empty() {
+            self.preview.trim().to_owned()
+        } else {
+            self.id.clone()
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionSearchResult {
+    #[serde(default, alias = "sessions", alias = "hits")]
+    pub results: Vec<SessionSearchHit>,
+    #[serde(default)]
+    pub total: Option<i64>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// `session.export`: rendered `/save` body and its suggested file name; the client writes it.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionExportResult {
+    #[serde(default, deserialize_with = "string_default")]
+    pub format: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub filename: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub content: String,
+}
+
+/// `session.info`: current snapshot metadata of one stored/live session.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionInfoResult {
+    #[serde(default, alias = "session_id", deserialize_with = "string_default")]
+    pub id: String,
+    #[serde(default)]
+    pub stored_session_id: Option<String>,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub reasoning_effort_wire: Option<String>,
+    #[serde(default)]
+    pub fast: Option<bool>,
+    #[serde(default)]
+    pub service_tier: Option<String>,
+    #[serde(default)]
+    pub running: Option<bool>,
+    #[serde(default)]
+    pub execution_generation: Option<i64>,
+    #[serde(default)]
+    pub revision: Option<i64>,
+    #[serde(default)]
+    pub last_sequence: Option<i64>,
+    #[serde(default)]
+    pub replay_epoch: Option<String>,
+    #[serde(default)]
+    pub context_length: Option<i64>,
+    #[serde(default)]
+    pub usage: Option<Value>,
+    #[serde(default)]
+    pub project: Option<Value>,
+    #[serde(default)]
+    pub enabled_toolsets: Vec<String>,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl SessionInfoResult {
+    pub fn info_lite(&self) -> Option<SessionInfoLite> {
+        let info = SessionInfoLite {
+            model: self.model.clone(),
+            provider: self.provider.clone(),
+            reasoning_effort: self.reasoning_effort.clone(),
+            reasoning_effort_wire: self.reasoning_effort_wire.clone(),
+            fast: self.fast,
+            service_tier: self.service_tier.clone(),
+        };
+        (info.model.is_some()
+            || info.provider.is_some()
+            || info.reasoning_effort.is_some()
+            || info.fast.is_some()
+            || info.service_tier.is_some())
+        .then_some(info)
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionActiveItem {
+    #[serde(default)]
+    pub current: bool,
+    #[serde(default, deserialize_with = "string_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub session_key: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub title: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub preview: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub model: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub message_count: i64,
+    #[serde(default)]
+    pub last_active: f64,
+    #[serde(default)]
+    pub started_at: f64,
+    #[serde(default, deserialize_with = "string_default")]
+    pub status: String,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionActiveListResult {
+    #[serde(default)]
+    pub sessions: Vec<SessionActiveItem>,
+}
+
+/// `session.activate` returns the same canonical snapshot shape as `session.resume`.
+pub type SessionActivateResult = SessionResumeResult;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SessionDetachResult {
+    #[serde(default, deserialize_with = "string_default")]
+    pub session_id: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub subscription_id: String,
+    #[serde(default)]
+    pub detached: bool,
+}
+
+/// One row of a paged durable transcript (`session.transcript`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StoredTranscriptRow {
+    #[serde(default, alias = "row_id")]
+    pub row_id: Option<i64>,
+    #[serde(default, deserialize_with = "string_default")]
+    pub role: String,
+    #[serde(default, deserialize_with = "string_default")]
+    pub row_kind: String,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub content: Option<Value>,
+    #[serde(default)]
+    pub timestamp: Option<f64>,
+    #[serde(default)]
+    pub tool_call_id: Option<String>,
+    #[serde(default)]
+    pub display_kind: Option<String>,
+    #[serde(default)]
+    pub compacted_messages: Option<i64>,
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+impl StoredTranscriptRow {
+    /// Best-effort display text used for transcript search.
+    pub fn display_text(&self) -> String {
+        if let Some(text) = self
+            .text
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+        {
+            return text.to_owned();
+        }
+        match &self.content {
+            Some(Value::String(text)) => text.trim().to_owned(),
+            Some(Value::Array(parts)) => parts
+                .iter()
+                .filter_map(|part| {
+                    part.as_str()
+                        .or_else(|| part.get("text").and_then(Value::as_str))
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+            Some(Value::Object(map)) => map
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned(),
+            _ => String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct StoredTranscriptResult {
+    #[serde(default, deserialize_with = "string_default")]
+    pub session_id: String,
+    #[serde(default)]
+    pub rows: Vec<StoredTranscriptRow>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub reset: bool,
+    #[serde(default)]
+    pub available: Option<bool>,
+    #[serde(default)]
+    pub running: Option<bool>,
+    #[serde(default)]
+    pub subagent_id: Option<String>,
+    #[serde(default)]
+    pub child_session_id: Option<String>,
 }
 
 /// Result of `prompt.submit`; only the fields Phase 0 acts on are typed.
@@ -1671,5 +1932,70 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(history.entries.len(), 2);
+    }
+
+    #[test]
+    fn session_search_export_info_active_and_transcript_parse() {
+        let search: SessionSearchResult = serde_json::from_value(json!({
+            "results": [
+                {"id": "s1", "title": "Deploy notes", "snippet": "rollback", "source": "cli", "last_active": 12.0},
+                {"session_id": "s2", "preview": "preview text", "profile": "worker", "unknown": 1}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(search.results.len(), 2);
+        assert_eq!(search.results[0].session_id(), "s1");
+        assert_eq!(search.results[0].title_or_id(), "Deploy notes");
+        assert_eq!(search.results[1].session_id(), "s2");
+        assert_eq!(search.results[1].title_or_id(), "preview text");
+        assert_eq!(search.results[1].extra["unknown"], 1);
+
+        let export: SessionExportResult = serde_json::from_value(json!({
+            "format": "markdown", "filename": "session-s1.md", "content": "# Chat"
+        }))
+        .unwrap();
+        assert_eq!(export.filename, "session-s1.md");
+        assert_eq!(export.content, "# Chat");
+
+        let info: SessionInfoResult = serde_json::from_value(json!({
+            "session_id": "s1", "provider": "anthropic", "model": "claude", "fast": true,
+            "running": false, "revision": 4, "execution_generation": 2,
+            "usage": {"input_tokens": 5}, "extra_field": 1
+        }))
+        .unwrap();
+        assert_eq!(info.id, "s1");
+        assert_eq!(info.info_lite().unwrap().model.as_deref(), Some("claude"));
+        assert_eq!(info.extra["extra_field"], 1);
+
+        let active: SessionActiveListResult = serde_json::from_value(json!({
+            "sessions": [{"id": "s1", "current": true, "status": "working", "message_count": 3}]
+        }))
+        .unwrap();
+        assert!(active.sessions[0].current);
+        assert_eq!(active.sessions[0].status, "working");
+
+        let detach: SessionDetachResult = serde_json::from_value(json!({
+            "session_id": "s1", "subscription_id": "sub-1", "detached": true
+        }))
+        .unwrap();
+        assert!(detach.detached);
+
+        let transcript: StoredTranscriptResult = serde_json::from_value(json!({
+            "session_id": "s1",
+            "rows": [
+                {"row_kind": "message", "role": "user", "text": "Hello", "row_id": 3},
+                {"row_kind": "message", "role": "assistant", "content": [{"type": "text", "text": "World"}]},
+                {"row_kind": "compaction", "role": "system", "text": "summary"}
+            ],
+            "next_cursor": "c2",
+            "reset": false,
+            "available": true
+        }))
+        .unwrap();
+        assert_eq!(transcript.rows.len(), 3);
+        assert_eq!(transcript.rows[0].row_id, Some(3));
+        assert_eq!(transcript.rows[1].display_text(), "World");
+        assert_eq!(transcript.rows[2].row_kind, "compaction");
+        assert_eq!(transcript.next_cursor.as_deref(), Some("c2"));
     }
 }
