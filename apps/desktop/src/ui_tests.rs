@@ -1678,6 +1678,97 @@ fn profile_picker_switches_the_active_profile() {
 }
 
 #[test]
+fn profile_switch_preserves_transcript_draft_and_queue_without_mixing() {
+    let mut state = State::demo_scene("empty");
+    state.profile = "default".to_owned();
+    state.selected = Some("stored-default".to_owned());
+    state.runtime_session = Some("rt-default".to_owned());
+    state.draft = rune::TextEdit::new("draft default");
+    state.timeline.add_user_message("Default question", None);
+    state.queued_admissions.push(QueuedAdmission {
+        admission_id: "q-default".to_owned(),
+        input_id: "q-default-input".to_owned(),
+        text: "Default queued".to_owned(),
+        status: "queued".to_owned(),
+        execution_generation: Some(1),
+        sequence: Some(1),
+        controls: Vec::new(),
+        steering: false,
+        automation: false,
+        detached_hold: None,
+        display_kind: None,
+    });
+    let mut rt = runtime(state, true);
+    click(&mut rt, "profile-pill");
+    click(&mut rt, "profile-option-1");
+    assert_eq!(rt.state.profile, "research");
+    assert!(rt.state.timeline.is_empty());
+    assert_eq!(rt.state.draft.text, "");
+    assert!(rt.state.queued_admissions.is_empty());
+
+    rt.state.selected = Some("stored-research".to_owned());
+    rt.state.draft = rune::TextEdit::new("draft research");
+    rt.state
+        .timeline
+        .add_user_message("Research question", None);
+    rt.state.queued_admissions.push(QueuedAdmission {
+        admission_id: "q-research".to_owned(),
+        input_id: "q-research-input".to_owned(),
+        text: "Research queued".to_owned(),
+        status: "queued".to_owned(),
+        execution_generation: Some(2),
+        sequence: Some(2),
+        controls: Vec::new(),
+        steering: false,
+        automation: false,
+        detached_hold: None,
+        display_kind: None,
+    });
+
+    click(&mut rt, "profile-pill");
+    click(&mut rt, "profile-option-0");
+    assert_eq!(rt.state.profile, "default");
+    assert_eq!(rt.state.draft.text, "draft default");
+    assert_eq!(rt.state.selected.as_deref(), Some("stored-default"));
+    assert_eq!(rt.state.queued_admissions.len(), 1);
+    assert_eq!(rt.state.queued_admissions[0].text, "Default queued");
+    assert!(
+        rt.state
+            .timeline
+            .entries()
+            .iter()
+            .any(|entry| entry.text.contains("Default question"))
+    );
+    assert!(
+        !rt.state
+            .timeline
+            .entries()
+            .iter()
+            .any(|entry| entry.text.contains("Research question"))
+    );
+
+    click(&mut rt, "profile-pill");
+    click(&mut rt, "profile-option-1");
+    assert_eq!(rt.state.profile, "research");
+    assert_eq!(rt.state.draft.text, "draft research");
+    assert_eq!(rt.state.queued_admissions[0].text, "Research queued");
+    assert!(
+        rt.state
+            .timeline
+            .entries()
+            .iter()
+            .any(|entry| entry.text.contains("Research question"))
+    );
+    assert!(
+        !rt.state
+            .timeline
+            .entries()
+            .iter()
+            .any(|entry| entry.text.contains("Default question"))
+    );
+}
+
+#[test]
 fn sidebar_search_and_session_actions_are_wired() {
     let mut state = State::demo_scene("demo");
     state.session_search = rune::TextEdit::new("reconnect");

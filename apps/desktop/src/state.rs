@@ -47,9 +47,9 @@ use hermes_protocol::{
     ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
     PromptHistoryListResult, PromptReceiptResult, PromptRecheckDetachedHoldResult,
     PromptSubmitResult, ProtocolError, RemoteAuthInfo, RollbackCheckpoint, RollbackDiffResult,
-    RollbackListResult, RollbackRestoreResult, RollbackSessionDiffResult, ServerRequestCard,
-    SessionAccountUsage, SessionActiveItem, SessionActiveListResult, SessionCompressResult,
-    SessionControlReadResult, SessionControlResult, SessionControlSnapshot,
+    RollbackListResult, RollbackRestoreResult, RollbackSessionDiffResult, RoutedNotice,
+    ServerRequestCard, SessionAccountUsage, SessionActiveItem, SessionActiveListResult,
+    SessionCompressResult, SessionControlReadResult, SessionControlResult, SessionControlSnapshot,
     SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult, SessionExportResult,
     SessionInfoLite, SessionInfoResult, SessionListResult, SessionMessagesResult,
     SessionResumeResult, SessionRow, SessionSearchHit, SessionSearchResult, SessionStats,
@@ -930,34 +930,132 @@ pub struct ImageContextMenu {
     pub matched: String,
 }
 
-/// Per-profile UI workspace kept in memory so switching profiles does not discard the current
-/// transcript, draft, session list or model prompts while another profile is active.
-#[derive(Clone)]
+/// Per-profile UI workspace kept in memory so switching profiles does not discard session
+/// list/selection, transcript, draft, models, approval/clarify/queue/server-request cards,
+/// session panels, errors or routing metadata.
+#[derive(Default)]
 struct ProfileWorkspace {
     sessions: Vec<SessionRow>,
     sessions_total: i64,
+    loading_more_sessions: bool,
     selected: Option<String>,
     runtime_session: Option<String>,
     execution_generation: Option<i64>,
+    session_revision: Option<i64>,
     title: String,
     timeline: Timeline,
+    transcript_render_from: usize,
+    expanded_tool_groups: HashSet<String>,
+    expanded_tool_actions: HashSet<String>,
+    expanded_process_notices: HashSet<String>,
+    thought_expansion: HashMap<String, bool>,
+    stream_reveal: HashMap<String, StreamRevealState>,
+    tool_action_preview: Option<ToolActionPreviewState>,
     draft: TextEdit,
-    active_model: Option<ModelChoice>,
-    preferred_model: Option<ModelChoice>,
-    pending_model: Option<ModelChoice>,
-    pending_approval: Option<PendingApproval>,
-    approval_command_draft: Option<TextEdit>,
+    slash_expected_draft: String,
     busy: bool,
     can_stop: bool,
     loading_history: bool,
+    loading_initial_chat: bool,
+    pending_approval: Option<PendingApproval>,
+    approval_command_draft: Option<TextEdit>,
+    pending_server_request: Option<PendingServerRequest>,
+    queued_server_requests: VecDeque<PendingServerRequest>,
+    server_request_submitting: bool,
+    server_request_draft: TextEdit,
+    queued_admissions: Vec<QueuedAdmission>,
+    queue_held: bool,
+    queue_fence: Option<QueueFence>,
+    queue_edit: Option<QueueEditState>,
+    retired_admission_ids: HashSet<String>,
+    session_usage: Option<SessionUsageResult>,
+    session_stats: Option<SessionStats>,
+    session_account_usage: Option<SessionAccountUsage>,
+    session_context: Option<ContextBreakdownResult>,
+    session_insights_loading: bool,
+    session_insights_error: Option<String>,
+    session_insights_seq: u64,
+    subagents: Option<SubagentListResult>,
+    subagent_tail: Option<SubagentTailResult>,
+    subagent_error: Option<String>,
+    subagent_steer_drafts: HashMap<String, TextEdit>,
+    session_control: Option<SessionControlSnapshot>,
+    session_control_error: Option<String>,
+    rollbacks: Option<RollbackListResult>,
+    confirm_rollback: Option<RollbackCheckpoint>,
+    confirm_control: Option<String>,
+    rollback_restore: Option<RollbackRestoreResult>,
+    rollback_refresh_after_resume: bool,
+    rollback_diff: Option<RollbackDiffResult>,
+    rollback_session_diff: Option<RollbackSessionDiffResult>,
+    rollback_error: Option<String>,
+    workspace_move: Option<SessionWorkspaceMoveResult>,
+    workspace_move_draft: TextEdit,
+    pending_clarify: Option<PendingClarify>,
+    pending_clarifies: VecDeque<PendingClarify>,
+    clarify_drafts: HashMap<String, TextEdit>,
+    settled_clarify_ids: HashSet<String>,
+    active_sessions: HashMap<String, ActiveSessionEntry>,
+    current_active: Option<String>,
+    active_session_items: Vec<SessionActiveItem>,
+    session_activate_unavailable: bool,
+    session_search: TextEdit,
+    session_search_hits: Vec<SessionRow>,
+    session_search_loading: bool,
+    session_search_error: Option<String>,
+    session_search_remote_query: String,
+    transcript_search_open: bool,
+    transcript_search: TextEdit,
+    transcript_search_hits: Vec<usize>,
+    transcript_search_index: usize,
+    rename_open: bool,
+    rename_draft: TextEdit,
+    confirm_delete: Option<String>,
+    session_menu_open: bool,
+    active_model: Option<ModelChoice>,
+    preferred_model: Option<ModelChoice>,
+    pending_model: Option<ModelChoice>,
+    pending_model_confirmation: Option<ModelConfirmation>,
+    reasoning_effort: String,
+    reasoning_effort_wire: String,
+    fast_mode: bool,
+    service_tier: String,
+    model_picker_open: bool,
+    model_options_open: bool,
+    model_search: TextEdit,
+    model_option_busy: bool,
+    attachments: Vec<ComposerAttachment>,
+    editing: Option<EditingMessage>,
+    last_event_seq: Option<i64>,
+    replay_epoch: Option<String>,
+    replay_seq: u64,
+    buffering_events: bool,
+    buffered_events: VecDeque<GatewayEvent>,
+    replay_gap_pending: bool,
+    replay_gap_refreshes: u8,
+    applying_replay: bool,
+    own_prompt_pending: bool,
+    external_turn: bool,
+    external_turn_insert_at: Option<usize>,
     error: Option<String>,
     note: Option<String>,
+    pending_resume: bool,
+    transcript_refresh_seq: u64,
+    tool_action_preview_seq: u64,
+    connection_key: Option<String>,
+    connection_instance: Option<u64>,
 }
 
 pub struct State {
     pub endpoint: Endpoint,
     pub demo: bool,
     profile_workspaces: HashMap<String, ProfileWorkspace>,
+    /// Registry-routed notice stream shared by every profile connection.
+    routed_notices: Option<std::sync::mpsc::Receiver<RoutedNotice>>,
+    connection_instance: Option<u64>,
+    /// True while applying a background profile's notice to its saved workspace: media/RPC
+    /// side effects are deferred until that profile becomes active.
+    suppress_side_effects: bool,
     /// `Some(true)` forces the dark palette, `Some(false)` the light palette; `None` follows the OS.
     pub appearance: Option<bool>,
     /// Whole-window UI zoom (`1.0` = 100%), applied through `Cx::zoom`.
@@ -1392,7 +1490,9 @@ fn reconnect_backoff(attempt: u32, client_seed: u64) -> Duration {
 
 impl State {
     pub fn new(endpoint: Endpoint, handle: Option<AppHandle<State>>) -> Self {
-        Self {
+        let mut connections = ConnectionRegistry::new();
+        let routed_notices = connections.route_notices();
+        let mut state = Self {
             endpoint,
             demo: false,
             profile_workspaces: HashMap::new(),
@@ -1618,7 +1718,10 @@ impl State {
             show_whats_new_banner: false,
             app_waker: None,
             client: None,
-            connections: ConnectionRegistry::new(),
+            connections,
+            routed_notices,
+            connection_instance: None,
+            suppress_side_effects: false,
             connection_key: None,
             connect_gen: 0,
             sessions_seq: 0,
@@ -1635,7 +1738,9 @@ impl State {
             model_option_seq: 0,
             next_attachment_id: 0,
             session_action_seq: 0,
-        }
+        };
+        state.start_routed_notice_bridge();
+        state
     }
 
     pub fn profile_label(&self) -> String {
@@ -1714,48 +1819,361 @@ impl State {
         self.profile_picker_open = false;
     }
 
-    fn capture_profile_workspace(&self) -> ProfileWorkspace {
-        ProfileWorkspace {
-            sessions: self.sessions.clone(),
-            sessions_total: self.sessions_total,
-            selected: self.selected.clone(),
-            runtime_session: self.runtime_session.clone(),
-            execution_generation: self.execution_generation,
-            title: self.title.clone(),
-            timeline: self.timeline.clone(),
-            draft: self.draft.clone(),
-            active_model: self.active_model.clone(),
-            preferred_model: self.preferred_model.clone(),
-            pending_model: self.pending_model.clone(),
-            pending_approval: self.pending_approval.clone(),
-            approval_command_draft: self.approval_command_draft.clone(),
-            busy: self.busy,
-            can_stop: self.can_stop,
-            loading_history: self.loading_history,
-            error: self.error.clone(),
-            note: self.note.clone(),
-        }
+    /// Swap every session-scoped field between the live UI and one profile workspace without
+    /// cloning; used for profile switching and background routed notices.
+    fn swap_profile_workspace(&mut self, workspace: &mut ProfileWorkspace) {
+        std::mem::swap(&mut self.sessions, &mut workspace.sessions);
+        std::mem::swap(&mut self.sessions_total, &mut workspace.sessions_total);
+        std::mem::swap(
+            &mut self.loading_more_sessions,
+            &mut workspace.loading_more_sessions,
+        );
+        std::mem::swap(&mut self.selected, &mut workspace.selected);
+        std::mem::swap(&mut self.runtime_session, &mut workspace.runtime_session);
+        std::mem::swap(
+            &mut self.execution_generation,
+            &mut workspace.execution_generation,
+        );
+        std::mem::swap(&mut self.session_revision, &mut workspace.session_revision);
+        std::mem::swap(&mut self.title, &mut workspace.title);
+        std::mem::swap(&mut self.timeline, &mut workspace.timeline);
+        std::mem::swap(
+            &mut self.transcript_render_from,
+            &mut workspace.transcript_render_from,
+        );
+        std::mem::swap(
+            &mut self.expanded_tool_groups,
+            &mut workspace.expanded_tool_groups,
+        );
+        std::mem::swap(
+            &mut self.expanded_tool_actions,
+            &mut workspace.expanded_tool_actions,
+        );
+        std::mem::swap(
+            &mut self.expanded_process_notices,
+            &mut workspace.expanded_process_notices,
+        );
+        std::mem::swap(
+            &mut self.thought_expansion,
+            &mut workspace.thought_expansion,
+        );
+        std::mem::swap(&mut self.stream_reveal, &mut workspace.stream_reveal);
+        std::mem::swap(
+            &mut self.tool_action_preview,
+            &mut workspace.tool_action_preview,
+        );
+        std::mem::swap(&mut self.draft, &mut workspace.draft);
+        std::mem::swap(
+            &mut self.slash_expected_draft,
+            &mut workspace.slash_expected_draft,
+        );
+        std::mem::swap(&mut self.busy, &mut workspace.busy);
+        std::mem::swap(&mut self.can_stop, &mut workspace.can_stop);
+        std::mem::swap(&mut self.loading_history, &mut workspace.loading_history);
+        std::mem::swap(
+            &mut self.loading_initial_chat,
+            &mut workspace.loading_initial_chat,
+        );
+        std::mem::swap(&mut self.pending_approval, &mut workspace.pending_approval);
+        std::mem::swap(
+            &mut self.approval_command_draft,
+            &mut workspace.approval_command_draft,
+        );
+        std::mem::swap(
+            &mut self.pending_server_request,
+            &mut workspace.pending_server_request,
+        );
+        std::mem::swap(
+            &mut self.queued_server_requests,
+            &mut workspace.queued_server_requests,
+        );
+        std::mem::swap(
+            &mut self.server_request_submitting,
+            &mut workspace.server_request_submitting,
+        );
+        std::mem::swap(
+            &mut self.server_request_draft,
+            &mut workspace.server_request_draft,
+        );
+        std::mem::swap(
+            &mut self.queued_admissions,
+            &mut workspace.queued_admissions,
+        );
+        std::mem::swap(&mut self.queue_held, &mut workspace.queue_held);
+        std::mem::swap(&mut self.queue_fence, &mut workspace.queue_fence);
+        std::mem::swap(&mut self.queue_edit, &mut workspace.queue_edit);
+        std::mem::swap(
+            &mut self.retired_admission_ids,
+            &mut workspace.retired_admission_ids,
+        );
+        std::mem::swap(&mut self.session_usage, &mut workspace.session_usage);
+        std::mem::swap(&mut self.session_stats, &mut workspace.session_stats);
+        std::mem::swap(
+            &mut self.session_account_usage,
+            &mut workspace.session_account_usage,
+        );
+        std::mem::swap(&mut self.session_context, &mut workspace.session_context);
+        std::mem::swap(
+            &mut self.session_insights_loading,
+            &mut workspace.session_insights_loading,
+        );
+        std::mem::swap(
+            &mut self.session_insights_error,
+            &mut workspace.session_insights_error,
+        );
+        std::mem::swap(
+            &mut self.session_insights_seq,
+            &mut workspace.session_insights_seq,
+        );
+        std::mem::swap(&mut self.subagents, &mut workspace.subagents);
+        std::mem::swap(&mut self.subagent_tail, &mut workspace.subagent_tail);
+        std::mem::swap(&mut self.subagent_error, &mut workspace.subagent_error);
+        std::mem::swap(
+            &mut self.subagent_steer_drafts,
+            &mut workspace.subagent_steer_drafts,
+        );
+        std::mem::swap(&mut self.session_control, &mut workspace.session_control);
+        std::mem::swap(
+            &mut self.session_control_error,
+            &mut workspace.session_control_error,
+        );
+        std::mem::swap(&mut self.rollbacks, &mut workspace.rollbacks);
+        std::mem::swap(&mut self.confirm_rollback, &mut workspace.confirm_rollback);
+        std::mem::swap(&mut self.confirm_control, &mut workspace.confirm_control);
+        std::mem::swap(&mut self.rollback_restore, &mut workspace.rollback_restore);
+        std::mem::swap(
+            &mut self.rollback_refresh_after_resume,
+            &mut workspace.rollback_refresh_after_resume,
+        );
+        std::mem::swap(&mut self.rollback_diff, &mut workspace.rollback_diff);
+        std::mem::swap(
+            &mut self.rollback_session_diff,
+            &mut workspace.rollback_session_diff,
+        );
+        std::mem::swap(&mut self.rollback_error, &mut workspace.rollback_error);
+        std::mem::swap(&mut self.workspace_move, &mut workspace.workspace_move);
+        std::mem::swap(
+            &mut self.workspace_move_draft,
+            &mut workspace.workspace_move_draft,
+        );
+        std::mem::swap(&mut self.pending_clarify, &mut workspace.pending_clarify);
+        std::mem::swap(
+            &mut self.pending_clarifies,
+            &mut workspace.pending_clarifies,
+        );
+        std::mem::swap(&mut self.clarify_drafts, &mut workspace.clarify_drafts);
+        std::mem::swap(
+            &mut self.settled_clarify_ids,
+            &mut workspace.settled_clarify_ids,
+        );
+        std::mem::swap(&mut self.active_sessions, &mut workspace.active_sessions);
+        std::mem::swap(&mut self.current_active, &mut workspace.current_active);
+        std::mem::swap(
+            &mut self.active_session_items,
+            &mut workspace.active_session_items,
+        );
+        std::mem::swap(
+            &mut self.session_activate_unavailable,
+            &mut workspace.session_activate_unavailable,
+        );
+        std::mem::swap(&mut self.session_search, &mut workspace.session_search);
+        std::mem::swap(
+            &mut self.session_search_hits,
+            &mut workspace.session_search_hits,
+        );
+        std::mem::swap(
+            &mut self.session_search_loading,
+            &mut workspace.session_search_loading,
+        );
+        std::mem::swap(
+            &mut self.session_search_error,
+            &mut workspace.session_search_error,
+        );
+        std::mem::swap(
+            &mut self.session_search_remote_query,
+            &mut workspace.session_search_remote_query,
+        );
+        std::mem::swap(
+            &mut self.transcript_search_open,
+            &mut workspace.transcript_search_open,
+        );
+        std::mem::swap(
+            &mut self.transcript_search,
+            &mut workspace.transcript_search,
+        );
+        std::mem::swap(
+            &mut self.transcript_search_hits,
+            &mut workspace.transcript_search_hits,
+        );
+        std::mem::swap(
+            &mut self.transcript_search_index,
+            &mut workspace.transcript_search_index,
+        );
+        std::mem::swap(&mut self.rename_open, &mut workspace.rename_open);
+        std::mem::swap(&mut self.rename_draft, &mut workspace.rename_draft);
+        std::mem::swap(&mut self.confirm_delete, &mut workspace.confirm_delete);
+        std::mem::swap(
+            &mut self.session_menu_open,
+            &mut workspace.session_menu_open,
+        );
+        std::mem::swap(&mut self.active_model, &mut workspace.active_model);
+        std::mem::swap(&mut self.preferred_model, &mut workspace.preferred_model);
+        std::mem::swap(&mut self.pending_model, &mut workspace.pending_model);
+        std::mem::swap(
+            &mut self.pending_model_confirmation,
+            &mut workspace.pending_model_confirmation,
+        );
+        std::mem::swap(&mut self.reasoning_effort, &mut workspace.reasoning_effort);
+        std::mem::swap(
+            &mut self.reasoning_effort_wire,
+            &mut workspace.reasoning_effort_wire,
+        );
+        std::mem::swap(&mut self.fast_mode, &mut workspace.fast_mode);
+        std::mem::swap(&mut self.service_tier, &mut workspace.service_tier);
+        std::mem::swap(
+            &mut self.model_picker_open,
+            &mut workspace.model_picker_open,
+        );
+        std::mem::swap(
+            &mut self.model_options_open,
+            &mut workspace.model_options_open,
+        );
+        std::mem::swap(&mut self.model_search, &mut workspace.model_search);
+        std::mem::swap(
+            &mut self.model_option_busy,
+            &mut workspace.model_option_busy,
+        );
+        std::mem::swap(&mut self.attachments, &mut workspace.attachments);
+        std::mem::swap(&mut self.editing, &mut workspace.editing);
+        std::mem::swap(&mut self.last_event_seq, &mut workspace.last_event_seq);
+        std::mem::swap(&mut self.replay_epoch, &mut workspace.replay_epoch);
+        std::mem::swap(&mut self.replay_seq, &mut workspace.replay_seq);
+        std::mem::swap(&mut self.buffering_events, &mut workspace.buffering_events);
+        std::mem::swap(&mut self.buffered_events, &mut workspace.buffered_events);
+        std::mem::swap(
+            &mut self.replay_gap_pending,
+            &mut workspace.replay_gap_pending,
+        );
+        std::mem::swap(
+            &mut self.replay_gap_refreshes,
+            &mut workspace.replay_gap_refreshes,
+        );
+        std::mem::swap(&mut self.applying_replay, &mut workspace.applying_replay);
+        std::mem::swap(
+            &mut self.own_prompt_pending,
+            &mut workspace.own_prompt_pending,
+        );
+        std::mem::swap(&mut self.external_turn, &mut workspace.external_turn);
+        std::mem::swap(
+            &mut self.external_turn_insert_at,
+            &mut workspace.external_turn_insert_at,
+        );
+        std::mem::swap(&mut self.error, &mut workspace.error);
+        std::mem::swap(&mut self.note, &mut workspace.note);
+        std::mem::swap(&mut self.pending_resume, &mut workspace.pending_resume);
+        std::mem::swap(
+            &mut self.transcript_refresh_seq,
+            &mut workspace.transcript_refresh_seq,
+        );
+        std::mem::swap(
+            &mut self.tool_action_preview_seq,
+            &mut workspace.tool_action_preview_seq,
+        );
     }
 
-    fn restore_profile_workspace(&mut self, workspace: ProfileWorkspace) {
-        self.sessions = workspace.sessions;
-        self.sessions_total = workspace.sessions_total;
-        self.selected = workspace.selected;
-        self.runtime_session = workspace.runtime_session;
-        self.execution_generation = workspace.execution_generation;
-        self.title = workspace.title;
-        self.timeline = workspace.timeline;
-        self.draft = workspace.draft;
-        self.active_model = workspace.active_model;
-        self.preferred_model = workspace.preferred_model;
-        self.pending_model = workspace.pending_model;
-        self.pending_approval = workspace.pending_approval;
-        self.approval_command_draft = workspace.approval_command_draft;
-        self.busy = workspace.busy;
-        self.can_stop = workspace.can_stop;
-        self.loading_history = workspace.loading_history;
-        self.error = workspace.error;
-        self.note = workspace.note;
+    fn start_routed_notice_bridge(&mut self) {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let Some(receiver) = self.routed_notices.take() else {
+            return;
+        };
+        let _ = rune::task::serve("hermes routed notices", receiver, move |routed| {
+            let bridge = handle.clone();
+            let tool_event = matches!(
+                &routed.notice,
+                Notice::Event(event)
+                    if matches!(
+                        event.kind.as_str(),
+                        "tool.start"
+                            | "tool.progress"
+                            | "tool.complete"
+                            | "reasoning.delta"
+                            | "reasoning.available"
+                            | "message.delta"
+                            | "message.complete"
+                    )
+            );
+            bridge.update(move |s, tx| {
+                if s.dispatch_routed_notice(routed) {
+                    if tool_event {
+                        tx.animated();
+                    } else {
+                        tx.instant();
+                    }
+                }
+            });
+            ControlFlow::Continue(())
+        });
+    }
+
+    /// Route one registry-tagged notice by `(key, instance)`: current active profile gets it in
+    /// the live UI, other profiles get it in their saved workspace without switching the view,
+    /// and notices from a stale socket instance are dropped.
+    pub(crate) fn dispatch_routed_notice(&mut self, routed: RoutedNotice) -> bool {
+        let current = self.connections.info(&routed.key).map(|info| info.instance);
+        if current != Some(routed.instance) {
+            return false;
+        }
+        let active = self.connection_key.as_deref() == Some(routed.key.as_str())
+            || (self.connection_key.is_none() && routed.profile == self.profile);
+        if active {
+            if self.connection_key.as_deref() == Some(routed.key.as_str()) {
+                self.connection_instance = Some(routed.instance);
+            }
+            self.handle_notice(routed.notice);
+            return true;
+        }
+        let key = routed.key.clone();
+        let profile = routed.profile.clone();
+        let instance = routed.instance;
+        if let Notice::Closed { reason, .. } = &routed.notice {
+            if let Some(workspace) = self.profile_workspaces.get_mut(&profile) {
+                workspace.note = Some(format!("Connection lost: {}", clip(reason, 160)));
+            }
+            return false;
+        }
+        let mut workspace = self.profile_workspaces.remove(&profile).unwrap_or_default();
+        workspace.connection_key = Some(key.clone());
+        workspace.connection_instance = Some(instance);
+
+        let mut active_fields = ProfileWorkspace::default();
+        self.swap_profile_workspace(&mut active_fields);
+        self.swap_profile_workspace(&mut workspace);
+
+        let active_profile = std::mem::replace(&mut self.profile, profile.clone());
+        let active_key = self.connection_key.take();
+        let active_instance = self.connection_instance.take();
+        let active_client = self.client.take();
+        let active_handle = self.handle.take();
+        self.connection_key = Some(key.clone());
+        self.connection_instance = Some(instance);
+        self.client = self.connections.client(&key);
+        self.suppress_side_effects = true;
+        self.handle_notice(routed.notice);
+        self.suppress_side_effects = false;
+        self.handle = active_handle;
+        self.client = active_client;
+        self.connection_key = active_key;
+        self.connection_instance = active_instance;
+        self.profile = active_profile;
+
+        self.swap_profile_workspace(&mut workspace);
+        self.swap_profile_workspace(&mut active_fields);
+        workspace.connection_key = Some(key);
+        workspace.connection_instance = Some(instance);
+        self.profile_workspaces.insert(profile, workspace);
+        true
     }
 
     fn switch_profile_state(&mut self, name: &str) {
@@ -1763,8 +2181,13 @@ impl State {
         if name.is_empty() {
             return;
         }
+        let previous_connection_key = self.connection_key.clone();
+        let previous_instance = self.connection_instance;
         if !self.profile.is_empty() {
-            let previous = self.capture_profile_workspace();
+            let mut previous = ProfileWorkspace::default();
+            self.swap_profile_workspace(&mut previous);
+            previous.connection_key = previous_connection_key.clone();
+            previous.connection_instance = previous_instance;
             self.profile_workspaces
                 .insert(self.profile.clone(), previous);
         }
@@ -1851,9 +2274,15 @@ impl State {
         self.loading_initial_chat = !self.demo;
         self.error = None;
         self.note = Some(format!("Switched to {}", self.profile_label()));
-        if let Some(saved) = self.profile_workspaces.remove(name) {
-            self.restore_profile_workspace(saved);
-            self.note = Some(format!("Switched to {}", self.profile_label()));
+        if let Some(mut saved) = self.profile_workspaces.remove(name) {
+            self.swap_profile_workspace(&mut saved);
+            self.connection_instance = saved.connection_instance;
+            if self.note.is_none() {
+                self.note = Some(format!("Switched to {}", self.profile_label()));
+            }
+            self.sync_media();
+        } else {
+            self.connection_instance = None;
         }
     }
 
@@ -1876,6 +2305,11 @@ impl State {
                 self.client = Some(client);
             }
         }
+        self.connection_instance = self
+            .connection_key
+            .as_deref()
+            .and_then(|key| self.connections.info(key))
+            .map(|info| info.instance);
         self.persist_preferences();
         if self.demo {
             self.sessions = demo_sessions();
@@ -5432,6 +5866,9 @@ impl State {
     /// Start background fetches for image `MEDIA:` directives and tool-action images in the
     /// current transcript.
     pub fn sync_media(&mut self) {
+        if self.suppress_side_effects {
+            return;
+        }
         let current_session = self
             .selected
             .clone()
@@ -6250,6 +6687,7 @@ impl State {
             self.connections.remove(&key);
         }
         self.client = None;
+        self.connection_instance = None;
         self.phase = Phase::Connecting;
         self.host = "Connecting…".to_owned();
         self.error = None;
@@ -6419,7 +6857,7 @@ impl State {
                     Err(error) => Err(error),
                 }
             };
-            let mut connection = match connected {
+            let connection = match connected {
                 Ok(connection) => connection,
                 Err(error) => {
                     let reset_signin = may_reset_signin && matches!(error, ProtocolError::Auth(_));
@@ -6477,7 +6915,6 @@ impl State {
                     return;
                 }
             };
-            let notices = connection.take_notices();
             let client = connection.client.clone();
             let host = connection.target.display_host.clone();
             handle.update(move |s, tx| {
@@ -6509,6 +6946,10 @@ impl State {
                     connection_profile
                 };
                 s.connection_key = Some(connection_key.clone());
+                s.connection_instance = s
+                    .connections
+                    .info(&connection_key)
+                    .map(|info| info.instance);
                 s.client = Some(client);
                 s.connections
                     .set_route(&connection_key, route_endpoint, target_local_http);
@@ -6549,46 +6990,6 @@ impl State {
                     s.resume_active_session();
                 }
                 tx.instant();
-            });
-
-            let Some(notices) = notices else { return };
-            let bridge = handle.clone();
-            let _ = rune::task::serve("hermes gateway notices", notices, move |notice| {
-                let bridge = bridge.clone();
-                let tool_event = matches!(
-                    &notice,
-                    Notice::Event(event)
-                        if matches!(
-                            event.kind.as_str(),
-                            "tool.start"
-                                | "tool.progress"
-                                | "tool.complete"
-                                | "reasoning.delta"
-                                | "reasoning.available"
-                                | "message.delta"
-                                | "message.complete"
-                        )
-                );
-                bridge.update(move |s, tx| {
-                    if s.connect_gen != generation {
-                        return;
-                    }
-                    let preview_before = s
-                        .tool_action_preview
-                        .as_ref()
-                        .map(|preview| preview.entry_id.clone());
-                    s.handle_notice(notice);
-                    let preview_changed = preview_before
-                        != s.tool_action_preview
-                            .as_ref()
-                            .map(|preview| preview.entry_id.clone());
-                    if tool_event || preview_changed {
-                        tx.animated();
-                    } else {
-                        tx.instant();
-                    }
-                });
-                ControlFlow::Continue(())
             });
         });
         if let Err(error) = task {
@@ -12927,6 +13328,7 @@ impl State {
                 if let Some(key) = self.connection_key.take() {
                     self.connections.remove(&key);
                 }
+                self.connection_instance = None;
                 self.model_picker_open = false;
                 self.model_options_open = false;
                 self.model_option_busy = false;
@@ -13009,9 +13411,11 @@ impl State {
             }
         }
         self.handle_event_inner(event);
-        self.sync_media();
-        if self.replay_gap_pending && !self.applying_replay {
-            self.refresh_after_replay_gap();
+        if !self.suppress_side_effects {
+            self.sync_media();
+            if self.replay_gap_pending && !self.applying_replay {
+                self.refresh_after_replay_gap();
+            }
         }
     }
 
@@ -20602,6 +21006,498 @@ mod tests {
             state.error
         );
         assert!(state.note.is_none());
+    }
+
+    fn test_queued_admission(id: &str, text: &str) -> QueuedAdmission {
+        QueuedAdmission {
+            admission_id: id.to_owned(),
+            input_id: format!("{id}-input"),
+            text: text.to_owned(),
+            status: "queued".to_owned(),
+            execution_generation: Some(3),
+            sequence: Some(1),
+            controls: vec!["replace".to_owned(), "cancel".to_owned()],
+            steering: false,
+            automation: false,
+            detached_hold: None,
+            display_kind: None,
+        }
+    }
+
+    #[test]
+    fn profile_workspace_roundtrip_keeps_full_session_state() {
+        let mut state = State::demo_scene("empty");
+        state.profile = "alpha".to_owned();
+        state.selected = Some("stored-a".to_owned());
+        state.runtime_session = Some("rt-a".to_owned());
+        state.execution_generation = Some(7);
+        state.session_revision = Some(2);
+        state.title = "Alpha chat".to_owned();
+        state.timeline.add_user_message("Alpha question", None);
+        state.timeline.push_notice("Alpha notice");
+        state.draft = TextEdit::new("draft alpha");
+        state.busy = true;
+        state.can_stop = true;
+        state.active_model = Some(ModelChoice {
+            provider: "p".to_owned(),
+            provider_label: "P".to_owned(),
+            model: "m-a".to_owned(),
+        });
+        state.preferred_model = state.active_model.clone();
+        state.pending_model = Some(ModelChoice {
+            provider: "q".to_owned(),
+            provider_label: "Q".to_owned(),
+            model: "m-b".to_owned(),
+        });
+        state.pending_model_confirmation = Some(ModelConfirmation {
+            provider: "q".to_owned(),
+            provider_label: "Q".to_owned(),
+            model: "m-b".to_owned(),
+            message: "confirm".to_owned(),
+            token: "tok".to_owned(),
+        });
+        state.reasoning_effort = "high".to_owned();
+        state.reasoning_effort_wire = "high".to_owned();
+        state.fast_mode = true;
+        state.service_tier = "priority".to_owned();
+        state.model_picker_open = true;
+        state.model_options_open = true;
+        state.model_search = TextEdit::new("search model");
+        state.pending_approval = Some(PendingApproval::new(ApprovalReply::Demo, demo_approval()));
+        state.approval_command_draft = Some(TextEdit::new("edited command"));
+        let clarify: ClarifyPrompt = serde_json::from_value(json!({
+            "kind": "clarify",
+            "prompt_id": "demo-clarify",
+            "question": "Pick one?",
+            "choices": ["a", "b"]
+        }))
+        .unwrap();
+        state.pending_clarify = Some(PendingClarify::new(ClarifyReply::Demo, clarify));
+        state
+            .clarify_drafts
+            .insert("demo-clarify:q".to_owned(), TextEdit::new("a"));
+        state
+            .queued_admissions
+            .push(test_queued_admission("q-1", "queued alpha"));
+        state.queue_held = true;
+        state.queue_edit = Some(QueueEditState {
+            admission_id: "q-1".to_owned(),
+            submission_id: "sub-1".to_owned(),
+            original_text: "queued alpha".to_owned(),
+            draft: TextEdit::new("edited queued"),
+        });
+        state.pending_server_request = Some(PendingServerRequest::new(
+            json!("srv-1"),
+            "connection".to_owned(),
+            &json!({"session_id": "rt-a", "message": "Allow?"}),
+        ));
+        state
+            .queued_server_requests
+            .push_back(PendingServerRequest::new(
+                json!("srv-2"),
+                "secret".to_owned(),
+                &json!({"session_id": "rt-a", "env_var": "KEY", "prompt": "Value?"}),
+            ));
+        state.server_request_draft = TextEdit::new("server answer");
+        state.session_insights_error = Some("insights failed".to_owned());
+        state.subagent_error = Some("subagent failed".to_owned());
+        state.rollback_error = Some("rollback failed".to_owned());
+        state.workspace_move_draft = TextEdit::new("move draft");
+        state.session_search = TextEdit::new("session query");
+        state.session_search_hits = vec![SessionRow {
+            id: "stored-a".to_owned(),
+            title: "Alpha chat".to_owned(),
+            ..SessionRow::default()
+        }];
+        state.transcript_search_open = true;
+        state.transcript_search = TextEdit::new("Needle");
+        state.transcript_search_hits = vec![1];
+        state.transcript_search_index = 1;
+        state.rename_open = true;
+        state.rename_draft = TextEdit::new("renamed alpha");
+        state.confirm_delete = Some("stored-a".to_owned());
+        state.session_menu_open = true;
+        state.editing = Some(EditingMessage {
+            entry_id: "entry-1".to_owned(),
+            row_id: Some(1),
+        });
+        state.error = Some("alpha error".to_owned());
+        state.note = Some("alpha note".to_owned());
+
+        state.switch_profile_state("beta");
+        assert_eq!(state.profile, "beta");
+        assert!(state.timeline.is_empty());
+        assert!(state.pending_approval.is_none());
+        assert!(state.pending_clarify.is_none());
+        assert!(state.queued_admissions.is_empty());
+        assert!(state.pending_server_request.is_none());
+        assert!(state.queued_server_requests.is_empty());
+        assert!(state.error.is_none());
+        assert!(!state.rename_open);
+        assert!(!state.transcript_search_open);
+        state.draft = TextEdit::new("draft beta");
+        state.selected = Some("stored-b".to_owned());
+
+        state.switch_profile_state("alpha");
+        assert_eq!(state.profile, "alpha");
+        assert_eq!(state.selected.as_deref(), Some("stored-a"));
+        assert_eq!(state.runtime_session.as_deref(), Some("rt-a"));
+        assert_eq!(state.execution_generation, Some(7));
+        assert_eq!(state.session_revision, Some(2));
+        assert_eq!(state.title, "Alpha chat");
+        assert_eq!(state.draft.text, "draft alpha");
+        assert!(
+            state
+                .timeline
+                .entries()
+                .iter()
+                .any(|e| e.text.contains("Alpha"))
+        );
+        assert_eq!(
+            state
+                .active_model
+                .as_ref()
+                .map(|choice| choice.model.as_str()),
+            Some("m-a")
+        );
+        assert_eq!(
+            state
+                .pending_model
+                .as_ref()
+                .map(|choice| choice.model.as_str()),
+            Some("m-b")
+        );
+        assert!(state.pending_model_confirmation.is_some());
+        assert_eq!(state.reasoning_effort, "high");
+        assert!(state.fast_mode);
+        assert_eq!(state.service_tier, "priority");
+        assert!(state.model_picker_open && state.model_options_open);
+        assert!(state.pending_approval.is_some());
+        assert_eq!(
+            state
+                .approval_command_draft
+                .as_ref()
+                .map(|draft| draft.text.as_str()),
+            Some("edited command")
+        );
+        assert_eq!(
+            state.pending_clarify.as_ref().map(|p| p.prompt_id.as_str()),
+            Some("demo-clarify")
+        );
+        assert!(state.clarify_drafts.contains_key("demo-clarify:q"));
+        assert_eq!(state.queued_admissions.len(), 1);
+        assert_eq!(state.queued_admissions[0].text, "queued alpha");
+        assert!(state.queue_held);
+        assert_eq!(
+            state
+                .queue_edit
+                .as_ref()
+                .map(|edit| edit.draft.text.as_str()),
+            Some("edited queued")
+        );
+        assert_eq!(
+            state.pending_server_request.as_ref().map(|p| p.id.clone()),
+            Some(json!("srv-1"))
+        );
+        assert_eq!(state.queued_server_requests.len(), 1);
+        assert_eq!(state.server_request_draft.text, "server answer");
+        assert_eq!(
+            state.session_insights_error.as_deref(),
+            Some("insights failed")
+        );
+        assert_eq!(state.subagent_error.as_deref(), Some("subagent failed"));
+        assert_eq!(state.rollback_error.as_deref(), Some("rollback failed"));
+        assert_eq!(state.workspace_move_draft.text, "move draft");
+        assert_eq!(state.session_search.text, "session query");
+        assert_eq!(state.session_search_hits.len(), 1);
+        assert!(state.transcript_search_open);
+        assert_eq!(state.transcript_search.text, "Needle");
+        assert_eq!(state.transcript_search_hits, vec![1]);
+        assert_eq!(state.transcript_search_index, 1);
+        assert!(state.rename_open);
+        assert_eq!(state.rename_draft.text, "renamed alpha");
+        assert_eq!(state.confirm_delete.as_deref(), Some("stored-a"));
+        assert!(state.session_menu_open);
+        assert_eq!(
+            state.editing.as_ref().map(|edit| edit.entry_id.as_str()),
+            Some("entry-1")
+        );
+        assert_eq!(state.error.as_deref(), Some("alpha error"));
+        assert_eq!(state.note.as_deref(), Some("alpha note"));
+
+        state.switch_profile_state("beta");
+        assert_eq!(state.draft.text, "draft beta");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn routed_notices_route_by_key_and_instance_to_active_or_saved_workspaces() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        async fn next_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        ) -> serde_json::Value {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                    .await
+                    .expect("mock gateway timed out")
+                    .expect("mock socket ended")
+                    .expect("socket error");
+                if let Message::Text(text) = message {
+                    return serde_json::from_str(text.as_str()).unwrap();
+                }
+            }
+        }
+        async fn send_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            value: serde_json::Value,
+        ) {
+            ws.send(Message::Text(value.to_string().into()))
+                .await
+                .unwrap();
+        }
+        async fn handshake(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
+            send_json(
+                ws,
+                json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}}),
+            )
+            .await;
+            let caps = next_json(ws).await;
+            assert_eq!(caps["method"], "client.capabilities");
+            send_json(
+                ws,
+                json!({"jsonrpc":"2.0","id":caps["id"],"result":{"server_requests":[]}}),
+            )
+            .await;
+        }
+        async fn spawn_gateway(session_id: &'static str, text: &'static str) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut ws = accept_async(stream).await.unwrap();
+                handshake(&mut ws).await;
+                send_json(
+                    &mut ws,
+                    json!({"jsonrpc":"2.0","method":"event","params":{
+                        "type":"message.delta","session_id":session_id,"seq":1,"payload":{"text":text}
+                    }}),
+                )
+                .await;
+                while let Ok(Some(_)) =
+                    tokio::time::timeout(Duration::from_secs(5), ws.next()).await
+                {}
+            });
+            format!("ws://{addr}")
+        }
+
+        let mut state = State::new(Endpoint::default(), None);
+        state.demo = true;
+        state.phase = Phase::Ready;
+        state.profile = "alpha".to_owned();
+        state.selected = Some("stored-a".to_owned());
+        state.runtime_session = Some("rt-a".to_owned());
+        state.title = "Alpha".to_owned();
+        state.draft = TextEdit::new("draft-a");
+        state
+            .queued_admissions
+            .push(test_queued_admission("q-a", "queued-a"));
+        let mut beta = ProfileWorkspace {
+            selected: Some("stored-b".to_owned()),
+            runtime_session: Some("rt-b".to_owned()),
+            title: "Beta".to_owned(),
+            draft: TextEdit::new("draft-b"),
+            pending_approval: Some(PendingApproval::new(ApprovalReply::Demo, demo_approval())),
+            ..ProfileWorkspace::default()
+        };
+        beta.queued_admissions
+            .push(test_queued_admission("q-b", "queued-b"));
+        state.profile_workspaces.insert("beta".to_owned(), beta);
+        let receiver = state.routed_notices.take().expect("routed notice receiver");
+
+        let ws_a = spawn_gateway("rt-a", "alpha-event").await;
+        let ws_b = spawn_gateway("rt-b", "beta-event").await;
+        let info_a = state
+            .connections
+            .connect(
+                "alpha",
+                "alpha",
+                hermes_protocol::resolve_remote(&ws_a, None).unwrap(),
+                ClientIdentity::default(),
+            )
+            .unwrap();
+        let info_b = state
+            .connections
+            .connect(
+                "beta",
+                "beta",
+                hermes_protocol::resolve_remote(&ws_b, None).unwrap(),
+                ClientIdentity::default(),
+            )
+            .unwrap();
+        state.connection_key = Some("alpha".to_owned());
+        state.connection_instance = Some(info_a.instance);
+        state.client = state.connections.client("alpha");
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        let mut saw_alpha = false;
+        let mut saw_beta = false;
+        while !(saw_alpha && saw_beta) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for routed events"
+            );
+            match receiver.try_recv() {
+                Ok(routed) => {
+                    let is_delta = matches!(
+                        &routed.notice,
+                        Notice::Event(event) if event.kind == "message.delta"
+                    );
+                    if is_delta && routed.key == "alpha" {
+                        saw_alpha = true;
+                    }
+                    if is_delta && routed.key == "beta" {
+                        saw_beta = true;
+                    }
+                    state.dispatch_routed_notice(routed);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    panic!("routed notice channel closed")
+                }
+            }
+        }
+
+        // Active UI only received alpha's event; beta's event landed in its saved workspace.
+        assert_eq!(state.profile, "alpha");
+        assert_eq!(state.selected.as_deref(), Some("stored-a"));
+        assert_eq!(state.draft.text, "draft-a");
+        assert_eq!(state.queued_admissions.len(), 1);
+        assert_eq!(state.queued_admissions[0].text, "queued-a");
+        assert!(
+            state
+                .timeline
+                .entries()
+                .iter()
+                .any(|entry| entry.text.contains("alpha-event"))
+        );
+        assert!(
+            !state
+                .timeline
+                .entries()
+                .iter()
+                .any(|entry| entry.text.contains("beta-event"))
+        );
+        let saved_beta = state
+            .profile_workspaces
+            .get("beta")
+            .expect("beta workspace saved");
+        assert_eq!(saved_beta.draft.text, "draft-b");
+        assert_eq!(saved_beta.selected.as_deref(), Some("stored-b"));
+        assert_eq!(saved_beta.queued_admissions.len(), 1);
+        assert_eq!(saved_beta.queued_admissions[0].text, "queued-b");
+        assert!(saved_beta.pending_approval.is_some());
+        assert!(
+            saved_beta
+                .timeline
+                .entries()
+                .iter()
+                .any(|entry| entry.text.contains("beta-event"))
+        );
+        assert!(
+            !saved_beta
+                .timeline
+                .entries()
+                .iter()
+                .any(|entry| entry.text.contains("alpha-event"))
+        );
+        assert_eq!(saved_beta.connection_key.as_deref(), Some("beta"));
+        assert_eq!(saved_beta.connection_instance, Some(info_b.instance));
+
+        // Stale instances (old socket generations) are dropped for both active and saved routes.
+        let stale_active = RoutedNotice {
+            key: "alpha".to_owned(),
+            profile: "alpha".to_owned(),
+            instance: info_a.instance.wrapping_add(99),
+            notice: Notice::Event(GatewayEvent::new(
+                "message.delta",
+                Some("rt-a"),
+                json!({"text": "stale-alpha"}),
+            )),
+        };
+        assert!(!state.dispatch_routed_notice(stale_active));
+        let stale_beta = RoutedNotice {
+            key: "beta".to_owned(),
+            profile: "beta".to_owned(),
+            instance: info_b.instance.wrapping_add(99),
+            notice: Notice::Event(GatewayEvent::new(
+                "message.delta",
+                Some("rt-b"),
+                json!({"text": "stale-beta"}),
+            )),
+        };
+        assert!(!state.dispatch_routed_notice(stale_beta));
+        assert!(
+            !state
+                .timeline
+                .entries()
+                .iter()
+                .any(|entry| entry.text.contains("stale-alpha"))
+        );
+        assert!(
+            !state
+                .profile_workspaces
+                .get("beta")
+                .unwrap()
+                .timeline
+                .entries()
+                .iter()
+                .any(|entry| entry.text.contains("stale-beta"))
+        );
+
+        // Switching profiles swaps the full workspaces without losing transcripts or drafts.
+        state.switch_profile_state("beta");
+        assert_eq!(state.profile, "beta");
+        assert_eq!(state.draft.text, "draft-b");
+        assert_eq!(state.queued_admissions[0].text, "queued-b");
+        assert!(state.pending_approval.is_some());
+        assert!(
+            state
+                .timeline
+                .entries()
+                .iter()
+                .any(|entry| entry.text.contains("beta-event"))
+        );
+        assert!(
+            !state
+                .timeline
+                .entries()
+                .iter()
+                .any(|entry| entry.text.contains("alpha-event"))
+        );
+        state.switch_profile_state("alpha");
+        assert_eq!(state.draft.text, "draft-a");
+        assert!(
+            state
+                .timeline
+                .entries()
+                .iter()
+                .any(|entry| entry.text.contains("alpha-event"))
+        );
+        assert!(
+            !state
+                .timeline
+                .entries()
+                .iter()
+                .any(|entry| entry.text.contains("beta-event"))
+        );
+
+        assert!(state.connections.remove("alpha"));
+        assert!(state.connections.remove("beta"));
     }
 
     #[test]

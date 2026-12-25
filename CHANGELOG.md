@@ -78,8 +78,12 @@ GitHub and shown inside the app are extracted from the matching version section.
   external identity-provider redirects from the authorize endpoint without leaking headers
   cross-origin, and gateway-hosted authorize pages surface a clear browser limitation message
   with Hermes Desktop, password and static-token fallbacks.
-- Per-profile in-memory UI workspaces preserving sessions, transcript, draft and model prompts
-  across profile switches.
+- Per-profile in-memory UI workspaces now snapshot/swap the full session state (sessions and
+  selection, runtime/generation, transcript, draft, models, approvals, clarify, prompt queue,
+  server-request cards, session search/rename/insights/rollback panels, errors and notes) across
+  profile switches. State consumes the shared `ConnectionRegistry::route_notices()` stream,
+  routing tagged notices by `(key, instance)` to the active UI or a saved background workspace
+  and dropping stale-instance notices.
 - Independent per-profile gateway connections with a shared connection registry: keyed RPC and
   server-request routing, profile-aware routed notices, and rekeying the active connection on
   profile switch without redialling while other profile connections remain live.
