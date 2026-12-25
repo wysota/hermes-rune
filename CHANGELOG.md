@@ -59,6 +59,12 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Command-palette quality pass: deterministic fuzzy ranking with Polish diacritic folding,
+  multi-token matching and stable category/title/id tie-breaks; per-profile recent commands
+  (max 8 static safe `cmd.*`/`settings.*` ids, secrets/dynamic ids rejected, persisted in
+  `preferences.json` and shown as a separate Recent section); `docs/action-palette.md` parity audit
+  against OpenCode/upstream Hermes with explicit gaps; a `palette-light` demo scene for both-theme
+  renders; large-list scoring and focus/regression tests.
 - Command palette shell under `Ctrl/Cmd+P` (rebindable `command_palette` shortcut in Settings →
   Keybindings with conflict validation and reset): a modal searchable overlay with a combobox
   input, ARIA dialog/listbox/option roles, selected-row state, keyboard navigation

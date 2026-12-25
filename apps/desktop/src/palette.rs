@@ -82,7 +82,6 @@ pub const SETTINGS_SECTIONS: [SettingsSection; 11] = [
     SettingsSection::System,
 ];
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum PaletteCategory {
     Recent,
@@ -155,6 +154,7 @@ pub enum PaletteCommand {
     ZoomReset,
     ReconnectGateway,
     ToggleTheme,
+    OpenModelPicker,
     OpenSettings(SettingsSection),
     OpenSession(String),
     RenameSelectedSession,
@@ -365,7 +365,88 @@ pub fn sort_palette_items(items: &mut [PaletteItem], scores: &[(String, i32)]) {
 }
 
 /// Static-only recent ids are safe to persist: no session/profile/connection identifiers.
-#[allow(dead_code)]
 pub fn is_recent_safe_id(id: &str) -> bool {
     id.starts_with("cmd.") || id.starts_with("settings.")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str, title: &str, category: PaletteCategory, keywords: &[&str]) -> PaletteItem {
+        PaletteItem::enabled(id, title, category, PaletteCommand::NewChat)
+            .description("description text")
+            .keywords(keywords.iter().copied())
+    }
+
+    #[test]
+    fn normalization_and_fuzzy_ranking_are_deterministic_for_polish_and_english() {
+        assert_eq!(
+            normalize_search_text("  ZaŻółć Gęślą Jaźń  "),
+            "zazolc gesla jazn"
+        );
+        let settings = item(
+            "settings.connection",
+            "Settings: Connection",
+            PaletteCategory::Settings,
+            &["połączenie", "gateway"],
+        );
+        let session = item(
+            "session.open:s-1",
+            "Deploy Łódź",
+            PaletteCategory::Sessions,
+            &["sesja", "wdrożenie"],
+        );
+        let zoom = item(
+            "cmd.zoom_in",
+            "Zoom in",
+            PaletteCategory::View,
+            &["powiększ"],
+        );
+        assert!(fuzzy_score("lodz", &session).is_some());
+        assert!(fuzzy_score("polaczenie", &settings).is_some());
+        assert!(fuzzy_score("powieksz", &zoom).is_some());
+        assert!(fuzzy_score("zzzz", &session).is_none());
+        let mut items = vec![zoom.clone(), session.clone(), settings.clone()];
+        let scores: Vec<(String, i32)> = items
+            .iter()
+            .map(|item| {
+                (
+                    item.id.clone(),
+                    fuzzy_score("deploy lodz", item).unwrap_or(0),
+                )
+            })
+            .collect();
+        sort_palette_items(&mut items, &scores);
+        assert_eq!(items[0].id, "session.open:s-1");
+        // Stable across repeated sorts with identical scores.
+        let again = {
+            let mut copy = items.clone();
+            let scores: Vec<(String, i32)> = copy
+                .iter()
+                .map(|item| (item.id.clone(), fuzzy_score("settings", item).unwrap_or(0)))
+                .collect();
+            sort_palette_items(&mut copy, &scores);
+            copy.into_iter().map(|item| item.id).collect::<Vec<_>>()
+        };
+        let mut copy = items;
+        let scores: Vec<(String, i32)> = copy
+            .iter()
+            .map(|item| (item.id.clone(), fuzzy_score("settings", item).unwrap_or(0)))
+            .collect();
+        sort_palette_items(&mut copy, &scores);
+        assert_eq!(
+            copy.into_iter().map(|item| item.id).collect::<Vec<_>>(),
+            again
+        );
+    }
+
+    #[test]
+    fn recent_ids_are_restricted_to_static_safe_commands() {
+        assert!(is_recent_safe_id("cmd.new_chat"));
+        assert!(is_recent_safe_id("settings.connection"));
+        assert!(!is_recent_safe_id("session.open:s-1"));
+        assert!(!is_recent_safe_id("profile.switch:work"));
+        assert!(!is_recent_safe_id("connection.switch:office"));
+    }
 }

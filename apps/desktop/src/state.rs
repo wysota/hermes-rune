@@ -779,6 +779,32 @@ const DEMO_AT_ITEMS: &[(&str, &str, &str)] = &[
     ("@staged", "@staged", "Staged changes"),
 ];
 
+fn sanitize_palette_recent(raw: BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<String>> {
+    let mut out = BTreeMap::new();
+    for (profile, ids) in raw {
+        let profile = profile.trim();
+        if profile.is_empty() {
+            continue;
+        }
+        let mut cleaned: Vec<String> = Vec::new();
+        for id in ids {
+            let id = id.trim();
+            if crate::palette::is_recent_safe_id(id)
+                && !cleaned.iter().any(|existing| existing == id)
+            {
+                cleaned.push(id.to_owned());
+                if cleaned.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        if !cleaned.is_empty() {
+            out.insert(profile.to_owned(), cleaned);
+        }
+    }
+    out
+}
+
 fn sanitize_pinned_sessions(raw: BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<String>> {
     let mut out = BTreeMap::new();
     for (profile, ids) in raw {
@@ -1421,6 +1447,8 @@ pub struct State {
     pub command_palette_selected: usize,
     pub command_palette_focus_return: String,
     pub command_palette_status: Option<String>,
+    /// Per-profile recent static command ids (safe metadata, max 8).
+    pub palette_recent: BTreeMap<String, Vec<String>>,
     pub backup_path_draft: TextEdit,
     pub backup_passphrase_draft: TextEdit,
     pub backup_new_passphrase_draft: TextEdit,
@@ -1933,6 +1961,7 @@ impl State {
             command_palette_selected: 0,
             command_palette_focus_return: "composer".to_owned(),
             command_palette_status: None,
+            palette_recent: BTreeMap::new(),
             backup_path_draft: TextEdit::new(default_backup_path()),
             backup_passphrase_draft: TextEdit::new("").secure(),
             backup_new_passphrase_draft: TextEdit::new("").secure(),
@@ -2744,6 +2773,7 @@ impl State {
         self.keybinding_draft = TextEdit::new("");
         self.keybinding_error = None;
         self.pinned_sessions = sanitize_pinned_sessions(prefs.pinned_sessions);
+        self.palette_recent = sanitize_palette_recent(prefs.palette_recent);
         self.saved_connections = prefs.connections.clone();
         self.active_connection_id = prefs.active_connection.clone();
         if let Some(active) = self
@@ -2802,6 +2832,7 @@ impl State {
         prefs.connections = self.saved_connections.clone();
         prefs.active_connection = self.active_connection_id.clone();
         prefs.pinned_sessions = self.pinned_sessions.clone();
+        prefs.palette_recent = self.palette_recent.clone();
         prefs
     }
 
@@ -3954,6 +3985,22 @@ impl State {
                 "jasny",
             ]),
             PaletteItem::enabled(
+                "cmd.open_model_picker",
+                "Change model…",
+                PaletteCategory::Chat,
+                PaletteCommand::OpenModelPicker,
+            )
+            .description("Open the model picker for new or current chats")
+            .keywords(["model", "provider", "switch", "zmień", "dostawca"])
+            .into_disabled_if(
+                self.busy || (self.phase != Phase::Ready && !self.demo),
+                if self.busy {
+                    "A turn is running on the current chat."
+                } else {
+                    "Connect to a gateway to choose a model."
+                },
+            ),
+            PaletteItem::enabled(
                 "cmd.reconnect_gateway",
                 "Reconnect gateway",
                 PaletteCategory::Connection,
@@ -4224,10 +4271,45 @@ impl State {
         items
     }
 
+    fn palette_profile_key(&self) -> String {
+        let profile = self.profile.trim();
+        if profile.is_empty() {
+            "default".to_owned()
+        } else {
+            profile.to_owned()
+        }
+    }
+
+    fn record_palette_recent(&mut self, id: &str) {
+        if !crate::palette::is_recent_safe_id(id) {
+            return;
+        }
+        let profile = self.palette_profile_key();
+        let entry = self.palette_recent.entry(profile).or_default();
+        entry.retain(|existing| existing != id);
+        entry.insert(0, id.to_owned());
+        entry.truncate(8);
+        self.persist_preferences();
+    }
+
     pub fn palette_matches(&self) -> Vec<PaletteItem> {
         let query = self.command_palette_query.text.clone();
         let mut items = self.palette_items();
         if query.trim().is_empty() {
+            let mut recent = Vec::new();
+            if let Some(ids) = self.palette_recent.get(&self.palette_profile_key()) {
+                let mut seen = HashSet::new();
+                for id in ids {
+                    if !seen.insert(id.clone()) {
+                        continue;
+                    }
+                    if let Some(index) = items.iter().position(|item| &item.id == id) {
+                        let mut item = items.remove(index);
+                        item.category = PaletteCategory::Recent;
+                        recent.push(item);
+                    }
+                }
+            }
             items.sort_by(|left, right| {
                 left.category
                     .sort_order()
@@ -4238,7 +4320,9 @@ impl State {
                     })
                     .then_with(|| left.id.cmp(&right.id))
             });
-            return items;
+            let mut results = recent;
+            results.extend(items);
+            return results;
         }
         let mut scores = Vec::new();
         items.retain(|item| match fuzzy_score(&query, item) {
@@ -4317,6 +4401,7 @@ impl State {
             );
             return PaletteEffect::None;
         }
+        self.record_palette_recent(&item.id);
         self.close_command_palette();
         match item.command {
             PaletteCommand::NewChat => {
@@ -4355,6 +4440,14 @@ impl State {
                 };
                 self.set_appearance(next);
                 PaletteEffect::None
+            }
+            PaletteCommand::OpenModelPicker => {
+                self.open_model_picker();
+                if self.model_picker_open {
+                    PaletteEffect::Focus("model-search".to_owned())
+                } else {
+                    PaletteEffect::None
+                }
             }
             PaletteCommand::ReconnectGateway => {
                 if self.phase == Phase::Disconnected && !self.demo {
@@ -4805,6 +4898,7 @@ impl State {
         self.service_tier.clear();
         self.appearance = None;
         self.tool_action_preview_mode = ToolActionPreview::default();
+        self.palette_recent.clear();
         self.updater
             .set_auto_check_pref(crate::preferences::default_auto_check());
         self.note = Some("Saved preferences cleared.".to_owned());
@@ -17091,7 +17185,7 @@ impl State {
     pub fn demo_scene(name: &str) -> Self {
         let mut state = Self::new(Endpoint::default(), None);
         state.demo = true;
-        state.appearance = Some(name != "light");
+        state.appearance = Some(name != "light" && name != "palette-light");
         state.phase = Phase::Ready;
         state.host = "demo fixtures".to_owned();
         state.auto_selected = true;
@@ -17357,7 +17451,7 @@ impl State {
                 _ => {}
             }
         }
-        if name == "palette" {
+        if name == "palette" || name == "palette-light" {
             state.selected = Some("demo-rust".to_owned());
             state.title = "Command palette demo".to_owned();
             state.timeline = demo_timeline();
@@ -21236,6 +21330,141 @@ mod tests {
         }
         let palette_debug = format!("{:?}", connections.palette_items());
         assert!(!palette_debug.contains("memory-only-secret"));
+    }
+
+    #[test]
+    fn command_palette_recent_actions_are_safe_per_profile_capped_and_ranked() {
+        let mut state = State::demo_scene("empty");
+        state.profile = "alpha".to_owned();
+        state.record_palette_recent("session.open:s-1");
+        state.record_palette_recent("profile.switch:work");
+        assert!(state.palette_recent.is_empty());
+        state.record_palette_recent("cmd.new_chat");
+        state.record_palette_recent("settings.connection");
+        state.record_palette_recent("cmd.new_chat");
+        assert_eq!(
+            state.palette_recent.get("alpha").map(Vec::as_slice),
+            Some(["cmd.new_chat".to_owned(), "settings.connection".to_owned(),].as_slice())
+        );
+        for id in [
+            "settings.models",
+            "settings.updates",
+            "settings.privacy",
+            "settings.keybindings",
+            "settings.language",
+            "settings.plugins_billing",
+            "settings.operations",
+            "settings.billing",
+            "settings.system",
+        ] {
+            state.record_palette_recent(id);
+        }
+        let recent = state.palette_recent.get("alpha").unwrap();
+        assert_eq!(recent.len(), 8, "recent actions are capped at eight");
+        assert_eq!(recent[0], "settings.system");
+        assert!(
+            recent
+                .iter()
+                .all(|id| crate::palette::is_recent_safe_id(id))
+        );
+
+        state.command_palette_query = TextEdit::new("");
+        let matches = state.palette_matches();
+        assert_eq!(matches[0].category, PaletteCategory::Recent);
+        assert_eq!(matches[0].id, "settings.system");
+        assert_eq!(
+            matches
+                .iter()
+                .filter(|item| item.category == PaletteCategory::Recent)
+                .count(),
+            8
+        );
+        let ids: std::collections::HashSet<&str> =
+            matches.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(
+            ids.len(),
+            matches.len(),
+            "recent section must not duplicate items"
+        );
+
+        state.command_palette_query = TextEdit::new("new chat");
+        state.command_palette_query_changed();
+        let filtered = state.palette_matches();
+        assert!(
+            filtered
+                .iter()
+                .all(|item| item.category != PaletteCategory::Recent)
+        );
+        assert!(filtered.iter().any(|item| item.id == "cmd.new_chat"));
+
+        // Another profile has its own recent list.
+        state.profile = "beta".to_owned();
+        state.command_palette_query = TextEdit::new("");
+        assert!(
+            state
+                .palette_matches()
+                .iter()
+                .all(|item| item.category != PaletteCategory::Recent)
+        );
+
+        // Preferences round-trip only safe, deduplicated ids and reset clears them.
+        let prefs = crate::preferences::Preferences {
+            palette_recent: BTreeMap::from([(
+                "alpha".to_owned(),
+                vec![
+                    "cmd.new_chat".to_owned(),
+                    "session.open:s-1".to_owned(),
+                    "cmd.new_chat".to_owned(),
+                    "connection.switch:office".to_owned(),
+                ],
+            )]),
+            ..crate::preferences::Preferences::default()
+        };
+        let mut restored = State::demo_scene("empty");
+        restored.apply_preferences(prefs);
+        assert_eq!(
+            restored.palette_recent.get("alpha").map(Vec::as_slice),
+            Some(["cmd.new_chat".to_owned()].as_slice())
+        );
+        assert_eq!(
+            restored.build_preferences_for_tests().palette_recent,
+            restored.palette_recent
+        );
+        restored.reset_saved_preferences();
+        assert!(restored.palette_recent.is_empty());
+    }
+
+    #[test]
+    fn command_palette_scales_to_large_ranked_lists_without_blocking() {
+        let mut state = State::demo_scene("empty");
+        state.sessions = (0..500)
+            .map(|index| SessionRow {
+                id: format!("s-{index}"),
+                title: format!("Session {index}"),
+                preview: format!("Project preview {index}"),
+                ..SessionRow::default()
+            })
+            .collect();
+        state.command_palette_query = TextEdit::new("session 499");
+        state.command_palette_query_changed();
+        let started = std::time::Instant::now();
+        let matches = state.palette_matches();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "fuzzy scoring large list took {elapsed:?}"
+        );
+        assert!(matches.iter().any(|item| item.id == "session.open:s-499"));
+        assert!(matches.len() < 40);
+        state.command_palette_query = TextEdit::new("");
+        let started = std::time::Instant::now();
+        let all = state.palette_matches();
+        let elapsed = started.elapsed();
+        assert!(all.len() >= 500, "all palette entries should be listed");
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "empty query took {elapsed:?}"
+        );
     }
 
     #[test]

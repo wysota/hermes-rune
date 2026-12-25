@@ -904,6 +904,40 @@ fn command_palette_dynamic_session_project_connection_results_render_and_act() {
 }
 
 #[test]
+fn command_palette_recent_section_and_model_action_render() {
+    let mut state = State::demo_scene("empty");
+    state
+        .palette_recent
+        .insert("default".to_owned(), vec!["cmd.new_chat".to_owned()]);
+    state.open_command_palette();
+    let mut rt = runtime(state, true);
+    rt.on_key = Some(crate::on_key);
+    assert!(rt.find("palette-category-recent-0").is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|element| { element.text.as_deref().is_some_and(|text| text == "RECENT") })
+    );
+    assert!(rt.find("palette-count").is_some());
+    // The model picker command is available and opens the existing picker.
+    rt.update(|state, tx| {
+        state.command_palette_query = rune::TextEdit::new("change model");
+        state.command_palette_query_changed();
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    let index = rt
+        .state
+        .palette_matches()
+        .iter()
+        .position(|item| item.id == "cmd.open_model_picker")
+        .expect("model command");
+    click(&mut rt, &format!("palette-item-{index}"));
+    assert!(rt.state.model_picker_open);
+    assert!(!rt.state.command_palette_open);
+}
+
+#[test]
 fn command_palette_scene_renders_in_both_themes_and_activation_happens_once() {
     for dark in [true, false] {
         let rt = runtime(State::demo_scene("palette"), dark);

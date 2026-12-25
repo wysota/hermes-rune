@@ -134,6 +134,9 @@ pub struct Preferences {
     /// Per-profile pinned session ids (opaque ids only; ordered by pin priority).
     #[serde(default)]
     pub pinned_sessions: BTreeMap<String, Vec<String>>,
+    /// Per-profile recent command-palette static command ids (safe metadata only, max 8).
+    #[serde(default)]
+    pub palette_recent: BTreeMap<String, Vec<String>>,
 }
 
 pub fn default_auto_check() -> bool {
@@ -176,6 +179,7 @@ impl Default for Preferences {
             connections: Vec::new(),
             active_connection: None,
             pinned_sessions: BTreeMap::new(),
+            palette_recent: BTreeMap::new(),
         }
     }
 }
@@ -221,6 +225,7 @@ impl Preferences {
             connections: Vec::new(),
             active_connection: None,
             pinned_sessions: BTreeMap::new(),
+            palette_recent: BTreeMap::new(),
         }
     }
 }

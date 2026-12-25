@@ -364,6 +364,7 @@ fn main() {
             ("signin", |s| *s = State::demo_scene("signin")),
             ("disconnected", |s| *s = State::demo_scene("disconnected")),
             ("palette", |s| *s = State::demo_scene("palette")),
+            ("palette-light", |s| *s = State::demo_scene("palette-light")),
         ],
         on_key: Some(on_key),
         ..AppSpec::new(
