@@ -10263,6 +10263,31 @@ impl State {
         self.error = None;
     }
 
+    /// Reorder one pinned session within the active profile (`delta` -1 = up, +1 = down).
+    pub fn move_pinned_session(&mut self, id: &str, delta: isize) {
+        let id = id.trim();
+        if id.is_empty() || delta == 0 {
+            return;
+        }
+        let profile = self.profile.clone();
+        let Some(ids) = self.pinned_sessions.get_mut(&profile) else {
+            return;
+        };
+        let Some(index) = ids.iter().position(|existing| existing == id) else {
+            return;
+        };
+        let target =
+            (index as isize + delta).clamp(0, ids.len().saturating_sub(1) as isize) as usize;
+        if target == index {
+            return;
+        }
+        let moved = ids.remove(index);
+        ids.insert(target, moved);
+        self.persist_preferences();
+        self.note = Some("Pin order updated.".to_owned());
+        self.error = None;
+    }
+
     fn forget_pinned_session(&mut self, id: &str) {
         let profile = self.profile.clone();
         let mut changed = false;
@@ -24864,5 +24889,42 @@ mod tests {
                 .iter()
                 .any(|entry| entry.text.contains("Clarify: Which environment? — prod"))
         );
+    }
+
+    #[test]
+    fn pinned_session_order_can_move_up_down_and_persist() {
+        let mut state = State::demo_scene("empty");
+        state.sessions = ["s-a", "s-b", "s-c"]
+            .into_iter()
+            .map(|id| SessionRow {
+                id: id.to_owned(),
+                title: id.to_owned(),
+                ..SessionRow::default()
+            })
+            .collect();
+        state.set_session_pinned("s-a", true);
+        state.set_session_pinned("s-b", true);
+        state.set_session_pinned("s-c", true);
+        let ids = |s: &State| -> Vec<String> {
+            s.visible_sessions()
+                .into_iter()
+                .map(|row| row.id.clone())
+                .collect()
+        };
+        assert_eq!(ids(&state), ["s-a", "s-b", "s-c"]);
+        state.move_pinned_session("s-c", -1);
+        assert_eq!(ids(&state), ["s-a", "s-c", "s-b"]);
+        assert_eq!(
+            state.build_preferences_for_tests().pinned_sessions["default"],
+            ["s-a", "s-c", "s-b"]
+        );
+        state.move_pinned_session("s-a", 1);
+        assert_eq!(ids(&state), ["s-c", "s-a", "s-b"]);
+        // Edge moves are no-ops; stale ids do nothing.
+        state.move_pinned_session("s-c", -1);
+        state.move_pinned_session("s-b", 1);
+        state.move_pinned_session("missing", 1);
+        assert_eq!(ids(&state), ["s-c", "s-a", "s-b"]);
+        assert_eq!(state.note.as_deref(), Some("Pin order updated."));
     }
 }

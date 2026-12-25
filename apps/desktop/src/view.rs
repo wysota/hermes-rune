@@ -2783,6 +2783,8 @@ fn session_menu(state: &State, p: &Palette) -> El {
     };
     let id = session.id.clone();
     let pin_id = session.id.clone();
+    let pin_up_id = session.id.clone();
+    let pin_down_id = session.id.clone();
     let pinned = state.is_session_pinned(&session.id);
     let pin_label = if pinned { "Unpin" } else { "Pin" };
     let export_name = state.suggested_export_filename();
@@ -2809,7 +2811,7 @@ fn session_menu(state: &State, p: &Palette) -> El {
                     .color(if danger { p.danger } else { p.text }),
             )
     };
-    col()
+    let mut menu = col()
         .key("session-menu-popup")
         .role("dialog")
         .label(format!("Actions for {}", session.display_title()))
@@ -2845,68 +2847,87 @@ fn session_menu(state: &State, p: &Palette) -> El {
                 s.close_session_menu();
                 s.set_session_pinned(&pin_id, !pinned);
             }),
-        )
-        .child(
-            menu_row("session-menu-branch", "Branch", false).on_press(|s: &mut State| {
+        );
+    if pinned {
+        menu = menu
+            .child(
+                menu_row("session-menu-pin-up", "Move pin up", false).on_press(
+                    move |s: &mut State| {
+                        s.close_session_menu();
+                        s.move_pinned_session(&pin_up_id, -1);
+                    },
+                ),
+            )
+            .child(
+                menu_row("session-menu-pin-down", "Move pin down", false).on_press(
+                    move |s: &mut State| {
+                        s.close_session_menu();
+                        s.move_pinned_session(&pin_down_id, 1);
+                    },
+                ),
+            );
+    }
+    menu.child(
+        menu_row("session-menu-branch", "Branch", false).on_press(|s: &mut State| {
+            s.close_session_menu();
+            s.branch_current();
+        }),
+    )
+    .child(
+        menu_row("session-menu-compact", "Compact", false).on_press(|s: &mut State| {
+            s.close_session_menu();
+            s.compress_current(None);
+        }),
+    )
+    .child(
+        menu_row("session-menu-copy-id", "Copy ID", false)
+            .on_press(move |_: &mut State, tx: &mut rune::Tx| tx.copy(&id)),
+    )
+    .child(
+        menu_row("session-menu-copy-transcript", "Copy transcript", false).on_press(
+            move |s: &mut State, tx: &mut rune::Tx| {
                 s.close_session_menu();
-                s.branch_current();
-            }),
-        )
-        .child(
-            menu_row("session-menu-compact", "Compact", false).on_press(|s: &mut State| {
+                tx.copy(&transcript_markdown);
+            },
+        ),
+    )
+    .child(
+        menu_row("session-menu-export", "Export transcript…", false).on_press(
+            move |s: &mut State, tx: &mut rune::Tx| {
                 s.close_session_menu();
-                s.compress_current(None);
-            }),
-        )
-        .child(
-            menu_row("session-menu-copy-id", "Copy ID", false)
-                .on_press(move |_: &mut State, tx: &mut rune::Tx| tx.copy(&id)),
-        )
-        .child(
-            menu_row("session-menu-copy-transcript", "Copy transcript", false).on_press(
-                move |s: &mut State, tx: &mut rune::Tx| {
-                    s.close_session_menu();
-                    tx.copy(&transcript_markdown);
-                },
-            ),
-        )
-        .child(
-            menu_row("session-menu-export", "Export transcript…", false).on_press(
-                move |s: &mut State, tx: &mut rune::Tx| {
-                    s.close_session_menu();
-                    let options = FileDialogOptions {
-                        title: "Export transcript".into(),
-                        file_name: Some(export_name.clone()),
-                        confirm_label: Some("Export".into()),
-                        ..Default::default()
-                    };
-                    tx.save_file(options, move |s: &mut State, result, tx| match result {
-                        Ok(Some(path)) => {
-                            s.export_session_to_path(&path);
-                            tx.instant();
-                        }
-                        Ok(None) => {}
-                        Err(error) => {
-                            s.error = Some(format!("Export dialog unavailable: {error}"));
-                            tx.instant();
-                        }
-                    });
-                },
-            ),
-        )
-        .child(el().w_full().h(1.0).fill(p.border_soft).my(4.0))
-        .child(
-            menu_row("session-menu-archive", "Archive", false).on_press(|s: &mut State| {
-                s.close_session_menu();
-                s.archive_current();
-            }),
-        )
-        .child(
-            menu_row("session-menu-delete", "Delete", true).on_press(|s: &mut State| {
-                s.close_session_menu();
-                s.request_delete_current();
-            }),
-        )
+                let options = FileDialogOptions {
+                    title: "Export transcript".into(),
+                    file_name: Some(export_name.clone()),
+                    confirm_label: Some("Export".into()),
+                    ..Default::default()
+                };
+                tx.save_file(options, move |s: &mut State, result, tx| match result {
+                    Ok(Some(path)) => {
+                        s.export_session_to_path(&path);
+                        tx.instant();
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        s.error = Some(format!("Export dialog unavailable: {error}"));
+                        tx.instant();
+                    }
+                });
+            },
+        ),
+    )
+    .child(el().w_full().h(1.0).fill(p.border_soft).my(4.0))
+    .child(
+        menu_row("session-menu-archive", "Archive", false).on_press(|s: &mut State| {
+            s.close_session_menu();
+            s.archive_current();
+        }),
+    )
+    .child(
+        menu_row("session-menu-delete", "Delete", true).on_press(|s: &mut State| {
+            s.close_session_menu();
+            s.request_delete_current();
+        }),
+    )
 }
 
 fn connection_footer(state: &State, p: &Palette) -> El {

@@ -46,6 +46,9 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Pinned session ordering: the session menu exposes **Move pin up** / **Move pin down** for
+  pinned chats, persisting the per-profile pin order with edge/stale-id safety and headless UI
+  coverage.
 - Structured server-request cards: `theme.pick` accent/layout choices and `setup_beat`
   `card.options` render selectable buttons in the generic card and answer with the exact
   `ThemePickResult` / `SetupBeatResult` shapes; legacy `clarify` server requests open the existing

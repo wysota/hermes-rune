@@ -6220,3 +6220,45 @@ fn server_request_option_card_selects_an_option_and_submits() {
     assert!(rt.state.pending_server_request.is_none());
     assert!(rt.state.server_request_choice.is_none());
 }
+
+#[test]
+fn pinned_session_menu_moves_pin_up_and_down() {
+    let mut state = State::demo_scene("empty");
+    state.set_session_pinned("demo-rust", true);
+    state.set_session_pinned("demo-audit", true);
+    state.selected = Some("demo-audit".to_owned());
+    state.session_menu_open = true;
+    let mut rt = runtime(state, true);
+    assert_eq!(
+        rt.state
+            .visible_sessions()
+            .iter()
+            .take(2)
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        ["demo-rust", "demo-audit"]
+    );
+    assert!(rt.find("session-menu-pin-up").is_some());
+    assert!(rt.find("session-menu-pin-down").is_some());
+    click(&mut rt, "session-menu-pin-up");
+    assert_eq!(
+        rt.state
+            .visible_sessions()
+            .iter()
+            .take(2)
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        ["demo-audit", "demo-rust"]
+    );
+    click(&mut rt, "session-menu-button");
+    click(&mut rt, "session-menu-pin-down");
+    assert_eq!(
+        rt.state
+            .visible_sessions()
+            .iter()
+            .take(2)
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        ["demo-rust", "demo-audit"]
+    );
+}
