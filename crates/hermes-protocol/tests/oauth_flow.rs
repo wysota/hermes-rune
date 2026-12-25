@@ -1074,3 +1074,44 @@ fn device_flow_maps_terminal_poll_errors_to_clear_auth_failures() {
         server.join().expect("mock server");
     }
 }
+
+#[test]
+fn device_flow_wait_cancels_promptly_during_a_long_poll_interval() {
+    let (base, requests, server) = spawn_mock(1, |_request| {
+        MockResponse::json(400, r#"{"error":"authorization_pending"}"#)
+    });
+    let device = hermes_protocol::DeviceCodeResponse {
+        device_code: "device-wait-cancel".to_owned(),
+        user_code: "CODE".to_owned(),
+        verification_uri: "https://portal.example/device".to_owned(),
+        verification_uri_complete: None,
+        expires_in: 600,
+        interval: 60,
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_setter = cancel.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(120));
+        cancel_setter.store(true, Ordering::SeqCst);
+    });
+    let started = std::time::Instant::now();
+    let error = hermes_protocol::wait_for_device_token(
+        &base,
+        "client",
+        &device,
+        std::iter::empty::<(String, String)>(),
+        Some(&cancel),
+    )
+    .expect_err("cancelled wait must fail");
+    assert!(
+        error.to_string().contains("cancelled"),
+        "unexpected error: {error}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "cancellation should not wait for the 60s interval: {:?}",
+        started.elapsed()
+    );
+    server.join().expect("mock server");
+    assert_eq!(requests.lock().expect("lock").len(), 1);
+}

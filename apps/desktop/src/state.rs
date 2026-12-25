@@ -37,22 +37,22 @@ use hermes_protocol::requests::{
 };
 use hermes_protocol::{
     AdmissionStatus, ApprovalRequest, AttachedImageResult, AuthProvider, ClarifyPrompt,
-    ClarifyQuestion, ClientIdentity, CommandsCatalogResult, CompleteSlashResult, CompletionItem,
-    CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse, ConfigSetReceipt,
-    ConnectionRegistry, ContextBreakdownResult, DEFAULT_LOGIN_TIMEOUT, DetachedHold, Endpoint,
-    Entry, FileAttachResult, GatewayClient, GatewayEvent, LocalGatewayAccess, LoopbackError,
-    McpServerEntry, ModelCapabilities, ModelMutationReceipt, ModelOptionsResult, ModelProvider,
-    Notice, ProfileModelPin, ProfileRow, ProfilesConfigureResult, ProfilesCreateResult,
-    ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
-    PromptHistoryListResult, PromptReceiptResult, PromptRecheckDetachedHoldResult,
-    PromptSubmitResult, ProtocolError, RemoteAuthInfo, RollbackCheckpoint, RollbackDiffResult,
-    RollbackListResult, RollbackRestoreResult, RollbackSessionDiffResult, ServerRequestCard,
-    SessionAccountUsage, SessionActiveItem, SessionActiveListResult, SessionCompressResult,
-    SessionControlReadResult, SessionControlResult, SessionControlSnapshot,
-    SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult, SessionExportResult,
-    SessionInfoLite, SessionInfoResult, SessionListResult, SessionMessagesResult,
-    SessionResumeResult, SessionRow, SessionSearchHit, SessionSearchResult, SessionStats,
-    SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry, SlashExecResult,
+    ClarifyQuestion, ClientIdentity, CloudAuthRegion, CommandsCatalogResult, CompleteSlashResult,
+    CompletionItem, CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse,
+    ConfigSetReceipt, ConnectionRegistry, ContextBreakdownResult, DEFAULT_LOGIN_TIMEOUT,
+    DetachedHold, Endpoint, Entry, FileAttachResult, GatewayClient, GatewayEvent,
+    LocalGatewayAccess, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
+    ModelOptionsResult, ModelProvider, Notice, ProfileModelPin, ProfileRow,
+    ProfilesConfigureResult, ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult,
+    ProfilesListResult, ProfilesSetAssetResult, PromptHistoryListResult, PromptReceiptResult,
+    PromptRecheckDetachedHoldResult, PromptSubmitResult, ProtocolError, RemoteAuthInfo,
+    RollbackCheckpoint, RollbackDiffResult, RollbackListResult, RollbackRestoreResult,
+    RollbackSessionDiffResult, ServerRequestCard, SessionAccountUsage, SessionActiveItem,
+    SessionActiveListResult, SessionCompressResult, SessionControlReadResult, SessionControlResult,
+    SessionControlSnapshot, SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult,
+    SessionExportResult, SessionInfoLite, SessionInfoResult, SessionListResult,
+    SessionMessagesResult, SessionResumeResult, SessionRow, SessionSearchHit, SessionSearchResult,
+    SessionStats, SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry, SlashExecResult,
     SubagentInterruptResult, SubagentListResult, SubagentSteerResult, SubagentTailResult, Timeline,
     ToolsetEntry, base64_data_url, decode_data_url, encode_base64, encode_path_segment,
     flatten_project_sessions, import_hermes_session_with_headers, is_supported_server_request,
@@ -573,6 +573,8 @@ pub struct SignInState {
     pub oauth_cancel: Option<Arc<AtomicBool>>,
     /// Active RFC 8628 device-code login (user code + verification URL).
     pub device_login: Option<hermes_protocol::DeviceCodeResponse>,
+    /// Selected device-flow endpoint region (`gateway` or `nous_portal`).
+    pub cloud_region: String,
     /// True when this card is asking to re-authenticate an expired remote session rather than
     /// starting a fresh connection.
     pub reauth: bool,
@@ -601,6 +603,7 @@ impl SignInState {
             oauth_url: None,
             oauth_cancel: None,
             device_login: None,
+            cloud_region: "gateway".to_owned(),
             reauth: false,
             reauth_message: None,
             error: None,
@@ -1168,6 +1171,7 @@ pub struct State {
     pub backup_encrypted: bool,
     pub plugins_enabled: bool,
     pub usage_alerts: bool,
+    pub cloud_region: String,
     demo_agent_souls: HashMap<String, String>,
     pub avatar_photos: crate::media::MediaStore,
     // ── model / provider picker ─────────────────────────────────────────────────────────────
@@ -1514,6 +1518,7 @@ impl State {
             backup_encrypted: true,
             plugins_enabled: true,
             usage_alerts: true,
+            cloud_region: "gateway".to_owned(),
             demo_agent_souls: HashMap::new(),
             avatar_photos: crate::media::MediaStore::default(),
             model_providers: Vec::new(),
@@ -1896,6 +1901,7 @@ impl State {
         self.backup_encrypted = prefs.backup_encrypted;
         self.plugins_enabled = prefs.plugins_enabled;
         self.usage_alerts = prefs.usage_alerts;
+        self.cloud_region = CloudAuthRegion::parse(&prefs.cloud_region).id().to_owned();
         self.updater.set_auto_check_pref(prefs.auto_check);
     }
 
@@ -1921,6 +1927,7 @@ impl State {
         prefs.backup_encrypted = self.backup_encrypted;
         prefs.plugins_enabled = self.plugins_enabled;
         prefs.usage_alerts = self.usage_alerts;
+        prefs.cloud_region = self.cloud_region.clone();
         let _ = crate::preferences::save(&prefs);
     }
 
@@ -2450,6 +2457,25 @@ impl State {
 
     pub fn set_usage_alerts(&mut self, enabled: bool) {
         self.usage_alerts = enabled;
+        self.persist_preferences();
+    }
+
+    /// Select the cloud/portal endpoint used by device-code sign-in and persist only its safe id.
+    pub fn set_signin_cloud_region(&mut self, region: &str) {
+        if self
+            .sign_in
+            .as_ref()
+            .is_some_and(|sign_in| sign_in.submitting)
+        {
+            return;
+        }
+        let id = CloudAuthRegion::parse(region).id().to_owned();
+        self.cloud_region = id.clone();
+        if let Some(sign_in) = self.sign_in.as_mut() {
+            sign_in.cloud_region = id;
+            sign_in.device_login = None;
+            sign_in.error = None;
+        }
         self.persist_preferences();
     }
 
@@ -6084,6 +6110,7 @@ impl State {
                                         auth_flows,
                                     );
                                     sign_in.headers = sign_in_headers;
+                                    sign_in.cloud_region = s.cloud_region.clone();
                                     s.sign_in = Some(sign_in);
                                     // Keep a clear error for truly unsupported browser-only gateways.
                                     if oauth_only && s.sign_in.as_ref().is_some_and(|f| !f.supports_native_oauth()) {
@@ -6371,6 +6398,7 @@ impl State {
         sign_in.reauth = true;
         sign_in.reauth_message = Some(message);
         sign_in.headers = self.endpoint_headers();
+        sign_in.cloud_region = self.cloud_region.clone();
         self.sign_in = Some(sign_in);
     }
 
@@ -7123,11 +7151,9 @@ impl State {
         };
         let url = sign_in.url.clone();
         let headers = sign_in.headers.clone();
-        let client_id = if sign_in.provider.trim().is_empty() {
-            "hermes-desktop".to_owned()
-        } else {
-            sign_in.provider.clone()
-        };
+        let region = CloudAuthRegion::parse(&sign_in.cloud_region);
+        let endpoint_url = region.base_url(&url);
+        let client_id = region.client_id(&sign_in.provider);
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_for_worker = cancel.clone();
         if let Some(sign_in) = self.sign_in.as_mut() {
@@ -7147,7 +7173,7 @@ impl State {
                 .map(|(k, v)| (k.clone(), v.clone()))
                 .collect();
             let device = match hermes_protocol::request_device_code(
-                &url,
+                &endpoint_url,
                 &client_id,
                 None,
                 headers_vec.iter().cloned(),
@@ -7190,7 +7216,7 @@ impl State {
                 tx.instant();
             });
             let tokens = hermes_protocol::wait_for_device_token(
-                &url,
+                &endpoint_url,
                 &client_id,
                 &device,
                 headers_vec.iter().cloned(),
@@ -7198,7 +7224,7 @@ impl State {
             );
             let outcome = tokens.and_then(|tokens| {
                 let session = hermes_protocol::oauth_session_from_tokens_with_headers(
-                    &url,
+                    &endpoint_url,
                     tokens,
                     headers_vec.iter().cloned(),
                 )?;
@@ -16258,6 +16284,29 @@ mod tests {
         state.sign_in.as_mut().unwrap().oauth_cancel = Some(second.clone());
         assert!(!oauth_attempt_current(&state, generation, &first));
         assert!(oauth_attempt_current(&state, generation, &second));
+    }
+
+    #[test]
+    fn cloud_region_preference_normalizes_and_updates_open_signin() {
+        let mut state = State::demo_scene("signin-oauth");
+        state.set_signin_cloud_region("nous-portal");
+        assert_eq!(state.cloud_region, "nous_portal");
+        assert_eq!(state.sign_in.as_ref().unwrap().cloud_region, "nous_portal");
+        state.set_signin_cloud_region("bogus");
+        assert_eq!(state.cloud_region, "gateway");
+        assert_eq!(state.sign_in.as_ref().unwrap().cloud_region, "gateway");
+        state.apply_preferences(crate::preferences::Preferences {
+            cloud_region: "nous_portal".to_owned(),
+            ..crate::preferences::Preferences::default()
+        });
+        assert_eq!(state.cloud_region, "nous_portal");
+
+        // An in-flight device login cannot silently switch endpoints.
+        let mut busy = State::demo_scene("signin-oauth");
+        busy.sign_in.as_mut().unwrap().submitting = true;
+        busy.set_signin_cloud_region("nous_portal");
+        assert_eq!(busy.cloud_region, "gateway");
+        assert_eq!(busy.sign_in.as_ref().unwrap().cloud_region, "gateway");
     }
 
     #[test]

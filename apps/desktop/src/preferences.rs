@@ -65,6 +65,8 @@ pub struct Preferences {
     pub plugins_enabled: bool,
     #[serde(default = "default_true")]
     pub usage_alerts: bool,
+    #[serde(default = "default_cloud_region")]
+    pub cloud_region: String,
 }
 
 pub fn default_auto_check() -> bool {
@@ -77,6 +79,10 @@ fn default_true() -> bool {
 
 fn default_locale() -> String {
     "system".to_owned()
+}
+
+fn default_cloud_region() -> String {
+    "gateway".to_owned()
 }
 
 impl Default for Preferences {
@@ -97,6 +103,7 @@ impl Default for Preferences {
             backup_encrypted: true,
             plugins_enabled: true,
             usage_alerts: true,
+            cloud_region: default_cloud_region(),
         }
     }
 }
@@ -136,6 +143,7 @@ impl Preferences {
             backup_encrypted: true,
             plugins_enabled: true,
             usage_alerts: true,
+            cloud_region: default_cloud_region(),
         }
     }
 }

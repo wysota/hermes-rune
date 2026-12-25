@@ -72,9 +72,10 @@ pub use model::{
     count_tree_sessions, flatten_project_sessions,
 };
 pub use oauth::{
-    DEFAULT_LOGIN_TIMEOUT, DeviceCodeResponse, DevicePoll, LoopbackError, NATIVE_FLOW_ID,
-    NativeAuthorizeLaunch, NativeAuthorizeParams, NativeLoginCallback, PendingNativeLogin,
-    PkcePair, build_native_authorize_url, exchange_native_code, exchange_native_code_with_headers,
+    CloudAuthRegion, DEFAULT_DEVICE_CLIENT_ID, DEFAULT_LOGIN_TIMEOUT, DeviceCodeResponse,
+    DevicePoll, LoopbackError, NATIVE_FLOW_ID, NOUS_PORTAL_BASE_URL, NativeAuthorizeLaunch,
+    NativeAuthorizeParams, NativeLoginCallback, PendingNativeLogin, PkcePair,
+    build_native_authorize_url, exchange_native_code, exchange_native_code_with_headers,
     generate_pkce_pair, generate_state, native_refresh_url, native_token_url, open_browser,
     parse_loopback_callback, parse_token_response, poll_device_token, refresh_native_tokens,
     refresh_native_tokens_with_headers, request_device_code, resolve_native_authorize_url,

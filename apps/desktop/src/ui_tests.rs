@@ -451,15 +451,34 @@ fn device_code_signin_card_renders_code_link_and_cancel() {
         expires_in: 600,
         interval: 2,
     });
-    let rt = runtime(state, true);
+    let mut rt = runtime(state, true);
     assert!(rt.find("signin-device").is_some());
     assert!(rt.find("signin-device-waiting").is_some());
     assert!(rt.find("signin-device-code").is_some());
     assert!(rt.find("signin-device-url").is_some());
+    assert!(rt.find("signin-cloud-region").is_some());
+    assert!(rt.find("signin-cloud-region-gateway").is_some());
+    assert!(rt.find("signin-cloud-region-portal").is_some());
     assert!(
         rt.elements()
             .iter()
             .any(|element| element.text.as_deref() == Some("ABCD-EFGH"))
+    );
+    click(&mut rt, "signin-cloud-region-portal");
+    assert_eq!(rt.state.cloud_region, "nous_portal");
+    assert_eq!(
+        rt.state.sign_in.as_ref().unwrap().cloud_region,
+        "nous_portal"
+    );
+    // Switching region clears an in-flight device code card.
+    assert!(
+        rt.elements().iter().any(|element| {
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("portal.nousresearch.com"))
+        }),
+        "endpoint hint should show the selected Portal URL"
     );
 }
 

@@ -820,6 +820,68 @@ pub fn exchange_native_code_with_headers(
     exchange_native_code(base_url, code, code_verifier, headers)
 }
 
+/// Built-in cloud/portal endpoint selection for device-code sign-in.
+pub const NOUS_PORTAL_BASE_URL: &str = "https://portal.nousresearch.com";
+/// Upstream Hermes CLI client id accepted by Nous Portal's device flow.
+pub const DEFAULT_DEVICE_CLIENT_ID: &str = "hermes-cli";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloudAuthRegion {
+    /// Use the gateway currently attached/configured for this sign-in card.
+    Gateway,
+    /// Use the hosted Nous Portal endpoint.
+    NousPortal,
+}
+
+impl CloudAuthRegion {
+    pub const ALL: [Self; 2] = [Self::Gateway, Self::NousPortal];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Gateway => "gateway",
+            Self::NousPortal => "nous_portal",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Gateway => "Gateway",
+            Self::NousPortal => "Nous Portal",
+        }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "nous_portal" | "nous-portal" | "portal" | "nous" => Self::NousPortal,
+            _ => Self::Gateway,
+        }
+    }
+
+    /// Base URL for `/api/oauth/device/code` and `/api/oauth/token`.
+    pub fn base_url(self, gateway_url: &str) -> String {
+        match self {
+            Self::Gateway => gateway_url.trim().trim_end_matches('/').to_owned(),
+            Self::NousPortal => NOUS_PORTAL_BASE_URL.to_owned(),
+        }
+    }
+
+    /// Client id sent to the device-code and token endpoints. The Portal default matches
+    /// upstream Hermes (`hermes-cli`); gateway/custom providers keep their advertised name.
+    pub fn client_id(self, provider: &str) -> String {
+        match self {
+            Self::NousPortal => DEFAULT_DEVICE_CLIENT_ID.to_owned(),
+            Self::Gateway => {
+                let provider = provider.trim();
+                if provider.is_empty() {
+                    DEFAULT_DEVICE_CLIENT_ID.to_owned()
+                } else {
+                    provider.to_owned()
+                }
+            }
+        }
+    }
+}
+
 /// RFC 8628 device authorization response (`POST /api/oauth/device/code` or compatible portal).
 #[derive(Clone, PartialEq, Eq)]
 pub struct DeviceCodeResponse {
@@ -1117,7 +1179,19 @@ pub fn wait_for_device_token(
                 "Device sign-in timed out; start sign-in again.".to_owned(),
             ));
         }
-        std::thread::sleep(interval.min(remaining));
+        // Sleep in short slices so cancellation takes effect promptly even when the provider
+        // asks for a long polling interval.
+        let wake_at = Instant::now() + interval.min(remaining);
+        loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+                return Err(ProtocolError::Auth("Device sign-in cancelled.".to_owned()));
+            }
+            let now = Instant::now();
+            if now >= wake_at {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50).min(wake_at - now));
+        }
     }
 }
 
@@ -1305,6 +1379,32 @@ mod tests {
         assert_eq!(
             parse_loopback_callback("/callback?code=abc", "good"),
             Err(LoopbackError::StateMismatch)
+        );
+    }
+
+    #[test]
+    fn cloud_auth_regions_resolve_gateway_and_portal_endpoints() {
+        assert_eq!(
+            CloudAuthRegion::parse("portal"),
+            CloudAuthRegion::NousPortal
+        );
+        assert_eq!(CloudAuthRegion::parse("unknown"), CloudAuthRegion::Gateway);
+        assert_eq!(
+            CloudAuthRegion::NousPortal.base_url("https://gateway.example/hermes"),
+            NOUS_PORTAL_BASE_URL
+        );
+        assert_eq!(
+            CloudAuthRegion::Gateway.base_url("https://gateway.example/hermes/"),
+            "https://gateway.example/hermes"
+        );
+        assert_eq!(
+            CloudAuthRegion::NousPortal.client_id("nous"),
+            DEFAULT_DEVICE_CLIENT_ID
+        );
+        assert_eq!(CloudAuthRegion::Gateway.client_id("nous"), "nous");
+        assert_eq!(
+            CloudAuthRegion::Gateway.client_id("  "),
+            DEFAULT_DEVICE_CLIENT_ID
         );
     }
 

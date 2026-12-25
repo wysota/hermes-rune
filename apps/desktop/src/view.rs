@@ -3898,6 +3898,40 @@ fn sign_in_view(sign_in: &SignInState, p: &Palette) -> El {
                 .child(oauth),
         );
 
+        let selected_region = hermes_protocol::CloudAuthRegion::parse(&sign_in.cloud_region);
+        let endpoint = selected_region.base_url(&sign_in.url);
+        card = card.child(
+            col()
+                .key("signin-cloud-region")
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text(format!("Device sign-in endpoint · {endpoint}"))
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text_faint),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .child(settings_choice_button(
+                            "signin-cloud-region-gateway",
+                            "Gateway",
+                            selected_region == hermes_protocol::CloudAuthRegion::Gateway,
+                            p,
+                            |s: &mut State| s.set_signin_cloud_region("gateway"),
+                        ))
+                        .child(settings_choice_button(
+                            "signin-cloud-region-portal",
+                            "Nous Portal",
+                            selected_region == hermes_protocol::CloudAuthRegion::NousPortal,
+                            p,
+                            |s: &mut State| s.set_signin_cloud_region("nous_portal"),
+                        )),
+                ),
+        );
         if !submitting && sign_in.supports_native_oauth() {
             card = card.child(
                 row().w_full().gap(8.0).child(
