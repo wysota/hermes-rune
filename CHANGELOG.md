@@ -18,9 +18,11 @@ GitHub and shown inside the app are extracted from the matching version section.
   rectangle instead of fixed y bounds, making deterministic interaction checks reliable.
 - Release workflow caches Rust build artifacts (`Swatinem/rust-cache`), disables incremental
   compilation, runs the workspace tests in one locked invocation and supports `workflow_dispatch`
-  `dry_run=true`. Measured for `v0.2.0-beta.1`: cold run `51814168390` 10m59s total (setup+tests
-  to Build release binary 4m55s); warm run `51815578521` 2m25s total (1m21s to Build release
-  binary), meeting the <3 min warm setup+test target.
+  `dry_run=true`. It now runs `test` and `build` in parallel jobs with separate cache keys and a
+  post-build `linux` packaging/publish job. Measured for `v0.2.0-beta.1` on 2026-12-25: cold run
+  `51823071222` 8m34s total (previously `51814168390` 10m59s), warm run `51824147682` 2m33s
+  (previously `51815578521` 2m25s), meeting the <3 min warm setup+test target. Cost: parallel
+  runner minutes and two `rust-cache` entries; `sccache` considered but not added.
 - Client-owned slash aliases (`/compress`, `/title`, `/fork`, `/new`, `/reset`) now route to the
   same local handlers and appear in the `/` completion popover, and `unsupported_command` refusals
   fall back to local handling for client-owned commands.
