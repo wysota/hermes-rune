@@ -9181,12 +9181,18 @@ impl State {
         (name, arg)
     }
 
-    /// Run a slash command: gateway `slash.exec` first (then `command.dispatch` on an older
-    /// gateway that lacks it), falling back to the client's local handlers when the gateway
-    /// answers method-not-found.
+    /// Run a slash command. Client-owned desktop commands (`/help`, `/undo`, `/retry`, `/branch`,
+    /// `/compact`, `/rename`, `/archive`, `/delete`) execute locally before any gateway RPC:
+    /// upstream Hermes gateway `slash.exec` refuses many of them for local sessions (`/branch`,
+    /// `/compact` (/compress), `/undo`, `/retry` are refused per the gateway command-parity
+    /// table) or runs a terminal-only handler with different semantics (`/help`). All other
+    /// commands go to gateway `slash.exec`, then `command.dispatch` on older gateways.
     fn run_slash_command(&mut self, command: &str) {
         if self.demo {
             self.handle_slash_command(command);
+            return;
+        }
+        if self.try_handle_local_slash_command(command) {
             return;
         }
         let (Some(runtime), Some(client), Some(handle)) = (
@@ -9194,9 +9200,7 @@ impl State {
             self.client.clone(),
             self.handle.clone(),
         ) else {
-            if self.is_local_slash_command(command) {
-                self.handle_slash_command(command);
-            } else if self.phase == Phase::Ready {
+            if self.phase == Phase::Ready {
                 self.error = Some(
                     "Gateway commands need an active conversation; open or start a chat first."
                         .to_owned(),
@@ -9240,14 +9244,10 @@ impl State {
                     }
                     Err(error) if error.is_method_not_found() => {
                         s.note = None;
-                        if s.is_local_slash_command(&retry_command) {
-                            s.handle_slash_command(&retry_command);
-                        } else {
-                            s.error = Some(format!(
-                                "This gateway does not support the `{}` command.",
-                                retry_command
-                            ));
-                        }
+                        s.error = Some(format!(
+                            "This gateway does not support the `{}` command.",
+                            retry_command
+                        ));
                     }
                     Err(error) => {
                         s.note = None;
@@ -9262,6 +9262,16 @@ impl State {
                 tx.instant();
             });
         });
+    }
+
+    /// Run a client-owned slash command locally and report whether it was handled. The
+    /// local-first decision is shared with `run_slash_command` and covered by state tests.
+    fn try_handle_local_slash_command(&mut self, command: &str) -> bool {
+        if !self.is_local_slash_command(command) {
+            return false;
+        }
+        self.handle_slash_command(command);
+        true
     }
 
     fn is_local_slash_command(&self, command: &str) -> bool {
@@ -19393,5 +19403,56 @@ mod tests {
         });
         assert!(state.pending_server_request.is_none());
         assert!(state.note.as_deref().unwrap_or("").contains("not active"));
+    }
+
+    #[test]
+    fn local_slash_commands_run_locally_before_gateway_exec() {
+        let mut state = State::new(Endpoint::default(), None);
+        state.demo = false;
+        state.phase = Phase::Ready;
+        for command in [
+            "/help",
+            "/undo",
+            "/retry",
+            "/branch",
+            "/compact focus",
+            "/rename New title",
+            "/archive",
+            "/delete",
+        ] {
+            assert!(
+                state.is_local_slash_command(command),
+                "expected client-owned command {command}"
+            );
+        }
+        assert!(!state.is_local_slash_command("/status"));
+        assert!(!state.is_local_slash_command("/model sonnet"));
+
+        // Local commands do not need a runtime/client/handle and run immediately.
+        state.run_slash_command("/help");
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Commands: /undo"),
+            "unexpected note: {:?}",
+            state.note
+        );
+        assert!(state.error.is_none());
+
+        // Gateway commands still require an active conversation when no transport exists.
+        state.note = None;
+        state.run_slash_command("/status");
+        assert!(
+            state
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Gateway commands need an active conversation"),
+            "unexpected error: {:?}",
+            state.error
+        );
+        assert!(state.note.is_none());
     }
 }
