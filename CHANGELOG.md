@@ -11,6 +11,8 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Fixed
 
+- Release workflow caches Rust build artifacts (`Swatinem/rust-cache`), disables incremental
+  compilation and runs the workspace tests in one locked invocation to shorten setup/test time.
 - Client-owned slash aliases (`/compress`, `/title`, `/fork`, `/new`, `/reset`) now route to the
   same local handlers as their canonical commands, matching upstream Desktop slash parity.
 - Right-sidebar session controls now expose the previously unwired actions: steer a live

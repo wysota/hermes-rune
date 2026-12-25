@@ -53,6 +53,13 @@ jobs:
           rustc --version
           cargo --version
 
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-linux
+          cache-on-failure: true
+          save-if: ${{ github.ref_type == 'tag' || github.ref == 'refs/heads/main' }}
+
       - name: Verify tag matches crate version
         id: meta
         run: |
@@ -91,10 +98,11 @@ jobs:
           cat "$notes_file"
 
       - name: Run tests and formatting check
+        env:
+          CARGO_INCREMENTAL: "0"
         run: |
           cargo fmt --all -- --check
-          cargo test -p hermes-protocol
-          cargo test -p hermes-rune
+          cargo test --workspace --locked
 
       - name: Build release binary
         run: |
