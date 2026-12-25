@@ -144,7 +144,6 @@ impl PaletteCategory {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteCommand {
     NewChat,
@@ -185,14 +184,14 @@ pub struct PaletteItem {
 
 impl PaletteItem {
     pub fn enabled(
-        id: &str,
-        title: &str,
+        id: impl Into<String>,
+        title: impl Into<String>,
         category: PaletteCategory,
         command: PaletteCommand,
     ) -> Self {
         Self {
-            id: id.to_owned(),
-            title: title.to_owned(),
+            id: id.into(),
+            title: title.into(),
             description: String::new(),
             category,
             keywords: Vec::new(),
@@ -223,7 +222,6 @@ impl PaletteItem {
         self
     }
 
-    #[allow(dead_code)]
     pub fn destructive(mut self) -> Self {
         self.destructive = true;
         self
@@ -244,7 +242,6 @@ impl PaletteItem {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PaletteEffect {
     None,

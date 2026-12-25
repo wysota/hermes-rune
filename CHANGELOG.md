@@ -69,7 +69,13 @@ GitHub and shown inside the app are extracted from the matching version section.
   reason while a turn is running), both sidebar toggles, transcript search, zoom in/out/reset,
   theme toggle and reconnect (disabled unless disconnected); every Settings section is reachable
   with bilingual English/Polish keywords and runs its existing `State` handler. Duplicate ids are
-  rejected and disabled actions keep an explicit reason.
+  rejected and disabled actions keep an explicit reason. Dynamic results come from the active
+  profile only: sessions (title/id/preview, opening switches chat), projects derived from session
+  working directories, profiles (switching preserves workspaces), and saved connections (metadata
+  only — never URLs, tokens or headers). Selected-session actions cover rename, branch, archive,
+  export, copy ID and delete (which routes through the existing destructive confirmation); a saved
+  token connection missing its in-memory token opens the connection editor with a clear message
+  instead of switching or showing secrets.
 - Sidebar multi-select mode (`Select sessions` → checkboxes/row toggle, select-all/clear and a
   selected count): bulk **Archive**, **Export** (combined Markdown file) and **Delete** actions.
   Delete requires an inline confirmation with the selected count; each session gets its own

@@ -809,6 +809,101 @@ fn command_palette_app_actions_filter_and_run_settings_and_show_disabled_reason(
 }
 
 #[test]
+fn command_palette_dynamic_session_project_connection_results_render_and_act() {
+    use hermes_protocol::SessionRow;
+
+    let mut state = State::demo_scene("empty");
+    state.sessions = ["s-alpha", "s-beta"]
+        .into_iter()
+        .map(|id| SessionRow {
+            id: id.to_owned(),
+            title: format!("Deploy {id}"),
+            cwd: Some(format!("/work/{id}")),
+            message_count: 2,
+            ..SessionRow::default()
+        })
+        .collect();
+    state.open_command_palette();
+    state.command_palette_query = rune::TextEdit::new("deploy s-alpha");
+    state.command_palette_query_changed();
+    let index = state
+        .palette_matches()
+        .iter()
+        .position(|item| item.id == "session.open:s-alpha")
+        .expect("session item");
+    let mut rt = runtime(state, true);
+    rt.on_key = Some(crate::on_key);
+    assert!(rt.find(&format!("palette-item-{index}")).is_some());
+    assert!(rt.elements().iter().any(|element| {
+        element
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("Deploy s-alpha"))
+    }));
+    click(&mut rt, &format!("palette-item-{index}"));
+    assert_eq!(rt.state.selected.as_deref(), Some("s-alpha"));
+    assert!(!rt.state.command_palette_open);
+
+    // Project entry opens a session in that project.
+    rt.update(|state, tx| {
+        state.open_command_palette();
+        state.command_palette_query = rune::TextEdit::new("project");
+        state.command_palette_query_changed();
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    let project_index = rt
+        .state
+        .palette_matches()
+        .iter()
+        .position(|item| item.id == "project.open:/work/s-beta")
+        .expect("project item");
+    click(&mut rt, &format!("palette-item-{project_index}"));
+    assert_eq!(rt.state.selected.as_deref(), Some("s-beta"));
+
+    // Connection entry without a token opens the editor with a clear, secret-free message.
+    let mut state = State::demo_scene("empty");
+    state
+        .saved_connections
+        .push(crate::preferences::SavedConnection {
+            id: "office".to_owned(),
+            label: "Office Gateway".to_owned(),
+            kind: "remote".to_owned(),
+            url: Some("https://office.example".to_owned()),
+            auth_mode: "token".to_owned(),
+            default_profile: None,
+        });
+    state.open_command_palette();
+    state.command_palette_query = rune::TextEdit::new("office");
+    state.command_palette_query_changed();
+    let index = state
+        .palette_matches()
+        .iter()
+        .position(|item| item.id == "connection.switch:office")
+        .expect("connection item");
+    let mut conn_rt = runtime(state, true);
+    conn_rt.on_key = Some(crate::on_key);
+    click(&mut conn_rt, &format!("palette-item-{index}"));
+    assert!(conn_rt.state.settings_open);
+    assert!(conn_rt.state.connection_dialog_open);
+    assert!(
+        conn_rt
+            .state
+            .connection_error
+            .as_deref()
+            .is_some_and(|error| error.contains("no token in memory"))
+    );
+    assert!(conn_rt.find("connection-dialog").is_some());
+    assert!(conn_rt.elements().iter().any(|element| {
+        element.role == "alert"
+            && element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("no token in memory"))
+    }));
+}
+
+#[test]
 fn command_palette_scene_renders_in_both_themes_and_activation_happens_once() {
     for dark in [true, false] {
         let rt = runtime(State::demo_scene("palette"), dark);

@@ -3977,14 +3977,249 @@ impl State {
             ]);
             items.push(
                 PaletteItem::enabled(
-                    &format!("settings.{id}"),
-                    &format!("Settings: {label}"),
+                    format!("settings.{id}"),
+                    format!("Settings: {label}"),
                     PaletteCategory::Settings,
                     PaletteCommand::OpenSettings(section),
                 )
                 .description(format!("Open Settings → {label}"))
                 .keywords(keywords),
             );
+        }
+
+        // Dynamic session entries from the active profile only.
+        for row in self.visible_sessions() {
+            let id = row.key().to_owned();
+            if id.is_empty() {
+                continue;
+            }
+            let title = row.display_title().to_owned();
+            let preview = clip(&row.preview, 100);
+            let selected = self.selected.as_deref() == Some(id.as_str());
+            let mut description = format!(
+                "{} · {} messages",
+                if selected {
+                    "Current session"
+                } else {
+                    "Open session"
+                },
+                row.message_count
+            );
+            if !preview.is_empty() {
+                description.push_str(&format!(" · {preview}"));
+            }
+            items.push(
+                PaletteItem::enabled(
+                    format!("session.open:{id}"),
+                    title,
+                    PaletteCategory::Sessions,
+                    PaletteCommand::OpenSession(id.clone()),
+                )
+                .description(description)
+                .keywords([
+                    "session".to_owned(),
+                    "sesja".to_owned(),
+                    "chat".to_owned(),
+                    "czat".to_owned(),
+                    id,
+                    row.source.clone(),
+                ]),
+            );
+        }
+        let selected_id = self.selected.clone();
+        let selected_title = selected_id
+            .as_deref()
+            .and_then(|id| self.sessions.iter().find(|row| row.id == id))
+            .map(|row| row.display_title().to_owned())
+            .unwrap_or_else(|| "current session".to_owned());
+        let has_selected = selected_id.is_some();
+        let busy_reason = "A turn is running on the current chat.";
+        let select_reason = "Select a chat session first.";
+        let selected_action = |id: &str,
+                               title: &str,
+                               description: &str,
+                               keywords: &[&str],
+                               command: PaletteCommand,
+                               allow_busy: bool| {
+            let mut item = PaletteItem::enabled(id, title, PaletteCategory::Sessions, command)
+                .description(description)
+                .keywords(keywords.iter().copied());
+            if !has_selected {
+                item = item.disabled(select_reason);
+            } else if self.busy && !allow_busy {
+                item = item.disabled(busy_reason);
+            }
+            item
+        };
+        items.push(selected_action(
+            "session.rename_selected",
+            "Rename current session",
+            &format!("Rename {selected_title}"),
+            &["rename", "title", "zmień", "nazwa", "sesja"],
+            PaletteCommand::RenameSelectedSession,
+            false,
+        ));
+        items.push(selected_action(
+            "session.branch_selected",
+            "Branch current session",
+            "Create an independent branch of the current chat",
+            &["branch", "fork", "rozgałęź", "kopia", "sesja"],
+            PaletteCommand::BranchSelectedSession,
+            false,
+        ));
+        items.push(selected_action(
+            "session.archive_selected",
+            "Archive current session",
+            "Move the current chat out of the active list",
+            &["archive", "archiwizuj", "usuń z listy", "sesja"],
+            PaletteCommand::ArchiveSelectedSession,
+            false,
+        ));
+        items.push(selected_action(
+            "session.export_selected",
+            "Export current session",
+            "Save the current transcript as Markdown",
+            &["export", "eksport", "markdown", "zapisz", "sesja"],
+            PaletteCommand::ExportSelectedSession,
+            true,
+        ));
+        items.push(selected_action(
+            "session.copy_selected_id",
+            "Copy current session ID",
+            &format!("Copy the id of {selected_title}"),
+            &["copy", "id", "kopiuj", "identyfikator", "sesja"],
+            PaletteCommand::CopySelectedSessionId,
+            true,
+        ));
+        items.push(
+            selected_action(
+                "session.delete_selected",
+                "Delete current session",
+                &format!("Delete {selected_title} permanently"),
+                &["delete", "remove", "usuń", "skasuj", "sesja"],
+                PaletteCommand::DeleteSelectedSession,
+                false,
+            )
+            .destructive(),
+        );
+
+        // Projects derived from active-profile session working directories.
+        let mut seen_projects = HashSet::new();
+        for row in &self.sessions {
+            let Some(cwd) = row
+                .cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|cwd| !cwd.is_empty())
+            else {
+                continue;
+            };
+            if !seen_projects.insert(cwd.to_owned()) {
+                continue;
+            }
+            let label = cwd
+                .trim_end_matches('/')
+                .rsplit('/')
+                .find(|part| !part.is_empty())
+                .unwrap_or(cwd)
+                .to_owned();
+            items.push(
+                PaletteItem::enabled(
+                    format!("project.open:{cwd}"),
+                    format!("Project: {label}"),
+                    PaletteCategory::Projects,
+                    PaletteCommand::OpenProject(cwd.to_owned()),
+                )
+                .description(format!("Open the most recent session in {cwd}"))
+                .keywords([
+                    "project".to_owned(),
+                    "projekt".to_owned(),
+                    "folder".to_owned(),
+                    "workspace".to_owned(),
+                    label,
+                    cwd.to_owned(),
+                ]),
+            );
+        }
+
+        // Profiles from the roster (or the current profile before the roster loads).
+        let mut profile_names: Vec<(String, String)> = self
+            .profiles
+            .iter()
+            .map(|profile| (profile.name.clone(), profile_label_for(profile).to_owned()))
+            .collect();
+        if profile_names.is_empty() && !self.profile.is_empty() {
+            profile_names.push((
+                self.profile.clone(),
+                self.profile_label_for_name(&self.profile),
+            ));
+        }
+        let mut seen_profiles = HashSet::new();
+        for (name, label) in profile_names {
+            if name.trim().is_empty() || !seen_profiles.insert(name.clone()) {
+                continue;
+            }
+            let mut item = PaletteItem::enabled(
+                format!("profile.switch:{name}"),
+                format!("Switch profile: {label}"),
+                PaletteCategory::Profiles,
+                PaletteCommand::SwitchProfile(name.clone()),
+            )
+            .description(format!("Profile {name} (workspace preserved)"))
+            .keywords([
+                "profile".to_owned(),
+                "profil".to_owned(),
+                "bot".to_owned(),
+                "agent".to_owned(),
+                name.clone(),
+                label,
+            ]);
+            if name == self.profile {
+                item = item.disabled("Already active profile.");
+            }
+            items.push(item);
+        }
+
+        // Saved connections: metadata only (never URLs, tokens or header values).
+        for saved in &self.saved_connections {
+            if saved.id.trim().is_empty() {
+                continue;
+            }
+            let label = if saved.label.trim().is_empty() {
+                saved.id.clone()
+            } else {
+                saved.label.clone()
+            };
+            let kind = if saved.kind == "local" {
+                "local"
+            } else {
+                "remote"
+            };
+            let auth = if saved.auth_mode.trim().is_empty() {
+                "token"
+            } else {
+                saved.auth_mode.trim()
+            };
+            let mut item = PaletteItem::enabled(
+                format!("connection.switch:{}", saved.id),
+                format!("Switch connection: {label}"),
+                PaletteCategory::Connections,
+                PaletteCommand::SwitchConnection(saved.id.clone()),
+            )
+            .description(format!("{kind} connection · {auth} auth"))
+            .keywords([
+                "connection".to_owned(),
+                "połączenie".to_owned(),
+                "gateway".to_owned(),
+                label,
+                kind.to_owned(),
+                auth.to_owned(),
+                saved.default_profile.clone().unwrap_or_default(),
+            ]);
+            if self.active_connection_id.as_deref() == Some(saved.id.as_str()) {
+                item = item.disabled("Already active connection.");
+            }
+            items.push(item);
         }
         items
     }
@@ -4134,7 +4369,107 @@ impl State {
                 self.set_settings_section(section);
                 PaletteEffect::Focus("settings-search".to_owned())
             }
-            _ => PaletteEffect::None,
+            PaletteCommand::OpenSession(id) => {
+                let known = self.sessions.iter().any(|row| row.id == id)
+                    || self.session_search_hits.iter().any(|row| row.id == id);
+                if known {
+                    self.select_session(&id);
+                } else {
+                    self.error = Some("That session is no longer available.".to_owned());
+                }
+                PaletteEffect::None
+            }
+            PaletteCommand::RenameSelectedSession => {
+                self.begin_rename_session();
+                if self.rename_open {
+                    PaletteEffect::Focus("session-rename-input".to_owned())
+                } else {
+                    PaletteEffect::None
+                }
+            }
+            PaletteCommand::BranchSelectedSession => {
+                self.branch_current();
+                PaletteEffect::None
+            }
+            PaletteCommand::ArchiveSelectedSession => {
+                self.archive_current();
+                PaletteEffect::None
+            }
+            PaletteCommand::ExportSelectedSession => {
+                if self.selected.is_some() || self.runtime_session.is_some() {
+                    PaletteEffect::ExportSelectedSession
+                } else {
+                    self.error = Some("Select a session to export.".to_owned());
+                    PaletteEffect::None
+                }
+            }
+            PaletteCommand::CopySelectedSessionId => match self.selected.clone() {
+                Some(id) => PaletteEffect::CopyText(id),
+                None => {
+                    self.error = Some("Select a session first.".to_owned());
+                    PaletteEffect::None
+                }
+            },
+            PaletteCommand::DeleteSelectedSession => {
+                self.request_delete_current();
+                PaletteEffect::None
+            }
+            PaletteCommand::OpenProject(cwd) => {
+                let session_id = self
+                    .sessions
+                    .iter()
+                    .find(|row| row.cwd.as_deref().map(str::trim) == Some(cwd.as_str()))
+                    .map(|row| row.id.clone());
+                match session_id {
+                    Some(id) => self.select_session(&id),
+                    None => {
+                        self.error = Some("No loaded session belongs to that project.".to_owned());
+                    }
+                }
+                PaletteEffect::None
+            }
+            PaletteCommand::SwitchProfile(name) => {
+                if name != self.profile {
+                    self.select_profile(&name);
+                }
+                PaletteEffect::None
+            }
+            PaletteCommand::SwitchConnection(id) => {
+                let Some(saved) = self
+                    .saved_connections
+                    .iter()
+                    .find(|saved| saved.id == id)
+                    .cloned()
+                else {
+                    self.error = Some("That saved connection no longer exists.".to_owned());
+                    return PaletteEffect::None;
+                };
+                let label = if saved.label.trim().is_empty() {
+                    saved.id.clone()
+                } else {
+                    saved.label.clone()
+                };
+                let token_auth =
+                    saved.kind != "local" && matches!(saved.auth_mode.trim(), "" | "token");
+                let token_present = self
+                    .connection_secrets
+                    .get(&id)
+                    .and_then(|secrets| secrets.token.as_deref())
+                    .is_some_and(|token| !token.trim().is_empty());
+                if token_auth && !token_present {
+                    self.settings_open = true;
+                    self.agents_open = false;
+                    self.settings_search = TextEdit::new("");
+                    self.set_settings_section(SettingsSection::Connection);
+                    self.open_edit_connection(&id);
+                    self.connection_error = Some(format!(
+                        "Connection `{label}` has no token in memory; add a token or sign in, then reconnect."
+                    ));
+                    return PaletteEffect::Focus("connection-form-token".to_owned());
+                }
+                self.switch_saved_connection(&id);
+                PaletteEffect::None
+            }
         }
     }
 
@@ -20668,6 +21003,239 @@ mod tests {
                 .unwrap_or("")
                 .contains("turn is running")
         );
+    }
+
+    #[test]
+    fn command_palette_dynamic_entries_are_isolated_and_session_actions_apply() {
+        let mut state = State::demo_scene("empty");
+        state.sessions = ["s-a", "s-b"]
+            .into_iter()
+            .map(|id| SessionRow {
+                id: id.to_owned(),
+                title: format!("Deploy {id}"),
+                preview: format!("preview {id}"),
+                cwd: Some(format!("/work/{id}")),
+                message_count: 3,
+                ..SessionRow::default()
+            })
+            .collect();
+        state.profiles = demo_profiles();
+        state.profile = "default".to_owned();
+        state
+            .saved_connections
+            .push(crate::preferences::SavedConnection {
+                id: "office".to_owned(),
+                label: "Office Gateway".to_owned(),
+                kind: "remote".to_owned(),
+                url: Some("https://office.example/?token=url-secret-token".to_owned()),
+                auth_mode: "token".to_owned(),
+                default_profile: Some("work".to_owned()),
+            });
+
+        let items = state.palette_items();
+        let rendered = format!("{items:?}");
+        assert!(!rendered.contains("url-secret-token"));
+        assert!(!rendered.contains("https://office.example"));
+        for id in [
+            "session.open:s-a",
+            "session.open:s-b",
+            "project.open:/work/s-a",
+            "project.open:/work/s-b",
+            "connection.switch:office",
+        ] {
+            assert!(
+                items.iter().any(|item| item.id == id),
+                "missing dynamic item {id}"
+            );
+        }
+        assert!(
+            items
+                .iter()
+                .any(|item| item.id.starts_with("profile.switch:"))
+        );
+        let rename = items
+            .iter()
+            .find(|item| item.id == "session.rename_selected")
+            .unwrap();
+        assert!(!rename.enabled);
+        assert!(
+            rename
+                .disabled_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("Select a chat session")
+        );
+        let delete = items
+            .iter()
+            .find(|item| item.id == "session.delete_selected")
+            .unwrap();
+        assert!(delete.destructive);
+
+        // Open a session through the palette.
+        assert!(state.open_command_palette());
+        let index = state
+            .palette_matches()
+            .iter()
+            .position(|item| item.id == "session.open:s-b")
+            .unwrap();
+        let _ = state.activate_command_palette_index(index);
+        assert_eq!(state.selected.as_deref(), Some("s-b"));
+        assert!(!state.command_palette_open);
+
+        // Selected-session actions invoke existing handlers/effects.
+        assert!(state.open_command_palette());
+        let index = state
+            .palette_matches()
+            .iter()
+            .position(|item| item.id == "session.copy_selected_id")
+            .unwrap();
+        assert_eq!(
+            state.activate_command_palette_index(index),
+            PaletteEffect::CopyText("s-b".to_owned())
+        );
+        assert!(state.open_command_palette());
+        let index = state
+            .palette_matches()
+            .iter()
+            .position(|item| item.id == "session.export_selected")
+            .unwrap();
+        assert_eq!(
+            state.activate_command_palette_index(index),
+            PaletteEffect::ExportSelectedSession
+        );
+        assert!(state.open_command_palette());
+        let index = state
+            .palette_matches()
+            .iter()
+            .position(|item| item.id == "session.rename_selected")
+            .unwrap();
+        assert_eq!(
+            state.activate_command_palette_index(index),
+            PaletteEffect::Focus("session-rename-input".to_owned())
+        );
+        assert!(state.rename_open);
+        state.cancel_rename_session();
+        assert!(state.open_command_palette());
+        let index = state
+            .palette_matches()
+            .iter()
+            .position(|item| item.id == "session.branch_selected")
+            .unwrap();
+        let _ = state.activate_command_palette_index(index);
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("branch created")
+        );
+
+        // Project entry selects a session in that project (with no cross-profile leak).
+        state.selected = None;
+        assert!(state.open_command_palette());
+        let index = state
+            .palette_matches()
+            .iter()
+            .position(|item| item.id == "project.open:/work/s-a")
+            .unwrap();
+        let _ = state.activate_command_palette_index(index);
+        assert_eq!(state.selected.as_deref(), Some("s-a"));
+
+        // Delete routes through the existing confirmation and does not mutate yet.
+        assert!(state.open_command_palette());
+        let index = state
+            .palette_matches()
+            .iter()
+            .position(|item| item.id == "session.delete_selected")
+            .unwrap();
+        let _ = state.activate_command_palette_index(index);
+        assert_eq!(state.confirm_delete.as_deref(), Some("s-a"));
+        assert!(state.sessions.iter().any(|row| row.id == "s-a"));
+        state.cancel_delete_session();
+
+        // Archive removes the current session from the active list in demo.
+        assert!(state.open_command_palette());
+        let index = state
+            .palette_matches()
+            .iter()
+            .position(|item| item.id == "session.archive_selected")
+            .unwrap();
+        let _ = state.activate_command_palette_index(index);
+        assert!(!state.sessions.iter().any(|row| row.id == "s-a"));
+        assert!(state.archived_sessions.iter().any(|row| row.id == "s-a"));
+
+        // Profile switch preserves workspaces and moves the active profile.
+        let research = state
+            .profiles
+            .iter()
+            .find(|profile| profile.name != "default")
+            .map(|profile| profile.name.clone())
+            .unwrap_or_else(|| "research".to_owned());
+        assert!(state.open_command_palette());
+        let index = state
+            .palette_matches()
+            .iter()
+            .position(|item| item.id == format!("profile.switch:{research}"))
+            .unwrap();
+        let _ = state.activate_command_palette_index(index);
+        assert_eq!(state.profile, research);
+
+        // Missing token opens the connection editor with a clear message; no token leaks.
+        let mut connections = State::demo_scene("empty");
+        connections
+            .saved_connections
+            .push(crate::preferences::SavedConnection {
+                id: "office".to_owned(),
+                label: "Office Gateway".to_owned(),
+                kind: "remote".to_owned(),
+                url: Some("https://office.example".to_owned()),
+                auth_mode: "token".to_owned(),
+                default_profile: None,
+            });
+        assert!(connections.open_command_palette());
+        let index = connections
+            .palette_matches()
+            .iter()
+            .position(|item| item.id == "connection.switch:office")
+            .unwrap();
+        let effect = connections.activate_command_palette_index(index);
+        assert_eq!(
+            effect,
+            PaletteEffect::Focus("connection-form-token".to_owned())
+        );
+        assert!(connections.settings_open);
+        assert_eq!(connections.settings_section, SettingsSection::Connection);
+        assert!(connections.connection_dialog_open);
+        assert!(connections.active_connection_id.is_none());
+        let message = connections.connection_error.as_deref().unwrap_or("");
+        assert!(message.contains("no token in memory"), "{message}");
+        assert!(!message.contains("secret"));
+
+        // With an in-memory token the same entry switches the saved connection.
+        connections.connection_secrets.insert(
+            "office".to_owned(),
+            ConnectionSecrets {
+                token: Some("memory-only-secret".to_owned()),
+                headers: BTreeMap::new(),
+            },
+        );
+        connections.cancel_connection_dialog();
+        connections.open_command_palette();
+        let index = connections
+            .palette_matches()
+            .iter()
+            .position(|item| item.id == "connection.switch:office")
+            .unwrap();
+        let _ = connections.activate_command_palette_index(index);
+        assert_eq!(connections.active_connection_id.as_deref(), Some("office"));
+        match &connections.endpoint {
+            Endpoint::Remote { token, .. } => {
+                assert_eq!(token.as_deref(), Some("memory-only-secret"))
+            }
+            other => panic!("unexpected endpoint {other:?}"),
+        }
+        let palette_debug = format!("{:?}", connections.palette_items());
+        assert!(!palette_debug.contains("memory-only-secret"));
     }
 
     #[test]
