@@ -87,6 +87,7 @@ pub use operations::{
 };
 pub use registry::{
     ConnectionInfo, ConnectionRegistry, ConnectionRoute, ConnectionStatus, RoutedNotice,
+    SupervisionPolicy,
 };
 pub use requests::{
     approval_respond_params, approval_respond_params_with_include, approval_server_answer,

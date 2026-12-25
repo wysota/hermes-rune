@@ -3,17 +3,24 @@
 //! A profile (or any other caller-chosen key) owns its own [`GatewayClient`] and WebSocket
 //! connection. Requests are routed by key, so concurrent profiles never share request ids, active
 //! profile state or socket lifetime. Dropping or removing one entry closes only that connection.
+//!
+//! Each entry also runs a lightweight supervisor thread: when its socket closes it records the
+//! status, then retries with capped exponential backoff plus per-entry jitter, resolving a fresh
+//! dial target from the entry's route (so one-use tickets and remote sessions are re-minted). A
+//! reconnect installs a new unique [`ConnectionInfo::instance`], so late notices from the old
+//! socket stay tagged with the old instance and never leak into the replacement.
 
 use std::collections::HashMap;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use crate::attach::{Endpoint, LocalGatewayAccess};
+use crate::attach::{Endpoint, GatewayTarget, LocalGatewayAccess, resolve_target};
 use crate::auth::{
     RemoteSession, list_local_gateway_sessions, list_remote_sessions_for_profile_with_headers,
     profile_rest_request, read_gateway_media_for, search_gateway_sessions,
@@ -25,8 +32,14 @@ use crate::model::{CapabilitiesResult, ClientIdentity, PaginatedSessions, Sessio
 /// Metadata for one live connection in a [`ConnectionRegistry`]. Contains no credentials.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionStatus {
+    /// A socket is dialling/reconnecting.
+    Connecting,
+    /// Connected, handshake completed.
     Ready,
+    /// Socket closed (intentional close or unexpected drop before reconnect).
     Closed,
+    /// Reconnect failed and the entry has an error until the next attempt/manual reconnect.
+    Error,
 }
 
 #[derive(Debug, Clone)]
@@ -46,6 +59,45 @@ pub struct ConnectionInfo {
     /// Monotonic identity of this socket registration. Replacing or redialling a key gets a new
     /// instance, letting callers discard queued notices from the previous socket.
     pub instance: u64,
+    /// Safe, credential-free diagnostic for the last connection/reconnect failure.
+    pub last_error: Option<String>,
+}
+
+/// Per-entry supervision policy (automatic reconnect with capped exponential backoff + jitter).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SupervisionPolicy {
+    pub auto_reconnect: bool,
+    pub max_attempts: u32,
+    pub base_delay_ms: u64,
+    pub max_delay_ms: u64,
+}
+
+impl Default for SupervisionPolicy {
+    fn default() -> Self {
+        Self {
+            auto_reconnect: true,
+            max_attempts: 6,
+            base_delay_ms: 120,
+            max_delay_ms: 2_000,
+        }
+    }
+}
+
+impl SupervisionPolicy {
+    /// Delay before retry `attempt` (1-based) with deterministic jitter from `seed`.
+    pub fn delay(&self, attempt: u32, seed: u64) -> Duration {
+        let attempt = attempt.max(1);
+        let shift = (attempt - 1).min(16);
+        let base = self
+            .base_delay_ms
+            .max(1)
+            .saturating_mul(1u64 << shift)
+            .min(self.max_delay_ms.max(1));
+        let jitter_range = self.base_delay_ms.max(1) / 2 + 1;
+        let jitter =
+            mix64(seed ^ u64::from(attempt).wrapping_mul(0x9E37_79B9_7F4A_7C15)) % jitter_range;
+        Duration::from_millis(base.saturating_add(jitter))
+    }
 }
 
 /// Routing context for one profile connection: the safe origin, loopback local HTTP metadata,
@@ -128,6 +180,14 @@ impl ConnectionRoute {
             Endpoint::RemoteSignIn { session } => Some(session.clone()),
             _ => None,
         }
+    }
+
+    fn set_instance(&mut self, instance: u64) {
+        self.instance = instance;
+    }
+
+    fn set_key(&mut self, key: &str) {
+        self.key = key.to_owned();
     }
 
     /// Clone of the route endpoint (contains any in-memory token/session; never display).
@@ -267,30 +327,87 @@ fn route_from_target(
 struct RouteIdentity {
     key: String,
     profile: String,
-    instance: u64,
+}
+
+struct LiveConnection {
+    info: ConnectionInfo,
+    route: ConnectionRoute,
+    client: GatewayClient,
+    owned: Option<Connection>,
+    identity: Arc<RwLock<RouteIdentity>>,
+    forwarder: Option<JoinHandle<()>>,
+    policy: Arc<Mutex<SupervisionPolicy>>,
+    client_identity: ClientIdentity,
+}
+
+struct SupervisorHandle {
+    stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
+    join: Option<JoinHandle<()>>,
+}
+
+impl SupervisorHandle {
+    fn notify(&self) {
+        let (lock, cvar) = &*self.wake;
+        let mut generation = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        *generation = generation.wrapping_add(1);
+        cvar.notify_all();
+    }
+
+    fn stop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.notify();
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for SupervisorHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 struct RegistryEntry {
-    info: ConnectionInfo,
-    /// Profile routing metadata (origin, local_http, session reference); never exposed in
-    /// `ConnectionInfo`/`Debug` with secrets.
-    route: ConnectionRoute,
-    /// Cloneable request handle; `Sync` and safe to share across threads.
-    client: GatewayClient,
-    /// Owns the socket thread and its notice receiver; removing the entry drops and joins it.
-    owned: Mutex<Connection>,
-    /// Current routing identity read by the notice bridge; updated by [`ConnectionRegistry::rekey`].
-    identity: Arc<RwLock<RouteIdentity>>,
-    status: Arc<RwLock<ConnectionStatus>>,
-    /// Bridge forwarding this connection's notices into the shared routed stream.
-    forwarder: Option<JoinHandle<()>>,
+    live: Arc<Mutex<LiveConnection>>,
+    supervisor: Option<SupervisorHandle>,
+}
+
+impl RegistryEntry {
+    fn lock(&self) -> std::sync::MutexGuard<'_, LiveConnection> {
+        self.live
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn shutdown(&mut self) {
+        if let Some(mut supervisor) = self.supervisor.take() {
+            supervisor.stop();
+        }
+        let (owned, forwarder) = {
+            let mut live = self.lock();
+            (live.owned.take(), live.forwarder.take())
+        };
+        drop(owned);
+        if let Some(forwarder) = forwarder {
+            let _ = forwarder.join();
+        }
+    }
+}
+
+impl Drop for RegistryEntry {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
 }
 
 /// A gateway notice tagged with the connection key and profile that produced it.
 ///
 /// Events and server → client requests from different sockets share one receiver but remain
 /// attributable, so callers can update the matching profile workspace and reply through the
-/// correct connection.
+/// correct connection. `instance` is the socket registration that emitted it; notices from a
+/// previous instance cannot be attributed to a reconnected one.
 #[derive(Debug, Clone)]
 pub struct RoutedNotice {
     pub key: String,
@@ -303,15 +420,17 @@ pub struct RoutedNotice {
 
 /// Multiple independent gateway connections addressed by key (normally the active profile).
 ///
-/// Each entry owns a distinct socket thread. Requests and server-request replies are routed to
-/// the entry selected by key; closing one entry leaves all others connected.
+/// Each entry owns a distinct socket thread and supervisor. Requests and server-request replies
+/// are routed to the entry selected by key; closing one entry leaves all others connected and
+/// supervised independently.
 pub struct ConnectionRegistry {
     entries: HashMap<String, RegistryEntry>,
     /// Routes kept across a socket drop/reconnect (for example a `RemoteSession` reference and
     /// local HTTP metadata) keyed by profile; cleared when a new route is installed or on clear().
     retained_routes: HashMap<String, ConnectionRoute>,
-    notice_tx: Option<Sender<RoutedNotice>>,
-    next_instance: u64,
+    notice_tx: Arc<Mutex<Option<Sender<RoutedNotice>>>>,
+    next_instance: Arc<AtomicU64>,
+    next_seed: u64,
 }
 
 impl Default for ConnectionRegistry {
@@ -325,8 +444,9 @@ impl ConnectionRegistry {
         Self {
             entries: HashMap::new(),
             retained_routes: HashMap::new(),
-            notice_tx: None,
-            next_instance: 1,
+            notice_tx: Arc::new(Mutex::new(None)),
+            next_instance: Arc::new(AtomicU64::new(1)),
+            next_seed: fresh_seed(),
         }
     }
 
@@ -350,27 +470,55 @@ impl ConnectionRegistry {
     }
 
     pub fn info(&self, key: &str) -> Option<ConnectionInfo> {
-        self.entries.get(key).map(|entry| {
-            let mut info = entry.info.clone();
-            info.status = *entry
-                .status
-                .read()
+        self.entries.get(key).map(|entry| entry.lock().info.clone())
+    }
+
+    /// Change the automatic reconnect policy for one entry without affecting others.
+    pub fn set_supervision(&mut self, key: &str, policy: SupervisionPolicy) -> bool {
+        let Some(entry) = self.entries.get(key) else {
+            return false;
+        };
+        *entry
+            .lock()
+            .policy
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = policy;
+        if let Some(supervisor) = &entry.supervisor {
+            supervisor.notify();
+        }
+        true
+    }
+
+    /// Enable/disable automatic reconnect for one entry.
+    pub fn set_auto_reconnect(&mut self, key: &str, enabled: bool) -> bool {
+        let Some(entry) = self.entries.get(key) else {
+            return false;
+        };
+        {
+            let live = entry.lock();
+            let mut policy = live
+                .policy
+                .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            info
-        })
+            policy.auto_reconnect = enabled;
+        }
+        if let Some(supervisor) = &entry.supervisor {
+            supervisor.notify();
+        }
+        true
     }
 
     /// Redial an existing key with the same profile, replacing its socket/instance.
     pub fn reconnect(
         &mut self,
         key: &str,
-        target: crate::attach::GatewayTarget,
+        target: GatewayTarget,
         identity: ClientIdentity,
     ) -> Result<ConnectionInfo, ProtocolError> {
         let profile = self
             .entries
             .get(key)
-            .map(|entry| entry.info.profile.clone())
+            .map(|entry| entry.lock().info.profile.clone())
             .ok_or_else(|| ProtocolError::Config(format!("unknown gateway connection `{key}`")))?;
         self.connect(key, &profile, target, identity)
     }
@@ -378,10 +526,10 @@ impl ConnectionRegistry {
     /// Mark whether a retained imported remote session is attached to this connection. Only the
     /// boolean reference is stored; cookies/tokens/headers stay in their existing in-memory owner.
     pub fn set_remote_session(&mut self, key: &str, present: bool) -> bool {
-        let Some(entry) = self.entries.get_mut(key) else {
+        let Some(entry) = self.entries.get(key) else {
             return false;
         };
-        entry.info.remote_session = present;
+        entry.lock().info.remote_session = present;
         true
     }
 
@@ -394,20 +542,21 @@ impl ConnectionRegistry {
         endpoint: Endpoint,
         local_http: Option<LocalGatewayAccess>,
     ) -> bool {
-        let Some(entry) = self.entries.get_mut(key) else {
+        let Some(entry) = self.entries.get(key) else {
             return false;
         };
+        let mut live = entry.lock();
         let route = ConnectionRoute {
-            key: entry.info.key.clone(),
-            instance: entry.info.instance,
+            key: live.info.key.clone(),
+            instance: live.info.instance,
             endpoint,
             local_http,
         };
-        entry.info.origin = route.origin();
-        entry.info.local_http_available = route.has_local_http();
-        entry.info.remote_session = route.remote_session().is_some();
+        live.info.origin = route.origin();
+        live.info.local_http_available = route.has_local_http();
+        live.info.remote_session = route.remote_session().is_some();
+        live.route = route;
         self.retained_routes.remove(key);
-        entry.route = route;
         true
     }
 
@@ -427,7 +576,9 @@ impl ConnectionRegistry {
 
     /// Route for a live connection keyed by profile (cloned; safe to move into worker threads).
     pub fn route(&self, key: &str) -> Option<ConnectionRoute> {
-        self.entries.get(key)?.route.clone().into()
+        self.entries
+            .get(key)
+            .map(|entry| entry.lock().route.clone())
     }
 
     /// Endpoint used to reconnect a profile: a freshly retained route (interactive sign-in)
@@ -438,27 +589,30 @@ impl ConnectionRegistry {
         }
         self.entries
             .get(key)
-            .map(|entry| entry.route.endpoint.clone())
+            .map(|entry| entry.lock().route.endpoint.clone())
     }
 
     /// Retained in-memory remote session reference for one profile, if any.
     pub fn remote_session(&self, key: &str) -> Option<Arc<RemoteSession>> {
         if let Some(entry) = self.entries.get(key) {
-            return entry.route.remote_session();
+            return entry.lock().route.remote_session();
         }
         self.retained_routes.get(key)?.remote_session()
     }
 
     /// Safe REST origin for the selected profile connection, if known.
-    pub fn rest_origin(&self, key: &str) -> Option<&str> {
-        self.entries.get(key)?.info.origin.as_deref()
+    pub fn rest_origin(&self, key: &str) -> Option<String> {
+        self.entries.get(key).and_then(|entry| {
+            let live = entry.lock();
+            live.info.origin.clone()
+        })
     }
 
     /// True when this connection can route loopback native REST/media calls.
     pub fn has_local_http(&self, key: &str) -> bool {
         self.entries
             .get(key)
-            .is_some_and(|entry| entry.info.local_http_available)
+            .is_some_and(|entry| entry.lock().info.local_http_available)
     }
 
     /// Profile-scoped REST request routed by connection key.
@@ -524,14 +678,14 @@ impl ConnectionRegistry {
         &mut self,
         key: &str,
         profile: &str,
-        target: crate::attach::GatewayTarget,
+        target: GatewayTarget,
         identity: ClientIdentity,
     ) -> Result<ConnectionInfo, ProtocolError> {
         let key = normalize_key(key)?;
         let profile = normalize_profile(profile);
-        let connection = GatewayClient::connect(target, identity)?;
+        let connection = GatewayClient::connect(target, identity.clone())?;
         connection.client.set_profile(Some(profile.as_str()));
-        self.register(key, profile, connection)
+        self.register_inner(key, profile, connection, identity)
     }
 
     /// Register an already established connection. Mostly useful to embed callers that built
@@ -542,66 +696,90 @@ impl ConnectionRegistry {
         profile: String,
         connection: Connection,
     ) -> Result<ConnectionInfo, ProtocolError> {
+        self.register_inner(key, profile, connection, ClientIdentity::default())
+    }
+
+    fn register_inner(
+        &mut self,
+        key: String,
+        profile: String,
+        connection: Connection,
+        client_identity: ClientIdentity,
+    ) -> Result<ConnectionInfo, ProtocolError> {
         let key = normalize_key(&key)?;
         let profile = normalize_profile(&profile);
         connection.client.set_profile(Some(profile.as_str()));
-        let instance = self.next_instance;
-        self.next_instance = self.next_instance.wrapping_add(1).max(1);
+        let instance = self.next_instance.fetch_add(1, Ordering::Relaxed).max(1);
+        let route = route_from_target(key.clone(), instance, &connection.target);
         let info = ConnectionInfo {
             key: key.clone(),
-            profile,
+            profile: profile.clone(),
             host: connection.target.display_host.clone(),
-            origin: connection.target.origin.clone(),
-            local_http_available: connection.target.local_http.is_some(),
-            remote_session: false,
+            origin: route.origin(),
+            local_http_available: route.has_local_http(),
+            remote_session: route.remote_session().is_some(),
             status: ConnectionStatus::Ready,
             capabilities: connection.capabilities.clone(),
             instance,
+            last_error: None,
         };
-        let client = connection.client.clone();
-        let mut connection = connection;
         let identity = Arc::new(RwLock::new(RouteIdentity {
             key: key.clone(),
-            profile: info.profile.clone(),
-            instance,
+            profile: profile.clone(),
         }));
-        let status = Arc::new(RwLock::new(ConnectionStatus::Ready));
-        let notices = if self.notice_tx.is_some() {
-            connection.take_notices()
-        } else {
-            None
-        };
-        let forwarder = match (&self.notice_tx, notices) {
-            (Some(sender), Some(receiver)) => Some(spawn_notice_forwarder(
-                identity.clone(),
-                status.clone(),
-                receiver,
-                sender.clone(),
-            )?),
-            _ => None,
-        };
-        // Replacing a key closes the old socket and stops its bridge before installing the new
-        // entry, so stale events cannot be attributed to the replacement connection.
-        if let Some(old) = self.entries.remove(&key) {
-            drop(old.owned);
-            if let Some(handle) = old.forwarder {
-                let _ = handle.join();
+        let policy = Arc::new(Mutex::new(SupervisionPolicy::default()));
+        let seed = self.next_seed;
+        self.next_seed = mix64(self.next_seed);
+        let mut connection = connection;
+        let notices = {
+            let sender = self
+                .notice_tx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            if sender.is_some() {
+                connection.take_notices()
+            } else {
+                None
             }
+        };
+        let live = Arc::new(Mutex::new(LiveConnection {
+            info: info.clone(),
+            route,
+            client: connection.client.clone(),
+            owned: Some(connection),
+            identity: identity.clone(),
+            forwarder: None,
+            policy: policy.clone(),
+            client_identity: client_identity.clone(),
+        }));
+        if let (Some(sender), Some(notices)) = (
+            self.notice_tx
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone(),
+            notices,
+        ) {
+            let handle =
+                spawn_notice_forwarder(live.clone(), identity.clone(), instance, notices, sender)?;
+            live.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .forwarder = Some(handle);
         }
-        let route = route_from_target(key.clone(), instance, &connection.target);
+        let supervisor = Some(spawn_supervisor(
+            live.clone(),
+            self.notice_tx.clone(),
+            self.next_instance.clone(),
+            policy,
+            seed,
+        ));
         self.retained_routes.remove(&key);
-        self.entries.insert(
-            key,
-            RegistryEntry {
-                info: info.clone(),
-                route,
-                client,
-                owned: Mutex::new(connection),
-                identity,
-                status,
-                forwarder,
-            },
-        );
+        // Replacing a key closes the old socket and stops its supervisor/bridge before installing
+        // the new entry, so stale events cannot be attributed to the replacement connection.
+        if let Some(mut old) = self.entries.remove(&key) {
+            old.shutdown();
+        }
+        self.entries.insert(key, RegistryEntry { live, supervisor });
         Ok(info)
     }
 
@@ -611,28 +789,36 @@ impl ConnectionRegistry {
     /// Returns `None` when routing was already enabled; calling this more than once would detach
     /// the earlier receiver from future connections.
     pub fn route_notices(&mut self) -> Option<Receiver<RoutedNotice>> {
-        if self.notice_tx.is_some() {
+        let mut guard = self
+            .notice_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_some() {
             return None;
         }
         let (sender, receiver) = channel();
-        self.notice_tx = Some(sender.clone());
+        *guard = Some(sender.clone());
+        drop(guard);
         for entry in self.entries.values_mut() {
-            if entry.forwarder.is_some() {
+            let mut live = entry.lock();
+            if live.forwarder.is_some() {
                 continue;
             }
-            let notices = entry
+            let notices = live
                 .owned
-                .get_mut()
-                .ok()
+                .as_mut()
                 .and_then(|connection| connection.take_notices());
             if let Some(notices) = notices {
+                let identity = live.identity.clone();
+                let instance = live.info.instance;
                 match spawn_notice_forwarder(
-                    entry.identity.clone(),
-                    entry.status.clone(),
+                    entry.live.clone(),
+                    identity,
+                    instance,
                     notices,
                     sender.clone(),
                 ) {
-                    Ok(handle) => entry.forwarder = Some(handle),
+                    Ok(handle) => live.forwarder = Some(handle),
                     Err(_) => {
                         // A forwarder can only fail here if the OS refuses a thread; keep the
                         // connection usable and report no routed notices for it rather than panic.
@@ -646,24 +832,23 @@ impl ConnectionRegistry {
     /// A cloneable handle to the connection's client. Requests sent through it still go to this
     /// entry's socket, but callers that need routing guarantees should prefer the registry methods.
     pub fn client(&self, key: &str) -> Option<GatewayClient> {
-        self.entries.get(key).map(|entry| entry.client.clone())
+        self.entries
+            .get(key)
+            .map(|entry| entry.lock().client.clone())
     }
 
     /// Move the connection's notice receiver to a caller-managed bridge. Can be taken once per
     /// connection.
     pub fn take_notices(&mut self, key: &str) -> Option<Receiver<Notice>> {
-        self.entries
-            .get_mut(key)?
-            .owned
-            .get_mut()
-            .ok()?
-            .take_notices()
+        let entry = self.entries.get_mut(key)?;
+        let mut live = entry.lock();
+        live.owned.as_mut()?.take_notices()
     }
 
     /// Route one ordinary JSON-RPC request to the connection registered under `key`.
     pub fn request(&self, key: &str, method: &str, params: Value) -> Result<Value, ProtocolError> {
-        let entry = self.entry(key)?;
-        entry.client.request(method, params)
+        let client = self.client_or_err(key)?;
+        client.request(method, params)
     }
 
     /// Route a request with an explicit profile override on the selected connection.
@@ -674,8 +859,8 @@ impl ConnectionRegistry {
         method: &str,
         params: Value,
     ) -> Result<Value, ProtocolError> {
-        let entry = self.entry(key)?;
-        entry.client.request_for_profile(profile, method, params)
+        let client = self.client_or_err(key)?;
+        client.request_for_profile(profile, method, params)
     }
 
     pub fn request_with_timeout(
@@ -685,14 +870,14 @@ impl ConnectionRegistry {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, ProtocolError> {
-        let entry = self.entry(key)?;
-        entry.client.request_with_timeout(method, params, timeout)
+        let client = self.client_or_err(key)?;
+        client.request_with_timeout(method, params, timeout)
     }
 
     /// Answer a server → client request on the selected connection.
     pub fn respond(&self, key: &str, id: Value, result: Value) -> Result<(), ProtocolError> {
-        let entry = self.entry(key)?;
-        entry.client.respond(id, result)
+        let client = self.client_or_err(key)?;
+        client.respond(id, result)
     }
 
     /// Reject a server → client request on the selected connection.
@@ -703,8 +888,8 @@ impl ConnectionRegistry {
         code: i64,
         message: &str,
     ) -> Result<(), ProtocolError> {
-        let entry = self.entry(key)?;
-        entry.client.respond_error(id, code, message)
+        let client = self.client_or_err(key)?;
+        client.respond_error(id, code, message)
     }
 
     /// Answer the server → client request carried by a routed notice through the connection
@@ -734,6 +919,11 @@ impl ConnectionRegistry {
         self.respond_error(&routed.key, id.clone(), code, message)
     }
 
+    fn client_or_err(&self, key: &str) -> Result<GatewayClient, ProtocolError> {
+        self.client(key)
+            .ok_or_else(|| ProtocolError::Config(format!("unknown gateway connection `{key}`")))
+    }
+
     /// Move a connection to another key/profile without redialling (for example after switching
     /// the active Hermes profile on the same socket). Refuses to overwrite an existing key.
     pub fn rekey(&mut self, old_key: &str, new_key: &str, profile: &str) -> bool {
@@ -743,16 +933,17 @@ impl ConnectionRegistry {
         if self.entries.contains_key(&new_key) {
             return false;
         }
-        let Some(mut entry) = self.entries.remove(old_key) else {
+        let Some(entry) = self.entries.remove(old_key) else {
             return false;
         };
         let profile = normalize_profile(profile);
-        entry.info.key = new_key.clone();
-        entry.info.profile = profile.clone();
-        entry.route.key = new_key.clone();
-        entry.client.set_profile(Some(profile.as_str()));
         {
-            let mut identity = entry
+            let mut live = entry.lock();
+            live.info.key = new_key.clone();
+            live.info.profile = profile.clone();
+            live.client.set_profile(Some(profile.as_str()));
+            live.route.set_key(&new_key);
+            let mut identity = live
                 .identity
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -770,35 +961,23 @@ impl ConnectionRegistry {
     /// Close and remove one connection. Other connections keep running. The entry's safe route
     /// (including any in-memory `RemoteSession` reference) is retained for reconnect.
     pub fn remove(&mut self, key: &str) -> bool {
-        let Some(entry) = self.entries.remove(key) else {
+        let Some(mut entry) = self.entries.remove(key) else {
             return false;
         };
-        self.retained_routes
-            .entry(key.to_owned())
-            .or_insert(entry.route);
-        drop(entry.owned);
-        if let Some(handle) = entry.forwarder {
-            let _ = handle.join();
-        }
+        let route = entry.lock().route.clone();
+        self.retained_routes.entry(key.to_owned()).or_insert(route);
+        entry.shutdown();
         true
     }
 
     /// Close every connection and empty the registry.
     pub fn clear(&mut self) {
         self.retained_routes.clear();
-        let entries: Vec<RegistryEntry> = self.entries.drain().map(|(_, entry)| entry).collect();
-        for entry in entries {
-            drop(entry.owned);
-            if let Some(handle) = entry.forwarder {
-                let _ = handle.join();
-            }
+        let mut entries: Vec<RegistryEntry> =
+            self.entries.drain().map(|(_, entry)| entry).collect();
+        for entry in &mut entries {
+            entry.shutdown();
         }
-    }
-
-    fn entry(&self, key: &str) -> Result<&RegistryEntry, ProtocolError> {
-        self.entries
-            .get(key)
-            .ok_or_else(|| ProtocolError::Config(format!("unknown gateway connection `{key}`")))
     }
 }
 
@@ -809,8 +988,9 @@ impl Drop for ConnectionRegistry {
 }
 
 fn spawn_notice_forwarder(
+    live: Arc<Mutex<LiveConnection>>,
     identity: Arc<RwLock<RouteIdentity>>,
-    status: Arc<RwLock<ConnectionStatus>>,
+    instance: u64,
     notices: Receiver<Notice>,
     sender: Sender<RoutedNotice>,
 ) -> Result<JoinHandle<()>, ProtocolError> {
@@ -819,10 +999,11 @@ fn spawn_notice_forwarder(
         .spawn(move || {
             for notice in notices {
                 if matches!(notice, Notice::Closed { .. }) {
-                    *status
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner()) =
-                        ConnectionStatus::Closed;
+                    let mut live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if live.info.instance == instance && live.info.status == ConnectionStatus::Ready
+                    {
+                        live.info.status = ConnectionStatus::Closed;
+                    }
                 }
                 let identity = identity
                     .read()
@@ -832,7 +1013,7 @@ fn spawn_notice_forwarder(
                     .send(RoutedNotice {
                         key: identity.key,
                         profile: identity.profile,
-                        instance: identity.instance,
+                        instance,
                         notice,
                     })
                     .is_err()
@@ -844,6 +1025,265 @@ fn spawn_notice_forwarder(
         .map_err(|error| {
             ProtocolError::Transport(format!("could not spawn notice router: {error}"))
         })
+}
+
+fn spawn_supervisor(
+    live: Arc<Mutex<LiveConnection>>,
+    notice_tx: Arc<Mutex<Option<Sender<RoutedNotice>>>>,
+    next_instance: Arc<AtomicU64>,
+    policy: Arc<Mutex<SupervisionPolicy>>,
+    seed: u64,
+) -> SupervisorHandle {
+    let stop = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+    let stop_thread = stop.clone();
+    let wake_thread = wake.clone();
+    let join = std::thread::Builder::new()
+        .name("hermes-connection-supervisor".to_owned())
+        .spawn(move || {
+            supervisor_loop(
+                live,
+                notice_tx,
+                next_instance,
+                policy,
+                seed,
+                stop_thread,
+                wake_thread,
+            );
+        })
+        .ok();
+    SupervisorHandle { stop, wake, join }
+}
+
+fn supervisor_loop(
+    live: Arc<Mutex<LiveConnection>>,
+    notice_tx: Arc<Mutex<Option<Sender<RoutedNotice>>>>,
+    next_instance: Arc<AtomicU64>,
+    policy: Arc<Mutex<SupervisionPolicy>>,
+    seed: u64,
+    stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
+) {
+    while !stop.load(Ordering::Acquire) {
+        // Wait for the current socket to close (or a cancellation wake).
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            let closed = {
+                let live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                live.client.is_closed()
+            };
+            if closed {
+                break;
+            }
+            wait_generation(&wake, &stop, Duration::from_millis(25));
+        }
+        // Record the drop independently of the forwarder (which may not be attached).
+        {
+            let mut live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if live.client.is_closed() {
+                live.info.status = ConnectionStatus::Closed;
+            }
+        }
+        let mut attempts = 0u32;
+        loop {
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            let current_policy = *policy
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !current_policy.auto_reconnect {
+                {
+                    let mut live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if live.client.is_closed() {
+                        live.info.status = ConnectionStatus::Closed;
+                    }
+                }
+                wait_generation(&wake, &stop, Duration::from_millis(150));
+                continue;
+            }
+            let next_attempt = attempts + 1;
+            if next_attempt > current_policy.max_attempts.max(1) {
+                let mut live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                live.info.status = ConnectionStatus::Error;
+                if live.info.last_error.is_none() {
+                    live.info.last_error = Some(format!(
+                        "reconnect failed after {} attempts",
+                        current_policy.max_attempts.max(1)
+                    ));
+                }
+                return;
+            }
+            // Backoff before every attempt (first retry included), interruptible by
+            // stop/policy changes/manual reconnect (which stops this supervisor).
+            let delay = current_policy.delay(next_attempt, seed);
+            wait_generation(&wake, &stop, delay);
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            if !policy
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .auto_reconnect
+            {
+                continue;
+            }
+            attempts = next_attempt;
+            {
+                let mut live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                live.info.status = ConnectionStatus::Connecting;
+            }
+            let (endpoint, profile, client_identity, key) = {
+                let live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                (
+                    live.route.endpoint().clone(),
+                    live.info.profile.clone(),
+                    live.client_identity.clone(),
+                    live.info.key.clone(),
+                )
+            };
+            let target = match resolve_target(&endpoint) {
+                Ok(target) => target,
+                Err(error) => {
+                    record_reconnect_failure(&live, safe_error(&error));
+                    continue;
+                }
+            };
+            match GatewayClient::connect(target, client_identity) {
+                Ok(mut connection) => {
+                    if stop.load(Ordering::Acquire) {
+                        drop(connection);
+                        return;
+                    }
+                    connection.client.set_profile(Some(profile.as_str()));
+                    let instance = next_instance.fetch_add(1, Ordering::Relaxed).max(1);
+                    let host = connection.target.display_host.clone();
+                    let capabilities = connection.capabilities.clone();
+                    let new_client = connection.client.clone();
+                    let sender = notice_tx
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
+                    let notices = if sender.is_some() {
+                        connection.take_notices()
+                    } else {
+                        None
+                    };
+                    let live_arc_for_forwarder = live.clone();
+                    let old = {
+                        let mut live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        if stop.load(Ordering::Acquire) {
+                            drop(live);
+                            drop(connection);
+                            return;
+                        }
+                        let old_owned = live.owned.replace(connection);
+                        let old_forwarder = live.forwarder.take();
+                        let mut route = live.route.clone();
+                        route.set_instance(instance);
+                        live.route = route.clone();
+                        let identity = Arc::new(RwLock::new(RouteIdentity {
+                            key: key.clone(),
+                            profile: profile.clone(),
+                        }));
+                        live.identity = identity.clone();
+                        live.client = new_client;
+                        live.info = ConnectionInfo {
+                            key: key.clone(),
+                            profile: profile.clone(),
+                            host,
+                            origin: route.origin(),
+                            local_http_available: route.has_local_http(),
+                            remote_session: route.remote_session().is_some(),
+                            status: ConnectionStatus::Ready,
+                            capabilities,
+                            instance,
+                            last_error: None,
+                        };
+                        if let (Some(sender), Some(notices)) = (sender, notices) {
+                            let owner = live_arc_for_forwarder.clone();
+                            if let Ok(handle) =
+                                spawn_notice_forwarder(owner, identity, instance, notices, sender)
+                            {
+                                live.forwarder = Some(handle);
+                            }
+                        }
+                        (old_owned, old_forwarder)
+                    };
+                    drop(old.0);
+                    if let Some(forwarder) = old.1 {
+                        let _ = forwarder.join();
+                    }
+                    break;
+                }
+                Err(error) => {
+                    let message = safe_error(&error);
+                    record_reconnect_failure(&live, message);
+                    // if cancelled during dial, stop after this failed attempt
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn record_reconnect_failure(live: &Arc<Mutex<LiveConnection>>, message: String) {
+    let mut live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    live.info.status = ConnectionStatus::Error;
+    live.info.last_error = Some(message);
+}
+
+fn wait_generation(wake: &Arc<(Mutex<u64>, Condvar)>, stop: &Arc<AtomicBool>, timeout: Duration) {
+    let (lock, cvar) = &**wake;
+    let generation = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if stop.load(Ordering::Acquire) {
+        return;
+    }
+    let generation_after = *generation;
+    let _ = cvar.wait_timeout_while(generation, timeout, |current| {
+        *current == generation_after && !stop.load(Ordering::Acquire)
+    });
+}
+
+fn safe_error(error: &ProtocolError) -> String {
+    match error {
+        ProtocolError::Auth(_) => "authentication required or rejected".to_owned(),
+        ProtocolError::Timeout | ProtocolError::HandshakeTimeout => {
+            "gateway connection timed out".to_owned()
+        }
+        ProtocolError::Disconnected(_) => "gateway connection closed".to_owned(),
+        ProtocolError::Transport(_) => "gateway unreachable".to_owned(),
+        ProtocolError::Handshake(_) => "gateway handshake failed".to_owned(),
+        ProtocolError::AttachSpawn { .. }
+        | ProtocolError::AttachFailed { .. }
+        | ProtocolError::AttachNotReady { .. } => "local gateway unavailable".to_owned(),
+        ProtocolError::Config(_) => "connection configuration is invalid".to_owned(),
+        ProtocolError::Rejected(_) => "gateway rejected the connection".to_owned(),
+        ProtocolError::Rpc { code, .. } => format!("gateway error {code}"),
+        ProtocolError::InvalidFrame(_) => "invalid gateway response".to_owned(),
+        ProtocolError::ConfirmationRequired { .. } => {
+            "connection response requires confirmation".to_owned()
+        }
+    }
+}
+
+fn mix64(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    value ^ (value >> 31)
+}
+
+fn fresh_seed() -> u64 {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    mix64(now ^ u64::from(std::process::id()))
 }
 
 fn normalize_key(key: &str) -> Result<String, ProtocolError> {

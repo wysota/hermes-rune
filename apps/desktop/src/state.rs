@@ -2191,7 +2191,7 @@ impl State {
     }
 
     /// Safe REST origin of the active registry entry, if the gateway advertised one.
-    pub fn api_origin(&self) -> Option<&str> {
+    pub fn api_origin(&self) -> Option<String> {
         let key = self.active_connection_key()?;
         self.connections.rest_origin(&key)
     }
@@ -20240,7 +20240,7 @@ mod tests {
                 control_home: None,
             }),
         ));
-        assert_eq!(state.api_origin(), Some("http://127.0.0.1:8765"));
+        assert_eq!(state.api_origin().as_deref(), Some("http://127.0.0.1:8765"));
         assert!(state.connections.has_local_http("renamed"));
         let renamed_route = state.route_for_media_profile("renamed").unwrap();
         assert_eq!(renamed_route.key(), "renamed");

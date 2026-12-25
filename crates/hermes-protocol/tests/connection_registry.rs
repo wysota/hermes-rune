@@ -166,7 +166,7 @@ async fn two_profiles_keep_independent_sockets_and_route_rpcs() {
     assert!(info_a.origin.is_some());
     assert!(!info_a.local_http_available);
     assert!(!info_a.remote_session);
-    assert_eq!(registry.rest_origin("work"), info_a.origin.as_deref());
+    assert_eq!(registry.rest_origin("work"), info_a.origin);
     assert!(!registry.has_local_http("work"));
     assert!(registry.set_remote_session("work", true));
     assert!(registry.info("work").unwrap().remote_session);
@@ -769,4 +769,383 @@ async fn profile_routes_run_sessions_search_rest_and_media_per_key_without_mixin
     ws_b_task.await.unwrap();
     http_a_thread.join().unwrap();
     http_b_thread.join().unwrap();
+}
+
+#[test]
+fn supervision_backoff_is_capped_and_jittered() {
+    use hermes_protocol::SupervisionPolicy;
+    use std::time::Duration;
+
+    let policy = SupervisionPolicy {
+        auto_reconnect: true,
+        max_attempts: 4,
+        base_delay_ms: 100,
+        max_delay_ms: 250,
+    };
+    let first = policy.delay(1, 42);
+    let second = policy.delay(2, 42);
+    let capped = policy.delay(8, 42);
+    assert!(first >= Duration::from_millis(100) && first <= Duration::from_millis(151));
+    assert!(second >= Duration::from_millis(200) && second <= Duration::from_millis(251));
+    assert!(capped <= Duration::from_millis(301));
+    assert!(second > first);
+    assert_ne!(
+        policy.delay(1, 42),
+        policy.delay(1, 43),
+        "different seeds must jitter reconnect delays"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn supervisor_reconnects_one_restarted_profile_without_disturbing_the_other() {
+    use hermes_protocol::{ConnectionStatus, Endpoint, Notice, SupervisionPolicy};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+    let accepts_a = std::sync::Arc::new(AtomicUsize::new(0));
+
+    let accepts_a_server = accepts_a.clone();
+    let server_a = tokio::spawn(async move {
+        // First socket: ready, one event, then drop to simulate a gateway crash/restart.
+        let (stream, _) = listener_a.accept().await.unwrap();
+        accepts_a_server.fetch_add(1, Ordering::SeqCst);
+        let mut ws = accept_async(stream).await.unwrap();
+        handshake(&mut ws, json!({"server_requests": []})).await;
+        send_json(
+            &mut ws,
+            json!({"jsonrpc": "2.0", "method": "event", "params": {
+                "type": "message.delta", "session_id": "rt-a", "seq": 1, "payload": {"text": "a-first"},
+            }}),
+        )
+        .await;
+        drop(ws);
+
+        // Second socket: restart succeeds after a small delay so Connecting is observable.
+        let (stream, _) = listener_a.accept().await.unwrap();
+        accepts_a_server.fetch_add(1, Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let mut ws = accept_async(stream).await.unwrap();
+        handshake(&mut ws, json!({"server_requests": []})).await;
+        send_json(
+            &mut ws,
+            json!({"jsonrpc": "2.0", "method": "event", "params": {
+                "type": "message.delta", "session_id": "rt-a", "seq": 2, "payload": {"text": "a-restarted"},
+            }}),
+        )
+        .await;
+        while let Some(request) = read_json(&mut ws).await {
+            if request["method"] == "session.info" {
+                reply(&mut ws, &request, json!({"connection": "A-restarted"})).await;
+            }
+        }
+    });
+
+    let server_b = tokio::spawn(async move {
+        let (stream, _) = listener_b.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        handshake(&mut ws, json!({"server_requests": []})).await;
+        send_json(
+            &mut ws,
+            json!({"jsonrpc": "2.0", "method": "event", "params": {
+                "type": "message.delta", "session_id": "rt-b", "seq": 1, "payload": {"text": "b-stays"},
+            }}),
+        )
+        .await;
+        while let Some(request) = read_json(&mut ws).await {
+            if request["method"] == "session.info" {
+                reply(&mut ws, &request, json!({"connection": "B-alive"})).await;
+            }
+        }
+    });
+
+    let mut registry = ConnectionRegistry::new();
+    let routed = registry.route_notices().expect("routing enabled");
+    let ws_a = format!("ws://{addr_a}");
+    let ws_b = format!("ws://{addr_b}");
+    let work_info = registry
+        .connect(
+            "work",
+            "work-profile",
+            resolve_remote(&ws_a, None).unwrap(),
+            ClientIdentity::default(),
+        )
+        .unwrap();
+    let personal_info = registry
+        .connect(
+            "personal",
+            "personal-profile",
+            resolve_remote(&ws_b, None).unwrap(),
+            ClientIdentity::default(),
+        )
+        .unwrap();
+    assert_eq!(work_info.status, ConnectionStatus::Ready);
+    assert_eq!(personal_info.status, ConnectionStatus::Ready);
+    assert_ne!(work_info.instance, personal_info.instance);
+
+    let mut headers = BTreeMap::new();
+    headers.insert("X-Conn-Secret".to_owned(), "super-secret-header".to_owned());
+    assert!(registry.set_route(
+        "work",
+        Endpoint::Remote {
+            url: ws_a.clone(),
+            token: Some("super-secret-token".to_owned()),
+            headers,
+        },
+        None,
+    ));
+    assert!(registry.set_supervision(
+        "work",
+        SupervisionPolicy {
+            auto_reconnect: true,
+            max_attempts: 3,
+            base_delay_ms: 40,
+            max_delay_ms: 120,
+        }
+    ));
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    let mut closed_seen = false;
+    let mut connecting_seen = false;
+    let mut reconnected = false;
+    let mut personal_answered_while_work_down = false;
+    while std::time::Instant::now() < deadline {
+        let work = registry.info("work").unwrap();
+        let personal = registry.info("personal").unwrap();
+        assert_eq!(personal.status, ConnectionStatus::Ready);
+        match work.status {
+            ConnectionStatus::Closed => closed_seen = true,
+            ConnectionStatus::Connecting => connecting_seen = true,
+            ConnectionStatus::Error => panic!("unexpected work error: {:?}", work.last_error),
+            _ => {}
+        }
+        if work.status == ConnectionStatus::Ready && work.instance != work_info.instance {
+            reconnected = true;
+            break;
+        }
+        if work.status != ConnectionStatus::Ready && !personal_answered_while_work_down {
+            let answer = registry
+                .request("personal", "session.info", json!({"session_id": "rt-b"}))
+                .expect("personal keeps serving RPC while work reconnects");
+            assert_eq!(answer["connection"], "B-alive");
+            personal_answered_while_work_down = true;
+        }
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    assert!(
+        closed_seen,
+        "work entry should report Closed after socket drop"
+    );
+    assert!(
+        connecting_seen,
+        "work entry should report Connecting during retry"
+    );
+    assert!(reconnected, "work entry should automatically reconnect");
+    assert!(personal_answered_while_work_down);
+    assert_eq!(accepts_a.load(Ordering::SeqCst), 2);
+
+    let new_work = registry.info("work").unwrap();
+    assert_eq!(new_work.status, ConnectionStatus::Ready);
+    assert_eq!(new_work.profile, "work-profile");
+    assert_eq!(new_work.host, work_info.host);
+    assert_ne!(new_work.instance, work_info.instance);
+    assert_ne!(new_work.instance, personal_info.instance);
+    assert_eq!(
+        registry.info("personal").unwrap().instance,
+        personal_info.instance,
+        "the surviving entry keeps its socket/instance"
+    );
+    let work_answer = registry
+        .request("work", "session.info", json!({"session_id": "rt-a"}))
+        .unwrap();
+    assert_eq!(work_answer["connection"], "A-restarted");
+    let personal_answer = registry
+        .request("personal", "session.info", json!({"session_id": "rt-b"}))
+        .unwrap();
+    assert_eq!(personal_answer["connection"], "B-alive");
+
+    // Routed notices from the old instance stay tagged old; the restarted socket uses the new
+    // instance and keeps its profile; no credentials appear in Debug.
+    let mut first_seen = false;
+    let mut restarted_seen = false;
+    let mut personal_event_seen = false;
+    let notice_deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !(first_seen && restarted_seen && personal_event_seen) {
+        let remaining = notice_deadline.saturating_duration_since(std::time::Instant::now());
+        let routed = routed
+            .recv_timeout(remaining)
+            .expect("expected routed notices");
+        match &routed.notice {
+            Notice::Event(event) if event.kind == "message.delta" => {
+                let text = event.payload["text"].as_str().unwrap_or("");
+                if text == "a-first" {
+                    assert_eq!(routed.key, "work");
+                    assert_eq!(routed.instance, work_info.instance);
+                    assert_eq!(routed.profile, "work-profile");
+                    first_seen = true;
+                } else if text == "a-restarted" {
+                    assert_eq!(routed.key, "work");
+                    assert_eq!(routed.instance, new_work.instance);
+                    assert_eq!(routed.profile, "work-profile");
+                    restarted_seen = true;
+                } else if text == "b-stays" {
+                    assert_eq!(routed.key, "personal");
+                    assert_eq!(routed.instance, personal_info.instance);
+                    assert_eq!(routed.profile, "personal-profile");
+                    personal_event_seen = true;
+                }
+            }
+            _ => {}
+        }
+    }
+    let debug = format!("{:?}", registry.info("work").unwrap());
+    for secret in ["super-secret-token", "super-secret-header"] {
+        assert!(
+            !debug.contains(secret),
+            "ConnectionInfo Debug leaked {secret}: {debug}"
+        );
+    }
+
+    assert!(registry.remove("work"));
+    assert!(registry.remove("personal"));
+    server_a.await.unwrap();
+    server_b.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn supervisor_reports_safe_error_and_stops_retrying_on_remove() {
+    use hermes_protocol::{ConnectionStatus, Endpoint, SupervisionPolicy};
+    use std::collections::BTreeMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Entry that can never reconnect: listener accepts once, then closes its port.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        handshake(&mut ws, json!({"server_requests": []})).await;
+        drop(ws);
+        drop(listener);
+    });
+    let mut registry = ConnectionRegistry::new();
+    registry
+        .connect(
+            "flaky",
+            "flaky-profile",
+            resolve_remote(&format!("ws://{addr}"), None).unwrap(),
+            ClientIdentity::default(),
+        )
+        .unwrap();
+    let mut secret_headers = BTreeMap::new();
+    secret_headers.insert("X-Secret".to_owned(), "flaky-secret-header".to_owned());
+    assert!(registry.set_route(
+        "flaky",
+        Endpoint::Remote {
+            url: format!("ws://{addr}"),
+            token: Some("flaky-secret-token".to_owned()),
+            headers: secret_headers,
+        },
+        None,
+    ));
+    assert!(registry.set_supervision(
+        "flaky",
+        SupervisionPolicy {
+            auto_reconnect: true,
+            max_attempts: 1,
+            base_delay_ms: 20,
+            max_delay_ms: 20,
+        }
+    ));
+    let deadline = std::time::Instant::now() + Duration::from_secs(4);
+    loop {
+        let info = registry.info("flaky").unwrap();
+        if info.status == ConnectionStatus::Error {
+            let error = info
+                .last_error
+                .as_deref()
+                .expect("error status should carry a safe diagnostic");
+            assert!(!error.is_empty());
+            let debug = format!("{info:?}");
+            for secret in ["flaky-secret-token", "flaky-secret-header"] {
+                assert!(
+                    !error.contains(secret),
+                    "last_error leaked {secret}: {error}"
+                );
+                assert!(
+                    !debug.contains(secret),
+                    "ConnectionInfo leaked {secret}: {debug}"
+                );
+            }
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "flaky entry did not reach Error: {info:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    server.await.unwrap();
+    assert!(registry.remove("flaky"));
+
+    // Removing an entry while its supervisor waits between retries cancels the supervisor: no
+    // further accept appears on the listener and shutdown joins cleanly.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let attempts = std::sync::Arc::new(AtomicUsize::new(0));
+    let attempts_task = attempts.clone();
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        attempts_task.fetch_add(1, Ordering::SeqCst);
+        let mut ws = accept_async(stream).await.unwrap();
+        handshake(&mut ws, json!({"server_requests": []})).await;
+        let _ = close_rx.await;
+        drop(ws);
+        while let Ok(Ok((_stream, _))) =
+            tokio::time::timeout(Duration::from_millis(500), listener.accept()).await
+        {
+            attempts_task.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+    let mut registry2 = ConnectionRegistry::new();
+    registry2
+        .connect(
+            "stoppable",
+            "stoppable-profile",
+            resolve_remote(&format!("ws://{addr}"), None).unwrap(),
+            ClientIdentity::default(),
+        )
+        .unwrap();
+    assert!(registry2.set_supervision(
+        "stoppable",
+        SupervisionPolicy {
+            auto_reconnect: true,
+            max_attempts: 3,
+            base_delay_ms: 350,
+            max_delay_ms: 350,
+        }
+    ));
+    let _ = close_tx.send(());
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if registry2.info("stoppable").unwrap().status == ConnectionStatus::Closed {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "did not observe Closed"
+        );
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    assert!(registry2.remove("stoppable"));
+    server.await.unwrap();
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "removed entry must not reconnect after retry backoff"
+    );
 }
