@@ -4252,6 +4252,37 @@ impl State {
         }
     }
 
+    /// Cache key for one media source under a profile's current live connection instance.
+    fn media_cache_key_for(&self, profile: &str, source: &str) -> String {
+        let instance = self
+            .route_for_media_profile(profile)
+            .map(|route| route.instance());
+        crate::media::media_cache_key(source, Some(profile), instance)
+    }
+
+    /// Profile/instance-aware media lookup used by views and asset actions.
+    pub fn media_entry_for_profile(
+        &self,
+        profile: &str,
+        source: &str,
+    ) -> Option<&crate::media::MediaEntry> {
+        let instance = self
+            .route_for_media_profile(profile)
+            .map(|route| route.instance());
+        self.media.get_scoped(Some(profile), instance, source)
+    }
+
+    pub fn media_entry(&self, source: &str) -> Option<&crate::media::MediaEntry> {
+        self.media_entry_for_profile(&self.profile, source)
+    }
+
+    pub fn media_image_bytes(&self, source: &str) -> Option<Arc<[u8]>> {
+        let key = self.media_cache_key_for(&self.profile, source);
+        self.media
+            .image_bytes(&key)
+            .or_else(|| self.media.image_bytes(source))
+    }
+
     /// Client for a profile: its own registry socket when present, else the active socket.
     fn client_for_profile(&self, profile: &str) -> Option<GatewayClient> {
         if let Some(client) = self.connections.client(profile) {
@@ -9000,7 +9031,7 @@ impl State {
 
     /// Write the original bytes of a ready chat image to `path` after the Save dialog.
     pub fn save_media_image(&mut self, source: &str, path: &std::path::Path) {
-        let Some(bytes) = self.media.image_bytes(source) else {
+        let Some(bytes) = self.media_image_bytes(source) else {
             self.error = Some("That image is no longer available to download.".to_owned());
             return;
         };
@@ -9175,13 +9206,16 @@ impl State {
                     || crate::media::is_image_path(source)
                     || source.starts_with("data:image/"));
             if !reloadable {
-                if !self.media.contains(source) {
+                let key = self.media_cache_key_for(profile, source);
+                if !self.media.contains(&key) {
                     self.media
-                        .insert_failed(source, "Image unavailable.".to_owned());
+                        .insert_failed(&key, "Image unavailable.".to_owned());
                 }
                 continue;
             }
-            if !paths.iter().any(|(existing, _, _)| existing == source) {
+            if !paths.iter().any(|(existing, _, existing_profile)| {
+                existing == source && existing_profile == profile
+            }) {
                 paths.push((source.clone(), session_id.clone(), profile.clone()));
             }
         }
@@ -9191,7 +9225,9 @@ impl State {
                     match block {
                         crate::markdown::Block::Media { path }
                             if crate::media::is_image_path(&path)
-                                && !paths.iter().any(|(existing, _, _)| existing == &path) =>
+                                && !paths.iter().any(|(existing, _, profile)| {
+                                    existing == &path && profile == &current_profile
+                                }) =>
                         {
                             paths.push((path, current_session.clone(), current_profile.clone()));
                         }
@@ -9206,13 +9242,17 @@ impl State {
                             if (crate::media::is_external_url(&url)
                                 || crate::media::is_image_path(&url)
                                 || url.starts_with("data:image/"))
-                                && !paths.iter().any(|(existing, _, _)| existing == &url) =>
+                                && !paths.iter().any(|(existing, _, profile)| {
+                                    existing == &url && profile == &current_profile
+                                }) =>
                         {
                             paths.push((url, current_session.clone(), current_profile.clone()));
                         }
                         crate::markdown::Block::Preview { target, .. }
                             if crate::media::is_image_path(&target)
-                                && !paths.iter().any(|(existing, _, _)| existing == &target) =>
+                                && !paths.iter().any(|(existing, _, profile)| {
+                                    existing == &target && profile == &current_profile
+                                }) =>
                         {
                             paths.push((target, current_session.clone(), current_profile.clone()));
                         }
@@ -9222,7 +9262,9 @@ impl State {
             } else if entry.role == hermes_protocol::EntryRole::Tool {
                 if let Some(source) = crate::tool_content::image_source(entry)
                     && (crate::media::is_image_path(&source) || source.starts_with("data:image/"))
-                    && !paths.iter().any(|(existing, _, _)| existing == &source)
+                    && !paths.iter().any(|(existing, _, profile)| {
+                        existing == &source && profile == &current_profile
+                    })
                 {
                     paths.push((source, current_session.clone(), current_profile.clone()));
                 }
@@ -9230,7 +9272,9 @@ impl State {
                 for source in &entry.attachment_previews {
                     if !source.is_empty()
                         && !source.starts_with("attachment:")
-                        && !paths.iter().any(|(existing, _, _)| existing == source)
+                        && !paths.iter().any(|(existing, _, profile)| {
+                            existing == source && profile == &current_profile
+                        })
                     {
                         paths.push((
                             source.clone(),
@@ -9243,29 +9287,38 @@ impl State {
         }
         let source_policy = crate::media::AttachmentPolicy::default();
         for (path, session_id, profile) in paths {
-            if self.media.contains(&path) {
+            let instance = self
+                .route_for_media_profile(&profile)
+                .map(|route| route.instance());
+            let cache_key = crate::media::media_cache_key(&path, Some(&profile), instance);
+            if self
+                .media
+                .get_scoped(Some(&profile), instance, &path)
+                .is_some()
+            {
                 continue;
             }
             if let Err(error) = source_policy.validate_media_source(&path) {
-                self.media.insert_failed(&path, error.to_string());
+                self.media.insert_failed(&cache_key, error.to_string());
                 continue;
             }
             if path.starts_with("data:image/") {
                 match hermes_protocol::decode_data_url(&path) {
-                    Ok(bytes) => self.media.insert_ready(&path, bytes),
+                    Ok(bytes) => self.media.insert_ready(&cache_key, bytes),
                     Err(error) => self
                         .media
-                        .insert_failed(&path, format!("Could not decode image data: {error}")),
+                        .insert_failed(&cache_key, format!("Could not decode image data: {error}")),
                 }
                 continue;
             }
-            self.media.mark_loading(&path);
+            self.media.mark_loading(&cache_key);
             let Some(handle) = self.handle.clone() else {
                 continue;
             };
             let route = self.route_for_media_profile(&profile);
             let demo_endpoint = self.demo.then(|| self.endpoint.clone());
             let source = path.clone();
+            let cache_key_for_ui = cache_key.clone();
             let _ = rune::task::spawn("hermes inline media", move || {
                 let result = match route {
                     Some(route) => route.read_media(&source, session_id.as_deref(), Some(&profile)),
@@ -9286,9 +9339,10 @@ impl State {
                 };
                 handle.update(move |s, tx| {
                     match result {
-                        Ok(bytes) => s.media.insert_ready(&source, bytes),
+                        Ok(bytes) => s.media.insert_ready(&cache_key_for_ui, bytes),
                         Err(error) => {
-                            s.media.insert_failed(&source, friendly_error(&error));
+                            s.media
+                                .insert_failed(&cache_key_for_ui, friendly_error(&error));
                         }
                     }
                     tx.instant();
@@ -10411,6 +10465,7 @@ impl State {
                                     if s.connect_gen != generation {
                                         return;
                                     }
+                                    s.connections.clear_retained_routes();
                                     s.phase = Phase::SignInRequired;
                                     s.host = host.clone();
                                     s.error = None;
@@ -10520,6 +10575,7 @@ impl State {
                                         headers: fallback_headers,
                                     };
                                 }
+                                s.connections.clear_retained_routes();
                                 s.client = None;
                                 s.host = "Not connected".to_owned();
                                 s.phase = Phase::Disconnected;
@@ -10637,6 +10693,9 @@ impl State {
     /// selected conversation and its transcript, show the sign-in card in re-auth mode, and mark
     /// the session for a fresh reattach after the user signs in again.
     fn enter_reauth_required(&mut self, url: String, info: RemoteAuthInfo, message: String) {
+        // The saved session was rejected: drop retained routes/session references (logout-like
+        // cleanup) before showing the sign-in card, so reconnect cannot resurrect stale cookies.
+        self.connections.clear_retained_routes();
         self.reset_queue_state();
         let Some(provider) = info
             .password_provider()
@@ -11376,6 +11435,7 @@ impl State {
             }
             return;
         };
+        self.connections.clear_retained_routes();
         let url = sign_in.url.clone();
         let provider = sign_in.provider.clone();
         let reauth = sign_in.reauth;
@@ -11451,6 +11511,7 @@ impl State {
             }
             return;
         };
+        self.connections.clear_retained_routes();
         let url = sign_in.url.clone();
         let headers = sign_in.headers.clone();
         let region_id = sign_in.cloud_region.clone();
@@ -11617,6 +11678,7 @@ impl State {
             }
             return;
         };
+        self.connections.clear_retained_routes();
         let url = sign_in.url.clone();
         let reauth = sign_in.reauth;
         let headers = sign_in.headers.clone();
@@ -22271,6 +22333,15 @@ mod tests {
         state.timeline.add_user_message("Hello before expiry", None);
         state.busy = true;
         state.can_stop = true;
+        state.connections.retain_endpoint(
+            "default",
+            Endpoint::Remote {
+                url: "https://gw.example".to_owned(),
+                token: Some("stale-route-secret".to_owned()),
+                headers: Default::default(),
+            },
+        );
+        assert!(state.connections.endpoint_for("default").is_some());
         let entries_before = state.timeline.entries().len();
         let info = RemoteAuthInfo {
             base_url: "https://gw.example".to_owned(),
@@ -22308,6 +22379,11 @@ mod tests {
         assert_eq!(state.timeline.entries().len(), entries_before);
         assert_eq!(state.timeline.entries()[0].text, "Hello before expiry");
         assert!(state.error.is_none());
+        assert_eq!(state.connections.retained_route_count(), 0);
+        assert!(
+            state.connections.endpoint_for("default").is_none(),
+            "reauth/logout must drop retained routes/session references"
+        );
     }
 
     #[test]
@@ -27533,10 +27609,49 @@ mod tests {
         state.connection_key = Some("work".to_owned());
         state.client = state.connections.client("work");
 
+        // Media cache keys include the profile and live connection instance, so the same path
+        // in two profiles never shares bytes.
+        let work_media_key = state.media_cache_key_for("work", "/tmp/shared.png");
+        let personal_media_key = state.media_cache_key_for("personal", "/tmp/shared.png");
+        assert_ne!(work_media_key, personal_media_key);
+        assert!(work_media_key.contains(&info_a.instance.to_string()));
+        assert!(personal_media_key.contains(&info_b.instance.to_string()));
+        state.media.insert_ready(
+            &work_media_key,
+            include_bytes!("../../../fixtures/demo-cat.png").as_slice(),
+        );
+        state.media.insert_ready(
+            &personal_media_key,
+            include_bytes!("../../../fixtures/demo-cat.png").as_slice(),
+        );
+        assert!(
+            state
+                .media_entry_for_profile("work", "/tmp/shared.png")
+                .is_some()
+        );
+        assert!(
+            state
+                .media_entry_for_profile("personal", "/tmp/shared.png")
+                .is_some()
+        );
+        assert_eq!(state.media.len(), 2);
+
         // Switching the active Hermes profile rekeys only that connection; the second profile
         // remains live and independent in the registry.
         state.select_profile("renamed");
         assert_eq!(state.connection_key.as_deref(), Some("renamed"));
+        // A renamed profile gets a new scoped cache key; it does not silently reuse the old
+        // profile's media entry.
+        assert!(
+            state
+                .media_entry_for_profile("renamed", "/tmp/shared.png")
+                .is_none()
+        );
+        assert!(
+            state
+                .media_entry_for_profile("personal", "/tmp/shared.png")
+                .is_some()
+        );
         assert_eq!(state.connections.keys(), ["personal", "renamed"]);
         assert_eq!(
             state.connections.info("renamed").unwrap().profile,

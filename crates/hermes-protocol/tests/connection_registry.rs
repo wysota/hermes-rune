@@ -4,7 +4,8 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use hermes_protocol::{
-    ClientIdentity, ConnectionRegistry, ProtocolError, resolve_remote, session_list_params,
+    ClientIdentity, ConnectionRegistry, Endpoint, ProtocolError, resolve_remote,
+    session_list_params,
 };
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
@@ -1354,4 +1355,50 @@ async fn supervisor_keeps_error_status_and_resumes_after_exhausting_attempts() {
     );
     assert!(registry.remove("flaky"));
     server.await.unwrap();
+}
+
+#[test]
+fn retained_routes_expire_are_capped_and_clear_on_logout() {
+    use std::time::Instant;
+
+    fn endpoint(name: &str) -> Endpoint {
+        Endpoint::Remote {
+            url: format!("https://{name}.example.invalid"),
+            token: None,
+            headers: Default::default(),
+        }
+    }
+
+    let mut registry = ConnectionRegistry::new();
+    registry.set_retained_route_limits(Duration::from_secs(60), 2);
+    registry.retain_endpoint("a", endpoint("a"));
+    registry.retain_endpoint("b", endpoint("b"));
+    assert_eq!(registry.retained_route_count(), 2);
+    assert!(registry.endpoint_for("a").is_some());
+    assert!(registry.endpoint_for("b").is_some());
+
+    // Size cap evicts the oldest retained route first.
+    registry.retain_endpoint("c", endpoint("c"));
+    assert_eq!(registry.retained_route_count(), 2);
+    assert!(registry.endpoint_for("a").is_none());
+    assert!(registry.endpoint_for("b").is_some());
+    assert!(registry.endpoint_for("c").is_some());
+
+    // TTL expiry drops retained routes deterministically (no sleep needed).
+    registry.set_retained_route_limits(Duration::from_secs(5), 5);
+    let expired_at = Instant::now() + Duration::from_secs(6);
+    registry.prune_retained_routes_at(expired_at);
+    assert_eq!(registry.retained_route_count(), 0);
+    assert!(registry.endpoint_for("b").is_none());
+    assert!(registry.endpoint_for("c").is_none());
+
+    // Logout clears retained routes for one profile or all profiles.
+    registry.retain_endpoint("d", endpoint("d"));
+    registry.retain_endpoint("e", endpoint("e"));
+    registry.clear_retained_routes_for("d");
+    assert!(registry.endpoint_for("d").is_none());
+    assert!(registry.endpoint_for("e").is_some());
+    registry.clear_retained_routes();
+    assert_eq!(registry.retained_route_count(), 0);
+    assert!(registry.endpoint_for("e").is_none());
 }

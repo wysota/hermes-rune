@@ -23,7 +23,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -430,11 +430,27 @@ pub struct RoutedNotice {
 /// Each entry owns a distinct socket thread and supervisor. Requests and server-request replies
 /// are routed to the entry selected by key; closing one entry leaves all others connected and
 /// supervised independently.
+/// Default time a disconnected profile's route/session reference is retained for reconnect.
+pub const DEFAULT_RETAINED_ROUTE_TTL: Duration = Duration::from_secs(5 * 60);
+/// Default maximum number of disconnected routes retained at once (oldest evicted first).
+pub const DEFAULT_MAX_RETAINED_ROUTES: usize = 8;
+
+#[derive(Clone)]
+struct RetainedRoute {
+    route: ConnectionRoute,
+    retained_at: Instant,
+    order: u64,
+}
+
 pub struct ConnectionRegistry {
     entries: HashMap<String, RegistryEntry>,
     /// Routes kept across a socket drop/reconnect (for example a `RemoteSession` reference and
-    /// local HTTP metadata) keyed by profile; cleared when a new route is installed or on clear().
-    retained_routes: HashMap<String, ConnectionRoute>,
+    /// local HTTP metadata) keyed by profile. Entries expire after `retained_ttl`, are bounded by
+    /// `max_retained_routes` (oldest first), and are dropped on logout/clear.
+    retained_routes: HashMap<String, RetainedRoute>,
+    retained_ttl: Duration,
+    max_retained_routes: usize,
+    next_retained_order: u64,
     notice_tx: Arc<Mutex<Option<Sender<RoutedNotice>>>>,
     next_instance: Arc<AtomicU64>,
     next_seed: u64,
@@ -451,6 +467,9 @@ impl ConnectionRegistry {
         Self {
             entries: HashMap::new(),
             retained_routes: HashMap::new(),
+            retained_ttl: DEFAULT_RETAINED_ROUTE_TTL,
+            max_retained_routes: DEFAULT_MAX_RETAINED_ROUTES,
+            next_retained_order: 0,
             notice_tx: Arc::new(Mutex::new(None)),
             next_instance: Arc::new(AtomicU64::new(1)),
             next_seed: fresh_seed(),
@@ -579,10 +598,85 @@ impl ConnectionRegistry {
         true
     }
 
+    /// Configure retention limits for disconnected routes (TTL and maximum entries). Existing
+    /// expired entries are pruned immediately; size overflow evicts the oldest retained entries.
+    pub fn set_retained_route_limits(&mut self, ttl: Duration, max_routes: usize) {
+        self.retained_ttl = ttl;
+        self.max_retained_routes = max_routes.max(1);
+        self.prune_retained_routes();
+        self.enforce_retained_route_cap();
+    }
+
+    /// Remove retained routes whose TTL elapsed.
+    pub fn prune_retained_routes(&mut self) {
+        self.prune_retained_routes_at(Instant::now());
+    }
+
+    /// Deterministic-clock variant used by tests to verify TTL expiry without sleeping.
+    pub fn prune_retained_routes_at(&mut self, now: Instant) {
+        let ttl = self.retained_ttl;
+        self.retained_routes
+            .retain(|_, retained| now.saturating_duration_since(retained.retained_at) <= ttl);
+    }
+
+    /// Number of currently retained (not yet pruned) disconnected routes.
+    pub fn retained_route_count(&self) -> usize {
+        self.retained_routes.len()
+    }
+
+    /// Drop all retained routes/session references (logout or full connection reset).
+    pub fn clear_retained_routes(&mut self) {
+        self.retained_routes.clear();
+    }
+
+    /// Drop one profile's retained route/session reference (auth invalidation/logout).
+    pub fn clear_retained_routes_for(&mut self, key: &str) {
+        self.retained_routes.remove(key);
+    }
+
+    fn enforce_retained_route_cap(&mut self) {
+        while self.retained_routes.len() > self.max_retained_routes {
+            let Some(oldest) = self
+                .retained_routes
+                .iter()
+                .min_by_key(|(_, retained)| retained.order)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.retained_routes.remove(&oldest);
+        }
+    }
+
+    fn insert_retained_route(&mut self, key: String, route: ConnectionRoute) {
+        let now = Instant::now();
+        self.prune_retained_routes_at(now);
+        self.retained_routes.remove(&key);
+        self.next_retained_order = self.next_retained_order.wrapping_add(1);
+        self.retained_routes.insert(
+            key,
+            RetainedRoute {
+                route,
+                retained_at: now,
+                order: self.next_retained_order,
+            },
+        );
+        self.enforce_retained_route_cap();
+    }
+
+    fn retained_route(&self, key: &str, now: Instant) -> Option<&ConnectionRoute> {
+        self.retained_routes
+            .get(key)
+            .filter(|retained| {
+                now.saturating_duration_since(retained.retained_at) <= self.retained_ttl
+            })
+            .map(|retained| &retained.route)
+    }
+
     /// Keep an endpoint/session route for a profile whose next connection is being negotiated
     /// (for example after interactive sign-in). Replaced once `set_route` stores the live route.
     pub fn retain_endpoint(&mut self, key: &str, endpoint: Endpoint) {
-        self.retained_routes.insert(
+        self.insert_retained_route(
             key.to_owned(),
             ConnectionRoute {
                 key: key.to_owned(),
@@ -603,7 +697,7 @@ impl ConnectionRegistry {
     /// Endpoint used to reconnect a profile: a freshly retained route (interactive sign-in)
     /// takes precedence over the previous live entry; otherwise the live route is used.
     pub fn endpoint_for(&self, key: &str) -> Option<Endpoint> {
-        if let Some(route) = self.retained_routes.get(key) {
+        if let Some(route) = self.retained_route(key, Instant::now()) {
             return Some(route.endpoint.clone());
         }
         self.entries
@@ -616,7 +710,7 @@ impl ConnectionRegistry {
         if let Some(entry) = self.entries.get(key) {
             return entry.lock().route.remote_session();
         }
-        self.retained_routes.get(key)?.remote_session()
+        self.retained_route(key, Instant::now())?.remote_session()
     }
 
     /// Safe REST origin for the selected profile connection, if known.
@@ -1008,14 +1102,15 @@ impl ConnectionRegistry {
             return false;
         };
         let route = entry.lock().route.clone();
-        self.retained_routes.entry(key.to_owned()).or_insert(route);
         entry.shutdown();
+        self.insert_retained_route(key.to_owned(), route);
         true
     }
 
     /// Close every connection and empty the registry.
     pub fn clear(&mut self) {
         self.retained_routes.clear();
+        self.next_retained_order = 0;
         let mut entries: Vec<RegistryEntry> =
             self.entries.drain().map(|(_, entry)| entry).collect();
         for entry in &mut entries {

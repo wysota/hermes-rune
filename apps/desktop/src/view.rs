@@ -732,9 +732,9 @@ fn right_sidebar_shell(state: &State, p: &Palette, max_width: f32) -> El {
     let active = state.right_sidebar_active();
     let content = match state.right_sidebar_tabs().get(active) {
         Some(crate::state::RightSidebarTab::Agent) | None => right_sidebar_agent_view(state, p),
-        Some(crate::state::RightSidebarTab::Image { source, .. }) => {
-            right_sidebar_image_view(state, active, source, effective_width, p)
-        }
+        Some(crate::state::RightSidebarTab::Image {
+            source, profile, ..
+        }) => right_sidebar_image_view(state, active, source, profile, effective_width, p),
         Some(crate::state::RightSidebarTab::Diagram { source, .. }) => {
             right_sidebar_diagram_view(active, source, effective_width, p)
         }
@@ -2732,11 +2732,15 @@ fn right_sidebar_image_view(
     state: &State,
     index: usize,
     raw_source: &str,
+    profile: &str,
     sidebar_width: f32,
     p: &Palette,
 ) -> El {
     let normalized = media::normalize_source(raw_source);
-    let source = if state.media.contains(raw_source) {
+    let found = state
+        .media_entry_for_profile(profile, raw_source)
+        .or_else(|| state.media_entry_for_profile(profile, &normalized));
+    let source = if found.is_some() {
         raw_source.to_owned()
     } else {
         normalized.clone()
@@ -2744,7 +2748,7 @@ fn right_sidebar_image_view(
     let name = media::display_name(&source);
     let key = format!("right-sidebar-image-{index}");
     let matched = format!("{key}-img");
-    let body = match state.media.get(&source).map(|entry| &entry.status) {
+    let body = match found.map(|entry| &entry.status) {
         Some(MediaStatus::Ready(image)) => {
             let dims = image
                 .intrinsic_size()
@@ -6316,7 +6320,7 @@ fn render_entry(
                         .map(String::as_str)
                         .filter(|key| !key.is_empty());
                     if let Some(preview_key) = preview_key {
-                        match state.media.get(preview_key).map(|entry| &entry.status) {
+                        match state.media_entry(preview_key).map(|entry| &entry.status) {
                             Some(MediaStatus::Ready(image)) => {
                                 let dims = image
                                     .intrinsic_size()
@@ -8355,7 +8359,7 @@ fn image_viewer_overlay(
     let name = media::display_name(&source);
     let max_w = (window_w - 2.0 * IMAGE_VIEWER_PAD - 2.0 * IMAGE_VIEWER_FRAME_PAD).max(1.0);
     let max_h = (window_h - 2.0 * IMAGE_VIEWER_PAD - 2.0 * IMAGE_VIEWER_FRAME_PAD).max(1.0);
-    let content = match state.media.get(&source).map(|entry| &entry.status) {
+    let content = match state.media_entry(&source).map(|entry| &entry.status) {
         Some(MediaStatus::Ready(image)) => {
             let dims = image
                 .intrinsic_size()
@@ -8677,7 +8681,7 @@ fn media_card_inner(
             .child(file_download_button(key, &source, &name, p));
     }
 
-    let status = state.media.get(&source).map(|entry| &entry.status);
+    let status = state.media_entry(&source).map(|entry| &entry.status);
     match status {
         Some(MediaStatus::Ready(image)) => {
             let dims = image
@@ -10121,7 +10125,7 @@ fn format_bytes(bytes: usize) -> String {
 fn attachment_chip(attachment: &ComposerAttachment, state: &State, p: &Palette) -> El {
     let preview_key = attachment.preview_key();
     let image_preview = if attachment.kind == AttachmentKind::Image {
-        state.media.get(&preview_key).and_then(|entry| {
+        state.media_entry(&preview_key).and_then(|entry| {
             if let MediaStatus::Ready(image) = &entry.status {
                 Some(image.clone())
             } else {

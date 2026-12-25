@@ -59,6 +59,17 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Profile/instance-scoped inline media cache keys: gateway-served image paths are keyed by
+  profile + live registry connection instance (default/demo fixtures and local `attachment:` /
+  `data:` / `blob:` / `file://` / external HTTP(S) sources stay raw), so the same path in two
+  profiles or after reconnect/profile rekey cannot overwrite or silently reuse another image;
+  views/asset actions use profile-aware lookups with a newest-scoped fallback while disconnected,
+  and new live instances fetch fresh media. Retained routes after disconnect are now bounded
+  (default 5-minute TTL, max 8 entries, oldest evicted first; lazy expiry checked on every route
+  read) with explicit limit/prune/clear APIs, and retained routes/session references are cleared
+  on auth-gated sign-in requirements, reauth/logout, auth failure and before each interactive
+  sign-in attempt. Includes media key/store isolation tests, registry TTL/cap/logout tests, State
+  profile/rekey cache tests and a media scene render.
 - Dedicated read-only Operations **Logs & maintenance** panel for the `logs` module
   (`logs.list` via the guarded `request_operation` namespace): normalized log rows with timestamp,
   color-coded level label, source/logger, message and optional metadata (defensive aliases and

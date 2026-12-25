@@ -405,6 +405,46 @@ pub struct MediaEntry {
     pub status: MediaStatus,
 }
 
+/// Separator used only inside internal cache keys (never shown in UI).
+const MEDIA_SCOPE_SEP: char = '\u{1f}';
+const MEDIA_SCOPE_PREFIX: &str = "media-scope:";
+
+/// True for sources that do not belong to a gateway profile and must stay keyed by their raw
+/// identifier: composer/pasted attachments, inline data URLs, blob/file URLs and external HTTP(S)
+/// images (the same URL is deliberately shared across profiles/local previews).
+pub fn is_local_media_source(source: &str) -> bool {
+    let source = source.trim();
+    source.starts_with("attachment:")
+        || source.starts_with("data:")
+        || source.starts_with("blob:")
+        || source.starts_with("file://")
+        || is_external_url(source)
+}
+
+/// Cache key for one media source in the given profile/connection-instance scope. Local sources
+/// stay raw; gateway-host paths include the profile and (when known) the live registry instance
+/// so the same path in two profiles/sockets can never overwrite another image. The default/demo
+/// unconnected profile keeps raw keys for deterministic fixture compatibility.
+pub fn media_cache_key(source: &str, profile: Option<&str>, instance: Option<u64>) -> String {
+    let source = source.trim();
+    if is_local_media_source(source) {
+        return source.to_owned();
+    }
+    let profile = profile
+        .map(str::trim)
+        .filter(|profile| !profile.is_empty())
+        .unwrap_or("default");
+    match instance.filter(|instance| *instance > 0) {
+        Some(instance) => format!(
+            "{MEDIA_SCOPE_PREFIX}{profile}{MEDIA_SCOPE_SEP}{instance}{MEDIA_SCOPE_SEP}{source}"
+        ),
+        None if profile != "default" => {
+            format!("{MEDIA_SCOPE_PREFIX}{profile}{MEDIA_SCOPE_SEP}0{MEDIA_SCOPE_SEP}{source}")
+        }
+        None => source.to_owned(),
+    }
+}
+
 #[derive(Default)]
 pub struct MediaStore {
     cache: Option<ImageCache>,
@@ -435,6 +475,52 @@ impl MediaStore {
 
     pub fn contains(&self, source: &str) -> bool {
         self.items.contains_key(source)
+    }
+
+    fn latest_scoped_for_profile(&self, profile: &str, source: &str) -> Option<&MediaEntry> {
+        let prefix = format!("{MEDIA_SCOPE_PREFIX}{profile}{MEDIA_SCOPE_SEP}");
+        let suffix = format!("{MEDIA_SCOPE_SEP}{source}");
+        let mut best: Option<(u64, &MediaEntry)> = None;
+        for (key, entry) in &self.items {
+            let Some(instance) = key
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(&suffix))
+                .and_then(|instance| instance.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            if best.is_none_or(|(best_instance, _)| instance >= best_instance) {
+                best = Some((instance, entry));
+            }
+        }
+        best.map(|(_, entry)| entry)
+    }
+
+    /// Profile/instance-aware lookup. Exact live-instance scope wins; when disconnected (no live
+    /// instance) the newest scoped entry for that profile is reused; raw keys are used for local
+    /// sources and default/demo fixtures.
+    pub fn get_scoped(
+        &self,
+        profile: Option<&str>,
+        instance: Option<u64>,
+        source: &str,
+    ) -> Option<&MediaEntry> {
+        let source = source.trim();
+        if is_local_media_source(source) {
+            return self.items.get(source);
+        }
+        let profile = profile
+            .map(str::trim)
+            .filter(|profile| !profile.is_empty())
+            .unwrap_or("default");
+        if let Some(instance) = instance.filter(|instance| *instance > 0) {
+            let key = media_cache_key(source, Some(profile), Some(instance));
+            return self.items.get(&key);
+        }
+        if let Some(entry) = self.latest_scoped_for_profile(profile, source) {
+            return Some(entry);
+        }
+        self.items.get(source)
     }
 
     pub fn len(&self) -> usize {
@@ -571,6 +657,120 @@ mod tests {
         assert!(is_supported_image_bytes(include_bytes!(
             "../../../fixtures/demo-cat.png"
         )));
+    }
+
+    #[test]
+    fn media_cache_key_scopes_gateway_paths_by_profile_and_instance_but_keeps_local_sources() {
+        assert_eq!(
+            media_cache_key("/tmp/shared.png", Some("alpha"), Some(7)),
+            media_cache_key("/tmp/shared.png", Some("alpha"), Some(7))
+        );
+        assert_ne!(
+            media_cache_key("/tmp/shared.png", Some("alpha"), Some(7)),
+            media_cache_key("/tmp/shared.png", Some("beta"), Some(7))
+        );
+        assert_ne!(
+            media_cache_key("/tmp/shared.png", Some("alpha"), Some(7)),
+            media_cache_key("/tmp/shared.png", Some("alpha"), Some(8))
+        );
+        for local in [
+            "attachment:7",
+            "data:image/png;base64,AAAA",
+            "https://example.test/cat.png?x=1",
+            "blob:123",
+            "file:///tmp/cat.png",
+        ] {
+            assert_eq!(
+                media_cache_key(local, Some("alpha"), Some(7)),
+                local,
+                "local source must stay raw: {local}"
+            );
+        }
+        assert_eq!(
+            media_cache_key("/tmp/demo.png", Some("default"), None),
+            "/tmp/demo.png",
+            "default/demo unconnected fixtures keep their raw identifiers"
+        );
+        assert_ne!(
+            media_cache_key("/tmp/shared.png", Some("alpha"), None),
+            media_cache_key("/tmp/shared.png", Some("beta"), None),
+            "named profiles stay isolated even before a live instance exists"
+        );
+    }
+
+    #[test]
+    fn media_store_lookup_is_scoped_and_keeps_instances_and_local_sources_isolated() {
+        let fixture = include_bytes!("../../../fixtures/demo-cat.png");
+        let mut bytes_a = fixture.to_vec();
+        bytes_a.push(0);
+        let mut bytes_b = fixture.to_vec();
+        bytes_b.extend_from_slice(b"beta-extra");
+        let key_a = media_cache_key("/tmp/shared.png", Some("alpha"), Some(7));
+        let key_b = media_cache_key("/tmp/shared.png", Some("beta"), Some(8));
+        let mut store = MediaStore::default();
+        assert!(
+            store
+                .get_scoped(Some("alpha"), Some(7), "/tmp/shared.png")
+                .is_none()
+        );
+        store.insert_ready(&key_a, bytes_a.clone());
+        store.insert_ready(&key_b, bytes_b.clone());
+        store.insert_ready("attachment:7", fixture.as_slice());
+        assert_eq!(
+            store.image_bytes(&key_a).unwrap().as_ref(),
+            bytes_a.as_slice()
+        );
+        assert_eq!(
+            store.image_bytes(&key_b).unwrap().as_ref(),
+            bytes_b.as_slice()
+        );
+        assert!(matches!(
+            store.get_scoped(Some("alpha"), Some(7), "/tmp/shared.png"),
+            Some(MediaEntry {
+                status: MediaStatus::Ready(_)
+            })
+        ));
+        assert!(matches!(
+            store.get_scoped(Some("beta"), Some(8), "/tmp/shared.png"),
+            Some(MediaEntry {
+                status: MediaStatus::Ready(_)
+            })
+        ));
+        assert!(
+            store
+                .get_scoped(Some("alpha"), Some(9), "/tmp/shared.png")
+                .is_none(),
+            "a new connection instance must not reuse another instance's image"
+        );
+        // Without a live instance (disconnected), the newest scoped entry for that profile is
+        // still available; local sources remain raw and shared.
+        let key_a_two = media_cache_key("/tmp/shared.png", Some("alpha"), Some(10));
+        store.insert_ready(&key_a_two, bytes_b.clone());
+        assert_eq!(
+            store.image_bytes(&key_a_two).unwrap().as_ref().len(),
+            bytes_b.len()
+        );
+        assert!(
+            store
+                .get_scoped(Some("alpha"), None, "/tmp/shared.png")
+                .is_some()
+        );
+        assert!(matches!(
+            store.get_scoped(Some("beta"), Some(8), "attachment:7"),
+            Some(MediaEntry {
+                status: MediaStatus::Ready(_)
+            })
+        ));
+        assert!(
+            store
+                .get_scoped(Some("beta"), Some(8), "attachment:7")
+                .is_some()
+        );
+        assert!(
+            store
+                .get_scoped(Some("alpha"), Some(7), "attachment:missing")
+                .is_none()
+        );
     }
 
     #[test]
