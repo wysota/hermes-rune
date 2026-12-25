@@ -5898,3 +5898,69 @@ fn mermaid_style_always_fits_wide_diagrams_inside_the_panel_width() {
         );
     }
 }
+
+#[test]
+fn diagram_click_opens_full_viewer_and_context_menu_adds_sidebar_tab() {
+    let mut state = State::demo_scene("empty");
+    state.timeline = hermes_protocol::Timeline::new();
+    state.timeline.apply_event(&hermes_protocol::GatewayEvent::new(
+        "message.complete",
+        None,
+        json!({"text": "```mermaid\nflowchart TD\nSTART[\"Start\"] --> CHOICE{\"Choice?\"}\nCHOICE -- \"tak\" --> DONE[\"Done\"]\n```"}),
+    ));
+    let mut rt = runtime_with_size(state, true, (1240.0, 1400.0));
+    let diagram_key = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.key.clone())
+        .find(|key| key.ends_with("-mermaid-diagram"))
+        .expect("rendered mermaid diagram card");
+    assert!(
+        rt.find_by_role("button", "Open Mermaid diagram full size")
+            .is_ok()
+    );
+
+    // Left click opens the full-window diagram viewer.
+    click(&mut rt, &diagram_key);
+    assert!(rt.state.diagram_viewer.is_some());
+    assert!(rt.find("diagram-viewer").is_some());
+    assert!(rt.find("diagram-viewer-diagram").is_some());
+    assert!(rt.find("diagram-viewer-close").is_some());
+    click(&mut rt, "diagram-viewer-close");
+    assert!(rt.state.diagram_viewer.is_none());
+    assert!(rt.find("diagram-viewer").is_none());
+
+    // Right click opens the diagram context menu with sidebar/full-view actions.
+    let (x, y) = rt.find(&diagram_key).expect("diagram card");
+    rt.secondary_down(x, y);
+    rt.secondary_up(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("diagram-context-menu").is_some());
+    assert!(rt.find("diagram-menu-show-sidebar").is_some());
+    assert!(rt.find("diagram-menu-open").is_some());
+    assert!(rt.find("image-menu-download").is_none());
+    click(&mut rt, "diagram-menu-show-sidebar");
+    assert!(rt.state.right_sidebar_open());
+    assert_eq!(rt.state.right_sidebar_tabs().len(), 2);
+    assert!(matches!(
+        &rt.state.right_sidebar_tabs()[1],
+        crate::state::RightSidebarTab::Diagram { .. }
+    ));
+    assert!(rt.find("diagram-context-menu").is_none());
+    assert!(rt.find("right-sidebar-diagram-1").is_some());
+    assert!(rt.find("right-sidebar-diagram-1-card").is_some());
+
+    // The sidebar diagram itself opens the same full-size viewer and the tab closes cleanly.
+    click(&mut rt, "right-sidebar-diagram-1-card");
+    assert!(rt.state.diagram_viewer.is_some());
+    assert!(rt.find("diagram-viewer").is_some());
+    rt.key(rune::KeyEvent {
+        key: rune::Key::Escape,
+        mods: rune::Mods::NONE,
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.diagram_viewer.is_none());
+    click(&mut rt, "right-sidebar-tab-close-1");
+    assert_eq!(rt.state.right_sidebar_tabs().len(), 1);
+}

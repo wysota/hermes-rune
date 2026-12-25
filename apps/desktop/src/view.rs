@@ -26,9 +26,9 @@ use crate::preferences::ToolActionPreview;
 use crate::session_source::{SourceBadge, SourceGlyph};
 use crate::state::{AttachmentKind, ComposerAttachment};
 use crate::state::{
-    CompletionTrigger, ImageViewer, MIN_MAIN_CHAT_WIDTH, Phase, REASONING_EFFORTS, SignInState,
-    State, clip, effort_label, effort_short_label, normalize_effort, profile_label_for,
-    resolved_effort,
+    CompletionTrigger, DiagramViewer, ImageViewer, MIN_MAIN_CHAT_WIDTH, Phase, REASONING_EFFORTS,
+    SignInState, State, clip, effort_label, effort_short_label, normalize_effort,
+    profile_label_for, resolved_effort,
 };
 use crate::theme::{Palette, palette};
 
@@ -180,6 +180,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     if let Some(viewer) = state.image_viewer.as_ref() {
         root = root.child(image_viewer_overlay(viewer, state, &p, window_w, window_h));
+    }
+    if let Some(viewer) = state.diagram_viewer.as_ref() {
+        root = root.child(diagram_viewer_overlay(viewer, &p, window_w, window_h));
     }
     let mut full_page = el()
         .key("full-page-host")
@@ -352,6 +355,9 @@ fn right_sidebar_shell(state: &State, p: &Palette, max_width: f32) -> El {
         Some(crate::state::RightSidebarTab::Image { source, .. }) => {
             right_sidebar_image_view(state, active, source, effective_width, p)
         }
+        Some(crate::state::RightSidebarTab::Diagram { source, .. }) => {
+            right_sidebar_diagram_view(active, source, effective_width, p)
+        }
     };
 
     row()
@@ -408,6 +414,12 @@ fn right_sidebar_tab_chip(
                 true,
             )
         }
+        crate::state::RightSidebarTab::Diagram { .. } => (
+            "Diagram".to_owned(),
+            "Mermaid diagram".to_owned(),
+            &glyphs::INFO,
+            true,
+        ),
     };
     let mut chip = row()
         .key(format!("right-sidebar-tab-chip-{index}"))
@@ -1915,18 +1927,122 @@ fn right_sidebar_image_view(
         .child(body)
 }
 
+fn right_sidebar_diagram_view(index: usize, source: &str, sidebar_width: f32, p: &Palette) -> El {
+    let key = format!("right-sidebar-diagram-{index}");
+    let matched = format!("{key}-card");
+    let dark = p.text.luminance() > p.bg.luminance();
+    let available_w = (sidebar_width
+        - SIDEBAR_HANDLE_WIDTH
+        - 2.0 * RIGHT_SIDEBAR_PADDING
+        - 2.0 * RIGHT_SIDEBAR_IMAGE_FRAME)
+        .max(160.0);
+    let mut style = mermaid_style(dark, p);
+    style.max_width = available_w;
+    style.font = TextStyle::new(12.0, 400.0).lh(16.0);
+    let open_source = source.to_owned();
+    let open_matched = matched.clone();
+    let menu_source = source.to_owned();
+    let menu_matched = matched.clone();
+    let content = match rune_mermaid::render(source, &style) {
+        Some(diagram) => col()
+            .key(matched.clone())
+            .w_full()
+            .min_w(0.0)
+            .role("button")
+            .label("Open Mermaid diagram full size")
+            .focusable(true)
+            .press_on_return()
+            .cursor(Cursor::Pointer)
+            .matched(matched.clone())
+            .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                s.open_diagram_viewer(open_source.clone(), open_matched.clone());
+            })
+            .on_secondary_press(
+                move |s: &mut State, _press: PointerPress, _tx: &mut rune::Tx| {
+                    s.open_diagram_context_menu(menu_source.clone(), menu_matched.clone());
+                },
+            )
+            .child(diagram),
+        None => {
+            let error = match rune_mermaid::try_render(source, &style) {
+                Err(error) => error.to_string(),
+                Ok(_) => "diagram is outside the supported Mermaid subset".to_owned(),
+            };
+            col()
+                .key(key.clone())
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text(format!("Could not render Mermaid diagram: {error}"))
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.danger),
+                )
+                .child(code_block_view(
+                    &format!("{key}-source"),
+                    "mermaid",
+                    source,
+                    p,
+                ))
+        }
+    };
+    col()
+        .key(&key)
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .px(RIGHT_SIDEBAR_PADDING)
+        .pt(18.0)
+        .pb(24.0)
+        .child(
+            col()
+                .w_full()
+                .padding(RIGHT_SIDEBAR_IMAGE_FRAME)
+                .radius(14.0)
+                .fill(p.panel_alt)
+                .border(1.0, p.border_soft)
+                .child(content),
+        )
+        .child(
+            text("Mermaid diagram")
+                .w_full()
+                .wrap()
+                .align(Align::Center)
+                .font(SMALL_STRONG)
+                .color(p.text_muted),
+        )
+        .child(
+            text("Click to open full size · right-click for actions")
+                .w_full()
+                .wrap()
+                .align(Align::Center)
+                .font(SMALL)
+                .color(p.text_faint),
+        )
+}
+
 fn image_context_menu_popup(state: &State, p: &Palette) -> El {
     let Some(menu) = state.image_context_menu.as_ref() else {
         return el();
     };
     let matched = menu.matched.clone();
-    let source = media::normalize_source(&menu.source);
-    let name = media::display_name(&source);
+    let is_diagram = menu.diagram;
+    let source = if is_diagram {
+        menu.source.clone()
+    } else {
+        media::normalize_source(&menu.source)
+    };
+    let name = if is_diagram {
+        "Mermaid diagram".to_owned()
+    } else {
+        media::display_name(&source)
+    };
     let menu_row = |key: &str, label: &str| {
         row()
-            .key(key)
+            .key(key.to_owned())
             .role("button")
-            .label(label)
+            .label(label.to_owned())
             .focusable(true)
             .press_on_return()
             .w_full()
@@ -1938,17 +2054,23 @@ fn image_context_menu_popup(state: &State, p: &Palette) -> El {
             .fill(Color::TRANSPARENT)
             .hover_fill(p.hover)
             .press_fill(p.selected)
-            .child(text(label).font(BODY).color(p.text))
+            .child(text(label.to_owned()).font(BODY).color(p.text))
     };
     let open_source = source.clone();
     let open_matched = matched.clone();
-    let download_source = source.clone();
-    let download_name = name.clone();
-    col()
-        .key("image-context-menu")
+    let mut popup = col()
+        .key(if is_diagram {
+            "diagram-context-menu"
+        } else {
+            "image-context-menu"
+        })
         .role("dialog")
-        .label(format!("Image actions for {name}"))
-        .w(220.0)
+        .label(if is_diagram {
+            "Diagram actions".to_owned()
+        } else {
+            format!("Image actions for {name}")
+        })
+        .w(230.0)
         .padding(6.0)
         .gap(2.0)
         .radius(12.0)
@@ -1969,17 +2091,48 @@ fn image_context_menu_popup(state: &State, p: &Palette) -> El {
         .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_image_context_menu())
         .focus_return(matched)
         .child(
-            menu_row("image-menu-show-sidebar", "Show in sidebar").on_press(|s: &mut State| {
+            menu_row(
+                if is_diagram {
+                    "diagram-menu-show-sidebar"
+                } else {
+                    "image-menu-show-sidebar"
+                },
+                if is_diagram {
+                    "Show diagram in sidebar"
+                } else {
+                    "Show in sidebar"
+                },
+            )
+            .on_press(|s: &mut State| {
                 s.show_context_image_in_sidebar();
             }),
         )
         .child(
-            menu_row("image-menu-open", "Open image").on_press(move |s: &mut State| {
+            menu_row(
+                if is_diagram {
+                    "diagram-menu-open"
+                } else {
+                    "image-menu-open"
+                },
+                if is_diagram {
+                    "Open diagram"
+                } else {
+                    "Open image"
+                },
+            )
+            .on_press(move |s: &mut State| {
                 s.close_image_context_menu();
-                s.open_image_viewer(open_source.clone(), open_matched.clone());
+                if is_diagram {
+                    s.open_diagram_viewer(open_source.clone(), open_matched.clone());
+                } else {
+                    s.open_image_viewer(open_source.clone(), open_matched.clone());
+                }
             }),
-        )
-        .child(menu_row("image-menu-download", "Download image…").on_press(
+        );
+    if !is_diagram {
+        let download_source = source.clone();
+        let download_name = name.clone();
+        popup = popup.child(menu_row("image-menu-download", "Download image…").on_press(
             move |s: &mut State, tx: &mut rune::Tx| {
                 let options = FileDialogOptions {
                     title: "Download image".into(),
@@ -2002,7 +2155,9 @@ fn image_context_menu_popup(state: &State, p: &Palette) -> El {
                 });
                 tx.instant();
             },
-        ))
+        ));
+    }
+    popup
 }
 
 fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
@@ -6813,6 +6968,135 @@ fn image_viewer_overlay(
         )
 }
 
+/// Full-window Mermaid diagram lightbox: renders the source larger at its natural size and
+/// scales proportionally to fit the window, keeping the original diagram card styling.
+fn diagram_viewer_overlay(viewer: &DiagramViewer, p: &Palette, window_w: f32, window_h: f32) -> El {
+    let dark = p.text.luminance() > p.bg.luminance();
+    let max_w =
+        (window_w - 2.0 * IMAGE_VIEWER_PAD - 2.0 * IMAGE_VIEWER_FRAME_PAD - 16.0).max(200.0);
+    let max_h =
+        (window_h - 2.0 * IMAGE_VIEWER_PAD - 2.0 * IMAGE_VIEWER_FRAME_PAD - 16.0).max(160.0);
+    let style_for = |width: f32| {
+        let mut style = mermaid_style(dark, p);
+        style.font = TextStyle::new(15.0, 400.0).lh(20.5);
+        style.max_width = width.max(160.0);
+        style.min_scale(0.0)
+    };
+    let content = match rune_mermaid::try_render_drawing(
+        &viewer.source,
+        &style_for(max_w),
+        rune_mermaid::Hover::Edges,
+        p.text,
+    ) {
+        Ok(drawing) => {
+            let [w, h] = drawing.size;
+            let fit = (max_w / w.max(1.0)).min(max_h / h.max(1.0)).min(1.0);
+            let drawing = if fit < 0.999 {
+                rune_mermaid::try_render_drawing(
+                    &viewer.source,
+                    &style_for(w * fit),
+                    rune_mermaid::Hover::Edges,
+                    p.text,
+                )
+                .unwrap_or(drawing)
+            } else {
+                drawing
+            };
+            col()
+                .key("diagram-viewer-diagram")
+                .items_center()
+                .child(drawing.el)
+        }
+        Err(error) => col()
+            .key("diagram-viewer-error")
+            .w_full()
+            .gap(8.0)
+            .child(
+                text(format!("Could not render Mermaid diagram: {error}"))
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.danger),
+            )
+            .child(code_block_view(
+                "diagram-viewer-source",
+                "mermaid",
+                &viewer.source,
+                p,
+            )),
+    };
+    let scrim = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.86,
+    };
+    col()
+        .key("diagram-viewer")
+        .role("dialog")
+        .label("Mermaid diagram preview")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .focusable(true)
+        .no_focus_ring()
+        .modal(true, State::close_diagram_viewer)
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_diagram_viewer())
+        .child(
+            el().key("diagram-viewer-backdrop")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(scrim)
+                .on_background_press(|s: &mut State, _tx: &mut rune::Tx| {
+                    s.close_diagram_viewer();
+                })
+                .a11y_hidden(),
+        )
+        .child(
+            col()
+                .key("diagram-viewer-surface")
+                .padding(IMAGE_VIEWER_FRAME_PAD)
+                .radius(14.0)
+                .fill(p.panel)
+                .border(1.0, p.border)
+                .shadow(
+                    24.0,
+                    48.0,
+                    Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.55,
+                    },
+                )
+                .child(content),
+        )
+        .child(
+            row()
+                .key("diagram-viewer-close")
+                .role("button")
+                .label("Close diagram preview")
+                .focusable(true)
+                .press_on_return()
+                .pin(None, Some(16.0), Some(16.0), None)
+                .h(32.0)
+                .px(12.0)
+                .items_center()
+                .radius(8.0)
+                .fill(p.panel)
+                .border(1.0, p.border)
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .child(text("Close").font(SMALL_STRONG).color(p.text))
+                .on_press(|s: &mut State, _tx: &mut rune::Tx| {
+                    s.close_diagram_viewer();
+                }),
+        )
+}
+
 fn media_card(key: &str, raw_path: &str, state: &State, p: &Palette) -> El {
     media_card_inner(key, raw_path, None, false, state, p)
 }
@@ -7453,13 +7737,37 @@ fn code_block(key: &str, lang: &str, code: &str, p: &Palette, streaming: bool) -
             rune_mermaid::render(code, &style)
         };
         return match rendered {
-            Some(diagram) => col().key(key).w_full().min_w(0.0).child(
-                col()
-                    .key(format!("{key}-mermaid-diagram"))
-                    .w_full()
-                    .min_w(0.0)
-                    .child(diagram),
-            ),
+            Some(diagram) => {
+                let matched = format!("{key}-mermaid-diagram");
+                let open_source = code.to_owned();
+                let open_matched = matched.clone();
+                let menu_source = code.to_owned();
+                let menu_matched = matched.clone();
+                col().key(key).w_full().min_w(0.0).child(
+                    col()
+                        .key(matched.clone())
+                        .w_full()
+                        .min_w(0.0)
+                        .role("button")
+                        .label("Open Mermaid diagram full size")
+                        .focusable(true)
+                        .press_on_return()
+                        .cursor(Cursor::Pointer)
+                        .matched(matched)
+                        .on_press(move |s: &mut State, _tx: &mut rune::Tx| {
+                            s.open_diagram_viewer(open_source.clone(), open_matched.clone());
+                        })
+                        .on_secondary_press(
+                            move |s: &mut State, _press: PointerPress, _tx: &mut rune::Tx| {
+                                s.open_diagram_context_menu(
+                                    menu_source.clone(),
+                                    menu_matched.clone(),
+                                );
+                            },
+                        )
+                        .child(diagram),
+                )
+            }
             None => {
                 let message = match rune_mermaid::try_render(code, &style) {
                     Err(error) => error.to_string(),

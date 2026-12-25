@@ -911,6 +911,13 @@ pub struct ImageViewer {
     pub matched: String,
 }
 
+/// Full-window Mermaid diagram preview state: original diagram source and anchor key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiagramViewer {
+    pub source: String,
+    pub matched: String,
+}
+
 /// A tab in the collapsible right-hand sidebar. The agent information tab is always present;
 /// image tabs are added from a chat image's context menu and can be closed.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -924,6 +931,11 @@ pub enum RightSidebarTab {
         /// Profile that produced this image; re-fetches use this scope.
         profile: String,
     },
+    Diagram {
+        id: u64,
+        /// Original Mermaid source (rendered on demand, never persisted).
+        source: String,
+    },
 }
 
 /// App-level context menu opened on a chat image, anchored to the image element.
@@ -931,6 +943,8 @@ pub enum RightSidebarTab {
 pub struct ImageContextMenu {
     pub source: String,
     pub matched: String,
+    /// True for a Mermaid diagram card, false for an image.
+    pub diagram: bool,
 }
 
 /// Per-profile UI workspace kept in memory so switching profiles does not discard session
@@ -1369,6 +1383,7 @@ pub struct State {
     pub drop_hover: bool,
     /// Source path and matched-motion id of the image open in the full-window preview overlay.
     pub image_viewer: Option<ImageViewer>,
+    pub diagram_viewer: Option<DiagramViewer>,
     last_event_seq: Option<i64>,
     replay_epoch: Option<String>,
     replay_seq: u64,
@@ -1824,6 +1839,7 @@ impl State {
             editing: None,
             drop_hover: false,
             image_viewer: None,
+            diagram_viewer: None,
             last_event_seq: None,
             replay_epoch: None,
             replay_seq: 0,
@@ -2332,6 +2348,7 @@ impl State {
         self.reset_transcript_render_window();
         self.stream_reveal.clear();
         self.image_viewer = None;
+        self.diagram_viewer = None;
         self.pending_approval = None;
         self.clear_clarify_prompts();
         self.reset_queue_state();
@@ -2393,6 +2410,7 @@ impl State {
         self.thought_expansion.clear();
         self.stream_reveal.clear();
         self.image_viewer = None;
+        self.diagram_viewer = None;
         self.image_context_menu = None;
         self.clear_tool_action_preview();
         self.reset_event_replay();
@@ -3125,7 +3143,7 @@ impl State {
             || index >= self.right_sidebar_tabs.len()
             || !matches!(
                 self.right_sidebar_tabs[index],
-                RightSidebarTab::Image { .. }
+                RightSidebarTab::Image { .. } | RightSidebarTab::Diagram { .. }
             )
         {
             return false;
@@ -3193,6 +3211,23 @@ impl State {
         self.image_context_menu = Some(ImageContextMenu {
             source: source.into(),
             matched: matched.into(),
+            diagram: false,
+        });
+        self.model_picker_open = false;
+        self.model_options_open = false;
+        self.profile_picker_open = false;
+        self.session_menu_open = false;
+    }
+
+    pub fn open_diagram_context_menu(
+        &mut self,
+        source: impl Into<String>,
+        matched: impl Into<String>,
+    ) {
+        self.image_context_menu = Some(ImageContextMenu {
+            source: source.into(),
+            matched: matched.into(),
+            diagram: true,
         });
         self.model_picker_open = false;
         self.model_options_open = false;
@@ -3209,8 +3244,33 @@ impl State {
         let Some(menu) = self.image_context_menu.take() else {
             return false;
         };
-        self.add_right_sidebar_image(menu.source);
+        if menu.diagram {
+            self.add_right_sidebar_diagram(menu.source);
+        } else {
+            self.add_right_sidebar_image(menu.source);
+        }
         true
+    }
+
+    /// Add (or focus) a Mermaid diagram tab in the right sidebar; the tab stores only source.
+    pub fn add_right_sidebar_diagram(&mut self, source: impl Into<String>) -> usize {
+        let source = source.into();
+        if let Some(index) = self.right_sidebar_tabs.iter().position(
+            |tab| matches!(tab, RightSidebarTab::Diagram { source: open, .. } if open == &source),
+        ) {
+            self.right_sidebar_open = true;
+            self.right_sidebar_active = index;
+            self.image_context_menu = None;
+            return index;
+        }
+        let id = self.next_right_sidebar_tab_id;
+        self.next_right_sidebar_tab_id = self.next_right_sidebar_tab_id.wrapping_add(1);
+        self.right_sidebar_tabs
+            .push(RightSidebarTab::Diagram { id, source });
+        self.right_sidebar_active = self.right_sidebar_tabs.len() - 1;
+        self.right_sidebar_open = true;
+        self.image_context_menu = None;
+        self.right_sidebar_active
     }
 
     pub fn set_tool_action_preview_mode(&mut self, mode: ToolActionPreview) {
@@ -8083,6 +8143,7 @@ impl State {
     }
 
     pub fn open_image_viewer(&mut self, source: impl Into<String>, matched: impl Into<String>) {
+        self.diagram_viewer = None;
         self.image_viewer = Some(ImageViewer {
             source: source.into(),
             matched: matched.into(),
@@ -8095,6 +8156,22 @@ impl State {
 
     pub fn close_image_viewer(&mut self) {
         self.image_viewer = None;
+    }
+
+    pub fn open_diagram_viewer(&mut self, source: impl Into<String>, matched: impl Into<String>) {
+        self.image_viewer = None;
+        self.diagram_viewer = Some(DiagramViewer {
+            source: source.into(),
+            matched: matched.into(),
+        });
+        self.model_picker_open = false;
+        self.model_options_open = false;
+        self.profile_picker_open = false;
+        self.session_menu_open = false;
+    }
+
+    pub fn close_diagram_viewer(&mut self) {
+        self.diagram_viewer = None;
     }
 
     fn apply_local_policy(&mut self, effort: Option<&str>, fast: Option<bool>) {
@@ -9325,6 +9402,7 @@ impl State {
         self.seed_transcript_render_window();
         self.stream_reveal.clear();
         self.image_viewer = None;
+        self.diagram_viewer = None;
         self.image_context_menu = None;
         self.sync_media();
         if let Some(id) = self.selected.clone() {
@@ -9585,6 +9663,7 @@ impl State {
         self.thought_expansion.clear();
         self.stream_reveal.clear();
         self.image_viewer = None;
+        self.diagram_viewer = None;
         self.image_context_menu = None;
         self.clear_tool_action_preview();
         if self.demo {
@@ -9693,6 +9772,7 @@ impl State {
         self.thought_expansion.clear();
         self.stream_reveal.clear();
         self.image_viewer = None;
+        self.diagram_viewer = None;
         self.image_context_menu = None;
         self.clear_tool_action_preview();
         self.draft.clear();
@@ -10057,6 +10137,7 @@ impl State {
         self.reset_transcript_render_window();
         self.stream_reveal.clear();
         self.image_viewer = None;
+        self.diagram_viewer = None;
         self.pending_approval = None;
         self.clear_clarify_prompts();
         self.reset_queue_state();
@@ -10242,6 +10323,7 @@ impl State {
             self.reset_transcript_render_window();
             self.stream_reveal.clear();
             self.image_viewer = None;
+            self.diagram_viewer = None;
             self.note = Some("Demo: last turn undone.".to_owned());
             return;
         }
@@ -10315,6 +10397,7 @@ impl State {
                         s.reset_transcript_render_window();
                         s.stream_reveal.clear();
                         s.image_viewer = None;
+                        s.diagram_viewer = None;
                         s.note = Some("Undid the last turn.".to_owned());
                         s.error = None;
                     }
@@ -11744,6 +11827,7 @@ impl State {
             self.reset_transcript_render_window();
             self.stream_reveal.clear();
             self.image_viewer = None;
+            self.diagram_viewer = None;
             self.timeline.add_user_message(&text, Some(unix_now()));
             self.demo_reply(&text);
             self.editing = None;
@@ -15927,6 +16011,7 @@ fn rewrite_turn_blocking(
             s.reset_transcript_render_window();
             s.stream_reveal.clear();
             s.image_viewer = None;
+            s.diagram_viewer = None;
             s.timeline.add_user_message(&text_for_ui, Some(unix_now()));
             s.own_prompt_pending = true;
             s.external_turn = false;
@@ -22930,5 +23015,46 @@ mod tests {
         assert!(system.get("starmap.get").is_none());
         connection_a.join();
         connection_b.join();
+    }
+    #[test]
+    fn diagram_viewer_context_menu_and_right_sidebar_tab_lifecycle() {
+        let mut state = State::demo_scene("empty");
+        let source = "flowchart TD\nA[Start] --> B[End]";
+        state.open_diagram_context_menu(source, "entry-0-b0-mermaid-diagram");
+        assert_eq!(
+            state.image_context_menu.as_ref().map(|menu| menu.diagram),
+            Some(true)
+        );
+        assert!(state.show_context_image_in_sidebar());
+        assert!(state.right_sidebar_open());
+        assert_eq!(state.right_sidebar_tabs().len(), 2);
+        assert_eq!(state.right_sidebar_active(), 1);
+        assert!(matches!(
+            &state.right_sidebar_tabs()[1],
+            RightSidebarTab::Diagram { source: open, .. } if open == source
+        ));
+        // Adding the same diagram focuses the existing tab instead of duplicating it.
+        state.open_diagram_context_menu(source, "entry-0-b0-mermaid-diagram");
+        assert!(state.show_context_image_in_sidebar());
+        assert_eq!(state.right_sidebar_tabs().len(), 2);
+
+        state.open_diagram_viewer(source, "entry-0-b0-mermaid-diagram");
+        assert!(state.diagram_viewer.is_some());
+        assert!(state.image_viewer.is_none());
+        state.open_image_viewer("/tmp/a.png", "image-anchor");
+        assert!(state.image_viewer.is_some());
+        assert!(state.diagram_viewer.is_none());
+        state.open_diagram_viewer(source, "entry-0-b0-mermaid-diagram");
+        assert!(state.diagram_viewer.is_some());
+        assert!(state.image_viewer.is_none());
+        state.close_diagram_viewer();
+        assert!(state.diagram_viewer.is_none());
+
+        assert!(state.close_right_sidebar_tab(1));
+        assert_eq!(state.right_sidebar_tabs().len(), 1);
+        assert!(matches!(
+            state.right_sidebar_tabs()[0],
+            RightSidebarTab::Agent
+        ));
     }
 }
