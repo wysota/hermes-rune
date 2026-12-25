@@ -9285,7 +9285,19 @@ impl State {
         let (name, _) = Self::split_slash_command(command);
         matches!(
             name.to_ascii_lowercase().as_str(),
-            "help" | "undo" | "retry" | "branch" | "compact" | "rename" | "archive" | "delete"
+            "help"
+                | "undo"
+                | "retry"
+                | "branch"
+                | "fork"
+                | "compact"
+                | "compress"
+                | "rename"
+                | "title"
+                | "new"
+                | "reset"
+                | "archive"
+                | "delete"
         )
     }
 
@@ -9441,7 +9453,7 @@ impl State {
         match name.as_str() {
             "/help" => {
                 self.note = Some(
-                    "Commands: /undo · /retry · /branch · /compact [focus] · /rename <title> · /archive · /delete"
+                    "Commands: /undo · /retry · /branch (/fork) · /compact (/compress) [focus] · /rename (/title) <title> · /new (/reset) · /archive · /delete"
                         .to_owned(),
                 );
             }
@@ -9458,12 +9470,13 @@ impl State {
                     self.note = Some("Nothing to retry.".to_owned());
                 }
             }
-            "/branch" => self.branch_current(),
-            "/compact" => self.compress_current(arg.map(str::to_owned)),
-            "/rename" => match arg {
+            "/branch" | "/fork" => self.branch_current(),
+            "/compact" | "/compress" => self.compress_current(arg.map(str::to_owned)),
+            "/rename" | "/title" => match arg {
                 Some(title) => self.rename_session(title.to_owned()),
                 None => self.error = Some("Usage: /rename <title>".to_owned()),
             },
+            "/new" | "/reset" => self.new_chat(),
             "/archive" => self.archive_current(),
             "/delete" => self.request_delete_current(),
             _ => {
@@ -19453,7 +19466,12 @@ mod tests {
             "/retry",
             "/branch",
             "/compact focus",
+            "/compress focus",
             "/rename New title",
+            "/title New title",
+            "/fork",
+            "/new",
+            "/reset",
             "/archive",
             "/delete",
         ] {

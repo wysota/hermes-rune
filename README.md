@@ -113,7 +113,7 @@ hermes-rune --demo
 
 - **Sessions:** the sidebar lists stored chats for the active profile. Use search, **Load more sessions**, and the `···` menu for **Rename…**, **Branch**, **Compact**, **Copy ID**, **Archive** and **Delete**.
 - **Composer:** `Enter` sends; `Shift+Enter` and `Ctrl+J` insert a newline. While a turn is running, the composer stays available with **Queue**, **Steer** and **Stop**.
-- **Slash commands:** `/help`, `/undo`, `/retry`, `/branch`, `/compact [focus]`, `/rename <title>`, `/archive` and `/delete` are handled locally (matching the gateway's desktop-owned action list, whose `slash.exec` refuses those commands for local sessions). Other slash commands run through gateway `slash.exec`, falling back to `command.dispatch` on older gateways.
+- **Slash commands:** `/help`, `/undo`, `/retry`, `/branch` (`/fork`), `/compact` (`/compress`) `[focus]`, `/rename` (`/title`) `<title>`, `/new` (`/reset`), `/archive` and `/delete` are handled locally (matching the gateway's desktop-owned action list, whose `slash.exec` refuses those commands for local sessions). Other slash commands run through gateway `slash.exec`, falling back to `command.dispatch` on older gateways.
 - **Attachments:** use **+ Attach**, drag files onto the window, or paste images/files. Files are uploaded when you send the message.
 - **Models:** use the model pill in the composer to pick a provider/model, and the options pill beside it for **Thinking**, **Fast** and **Effort**. Switching a guarded or expensive model asks for confirmation.
 - **Message actions:** copy replies; edit the latest user message or regenerate the latest assistant reply.

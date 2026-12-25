@@ -11,6 +11,8 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Fixed
 
+- Client-owned slash aliases (`/compress`, `/title`, `/fork`, `/new`, `/reset`) now route to the
+  same local handlers as their canonical commands, matching upstream Desktop slash parity.
 - Right-sidebar session controls now expose the previously unwired actions: steer a live
   subagent, refresh session controls, show the session workspace diff, and move the session
   workspace directory; queue edits detect unchanged text without sending an RPC. Clippy cleanup
