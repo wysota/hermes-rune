@@ -17179,31 +17179,38 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                         ),
                 );
             }
-            let mut body = col().w_full().gap(8.0).child(tabs).child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .gap(8.0)
-                    .child(agent_action_button(
-                        "operations-refresh",
-                        "Refresh",
-                        !state.operations_loading && !state.demo,
-                        p,
-                        |s| s.refresh_operations_module(),
-                    ))
-                    .child(
-                        text(format!(
-                            "{} — {}",
-                            state.operations_module.title(),
-                            state.operations_module.description()
+            let mut body = col()
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(12.0)
+                .gap(8.0)
+                .child(tabs)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(8.0)
+                        .child(agent_action_button(
+                            "operations-refresh",
+                            "Refresh",
+                            !state.operations_loading && !state.demo,
+                            p,
+                            |s| s.refresh_operations_module(),
                         ))
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .wrap()
-                        .font(SMALL)
-                        .color(p.text_muted),
-                    ),
-            );
+                        .child(
+                            text(format!(
+                                "{} — {}",
+                                state.operations_module.title(),
+                                state.operations_module.description()
+                            ))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap()
+                            .font(SMALL)
+                            .color(p.text_muted),
+                        ),
+                );
             if let Some(action) = state.operations_action_confirm {
                 body = body.child(
                     col()

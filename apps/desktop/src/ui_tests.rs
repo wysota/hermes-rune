@@ -8177,3 +8177,35 @@ fn group_create_dialog_validates_filters_busy_states_and_creates_in_demo() {
     assert!(light.find("group-create-dialog").is_some());
     assert!(light.find("group-create-submit").is_some());
 }
+
+#[test]
+fn operations_card_content_is_inset_from_card_edges() {
+    fn rect(rt: &Runtime<State>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element `{key}`"))
+            .rect
+    }
+
+    use hermes_protocol::OperationalModule;
+    for module in [
+        OperationalModule::Cron,
+        OperationalModule::UsageBilling,
+        OperationalModule::Logs,
+    ] {
+        let mut state = State::demo_scene("empty");
+        state.settings_open = true;
+        state.settings_section = crate::state::SettingsSection::Operations;
+        state.select_operations_module(module);
+        let rt = runtime(state, true);
+        let card = rect(&rt, "settings-card-operations");
+        for key in ["operations-refresh", "operations-module-webhooks"] {
+            let child = rect(&rt, key);
+            assert!(
+                child[0] >= card[0] + 12.0 - 1.0 && child[1] >= card[1] + 12.0 - 1.0,
+                "{key} should be inset from the Operations card edges: child={child:?} card={card:?}"
+            );
+        }
+    }
+}
