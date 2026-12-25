@@ -5,8 +5,9 @@
 //! profile state or socket lifetime. Dropping or removing one entry closes only that connection.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, RwLock};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -22,6 +23,16 @@ pub struct ConnectionInfo {
     pub profile: String,
     pub host: String,
     pub capabilities: CapabilitiesResult,
+    /// Monotonic identity of this socket registration. Replacing or redialling a key gets a new
+    /// instance, letting callers discard queued notices from the previous socket.
+    pub instance: u64,
+}
+
+#[derive(Debug, Clone)]
+struct RouteIdentity {
+    key: String,
+    profile: String,
+    instance: u64,
 }
 
 struct RegistryEntry {
@@ -30,6 +41,25 @@ struct RegistryEntry {
     client: GatewayClient,
     /// Owns the socket thread and its notice receiver; removing the entry drops and joins it.
     owned: Mutex<Connection>,
+    /// Current routing identity read by the notice bridge; updated by [`ConnectionRegistry::rekey`].
+    identity: Arc<RwLock<RouteIdentity>>,
+    /// Bridge forwarding this connection's notices into the shared routed stream.
+    forwarder: Option<JoinHandle<()>>,
+}
+
+/// A gateway notice tagged with the connection key and profile that produced it.
+///
+/// Events and server → client requests from different sockets share one receiver but remain
+/// attributable, so callers can update the matching profile workspace and reply through the
+/// correct connection.
+#[derive(Debug, Clone)]
+pub struct RoutedNotice {
+    pub key: String,
+    pub profile: String,
+    /// Registration instance from the emitting socket; compare with [`ConnectionInfo::instance`]
+    /// to ignore notices still queued from a previous socket under the same key.
+    pub instance: u64,
+    pub notice: Notice,
 }
 
 /// Multiple independent gateway connections addressed by key (normally the active profile).
@@ -38,6 +68,8 @@ struct RegistryEntry {
 /// the entry selected by key; closing one entry leaves all others connected.
 pub struct ConnectionRegistry {
     entries: HashMap<String, RegistryEntry>,
+    notice_tx: Option<Sender<RoutedNotice>>,
+    next_instance: u64,
 }
 
 impl Default for ConnectionRegistry {
@@ -50,6 +82,8 @@ impl ConnectionRegistry {
     pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            notice_tx: None,
+            next_instance: 1,
         }
     }
 
@@ -104,22 +138,87 @@ impl ConnectionRegistry {
         let key = normalize_key(&key)?;
         let profile = normalize_profile(&profile);
         connection.client.set_profile(Some(profile.as_str()));
+        let instance = self.next_instance;
+        self.next_instance = self.next_instance.wrapping_add(1).max(1);
         let info = ConnectionInfo {
             key: key.clone(),
             profile,
             host: connection.target.display_host.clone(),
             capabilities: connection.capabilities.clone(),
+            instance,
         };
         let client = connection.client.clone();
+        let mut connection = connection;
+        let identity = Arc::new(RwLock::new(RouteIdentity {
+            key: key.clone(),
+            profile: info.profile.clone(),
+            instance,
+        }));
+        let notices = if self.notice_tx.is_some() {
+            connection.take_notices()
+        } else {
+            None
+        };
+        let forwarder = match (&self.notice_tx, notices) {
+            (Some(sender), Some(receiver)) => Some(spawn_notice_forwarder(
+                identity.clone(),
+                receiver,
+                sender.clone(),
+            )?),
+            _ => None,
+        };
+        // Replacing a key closes the old socket and stops its bridge before installing the new
+        // entry, so stale events cannot be attributed to the replacement connection.
+        if let Some(old) = self.entries.remove(&key) {
+            drop(old.owned);
+            if let Some(handle) = old.forwarder {
+                let _ = handle.join();
+            }
+        }
         self.entries.insert(
             key,
             RegistryEntry {
                 info: info.clone(),
                 client,
                 owned: Mutex::new(connection),
+                identity,
+                forwarder,
             },
         );
         Ok(info)
+    }
+
+    /// Enable the shared routed notice stream and return its receiver. All existing connections
+    /// are attached immediately and connections registered later attach automatically.
+    ///
+    /// Returns `None` when routing was already enabled; calling this more than once would detach
+    /// the earlier receiver from future connections.
+    pub fn route_notices(&mut self) -> Option<Receiver<RoutedNotice>> {
+        if self.notice_tx.is_some() {
+            return None;
+        }
+        let (sender, receiver) = channel();
+        self.notice_tx = Some(sender.clone());
+        for entry in self.entries.values_mut() {
+            if entry.forwarder.is_some() {
+                continue;
+            }
+            let notices = entry
+                .owned
+                .get_mut()
+                .ok()
+                .and_then(|connection| connection.take_notices());
+            if let Some(notices) = notices {
+                match spawn_notice_forwarder(entry.identity.clone(), notices, sender.clone()) {
+                    Ok(handle) => entry.forwarder = Some(handle),
+                    Err(_) => {
+                        // A forwarder can only fail here if the OS refuses a thread; keep the
+                        // connection usable and report no routed notices for it rather than panic.
+                    }
+                }
+            }
+        }
+        Some(receiver)
     }
 
     /// A cloneable handle to the connection's client. Requests sent through it still go to this
@@ -186,14 +285,82 @@ impl ConnectionRegistry {
         entry.client.respond_error(id, code, message)
     }
 
+    /// Answer the server → client request carried by a routed notice through the connection
+    /// that emitted it. Rejects a notice that is not a server request.
+    pub fn answer_routed(&self, routed: &RoutedNotice, result: Value) -> Result<(), ProtocolError> {
+        let Notice::ServerRequest { id, .. } = &routed.notice else {
+            return Err(ProtocolError::Config(
+                "routed notice is not a server request".to_owned(),
+            ));
+        };
+        self.respond(&routed.key, id.clone(), result)
+    }
+
+    /// Reject the server → client request carried by a routed notice through the connection
+    /// that emitted it.
+    pub fn decline_routed(
+        &self,
+        routed: &RoutedNotice,
+        code: i64,
+        message: &str,
+    ) -> Result<(), ProtocolError> {
+        let Notice::ServerRequest { id, .. } = &routed.notice else {
+            return Err(ProtocolError::Config(
+                "routed notice is not a server request".to_owned(),
+            ));
+        };
+        self.respond_error(&routed.key, id.clone(), code, message)
+    }
+
+    /// Move a connection to another key/profile without redialling (for example after switching
+    /// the active Hermes profile on the same socket). Refuses to overwrite an existing key.
+    pub fn rekey(&mut self, old_key: &str, new_key: &str, profile: &str) -> bool {
+        let Ok(new_key) = normalize_key(new_key) else {
+            return false;
+        };
+        if self.entries.contains_key(&new_key) {
+            return false;
+        }
+        let Some(mut entry) = self.entries.remove(old_key) else {
+            return false;
+        };
+        let profile = normalize_profile(profile);
+        entry.info.key = new_key.clone();
+        entry.info.profile = profile.clone();
+        entry.client.set_profile(Some(profile.as_str()));
+        {
+            let mut identity = entry
+                .identity
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            identity.key = new_key.clone();
+            identity.profile = profile;
+        }
+        self.entries.insert(new_key, entry);
+        true
+    }
+
     /// Close and remove one connection. Other connections keep running.
     pub fn remove(&mut self, key: &str) -> bool {
-        self.entries.remove(key).is_some()
+        let Some(entry) = self.entries.remove(key) else {
+            return false;
+        };
+        drop(entry.owned);
+        if let Some(handle) = entry.forwarder {
+            let _ = handle.join();
+        }
+        true
     }
 
     /// Close every connection and empty the registry.
     pub fn clear(&mut self) {
-        self.entries.clear();
+        let entries: Vec<RegistryEntry> = self.entries.drain().map(|(_, entry)| entry).collect();
+        for entry in entries {
+            drop(entry.owned);
+            if let Some(handle) = entry.forwarder {
+                let _ = handle.join();
+            }
+        }
     }
 
     fn entry(&self, key: &str) -> Result<&RegistryEntry, ProtocolError> {
@@ -201,6 +368,43 @@ impl ConnectionRegistry {
             .get(key)
             .ok_or_else(|| ProtocolError::Config(format!("unknown gateway connection `{key}`")))
     }
+}
+
+impl Drop for ConnectionRegistry {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}
+
+fn spawn_notice_forwarder(
+    identity: Arc<RwLock<RouteIdentity>>,
+    notices: Receiver<Notice>,
+    sender: Sender<RoutedNotice>,
+) -> Result<JoinHandle<()>, ProtocolError> {
+    std::thread::Builder::new()
+        .name("hermes-notice-route".to_owned())
+        .spawn(move || {
+            for notice in notices {
+                let identity = identity
+                    .read()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                if sender
+                    .send(RoutedNotice {
+                        key: identity.key,
+                        profile: identity.profile,
+                        instance: identity.instance,
+                        notice,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .map_err(|error| {
+            ProtocolError::Transport(format!("could not spawn notice router: {error}"))
+        })
 }
 
 fn normalize_key(key: &str) -> Result<String, ProtocolError> {

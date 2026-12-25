@@ -105,6 +105,16 @@ async fn two_profiles_keep_independent_sockets_and_route_rpcs() {
         )
         .await;
 
+        let renamed = read_json(&mut ws).await.expect("request after rekey");
+        assert_eq!(renamed["method"], "session.list");
+        assert_eq!(renamed["params"]["profile"], "renamed");
+        reply(
+            &mut ws,
+            &renamed,
+            json!({"sessions": [{"id": "work-2", "title": "Renamed"}], "total": 1, "limit": 200, "offset": 0}),
+        )
+        .await;
+
         while read_json(&mut ws).await.is_some() {}
     });
 
@@ -142,8 +152,10 @@ async fn two_profiles_keep_independent_sockets_and_route_rpcs() {
 
     assert_eq!(info_a.key, "work");
     assert_eq!(info_a.profile, "karolina");
+    assert_eq!(info_a.instance, 1);
     assert_eq!(info_a.capabilities.server_requests, ["approval"]);
     assert_eq!(info_b.key, "personal");
+    assert_eq!(info_b.instance, 2);
     assert_eq!(
         info_b.profile, "default",
         "blank profile normalizes to default"
@@ -181,16 +193,36 @@ async fn two_profiles_keep_independent_sockets_and_route_rpcs() {
     assert_eq!(explicit["connection"], "work");
     assert_eq!(explicit["profile"], "ops-helper");
 
-    // Removing one profile closes only its socket; the other keeps serving.
-    assert!(registry.remove("work"));
-    assert!(!registry.remove("work"));
+    // Rekeying keeps the socket alive and updates the profile used by later requests.
+    assert!(registry.rekey("work", "work-renamed", "renamed"));
     assert!(!registry.contains("work"));
+    assert!(!registry.rekey("missing", "other", "renamed"));
+    assert!(
+        !registry.rekey("work-renamed", "personal", "collision"),
+        "rekey must not overwrite a live connection"
+    );
+    let renamed_info = registry.info("work-renamed").unwrap();
+    assert_eq!(renamed_info.profile, "renamed");
+    assert_eq!(
+        renamed_info.instance, info_a.instance,
+        "rekeying keeps the same socket instance"
+    );
+    assert_eq!(registry.keys(), ["personal", "work-renamed"]);
+    let renamed = registry
+        .request("work-renamed", "session.list", session_list_params(200))
+        .unwrap();
+    assert_eq!(renamed["sessions"][0]["id"], "work-2");
+
+    // Removing one profile closes only its socket; the other keeps serving.
+    assert!(registry.remove("work-renamed"));
+    assert!(!registry.remove("work-renamed"));
+    assert!(!registry.contains("work-renamed"));
     assert_eq!(registry.keys(), ["personal"]);
     let still = registry
         .request("personal", "session.list", session_list_params(200))
         .unwrap();
     assert_eq!(still["sessions"][0]["id"], "personal-1");
-    match registry.request("work", "session.list", json!({})) {
+    match registry.request("work-renamed", "session.list", json!({})) {
         Err(ProtocolError::Config(message)) => {
             assert!(message.contains("unknown gateway connection"))
         }
@@ -216,4 +248,195 @@ fn registry_rejects_an_empty_key_before_dialling() {
         "bad configuration: gateway connection key must not be empty"
     );
     assert!(registry.is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn routed_notices_tag_events_and_answer_through_the_originating_connection() {
+    use hermes_protocol::Notice;
+    use std::collections::HashSet;
+    use tokio_tungstenite::tungstenite::protocol::frame::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+    let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_a = listener_a.local_addr().unwrap();
+    let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr_b = listener_b.local_addr().unwrap();
+
+    let server_a = tokio::spawn(async move {
+        let (stream, _) = listener_a.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        handshake(&mut ws, json!({"server_requests": ["approval"]})).await;
+        send_json(
+            &mut ws,
+            json!({"jsonrpc": "2.0", "method": "event", "params": {
+                "type": "message.delta", "session_id": "rt-a", "seq": 1, "payload": {"text": "alpha"},
+            }}),
+        )
+        .await;
+        send_json(
+            &mut ws,
+            json!({"jsonrpc": "2.0", "id": "approval-a", "method": "approval", "params": {
+                "session_id": "rt-a", "request_id": "req-a", "command": "echo A", "choices": ["once", "deny"],
+            }}),
+        )
+        .await;
+        let answer = read_json(&mut ws).await.expect("answer on socket A");
+        assert_eq!(answer["id"], "approval-a");
+        assert_eq!(answer["result"]["choice"], "once");
+        send_json(
+            &mut ws,
+            json!({"jsonrpc": "2.0", "method": "event", "params": {
+                "type": "message.complete", "session_id": "rt-a", "seq": 2, "payload": {"text": "alpha done"},
+            }}),
+        )
+        .await;
+        let _ = ws
+            .close(Some(CloseFrame {
+                code: CloseCode::Normal,
+                reason: "done".into(),
+            }))
+            .await;
+    });
+
+    let server_b = tokio::spawn(async move {
+        let (stream, _) = listener_b.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        handshake(&mut ws, json!({"server_requests": ["approval"]})).await;
+        send_json(
+            &mut ws,
+            json!({"jsonrpc": "2.0", "method": "event", "params": {
+                "type": "message.delta", "session_id": "rt-b", "seq": 1, "payload": {"text": "beta"},
+            }}),
+        )
+        .await;
+        send_json(
+            &mut ws,
+            json!({"jsonrpc": "2.0", "id": "approval-b", "method": "approval", "params": {
+                "session_id": "rt-b", "request_id": "req-b", "command": "echo B", "choices": ["once", "deny"],
+            }}),
+        )
+        .await;
+        let answer = read_json(&mut ws).await.expect("answer on socket B");
+        assert_eq!(answer["id"], "approval-b");
+        assert_eq!(answer["result"]["choice"], "session");
+        send_json(
+            &mut ws,
+            json!({"jsonrpc": "2.0", "method": "event", "params": {
+                "type": "message.complete", "session_id": "rt-b", "seq": 2, "payload": {"text": "beta done"},
+            }}),
+        )
+        .await;
+        let info = read_json(&mut ws).await.expect("info request on B");
+        assert_eq!(info["method"], "session.info");
+        assert_eq!(info["params"]["profile"], "personal");
+        reply(&mut ws, &info, json!({"connection": "personal"})).await;
+        while read_json(&mut ws).await.is_some() {}
+    });
+
+    let mut registry = ConnectionRegistry::new();
+    let routed = registry.route_notices().expect("routing starts once");
+    assert!(registry.route_notices().is_none());
+
+    let target_a = resolve_remote(&format!("ws://{addr_a}"), None).unwrap();
+    let target_b = resolve_remote(&format!("ws://{addr_b}"), None).unwrap();
+    let info_a = registry
+        .connect("work", "karolina", target_a, ClientIdentity::default())
+        .unwrap();
+    let info_b = registry
+        .connect("personal", "personal", target_b, ClientIdentity::default())
+        .unwrap();
+    assert_ne!(info_a.instance, info_b.instance);
+
+    let mut ready = HashSet::new();
+    let mut deltas = HashSet::new();
+    let mut completed = HashSet::new();
+    let mut answered = HashSet::new();
+    let mut closed_work = false;
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    while ready.len() < 2
+        || deltas.len() < 2
+        || completed.len() < 2
+        || answered.len() < 2
+        || !closed_work
+    {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let routed = routed
+            .recv_timeout(remaining)
+            .expect("expected routed notice before deadline");
+        let expected_instance = if routed.key == "work" {
+            info_a.instance
+        } else {
+            info_b.instance
+        };
+        assert_eq!(routed.instance, expected_instance);
+        match &routed.notice {
+            Notice::Event(event) if event.kind == "gateway.ready" => {
+                assert!(ready.insert(routed.key.clone()));
+            }
+            Notice::Event(event) if event.kind == "message.delta" => {
+                assert!(deltas.insert(routed.key.clone()));
+                let expected = if routed.key == "work" {
+                    ("karolina", "rt-a", "alpha")
+                } else {
+                    ("personal", "rt-b", "beta")
+                };
+                assert_eq!(routed.profile, expected.0);
+                assert_eq!(event.session_id.as_deref(), Some(expected.1));
+                assert_eq!(event.payload["text"], expected.2);
+            }
+            Notice::Event(event) if event.kind == "message.complete" => {
+                assert!(completed.insert(routed.key.clone()));
+                assert_eq!(
+                    event.session_id.as_deref(),
+                    Some(if routed.key == "work" { "rt-a" } else { "rt-b" })
+                );
+            }
+            Notice::ServerRequest { id, method, .. } => {
+                assert_eq!(method, "approval");
+                assert_eq!(
+                    id.as_str(),
+                    Some(if routed.key == "work" {
+                        "approval-a"
+                    } else {
+                        "approval-b"
+                    })
+                );
+                assert!(answered.insert(routed.key.clone()));
+                let choice = if routed.key == "work" {
+                    "once"
+                } else {
+                    "session"
+                };
+                registry
+                    .answer_routed(&routed, json!({"choice": choice}))
+                    .unwrap();
+            }
+            Notice::Closed { .. } => {
+                assert_eq!(routed.key, "work");
+                assert_eq!(routed.profile, "karolina");
+                closed_work = true;
+            }
+            other => panic!("unexpected routed notice for {}: {other:?}", routed.key),
+        }
+    }
+
+    // The surviving profile keeps serving requests after the other socket closed.
+    let info = registry
+        .request(
+            "personal",
+            "session.info",
+            json!({"session_id": "stored-b"}),
+        )
+        .expect("personal connection remains usable");
+    assert_eq!(info["connection"], "personal");
+    assert!(
+        registry
+            .request("work", "session.info", json!({"session_id": "stored-a"}))
+            .is_err()
+    );
+
+    assert!(registry.remove("work"));
+    server_a.await.unwrap();
+    assert!(registry.remove("personal"));
+    server_b.await.unwrap();
 }
