@@ -11,8 +11,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use hermes_protocol::{
-    ProtocolError, import_session_from_cookie_db, list_remote_sessions, probe_remote_auth,
-    sign_in_remote, sign_in_remote_with_provider,
+    OAuthTokens, ProtocolError, import_session_from_cookie_db, list_remote_sessions,
+    oauth_session_from_tokens, probe_remote_auth, search_gateway_sessions,
+    search_remote_sessions_for_profile, sign_in_remote, sign_in_remote_with_provider,
 };
 
 #[derive(Debug, Clone)]
@@ -1158,4 +1159,224 @@ fn header_protected_imported_cookies_mint_ticket_and_list_sessions() {
     assert_eq!(requests.lock().expect("lock").len(), 2);
     server.join().expect("mock server");
     let _ = std::fs::remove_file(&db_path);
+}
+
+#[test]
+fn session_search_rest_uses_password_cookie_and_renews_expired_session() {
+    let login_calls = Arc::new(AtomicUsize::new(0));
+    let search_calls = Arc::new(AtomicUsize::new(0));
+    let lc = login_calls.clone();
+    let sc = search_calls.clone();
+    let (base, requests, server) = spawn_mock(4, move |request| {
+        match (request.method.as_str(), request.path.as_str()) {
+            ("POST", "/auth/password-login") => {
+                let n = lc.fetch_add(1, Ordering::SeqCst);
+                MockResponse::json(200, r#"{"ok":true}"#)
+                    .cookie(&format!("hermes_session_at=valid-{n}; Path=/"))
+            }
+            ("GET", path)
+                if path.starts_with(
+                    "/api/sessions/search?q=rollback+notes&limit=10&profile=worker",
+                ) =>
+            {
+                let n = sc.fetch_add(1, Ordering::SeqCst);
+                let cookie = request.headers.get("cookie").cloned().unwrap_or_default();
+                if n == 0 {
+                    assert!(cookie.contains("hermes_session_at=valid-0"));
+                    MockResponse::json(401, r#"{"detail":"expired"}"#)
+                } else {
+                    assert!(cookie.contains("hermes_session_at=valid-1"));
+                    MockResponse::json(
+                        200,
+                        r#"{"results":[{"id":"s1","title":"Deploy notes","snippet":"rollback","source":"cli","model":"claude","last_active":12.0}]}"#,
+                    )
+                }
+            }
+            other => MockResponse::json(500, &format!("unexpected route {other:?}")),
+        }
+    });
+    let session = sign_in_remote_with_provider(&base, "basic", "alice", "correct horse")
+        .expect("initial sign-in");
+    let result = session
+        .search_sessions("rollback notes", 10, Some("worker"))
+        .expect("search succeeds after renewing expired cookie");
+    assert_eq!(result.results.len(), 1);
+    assert_eq!(result.results[0].id, "s1");
+    assert_eq!(result.results[0].title, "Deploy notes");
+    assert_eq!(result.results[0].snippet, "rollback");
+    server.join().expect("mock server");
+    assert_eq!(login_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(search_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(requests.lock().expect("lock").len(), 4);
+}
+
+#[test]
+fn session_search_rest_supports_oauth_bearer_and_custom_headers() {
+    let (base, _requests, server) = spawn_mock(1, |request| {
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/api/sessions/search?q=fiszki&limit=25");
+        assert_eq!(
+            request.headers.get("authorization").map(String::as_str),
+            Some("Bearer access-search")
+        );
+        assert_eq!(
+            request
+                .headers
+                .get("cf-access-client-id")
+                .map(String::as_str),
+            Some("cf-id")
+        );
+        MockResponse::json(
+            200,
+            r#"{"results":[{"session_id":"s2","snippet":"fiszki","role":"user","source":"desktop"}]}"#,
+        )
+    });
+    let tokens = OAuthTokens {
+        access_token: "access-search".to_owned(),
+        refresh_token: "refresh-search".to_owned(),
+        expires_at: 9_999_999_999.0,
+        provider: "nous".to_owned(),
+        user_id: "u1".to_owned(),
+        login_id: "l1".to_owned(),
+    };
+    let session = oauth_session_from_tokens(&base, tokens)
+        .expect("oauth session")
+        .with_headers([("CF-Access-Client-Id".to_owned(), "cf-id".to_owned())])
+        .expect("headers");
+    let result = session
+        .search_sessions("fiszki", 25, Some("default"))
+        .expect("search");
+    assert_eq!(result.results[0].session_id(), "s2");
+    server.join().expect("mock server");
+}
+
+#[test]
+fn session_search_rest_static_token_headers_and_error_classification() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let (base, _requests, server) = spawn_mock(3, move |request| {
+        let n = counter.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(
+            request
+                .headers
+                .get("x-hermes-session-token")
+                .map(String::as_str),
+            Some("static-token")
+        );
+        assert_eq!(
+            request.headers.get("x-proxy-tag").map(String::as_str),
+            Some("proxy")
+        );
+        match n {
+            0 => {
+                assert_eq!(
+                    request.path,
+                    "/api/sessions/search?q=deploy&limit=5&profile=ops"
+                );
+                MockResponse::json(200, r#"{"results":[]}"#)
+            }
+            1 => MockResponse::json(404, r#"{"detail":"no route"}"#),
+            _ => MockResponse::json(503, r#"{"detail":"restarting"}"#),
+        }
+    });
+    let headers = vec![("X-Proxy-Tag".to_owned(), "proxy".to_owned())];
+    let empty = search_remote_sessions_for_profile(
+        &base,
+        Some("static-token"),
+        headers.clone(),
+        "deploy",
+        5,
+        Some("ops"),
+    )
+    .expect("empty result is still a successful answer");
+    assert!(empty.results.is_empty());
+
+    let not_found = search_remote_sessions_for_profile(
+        &base,
+        Some("static-token"),
+        headers.clone(),
+        "deploy",
+        5,
+        None,
+    )
+    .expect_err("404 means the endpoint is unavailable");
+    match not_found {
+        ProtocolError::Rejected(message) => {
+            assert!(
+                message.contains("does not provide session search"),
+                "message={message}"
+            )
+        }
+        other => panic!("expected rejection, got {other:?}"),
+    }
+    let unavailable = search_remote_sessions_for_profile(
+        &base,
+        Some("static-token"),
+        headers,
+        "deploy",
+        5,
+        Some("ops"),
+    )
+    .expect_err("503 is retryable transport, not an empty result");
+    assert!(matches!(unavailable, ProtocolError::Transport(_)));
+    server.join().expect("mock server");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn search_gateway_sessions_dispatches_token_remote_and_local_metadata_errors() {
+    let (base, _requests, server) = spawn_mock(1, |request| {
+        assert_eq!(
+            request.path,
+            "/api/sessions/search?q=archive&limit=12&profile=ops"
+        );
+        assert_eq!(
+            request
+                .headers
+                .get("x-hermes-session-token")
+                .map(String::as_str),
+            Some("deploy-token")
+        );
+        assert_eq!(
+            request.headers.get("x-team").map(String::as_str),
+            Some("platform")
+        );
+        MockResponse::json(
+            200,
+            r#"{"results":[{"id":"starred","title":"Archived chat"}]}"#,
+        )
+    });
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert("X-Team".to_owned(), "platform".to_owned());
+    let endpoint = hermes_protocol::Endpoint::Remote {
+        url: base,
+        token: Some("deploy-token".to_owned()),
+        headers,
+    };
+    let result = search_gateway_sessions(&endpoint, None, None, "archive", 12, Some("ops"))
+        .expect("remote endpoint dispatch");
+    assert_eq!(result.results[0].id, "starred");
+    server.join().expect("mock server");
+
+    let local = hermes_protocol::Endpoint::LocalAttach { hermes_bin: None };
+    let error = search_gateway_sessions(&local, None, None, "archive", 12, None)
+        .expect_err("local attach needs HTTP metadata");
+    assert!(error.to_string().contains("HTTP access metadata"));
+    assert!(
+        error.is_session_search_unavailable(),
+        "missing local metadata must fall back to local filtering: {error}"
+    );
+
+    let bogus_access = hermes_protocol::LocalGatewayAccess {
+        api_origin: "http://127.0.0.1:1".to_owned(),
+        profile_id: "default".to_owned(),
+        instance_id: "test".to_owned(),
+        control_home: Some("/nonexistent/hermes-rune-search-test-home".to_owned()),
+    };
+    let error = search_gateway_sessions(&local, Some(&bogus_access), None, "archive", 12, None)
+        .expect_err("local ticket mint fails without a control socket");
+    assert!(
+        error.is_session_search_unavailable(),
+        "local ticket failure must fall back to local filtering: {error}"
+    );
 }

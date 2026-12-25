@@ -29,7 +29,7 @@ use url::Url;
 
 use crate::attach::{Endpoint, GatewayTarget, LocalGatewayAccess, normalize_remote_headers};
 use crate::error::ProtocolError;
-use crate::model::{NON_CHAT_SESSION_SOURCES, PaginatedSessions};
+use crate::model::{NON_CHAT_SESSION_SOURCES, PaginatedSessions, SessionSearchResult};
 use crate::oauth::refresh_native_tokens;
 
 const HTTP_TIMEOUT: Duration = Duration::from_secs(15);
@@ -665,6 +665,46 @@ impl RemoteSession {
         Err(auth_expired())
     }
 
+    /// Full-text session search over the gateway's REST `/api/sessions/search` route. Uses the
+    /// same cookies/bearer/custom headers as every other session request and renews an expired
+    /// session once before giving up.
+    pub fn search_sessions(
+        &self,
+        query: &str,
+        limit: usize,
+        profile: Option<&str>,
+    ) -> Result<SessionSearchResult, ProtocolError> {
+        self.prepare_auth()?;
+        for attempt in 0..2 {
+            let (client, rejected_access_token) = self.current_client_and_access_token();
+            match search_sessions_with(
+                &client,
+                &self.base_url,
+                &self.display_host,
+                query,
+                limit,
+                profile,
+                None,
+            ) {
+                Ok(result) => return Ok(result),
+                Err(HttpFailure::Auth) if attempt == 0 && self.can_retry_auth() => {
+                    self.reauthenticate(rejected_access_token.as_deref())?;
+                }
+                Err(HttpFailure::Auth) => {
+                    return Err(ProtocolError::Auth(
+                        "Session search was rejected (authentication missing, expired, or not allowed)."
+                            .to_owned(),
+                    ));
+                }
+                Err(HttpFailure::Other(error)) => return Err(error),
+            }
+        }
+        Err(ProtocolError::Auth(
+            "Session search was rejected (authentication missing, expired, or not allowed)."
+                .to_owned(),
+        ))
+    }
+
     /// Profile management REST call (`PATCH`/`DELETE /api/profiles/{name}`) with the retained
     /// cookie session and transparent in-memory re-login on a rejected cookie.
     pub fn profile_rest(
@@ -1113,6 +1153,199 @@ fn list_sessions_with_header(
             "Remote gateway returned an invalid session list: {error}"
         )))
     })
+}
+
+/// REST path for full-text session search; non-chat sources and the default profile are omitted
+/// the same way the session list does.
+fn session_search_path(query: &str, limit: usize, profile: Option<&str>) -> String {
+    let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+    let limit = limit.max(1);
+    let mut path = format!("/api/sessions/search?q={encoded}&limit={limit}");
+    if let Some(profile) = profile
+        .map(str::trim)
+        .filter(|profile| !profile.is_empty() && !profile.eq_ignore_ascii_case("default"))
+    {
+        path.push_str("&profile=");
+        path.push_str(&encode_path_segment(profile));
+    }
+    path
+}
+
+fn search_sessions_with(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    display_host: &str,
+    query: &str,
+    limit: usize,
+    profile: Option<&str>,
+    auth_header: Option<(&str, &str)>,
+) -> Result<SessionSearchResult, HttpFailure> {
+    let query = query.trim();
+    if query.is_empty() {
+        return Ok(SessionSearchResult::default());
+    }
+    let url = format!("{base_url}{}", session_search_path(query, limit, profile));
+    let mut request = client
+        .get(&url)
+        .header(reqwest::header::ACCEPT, "application/json")
+        .timeout(Duration::from_secs(30));
+    if let Some((name, value)) = auth_header {
+        request = request.header(name, value);
+    }
+    let response = request.send().map_err(|error| {
+        HttpFailure::Other(ProtocolError::Transport(format!(
+            "Could not search sessions on {display_host}: {}",
+            transport_reason(&error)
+        )))
+    })?;
+    let status = response.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        let message = error_message(response);
+        return Err(match code {
+            300..=399 | 401 | 403 => HttpFailure::Auth,
+            404 | 405 | 501 => HttpFailure::Other(ProtocolError::Rejected(format!(
+                "This gateway does not provide session search (HTTP {code}): {message}"
+            ))),
+            408 | 429 | 500..=599 => HttpFailure::Other(ProtocolError::Transport(format!(
+                "Remote session search is temporarily unavailable (HTTP {code}): {message}"
+            ))),
+            _ => HttpFailure::Other(ProtocolError::Rejected(format!(
+                "Remote session search failed (HTTP {code}): {message}"
+            ))),
+        });
+    }
+    response.json::<SessionSearchResult>().map_err(|error| {
+        HttpFailure::Other(ProtocolError::Transport(format!(
+            "Remote gateway returned an invalid session search response: {error}"
+        )))
+    })
+}
+
+fn map_search_failure(failure: HttpFailure) -> ProtocolError {
+    match failure {
+        HttpFailure::Auth => ProtocolError::Auth(
+            "Session search was rejected (authentication missing, expired, or not allowed)."
+                .to_owned(),
+        ),
+        HttpFailure::Other(error) => error,
+    }
+}
+
+/// Public token/open remote session search with validated custom connection headers.
+pub fn search_remote_sessions_for_profile(
+    url: &str,
+    token: Option<&str>,
+    headers: impl IntoIterator<Item = (String, String)>,
+    query: &str,
+    limit: usize,
+    profile: Option<&str>,
+) -> Result<SessionSearchResult, ProtocolError> {
+    let headers = normalize_remote_headers(headers)?;
+    let (_parsed, base_url, display_host) = http_base(url)?;
+    let client = http_client_with_jar_auth_headers(
+        None,
+        None,
+        if headers.is_empty() {
+            None
+        } else {
+            Some(&headers)
+        },
+    )?;
+    let token = token.map(str::trim).filter(|token| !token.is_empty());
+    search_sessions_with(
+        &client,
+        &base_url,
+        &display_host,
+        query,
+        limit,
+        profile,
+        token.map(|token| ("X-Hermes-Session-Token", token)),
+    )
+    .map_err(map_search_failure)
+}
+
+/// Convenience wrapper without a named profile or custom headers.
+pub fn search_remote_sessions(
+    url: &str,
+    token: Option<&str>,
+    query: &str,
+    limit: usize,
+) -> Result<SessionSearchResult, ProtocolError> {
+    search_remote_sessions_for_profile(
+        url,
+        token,
+        std::iter::empty::<(String, String)>(),
+        query,
+        limit,
+        None,
+    )
+}
+
+/// Search sessions through whichever endpoint shape the window is using (signed-in remote
+/// cookie/OAuth session, token/open remote with headers, or local attach via native REST).
+pub fn search_gateway_sessions(
+    endpoint: &Endpoint,
+    local_http: Option<&LocalGatewayAccess>,
+    profile_home: Option<&str>,
+    query: &str,
+    limit: usize,
+    profile: Option<&str>,
+) -> Result<SessionSearchResult, ProtocolError> {
+    match endpoint {
+        Endpoint::RemoteSignIn { session } => session.search_sessions(query, limit, profile),
+        Endpoint::Remote {
+            url,
+            token,
+            headers,
+        } => search_remote_sessions_for_profile(
+            url,
+            token.as_deref(),
+            headers
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+            query,
+            limit,
+            profile,
+        ),
+        Endpoint::LocalAttach { .. } => {
+            let Some(access) = local_http else {
+                return Err(ProtocolError::Rejected(
+                    "This gateway does not provide session search (local HTTP access metadata is unavailable)."
+                        .to_owned(),
+                ));
+            };
+            let path = session_search_path(query, limit, profile);
+            let value = profile_rest_request(endpoint, Some(access), profile_home, "GET", &path, None)
+                .map_err(|error| match error {
+                    ProtocolError::Auth(message)
+                        if message.starts_with("Local gateway HTTP ticket failed")
+                            || message == "Local gateway rejected the profile request." =>
+                    {
+                        ProtocolError::Rejected(format!(
+                            "This gateway does not provide session search ({message})"
+                        ))
+                    }
+                    ProtocolError::Config(message)
+                        if message.starts_with("Local gateway") =>
+                    {
+                        ProtocolError::Rejected(format!(
+                            "This gateway does not provide session search ({message})"
+                        ))
+                    }
+                    ProtocolError::Auth(_) => ProtocolError::Auth(
+                        "Session search was rejected (authentication missing, expired, or not allowed)."
+                            .to_owned(),
+                    ),
+                    other => other,
+                })?;
+            serde_json::from_value(value).map_err(|error| {
+                ProtocolError::InvalidFrame(format!(
+                    "Gateway returned an invalid session search response: {error}"
+                ))
+            })
+        }
+    }
 }
 
 /// Validate a locally attached gateway's HTTP origin: same-machine loopback only, no path or
@@ -2658,5 +2891,21 @@ mod tests {
         assert!(!debug.contains("access-secret"));
         assert!(!debug.contains("refresh-secret"));
         assert!(debug.contains("1234.5"));
+    }
+
+    #[test]
+    fn session_search_path_encodes_query_and_optional_profile() {
+        assert_eq!(
+            session_search_path("rollback notes & more", 20, None),
+            "/api/sessions/search?q=rollback+notes+%26+more&limit=20"
+        );
+        assert_eq!(
+            session_search_path("fiszki", 0, Some("default")),
+            "/api/sessions/search?q=fiszki&limit=1"
+        );
+        assert_eq!(
+            session_search_path("fiszki", 10, Some("worker/1")),
+            "/api/sessions/search?q=fiszki&limit=10&profile=worker%2F1"
+        );
     }
 }

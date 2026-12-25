@@ -46,7 +46,7 @@ use hermes_protocol::{
     list_local_gateway_sessions, list_remote_sessions_for_profile_with_headers,
     normalize_remote_headers, oauth_session_from_tokens_with_headers, open_browser,
     probe_remote_auth_with_headers, profile_rest_request, read_gateway_media_for, resolve_target,
-    sign_in_remote_with_provider_with_headers, start_native_login,
+    search_gateway_sessions, sign_in_remote_with_provider_with_headers, start_native_login,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -7609,11 +7609,35 @@ impl State {
             return;
         };
         let generation = self.connect_gen;
+        let endpoint = self.endpoint.clone();
+        let profile = self.profile.clone();
+        let profile_home = self
+            .profiles
+            .iter()
+            .find(|row| row.name == profile)
+            .map(|row| row.path.trim().to_owned())
+            .filter(|path| !path.is_empty());
+        // Local REST tickets are bound to a profile home; for a named profile without one,
+        // skip local HTTP so the gateway cannot answer for the wrong profile.
+        let local_http = self
+            .local_http
+            .clone()
+            .filter(|_| profile == "default" || profile_home.is_some());
         let params = session_search_params(&query, 80);
         let _ = rune::task::spawn("hermes session search", move || {
-            let result = client
+            let rpc = client
                 .request("session.search", params)
                 .and_then(|value| parse_value::<SessionSearchResult>(value, "session.search"));
+            let outcome = resolve_session_search(&rpc, || {
+                search_gateway_sessions(
+                    &endpoint,
+                    local_http.as_ref(),
+                    profile_home.as_deref(),
+                    &query,
+                    80,
+                    Some(&profile),
+                )
+            });
             handle.update(move |s, tx| {
                 if s.connect_gen != generation
                     || s.session_search_seq != seq
@@ -7622,15 +7646,17 @@ impl State {
                     return;
                 }
                 s.session_search_loading = false;
-                match result {
-                    Ok(result) => s.apply_session_search_result(query, result),
-                    Err(error) if error.is_method_not_found() => {
-                        // Older gateway: local filtering of the loaded rows is the fallback.
+                match outcome {
+                    SessionSearchOutcome::Results(result) => {
+                        s.apply_session_search_result(query, result)
+                    }
+                    SessionSearchOutcome::LocalFallback => {
+                        // Gateway without RPC or REST search: filter the loaded rows locally.
                         s.session_search_hits.clear();
                         s.session_search_remote_query.clear();
                         s.session_search_error = None;
                     }
-                    Err(error) => {
+                    SessionSearchOutcome::Failed(error) => {
                         s.session_search_hits.clear();
                         s.session_search_remote_query.clear();
                         s.session_search_error = Some(friendly_error(&error));
@@ -11673,6 +11699,34 @@ fn local_media_path(raw: &str) -> Option<String> {
     Some(path.to_owned())
 }
 
+/// Result of the sidebar search chain: gateway RPC, then gateway REST, then local rows.
+#[derive(Debug, Clone)]
+pub(crate) enum SessionSearchOutcome {
+    Results(SessionSearchResult),
+    LocalFallback,
+    Failed(ProtocolError),
+}
+
+/// Runs the gateway RPC first and, when it fails, the REST `/api/sessions/search` fallback.
+/// Missing search support on both routes becomes a silent local fallback; real transport or
+/// server errors stay visible in the sidebar.
+pub(crate) fn resolve_session_search(
+    rpc: &Result<SessionSearchResult, ProtocolError>,
+    rest: impl FnOnce() -> Result<SessionSearchResult, ProtocolError>,
+) -> SessionSearchOutcome {
+    match rpc {
+        Ok(result) => SessionSearchOutcome::Results(result.clone()),
+        Err(error) if error.is_method_not_found() => match rest() {
+            Ok(result) => SessionSearchOutcome::Results(result),
+            Err(error) if error.is_session_search_unavailable() => {
+                SessionSearchOutcome::LocalFallback
+            }
+            Err(error) => SessionSearchOutcome::Failed(error),
+        },
+        Err(error) => SessionSearchOutcome::Failed(error.clone()),
+    }
+}
+
 pub(crate) fn friendly_error(error: &ProtocolError) -> String {
     if let Some(message) = error.friendly_refusal_message() {
         return message.to_owned();
@@ -13052,6 +13106,94 @@ mod tests {
         assert!(!state.transcript_search_open);
         assert!(state.transcript_search.text.is_empty());
         assert!(state.transcript_search_hits.is_empty());
+    }
+
+    #[test]
+    fn sidebar_search_prefers_rpc_and_falls_back_to_rest_then_local() {
+        let rpc_result = SessionSearchResult {
+            results: vec![SessionSearchHit {
+                id: "rpc-session".to_owned(),
+                title: "From RPC".to_owned(),
+                ..SessionSearchHit::default()
+            }],
+            ..SessionSearchResult::default()
+        };
+        let mut rest_called = false;
+        let outcome = resolve_session_search(&Ok(rpc_result), || {
+            rest_called = true;
+            Ok(SessionSearchResult::default())
+        });
+        assert!(!rest_called, "REST is skipped when RPC succeeds");
+        match outcome {
+            SessionSearchOutcome::Results(result) => {
+                assert_eq!(result.results[0].id, "rpc-session");
+            }
+            other => panic!("expected RPC results, got {other:?}"),
+        }
+
+        let rpc_missing: Result<SessionSearchResult, ProtocolError> =
+            Err(ProtocolError::rpc(-32601, "Method not found", None));
+        let outcome = resolve_session_search(&rpc_missing, || {
+            Ok(SessionSearchResult {
+                results: vec![SessionSearchHit {
+                    id: "rest-session".to_owned(),
+                    title: "From REST".to_owned(),
+                    ..SessionSearchHit::default()
+                }],
+                ..SessionSearchResult::default()
+            })
+        });
+        match outcome {
+            SessionSearchOutcome::Results(result) => {
+                assert_eq!(result.results[0].id, "rest-session");
+            }
+            other => panic!("expected REST results, got {other:?}"),
+        }
+
+        // Only a missing RPC method may fall back to REST; a real RPC failure is shown as-is
+        // even when the REST route also answers 404/unsupported.
+        let rpc_server_error: Result<SessionSearchResult, ProtocolError> =
+            Err(ProtocolError::rpc(-32000, "search backend failed", None));
+        let mut rest_called = false;
+        let outcome = resolve_session_search(&rpc_server_error, || {
+            rest_called = true;
+            Err(ProtocolError::Rejected(
+                "This gateway does not provide session search (HTTP 404): nope".to_owned(),
+            ))
+        });
+        assert!(!rest_called, "non-missing RPC errors must not hit REST");
+        match outcome {
+            SessionSearchOutcome::Failed(error) => {
+                assert!(error.to_string().contains("-32000"));
+                assert!(error.to_string().contains("search backend failed"));
+            }
+            other => panic!("expected the RPC error to stay visible, got {other:?}"),
+        }
+
+        // Missing RPC method + unavailable REST falls back locally.
+        let rpc_missing: Result<SessionSearchResult, ProtocolError> =
+            Err(ProtocolError::rpc(-32601, "Method not found", None));
+        let outcome = resolve_session_search(&rpc_missing, || {
+            Err(ProtocolError::Rejected(
+                "This gateway does not provide session search (HTTP 404): nope".to_owned(),
+            ))
+        });
+        assert!(matches!(outcome, SessionSearchOutcome::LocalFallback));
+
+        // Missing RPC method + transient REST failure is visible.
+        let rpc_missing: Result<SessionSearchResult, ProtocolError> =
+            Err(ProtocolError::rpc(-32601, "Method not found", None));
+        let outcome = resolve_session_search(&rpc_missing, || {
+            Err(ProtocolError::Transport(
+                "Remote session search is temporarily unavailable (HTTP 503)".to_owned(),
+            ))
+        });
+        match outcome {
+            SessionSearchOutcome::Failed(error) => {
+                assert!(error.to_string().contains("503"));
+            }
+            other => panic!("expected a visible REST error, got {other:?}"),
+        }
     }
 
     #[test]

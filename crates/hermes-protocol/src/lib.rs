@@ -30,9 +30,10 @@ pub use auth::{
     list_remote_sessions, list_remote_sessions_for_profile,
     list_remote_sessions_for_profile_with_headers, mint_local_native_ticket,
     oauth_session_from_tokens, oauth_session_from_tokens_with_headers, probe_remote_auth,
-    probe_remote_auth_with_headers,
-    profile_rest_request, read_gateway_media, read_gateway_media_for, sign_in_remote,
-    sign_in_remote_with_provider, sign_in_remote_with_provider_with_headers,
+    probe_remote_auth_with_headers, profile_rest_request, read_gateway_media,
+    read_gateway_media_for, search_gateway_sessions, search_remote_sessions,
+    search_remote_sessions_for_profile, sign_in_remote, sign_in_remote_with_provider,
+    sign_in_remote_with_provider_with_headers,
 };
 pub use client::{
     Connection, DEFAULT_REQUEST_TIMEOUT, GatewayClient, Notice, WS_CLOSE_GATEWAY_LOST,

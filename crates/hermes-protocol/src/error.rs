@@ -85,6 +85,22 @@ impl ProtocolError {
         }
     }
 
+    /// True when the gateway reports that session search is unavailable (the RPC method is not
+    /// implemented, or the REST `/api/sessions/search` route returns 404/405/501). Callers fall
+    /// back to filtering the locally loaded session list.
+    pub fn is_session_search_unavailable(&self) -> bool {
+        match self {
+            Self::Rpc { code: -32601, .. } => true,
+            Self::Rejected(message) => {
+                message.contains("does not provide session search")
+                    || message.contains("HTTP 404")
+                    || message.contains("HTTP 405")
+                    || message.contains("HTTP 501")
+            }
+            _ => false,
+        }
+    }
+
     /// Whether retrying the same logical request could succeed.
     pub fn is_transient(&self) -> bool {
         matches!(
@@ -98,6 +114,32 @@ impl ProtocolError {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn session_search_unavailability_covers_rpc_and_rest_routes() {
+        assert!(
+            ProtocolError::rpc(-32601, "Method not found", None).is_session_search_unavailable()
+        );
+        assert!(
+            ProtocolError::Rejected(
+                "This gateway does not provide session search (HTTP 404): nope".to_owned()
+            )
+            .is_session_search_unavailable()
+        );
+        assert!(
+            ProtocolError::Rejected("Gateway refused the request (HTTP 405): nope".to_owned())
+                .is_session_search_unavailable()
+        );
+        assert!(
+            ProtocolError::Rejected("Gateway refused the request (HTTP 501): nope".to_owned())
+                .is_session_search_unavailable()
+        );
+        assert!(
+            !ProtocolError::Rejected("Gateway refused the request (HTTP 400)".to_owned())
+                .is_session_search_unavailable()
+        );
+        assert!(!ProtocolError::Transport("temporary".to_owned()).is_session_search_unavailable());
+    }
 
     #[test]
     fn session_refusals_map_to_friendly_messages_and_keep_fallback() {
