@@ -4461,12 +4461,25 @@ fn sign_in_view(sign_in: &SignInState, p: &Palette) -> El {
                             .color(p.text_muted),
                     )
                     .child(
-                        text(url.clone())
-                            .key("signin-oauth-url")
+                        row()
                             .w_full()
-                            .wrap()
-                            .font(TextStyle::new(11.5, 400.0).lh(17.0).mono())
-                            .color(p.accent),
+                            .items_start()
+                            .gap(6.0)
+                            .child(
+                                text(url.clone())
+                                    .key("signin-oauth-url")
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .wrap()
+                                    .font(TextStyle::new(11.5, 400.0).lh(17.0).mono())
+                                    .color(p.accent),
+                            )
+                            .child({
+                                let copy_url = url.clone();
+                                mini_action_button("signin-oauth-copy", "Copy link", p).on_press(
+                                    move |_: &mut State, tx: &mut rune::Tx| tx.copy(&copy_url),
+                                )
+                            }),
                     )
                     .child(cancel),
             );

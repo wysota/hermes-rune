@@ -16014,11 +16014,20 @@ impl State {
 #[cfg(test)]
 static TEST_OPENED_SIGN_IN_URLS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 #[cfg(test)]
+static TEST_SIGN_IN_BROWSER_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+#[cfg(test)]
 static TEST_OAUTH_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn open_sign_in_browser(url: &str) -> Result<(), ProtocolError> {
     #[cfg(test)]
     {
+        if let Some(error) = TEST_SIGN_IN_BROWSER_ERROR
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+        {
+            return Err(ProtocolError::Transport(error));
+        }
         TEST_OPENED_SIGN_IN_URLS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -24926,5 +24935,65 @@ mod tests {
         state.move_pinned_session("missing", 1);
         assert_eq!(ids(&state), ["s-c", "s-a", "s-b"]);
         assert_eq!(state.note.as_deref(), Some("Pin order updated."));
+    }
+
+    #[test]
+    fn oauth_browser_launch_failure_keeps_copyable_link_and_readable_message() {
+        let _serial = TEST_OAUTH_SERIAL
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (base, _requests, server) = spawn_oauth_mock(1, |request| {
+            assert_eq!(
+                request
+                    .headers
+                    .get("cf-access-client-id")
+                    .map(String::as_str),
+                Some("cf-id")
+            );
+            MockOAuthResponse::json(200, "<html>gateway consent</html>")
+        });
+        TEST_OPENED_SIGN_IN_URLS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        *TEST_SIGN_IN_BROWSER_ERROR
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) =
+            Some("xdg-open is not installed".to_owned());
+        let state = oauth_headless_state(&base, &[("CF-Access-Client-Id", "cf-id")]);
+        let (mut rt, handle) = oauth_headless_runtime(state);
+        rt.frame(0.0);
+        handle.update(|s, tx| {
+            s.begin_oauth_sign_in();
+            tx.instant();
+        });
+        assert!(
+            wait_oauth_state(&mut rt, Duration::from_secs(3), |s| {
+                s.note
+                    .as_deref()
+                    .is_some_and(|note| note.contains("Could not open a browser automatically"))
+            }),
+            "missing browser failure note: {:?}",
+            rt.state.note
+        );
+        let note = rt.state.note.clone().unwrap_or_default();
+        assert!(note.contains("xdg-open is not installed"), "{note}");
+        assert!(note.contains("Use the sign-in link below"), "{note}");
+        let url = rt
+            .state
+            .sign_in
+            .as_ref()
+            .and_then(|form| form.oauth_url.clone())
+            .expect("sign-in link remains available");
+        assert!(url.starts_with(&format!("{base}/hermes/auth/native/authorize")));
+        handle.update(|s, tx| {
+            s.cancel_oauth_sign_in();
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        *TEST_SIGN_IN_BROWSER_ERROR
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        server.join().expect("mock server");
     }
 }

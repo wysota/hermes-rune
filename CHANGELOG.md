@@ -11,6 +11,9 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Fixed
 
+- Browser OAuth launch failures now keep the sign-in card with a **Copy link** action and a
+  readable fallback message (tested with an injected launcher error), so a missing `xdg-open` or
+  broken browser integration never strands the user.
 - Native browser OAuth sign-in cancellation now returns immediately even while the header-authenticated
   authorize preflight is waiting on a slow gateway (preflight runs cancellably off the worker), and
   end-to-end headless tests with a real Rune `AppHandle` cover connection headers on

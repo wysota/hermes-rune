@@ -6262,3 +6262,18 @@ fn pinned_session_menu_moves_pin_up_and_down() {
         ["demo-rust", "demo-audit"]
     );
 }
+
+#[test]
+fn signin_oauth_waiting_state_exposes_copy_link_action() {
+    let mut state = State::demo_scene("signin-oauth");
+    let form = state.sign_in.as_mut().expect("oauth form");
+    form.oauth_url = Some("https://idp.example/oauth/authorize?state=copy-me".to_owned());
+    let mut rt = runtime(state, true);
+    assert!(rt.find("signin-oauth-url").is_some());
+    assert!(rt.find("signin-oauth-copy").is_some());
+    click(&mut rt, "signin-oauth-copy");
+    assert_eq!(
+        rt.take_copy_request().as_deref(),
+        Some("https://idp.example/oauth/authorize?state=copy-me")
+    );
+}
