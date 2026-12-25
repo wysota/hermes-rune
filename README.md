@@ -85,7 +85,7 @@ hermes-rune --local --hermes-bin /path/to/hermes
 hermes-rune --url http://192.168.1.10:9119
 ```
 
-If the gateway requires a username and password, a sign-in card appears. On Linux, readable session cookies saved by Hermes Desktop for the same host are tried first. The session stays in memory for this app run only and is never written to disk.
+If the gateway requires a username and password, a sign-in card appears. On Linux, readable session cookies saved by Hermes Desktop for the same host are tried first. The session stays in memory for this app run only and is never written to disk. Browser OAuth sign-in sends configured connection headers on the token, refresh and session requests; when the gateway authorize endpoint redirects to an external identity provider, a header-authenticated preflight resolves that redirect so the browser opens the provider directly. A gateway-hosted authorize page that requires custom headers cannot receive them from a browser, so the card shows a clear limitation message pointing to Hermes Desktop, password sign-in or a static token.
 
 For a gateway using a static deployment token:
 

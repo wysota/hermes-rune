@@ -6943,8 +6943,16 @@ impl State {
         self.note = Some("Opening browser for sign-in…".to_owned());
         let generation = self.connect_gen;
         let _ = rune::task::spawn("hermes remote oauth sign in", move || {
-            let pending = match start_native_login(&url, provider.as_deref()) {
-                Ok(pending) => pending,
+            let prepared = start_native_login(&url, provider.as_deref()).and_then(|pending| {
+                let launch = hermes_protocol::resolve_native_authorize_url(
+                    &url,
+                    &pending.authorize_url,
+                    headers.iter().map(|(k, v)| (k.clone(), v.clone())),
+                )?;
+                Ok((pending, launch))
+            });
+            let (pending, launch) = match prepared {
+                Ok(prepared) => prepared,
                 Err(error) => {
                     let cancel_for_ui = cancel_for_worker.clone();
                     handle.update(move |s, tx| {
@@ -6964,15 +6972,15 @@ impl State {
                 }
             };
 
-            let authorize_url = pending.authorize_url.clone();
-            let authorize_for_ui = authorize_url.clone();
+            let authorize_url = launch.url.clone();
+            let launch_for_ui = launch.clone();
             let cancel_for_ui = cancel_for_worker.clone();
             handle.update(move |s, tx| {
                 if !oauth_attempt_current(s, generation, &cancel_for_ui) {
                     return;
                 }
                 if let Some(sign_in) = s.sign_in.as_mut() {
-                    sign_in.oauth_url = Some(authorize_for_ui);
+                    apply_oauth_authorize_launch(sign_in, launch_for_ui);
                 }
                 s.note = Some("Complete sign-in in your browser…".to_owned());
                 tx.instant();
@@ -12855,6 +12863,17 @@ impl State {
     }
 }
 
+/// Apply the resolved browser authorize URL to the sign-in card. A gateway-hosted authorize
+/// page cannot receive custom headers from the browser, so surface that limitation alongside
+/// the still-usable manual link.
+fn apply_oauth_authorize_launch(
+    sign_in: &mut SignInState,
+    launch: hermes_protocol::NativeAuthorizeLaunch,
+) {
+    sign_in.oauth_url = Some(launch.url);
+    sign_in.error = launch.browser_limitation;
+}
+
 fn oauth_attempt_current(state: &State, generation: u64, cancel: &Arc<AtomicBool>) -> bool {
     state.connect_gen == generation
         && !cancel.load(Ordering::Acquire)
@@ -15729,6 +15748,60 @@ mod tests {
         state.sign_in.as_mut().unwrap().oauth_cancel = Some(second.clone());
         assert!(!oauth_attempt_current(&state, generation, &first));
         assert!(oauth_attempt_current(&state, generation, &second));
+    }
+
+    #[test]
+    fn oauth_authorize_launch_surfaces_browser_header_limitation() {
+        let mut state = State::demo_scene("signin-oauth");
+        let form = state.sign_in.as_mut().expect("form present");
+        apply_oauth_authorize_launch(
+            form,
+            hermes_protocol::NativeAuthorizeLaunch {
+                url: "https://idp.example/login?state=s".to_owned(),
+                resolved_redirect: true,
+                browser_limitation: None,
+            },
+        );
+        assert_eq!(
+            form.oauth_url.as_deref(),
+            Some("https://idp.example/login?state=s")
+        );
+        assert!(form.error.is_none());
+
+        apply_oauth_authorize_launch(
+            form,
+            hermes_protocol::NativeAuthorizeLaunch {
+                url: "https://gateway.example/hermes/auth/native/authorize?state=s".to_owned(),
+                resolved_redirect: false,
+                browser_limitation: Some(
+                    "browsers cannot attach custom connection headers; sign in with Hermes Desktop"
+                        .to_owned(),
+                ),
+            },
+        );
+        assert_eq!(
+            form.oauth_url.as_deref(),
+            Some("https://gateway.example/hermes/auth/native/authorize?state=s")
+        );
+        assert!(
+            form.error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Hermes Desktop")
+        );
+
+        apply_oauth_authorize_launch(
+            form,
+            hermes_protocol::NativeAuthorizeLaunch {
+                url: "https://idp.example/login?state=s2".to_owned(),
+                resolved_redirect: true,
+                browser_limitation: None,
+            },
+        );
+        assert!(
+            form.error.is_none(),
+            "a later resolved launch must clear an old browser limitation"
+        );
     }
 
     #[test]
