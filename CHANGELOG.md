@@ -46,6 +46,11 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Message-level **Branch from here** action on durable user/assistant bubbles: sends the
+  canonical `session.mutate` branch payload with `through_message_id`, requires inline
+  confirmation while a turn is running or the composer has unsaved text, inserts/selects the
+  returned branch session and keeps the original intact on cancel or gateway refusal; protocol,
+  state and headless UI tests cover the flow.
 - Sidebar archive manager: **Archived** toggles a separate archived-session view (active search
   hidden, empty/loading/error states, refresh and load-more pagination through the profile's
   gateway REST listing). **Restore** opens inline confirmation, then uses the fenced REST mutation

@@ -330,9 +330,32 @@ pub fn branch_mutate_params(
     title: Option<&str>,
     request_id: &str,
 ) -> Value {
+    branch_mutate_params_with_through(
+        session_id,
+        expected_revision,
+        expected_generation,
+        title,
+        None,
+        request_id,
+    )
+}
+
+/// `session.mutate {operation:"branch"}` copying the active transcript through a durable
+/// `through_message_id` (a message-level "Branch from here") and/or with an optional title.
+pub fn branch_mutate_params_with_through(
+    session_id: &str,
+    expected_revision: i64,
+    expected_generation: i64,
+    title: Option<&str>,
+    through_message_id: Option<i64>,
+    request_id: &str,
+) -> Value {
     let mut payload = json!({});
     if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
         payload["title"] = json!(title);
+    }
+    if let Some(through) = through_message_id.filter(|id| *id > 0) {
+        payload["through_message_id"] = json!(through);
     }
     json!({
         "session_id": session_id,
@@ -1351,6 +1374,12 @@ mod tests {
                 "operation": "branch",
                 "payload": {"title": "Side branch"}
             })
+        );
+        let branch_through = branch_mutate_params_with_through("s1", 5, 2, None, Some(41), "r4");
+        assert_eq!(branch_through["payload"], json!({"through_message_id": 41}));
+        assert_eq!(
+            branch_mutate_params_with_through("s1", 5, 2, None, Some(0), "r5")["payload"],
+            json!({})
         );
         assert_eq!(
             compress_mutate_params("s1", 6, 3, Some("decisions"), "r4")["payload"],

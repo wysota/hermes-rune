@@ -6148,3 +6148,45 @@ fn archive_view_renders_empty_loading_error_and_restores_session() {
     assert!(!rt.state.session_archive_view);
     assert_eq!(rt.state.visible_sessions()[0].id, "demo-old");
 }
+
+#[test]
+fn branch_from_message_button_confirms_when_busy_and_dispatches() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.busy = true;
+    state.can_stop = true;
+    state.timeline.load_history(&[
+        serde_json::from_value(json!({
+            "role": "user",
+            "text": "first question",
+            "row_id": 10
+        }))
+        .unwrap(),
+        serde_json::from_value(json!({
+            "role": "assistant",
+            "text": "first reply",
+            "row_id": 11
+        }))
+        .unwrap(),
+    ]);
+    let mut rt = runtime(state, true);
+    assert!(rt.find("branch-entry-0").is_some());
+    assert!(rt.find("branch-entry-1").is_some());
+    click(&mut rt, "branch-entry-0");
+    assert!(rt.find("branch-confirm-card").is_some());
+    assert!(rt.state.pending_branch_message.is_some());
+    click(&mut rt, "branch-confirm-no");
+    assert!(rt.find("branch-confirm-card").is_none());
+    assert!(rt.state.pending_branch_message.is_none());
+    click(&mut rt, "branch-entry-0");
+    assert!(rt.find("branch-confirm-card").is_some());
+    click(&mut rt, "branch-confirm-yes");
+    assert!(rt.find("branch-confirm-card").is_none());
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("branch created locally from this message")
+    );
+}

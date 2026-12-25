@@ -137,7 +137,10 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         .h_full()
         .fill(p.bg)
         .child(app);
-    if state.confirm_rollback.is_some() || state.confirm_control.is_some() {
+    if state.confirm_rollback.is_some()
+        || state.confirm_control.is_some()
+        || state.pending_branch_message.is_some()
+    {
         root = root.on_escape(|s: &mut State, _tx: &mut rune::Tx| {
             s.dismiss_confirmations();
         });
@@ -4691,6 +4694,13 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
             } else {
                 rendered
             });
+            if let Some(pending) = state
+                .pending_branch_message
+                .as_ref()
+                .filter(|pending| pending.entry_id == entry.id)
+            {
+                column = column.child(branch_confirm_card(&pending.label, p));
+            }
             index += 1;
         }
     }
@@ -5236,6 +5246,10 @@ fn render_entry(
                 entry_action_button(format!("copy-entry-{index}"), "Copy", p)
                     .on_press(move |_: &mut State, tx: &mut rune::Tx| tx.copy(&copy_text)),
             );
+            actions = actions.child(
+                entry_action_button(format!("branch-entry-{index}"), "Branch from here", p)
+                    .on_press(move |s: &mut State| s.request_branch_from_message(index)),
+            );
             if show_edit {
                 actions = actions.child(
                     entry_action_button(format!("edit-entry-{index}"), "Edit", p)
@@ -5305,6 +5319,10 @@ fn render_entry(
                 actions = actions.child(
                     entry_action_button(format!("copy-entry-{index}"), "Copy", p)
                         .on_press(move |_: &mut State, tx: &mut rune::Tx| tx.copy(&copy_text)),
+                );
+                actions = actions.child(
+                    entry_action_button(format!("branch-entry-{index}"), "Branch from here", p)
+                        .on_press(move |s: &mut State| s.request_branch_from_message(index)),
                 );
                 if show_regenerate {
                     actions = actions.child(
@@ -6052,6 +6070,50 @@ fn thought_markdown(prefix: &str, source: &str, state: &State, p: &Palette) -> E
         );
     }
     column
+}
+
+fn branch_confirm_card(label: &str, p: &Palette) -> El {
+    col()
+        .key("branch-confirm-card")
+        .w_full()
+        .max_w(560.0)
+        .self_center()
+        .gap(5.0)
+        .px(10.0)
+        .py(8.0)
+        .radius(9.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border)
+        .child(
+            text(format!("Branch from this {label}?"))
+                .w_full()
+                .wrap()
+                .font(SMALL_STRONG)
+                .color(p.text),
+        )
+        .child(
+            text("Creates a new chat with the transcript through this message. The original conversation stays unchanged. A turn is running or the composer has unsaved text, so confirm to branch the committed transcript.")
+                .w_full()
+                .wrap()
+                .font(SMALL_REGULAR)
+                .color(p.text_muted),
+        )
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap(5.0)
+                .child(
+                    mini_action_button("branch-confirm-yes", "Branch here", p)
+                        .on_press(|s: &mut State| s.confirm_branch_from_message()),
+                )
+                .child(
+                    mini_action_button("branch-confirm-no", "Cancel", p)
+                        .on_press(|s: &mut State| s.cancel_branch_from_message()),
+                ),
+        )
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.cancel_branch_from_message())
 }
 
 fn entry_action_button(key: String, label: &str, p: &Palette) -> El {

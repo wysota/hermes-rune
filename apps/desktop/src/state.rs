@@ -12,16 +12,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use hermes_protocol::requests::{
     approval_respond_params, approval_respond_params_with_include, approval_server_answer,
-    archive_mutate_params, branch_mutate_params, clarify_lock_params, clarify_respond_params,
-    clarify_skip_params, command_dispatch_params, commands_catalog_params, complete_path_params,
-    complete_slash_params, compress_mutate_params, create_session_params_with_selection,
-    delete_mutate_params, events_since_params, fast_config_set_params, file_attach_data_url_params,
-    fresh_id, image_attach_bytes_params, interrupt_params, model_mutate_confirm_params,
-    model_mutate_params, model_options_params, profile_bot_meta_params, profile_clear_asset_params,
-    profile_create_params, profile_describe_params, profile_description_params,
-    profile_get_asset_params, profile_mcp_servers_params, profile_model_params,
-    profile_set_asset_params, profile_skills_params, profile_soul_params, profile_toolsets_params,
-    profiles_list_params, prompt_cancel_params, prompt_history_list_params, prompt_receipt_params,
+    archive_mutate_params, branch_mutate_params, branch_mutate_params_with_through,
+    clarify_lock_params, clarify_respond_params, clarify_skip_params, command_dispatch_params,
+    commands_catalog_params, complete_path_params, complete_slash_params, compress_mutate_params,
+    create_session_params_with_selection, delete_mutate_params, events_since_params,
+    fast_config_set_params, file_attach_data_url_params, fresh_id, image_attach_bytes_params,
+    interrupt_params, model_mutate_confirm_params, model_mutate_params, model_options_params,
+    profile_bot_meta_params, profile_clear_asset_params, profile_create_params,
+    profile_describe_params, profile_description_params, profile_get_asset_params,
+    profile_mcp_servers_params, profile_model_params, profile_set_asset_params,
+    profile_skills_params, profile_soul_params, profile_toolsets_params, profiles_list_params,
+    prompt_cancel_params, prompt_history_list_params, prompt_receipt_params,
     prompt_recheck_detached_hold_params, prompt_replace_queued_params,
     prompt_resolve_unknown_params, prompt_resume_queue_params, reasoning_mutate_params,
     reattach_session_params, rename_mutate_params, resume_session_params, rewind_mutate_params,
@@ -405,6 +406,15 @@ impl PendingClarify {
             self.answers.get(qid).is_some_and(|value| value == choice)
         }
     }
+}
+
+/// Confirmation state for branching the conversation from one durable message when a turn is
+/// running or the composer has unsaved text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingBranchMessage {
+    pub entry_id: String,
+    pub row_id: i64,
+    pub label: String,
 }
 
 /// A provider/model pair selected in the picker.
@@ -1275,6 +1285,10 @@ pub struct State {
     pub confirm_delete: Option<String>,
     /// Session action (`…`) menu for the selected row.
     pub session_menu_open: bool,
+    /// Pending confirmation for branching from a specific message (busy turn / draft present).
+    pub pending_branch_message: Option<PendingBranchMessage>,
+    /// True while a message-level branch RPC is in flight.
+    pub branch_busy: bool,
     /// Pinned session ids per profile (safe local preference; ids only).
     pub pinned_sessions: BTreeMap<String, Vec<String>>,
     pub settings_open: bool,
@@ -1762,6 +1776,8 @@ impl State {
             rename_draft: TextEdit::new(""),
             confirm_delete: None,
             session_menu_open: false,
+            pending_branch_message: None,
+            branch_busy: false,
             pinned_sessions: BTreeMap::new(),
             settings_open: false,
             settings_section: SettingsSection::default(),
@@ -2459,6 +2475,8 @@ impl State {
         self.archived_sessions_seq = self.archived_sessions_seq.wrapping_add(1);
         self.confirm_restore_session = None;
         self.restoring_archived = None;
+        self.pending_branch_message = None;
+        self.branch_busy = false;
         self.model_providers.clear();
         self.model_catalog_loading = false;
         self.default_model = None;
@@ -9988,6 +10006,8 @@ impl State {
         self.auto_reconnect = false;
         self.loading_more_sessions = false;
         self.session_menu_open = false;
+        self.pending_branch_message = None;
+        self.branch_busy = false;
         self.confirm_delete = None;
         self.rename_open = false;
         self.agents_open = false;
@@ -10107,6 +10127,8 @@ impl State {
         self.auto_reconnect = false;
         self.session_archive_view = false;
         self.confirm_restore_session = None;
+        self.pending_branch_message = None;
+        self.branch_busy = false;
         self.loading_more_sessions = false;
         self.selected = None;
         self.runtime_session = None;
@@ -10536,6 +10558,192 @@ impl State {
         self.start_session_action(SessionAction::Branch(None));
     }
 
+    /// Branch from a durable user/assistant message. If a turn is running or the composer has
+    /// unsaved text, stage confirmation first; otherwise start immediately.
+    pub fn request_branch_from_message(&mut self, index: usize) {
+        if self.branch_busy {
+            return;
+        }
+        let Some(entry) = self.timeline.entries().get(index).cloned() else {
+            return;
+        };
+        if !matches!(
+            entry.role,
+            hermes_protocol::EntryRole::User | hermes_protocol::EntryRole::Assistant
+        ) {
+            return;
+        }
+        let Some(row_id) = entry.row_id else {
+            self.error = Some(
+                "This message has no durable row id yet; reopen the conversation and try again."
+                    .to_owned(),
+            );
+            return;
+        };
+        self.error = None;
+        if self.busy || !self.draft.text.trim().is_empty() {
+            self.pending_branch_message = Some(PendingBranchMessage {
+                entry_id: entry.id,
+                row_id,
+                label: if entry.role == hermes_protocol::EntryRole::User {
+                    "user message"
+                } else {
+                    "assistant reply"
+                }
+                .to_owned(),
+            });
+            self.note = Some("Confirm branching from this message.".to_owned());
+            return;
+        }
+        self.start_branch_from_message(&entry.id, row_id);
+    }
+
+    pub fn cancel_branch_from_message(&mut self) {
+        self.pending_branch_message = None;
+    }
+
+    pub fn confirm_branch_from_message(&mut self) {
+        let Some(pending) = self.pending_branch_message.take() else {
+            return;
+        };
+        if !self
+            .timeline
+            .entries()
+            .iter()
+            .any(|entry| entry.id == pending.entry_id && entry.row_id == Some(pending.row_id))
+        {
+            self.error = Some("That message is no longer in this transcript.".to_owned());
+            return;
+        }
+        self.start_branch_from_message(&pending.entry_id, pending.row_id);
+    }
+
+    fn start_branch_from_message(&mut self, entry_id: &str, row_id: i64) {
+        let _ = entry_id;
+        self.pending_branch_message = None;
+        if row_id <= 0 {
+            self.error = Some("That message has no durable row to branch from.".to_owned());
+            return;
+        }
+        if self.demo {
+            self.note = Some("Demo: branch created locally from this message.".to_owned());
+            self.error = None;
+            return;
+        }
+        let Some(selected) = self.selected.clone() else {
+            self.error = Some("Open a conversation before branching from a message.".to_owned());
+            return;
+        };
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            self.error = Some("Branching from a message needs a connected gateway.".to_owned());
+            return;
+        };
+        let runtime = self.runtime_session.clone();
+        let revision = self.session_revision;
+        let execution_generation = self.execution_generation;
+        let connect_gen = self.connect_gen;
+        let profile = self.profile.clone();
+        self.branch_busy = true;
+        self.note = Some("Creating branch from message…".to_owned());
+        self.error = None;
+        let selected_for_ui = selected.clone();
+        let profile_for_ui = profile.clone();
+        let _ = rune::task::spawn("hermes branch from message", move || {
+            let result = (|| -> Result<ModelMutationReceipt, ProtocolError> {
+                let fence = ensure_live_session_blocking(
+                    &client,
+                    Some(selected),
+                    runtime,
+                    revision,
+                    execution_generation,
+                )?;
+                let value = client.request(
+                    "session.mutate",
+                    branch_mutate_params_with_through(
+                        &fence.runtime_id,
+                        fence.revision,
+                        fence.execution_generation,
+                        None,
+                        Some(row_id),
+                        &fresh_id("branch"),
+                    ),
+                )?;
+                parse_value(value, "session.mutate")
+            })();
+            handle.update(move |s, tx| {
+                s.branch_busy = false;
+                if s.connect_gen != connect_gen || s.profile != profile_for_ui {
+                    tx.instant();
+                    return;
+                }
+                s.complete_branch_from_message(&selected_for_ui, result);
+                tx.instant();
+            });
+        });
+    }
+
+    fn complete_branch_from_message(
+        &mut self,
+        selected_before: &str,
+        result: Result<ModelMutationReceipt, ProtocolError>,
+    ) {
+        match result {
+            Ok(receipt) => {
+                let branch_id = receipt
+                    .branched_session_id
+                    .clone()
+                    .filter(|id| !id.trim().is_empty());
+                let title = receipt
+                    .title
+                    .clone()
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or_else(|| "Branched chat".to_owned());
+                self.error = None;
+                let Some(branch_id) = branch_id else {
+                    self.note = Some("Branch created.".to_owned());
+                    self.refresh_sessions();
+                    return;
+                };
+                if !self.sessions.iter().any(|row| row.id == branch_id) {
+                    self.sessions.insert(
+                        0,
+                        SessionRow {
+                            id: branch_id.clone(),
+                            title: title.clone(),
+                            source: "desktop".to_owned(),
+                            model: self
+                                .active_model
+                                .as_ref()
+                                .map(|model| model.model.clone())
+                                .unwrap_or_default(),
+                            ..SessionRow::default()
+                        },
+                    );
+                    self.sessions_total = self.sessions_total.max(self.sessions.len() as i64);
+                }
+                if self.selected.as_deref() == Some(selected_before) {
+                    self.select_session(&branch_id);
+                    self.note = Some(format!("Branch created: {branch_id}."));
+                    self.refresh_sessions();
+                } else {
+                    self.note = Some(format!("Branch created: {branch_id}."));
+                    self.refresh_sessions();
+                }
+            }
+            Err(error) => {
+                self.note = None;
+                self.error = Some(if is_unsupported_message_branch(&error) {
+                    "This gateway does not support branching from a message; update the gateway or use Branch in the session menu.".to_owned()
+                } else {
+                    format!(
+                        "Could not branch from this message: {}",
+                        friendly_error(&error)
+                    )
+                });
+            }
+        }
+    }
+
     pub fn compress_current(&mut self, focus: Option<String>) {
         if self.busy || self.selected.is_none() {
             return;
@@ -10607,6 +10815,8 @@ impl State {
         self.editing = None;
         self.auto_selected = false;
         self.session_menu_open = false;
+        self.pending_branch_message = None;
+        self.branch_busy = false;
         self.reset_event_replay();
         self.media = crate::media::MediaStore::default();
         self.media_players.clear();
@@ -13620,7 +13830,8 @@ impl State {
     pub fn dismiss_confirmations(&mut self) -> bool {
         let rollback = self.confirm_rollback.take().is_some();
         let control = self.confirm_control.take().is_some();
-        rollback || control
+        let branch = self.pending_branch_message.take().is_some();
+        rollback || control || branch
     }
 
     pub fn restore_rollback(&mut self, hash: &str, file_path: Option<&str>, all: Option<bool>) {
@@ -16612,6 +16823,32 @@ pub(crate) fn resolve_session_search(
             Err(error) => SessionSearchOutcome::Failed(error),
         },
         Err(error) => SessionSearchOutcome::Failed(error.clone()),
+    }
+}
+
+/// Older gateways without message-level branch reject `through_message_id` (or the branch
+/// operation itself). Surface a specific, actionable refusal instead of raw invalid_params.
+fn is_unsupported_message_branch(error: &ProtocolError) -> bool {
+    match error {
+        ProtocolError::Rpc {
+            code,
+            message,
+            data,
+        } => {
+            *code == -32601
+                || *code == -32602
+                || message.contains("through_message_id")
+                || message.contains("invalid_params")
+                || data
+                    .as_ref()
+                    .and_then(|value| value.get("reason"))
+                    .and_then(Value::as_str)
+                    == Some("invalid_params")
+        }
+        ProtocolError::Rejected(message) => {
+            message.contains("through_message_id") || message.contains("invalid_params")
+        }
+        _ => false,
     }
 }
 
@@ -24267,5 +24504,143 @@ mod tests {
                 .is_some_and(|form| form.oauth_url.is_none())
         );
         server.join().expect("mock server");
+    }
+
+    #[test]
+    fn branch_from_message_requires_durable_row_confirms_and_handles_results() {
+        let mut state = State::demo_scene("empty");
+        state.selected = Some("demo-rust".to_owned());
+        state.timeline.load_history(&[
+            serde_json::from_value(json!({"role": "user", "text": "first question", "row_id": 10}))
+                .unwrap(),
+            serde_json::from_value(
+                json!({"role": "assistant", "text": "first reply", "row_id": 11}),
+            )
+            .unwrap(),
+        ]);
+        // Idle + empty composer branches immediately in demo.
+        state.request_branch_from_message(0);
+        assert!(state.pending_branch_message.is_none());
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("branch created locally from this message")
+        );
+
+        // Busy turn requires confirmation instead of branching immediately.
+        state.busy = true;
+        state.request_branch_from_message(1);
+        let pending = state
+            .pending_branch_message
+            .clone()
+            .expect("pending branch");
+        assert_eq!(pending.row_id, 11);
+        assert_eq!(pending.label, "assistant reply");
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Confirm branching")
+        );
+        state.confirm_branch_from_message();
+        assert!(state.pending_branch_message.is_none());
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("branch created locally from this message")
+        );
+        state.busy = false;
+
+        // Unsaved composer text also needs confirmation; Cancel leaves the transcript unchanged.
+        state.draft = TextEdit::new("unsaved draft");
+        state.request_branch_from_message(0);
+        assert!(state.pending_branch_message.is_some());
+        state.cancel_branch_from_message();
+        assert!(state.pending_branch_message.is_none());
+        state.draft.clear();
+        assert_eq!(state.timeline.entries().len(), 2);
+
+        // An optimistic message without a durable row id explains why it cannot be branched.
+        state.timeline.add_user_message("optimistic prompt", None);
+        let optimistic = state.timeline.entries().len() - 1;
+        state.request_branch_from_message(optimistic);
+        assert!(state.pending_branch_message.is_none());
+        assert!(
+            state
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("no durable row id")
+        );
+
+        // A successful branch receipt adds the child row, switches to it, and keeps the original.
+        state.error = None;
+        state.selected = Some("demo-rust".to_owned());
+        state.sessions = demo_sessions();
+        let receipt: ModelMutationReceipt = serde_json::from_value(json!({
+            "branched_session_id": "branch-1",
+            "title": "Branch One",
+            "copied_messages": 1
+        }))
+        .unwrap();
+        state.complete_branch_from_message("demo-rust", Ok(receipt));
+        assert_eq!(state.selected.as_deref(), Some("branch-1"));
+        assert_eq!(state.title, "Branch One");
+        assert!(state.sessions.iter().any(|row| row.id == "branch-1"));
+        assert!(state.sessions.iter().any(|row| row.id == "demo-rust"));
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Branch created: branch-1")
+        );
+
+        // A gateway refusal leaves the original selection active and shows the error.
+        let mut failed = State::demo_scene("empty");
+        failed.selected = Some("demo-rust".to_owned());
+        failed.complete_branch_from_message(
+            "demo-rust",
+            Err(ProtocolError::Rejected("session_busy".to_owned())),
+        );
+        assert_eq!(failed.selected.as_deref(), Some("demo-rust"));
+        assert!(
+            failed
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Could not branch from this message")
+        );
+
+        // Older gateways rejecting through_message_id get an explicit unsupported message.
+        failed.complete_branch_from_message(
+            "demo-rust",
+            Err(ProtocolError::rpc(
+                -32602,
+                "Invalid params",
+                Some(json!({"reason": "invalid_params", "field": "through_message_id"})),
+            )),
+        );
+        assert!(
+            failed
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("does not support branching from a message"),
+            "unexpected error: {:?}",
+            failed.error
+        );
+
+        // Pending confirmation clears on new chat / session switches.
+        state.busy = true;
+        state.request_branch_from_message(0);
+        assert!(state.pending_branch_message.is_some());
+        state.new_chat();
+        assert!(state.pending_branch_message.is_none());
     }
 }
