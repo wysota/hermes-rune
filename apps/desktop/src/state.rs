@@ -1013,6 +1013,7 @@ pub struct State {
     pub approval_command_draft: Option<TextEdit>,
     /// Generic server→client request card (non-approval families).
     pub pending_server_request: Option<PendingServerRequest>,
+    queued_server_requests: VecDeque<PendingServerRequest>,
     /// Text typed into the open generic server-request card.
     pub server_request_draft: TextEdit,
     /// Server-owned pending admissions for the active session, in owner FIFO order.
@@ -1384,6 +1385,7 @@ impl State {
             pending_approval: None,
             approval_command_draft: None,
             pending_server_request: None,
+            queued_server_requests: VecDeque::new(),
             server_request_draft: TextEdit::new(""),
             queued_admissions: Vec::new(),
             queue_held: false,
@@ -11781,7 +11783,7 @@ impl State {
         let answer =
             server_request_answer(&pending.method, &self.server_request_draft.text, cancelled);
         if self.demo {
-            self.server_request_draft = TextEdit::new("");
+            self.advance_server_request_queue();
             self.note = Some(format!(
                 "Demo: {} server request `{}` (nothing was sent).",
                 if cancelled { "skipped" } else { "answered" },
@@ -11822,9 +11824,26 @@ impl State {
             });
         });
         if spawned.is_ok() {
-            self.server_request_draft = TextEdit::new("");
+            self.advance_server_request_queue();
         } else {
             self.pending_server_request = Some(pending);
+        }
+    }
+
+    fn advance_server_request_queue(&mut self) {
+        if let Some(next) = self.queued_server_requests.pop_front() {
+            if let Some(pending) = self.pending_server_request.take() {
+                self.queued_server_requests.push_front(pending);
+                return;
+            }
+            self.server_request_draft = if next.card.secret {
+                TextEdit::new("").secure()
+            } else {
+                TextEdit::new("")
+            };
+            self.pending_server_request = Some(next);
+        } else {
+            self.server_request_draft = TextEdit::new("");
         }
     }
 
@@ -12283,27 +12302,24 @@ impl State {
                             "Declined a server request for a session that is not active."
                                 .to_owned(),
                         );
-                    } else if self.pending_server_request.is_some()
-                        || self.pending_approval.is_some()
-                        || self.pending_clarify.is_some()
-                    {
-                        self.decline_server_request(
-                            id,
-                            "another prompt is already awaiting an answer",
-                        );
-                        self.note = Some(
-                            "Declined a server request while another card is awaiting an answer."
-                                .to_owned(),
-                        );
                     } else {
                         let pending = PendingServerRequest::new(id, method, &params);
-                        self.server_request_draft = if pending.card.secret {
-                            TextEdit::new("").secure()
+                        if self.pending_server_request.is_some()
+                            || self.pending_approval.is_some()
+                            || self.pending_clarify.is_some()
+                        {
+                            self.queued_server_requests.push_back(pending);
+                            self.note =
+                                Some("Queued a server request behind the open card.".to_owned());
                         } else {
-                            TextEdit::new("")
-                        };
-                        self.pending_server_request = Some(pending);
-                        self.note = None;
+                            self.server_request_draft = if pending.card.secret {
+                                TextEdit::new("").secure()
+                            } else {
+                                TextEdit::new("")
+                            };
+                            self.pending_server_request = Some(pending);
+                            self.note = None;
+                        }
                     }
                 } else {
                     self.decline_server_request(id, "unsupported server request");
@@ -12870,6 +12886,7 @@ impl State {
         self.clarify_drafts.clear();
         self.settled_clarify_ids.clear();
         self.pending_server_request = None;
+        self.queued_server_requests.clear();
         self.server_request_draft = TextEdit::new("");
     }
 
@@ -19570,6 +19587,43 @@ mod tests {
         state.client = None;
         server_a.await.unwrap();
         server_b.await.unwrap();
+    }
+
+    #[test]
+    fn queued_server_requests_open_in_order_after_the_current_card() {
+        let mut state = State::demo_scene("empty");
+        state.runtime_session = Some("rt-1".to_owned());
+        for (id, method, params) in [
+            (
+                "s1",
+                "secret",
+                json!({"session_id":"rt-1","env_var":"A","prompt":"First"}),
+            ),
+            (
+                "s2",
+                "connection",
+                json!({"session_id":"rt-1","message":"Second"}),
+            ),
+        ] {
+            state.handle_notice(Notice::ServerRequest {
+                id: json!(id),
+                method: method.to_owned(),
+                params,
+            });
+        }
+        assert_eq!(
+            state.pending_server_request.as_ref().map(|p| p.id.clone()),
+            Some(json!("s1"))
+        );
+        assert_eq!(state.queued_server_requests.len(), 1);
+        state.skip_server_request();
+        assert_eq!(
+            state.pending_server_request.as_ref().map(|p| p.id.clone()),
+            Some(json!("s2"))
+        );
+        assert!(state.queued_server_requests.is_empty());
+        state.skip_server_request();
+        assert!(state.pending_server_request.is_none());
     }
 
     #[test]
