@@ -38,11 +38,11 @@ use hermes_protocol::requests::{
 use hermes_protocol::{
     AdmissionStatus, ApprovalRequest, AttachedImageResult, AuthProvider, ClarifyPrompt,
     ClarifyQuestion, ClientIdentity, CommandsCatalogResult, CompleteSlashResult, CompletionItem,
-    CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse, ConfigSetReceipt, Connection,
-    ContextBreakdownResult, DEFAULT_LOGIN_TIMEOUT, DetachedHold, Endpoint, Entry, FileAttachResult,
-    GatewayClient, GatewayEvent, LocalGatewayAccess, LoopbackError, McpServerEntry,
-    ModelCapabilities, ModelMutationReceipt, ModelOptionsResult, ModelProvider, Notice,
-    ProfileModelPin, ProfileRow, ProfilesConfigureResult, ProfilesCreateResult,
+    CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse, ConfigSetReceipt,
+    ConnectionRegistry, ContextBreakdownResult, DEFAULT_LOGIN_TIMEOUT, DetachedHold, Endpoint,
+    Entry, FileAttachResult, GatewayClient, GatewayEvent, LocalGatewayAccess, LoopbackError,
+    McpServerEntry, ModelCapabilities, ModelMutationReceipt, ModelOptionsResult, ModelProvider,
+    Notice, ProfileModelPin, ProfileRow, ProfilesConfigureResult, ProfilesCreateResult,
     ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
     PromptHistoryListResult, PromptReceiptResult, PromptRecheckDetachedHoldResult,
     PromptSubmitResult, ProtocolError, RemoteAuthInfo, RollbackCheckpoint, RollbackDiffResult,
@@ -1175,7 +1175,10 @@ pub struct State {
     /// Rune's repaint waker captured at setup; used to start the updater after preferences load.
     app_waker: Option<rune::Waker>,
     pub client: Option<GatewayClient>,
-    pub connection: Option<Connection>,
+    /// Independent gateway connections keyed by profile name. The active profile's client is
+    /// mirrored in `client`; additional profile entries stay alive without touching this UI.
+    pub connections: ConnectionRegistry,
+    connection_key: Option<String>,
     connect_gen: u64,
     sessions_seq: u64,
     history_seq: u64,
@@ -1450,7 +1453,8 @@ impl State {
             show_whats_new_banner: false,
             app_waker: None,
             client: None,
-            connection: None,
+            connections: ConnectionRegistry::new(),
+            connection_key: None,
             connect_gen: 0,
             sessions_seq: 0,
             history_seq: 0,
@@ -1642,6 +1646,18 @@ impl State {
             return;
         }
         self.switch_profile_state(name);
+        if let Some(key) = self.connection_key.clone() {
+            if self.connections.rekey(&key, &self.profile, &self.profile) {
+                self.connection_key = Some(self.profile.clone());
+            } else if let Some(client) = self.connections.client(&self.profile) {
+                // The target profile already owns a live connection. Switch to it and bump the
+                // generation so notices still bridged from the previous profile are ignored.
+                self.connections.remove(&key);
+                self.connect_gen += 1;
+                self.connection_key = Some(self.profile.clone());
+                self.client = Some(client);
+            }
+        }
         self.persist_preferences();
         if self.demo {
             self.sessions = demo_sessions();
@@ -5744,6 +5760,7 @@ impl State {
         }
         self.connect_gen += 1;
         let generation = self.connect_gen;
+        let connection_profile = self.profile.clone();
         self.replay_gap_refreshes = 0;
         self.session_activate_unavailable = false;
         // Invalidate all in-flight work from the previous connection.
@@ -5751,8 +5768,8 @@ impl State {
         self.history_seq += 1;
         self.send_seq += 1;
         self.reset_transcript_render_window();
-        if let Some(old) = self.connection.take() {
-            old.client.close();
+        if let Some(key) = self.connection_key.take() {
+            self.connections.remove(&key);
         }
         self.client = None;
         self.api_origin = None;
@@ -5995,7 +6012,24 @@ impl State {
                     // gateway invalidates it; there is no password to renew it with).
                     s.endpoint = Endpoint::RemoteSignIn { session };
                 }
-                s.connection = Some(connection);
+                if let Err(error) = s.connections.register(
+                    connection_profile.clone(),
+                    connection_profile.clone(),
+                    connection,
+                ) {
+                    s.fail_connect_attempt(is_auto, friendly_error(&error));
+                    tx.instant();
+                    return;
+                }
+                let connection_key = if s.profile != connection_profile
+                    && s.connections
+                        .rekey(&connection_profile, &s.profile, &s.profile)
+                {
+                    s.profile.clone()
+                } else {
+                    connection_profile
+                };
+                s.connection_key = Some(connection_key);
                 s.client = Some(client);
                 s.api_origin = target_origin;
                 s.local_http = target_local_http;
@@ -11926,6 +11960,9 @@ impl State {
             }
             Notice::Closed { reason, .. } => {
                 // Keep the section visible; reconnecting reattaches it from a fresh snapshot.
+                if let Some(key) = self.connection_key.take() {
+                    self.connections.remove(&key);
+                }
                 self.model_picker_open = false;
                 self.model_options_open = false;
                 self.model_option_busy = false;
@@ -18973,5 +19010,142 @@ mod tests {
         assert!(unavailable);
         assert_eq!(result.expect("resumed").session_id, "rt-2");
         assert_eq!(later_calls, ["session.resume"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn state_connection_registry_holds_two_profiles_and_rekeys_active_one() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        async fn next_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        ) -> serde_json::Value {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                    .await
+                    .expect("mock gateway timed out")
+                    .expect("mock socket ended")
+                    .expect("socket error");
+                if let Message::Text(text) = message {
+                    return serde_json::from_str(text.as_str()).unwrap();
+                }
+            }
+        }
+
+        async fn send_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            value: serde_json::Value,
+        ) {
+            ws.send(Message::Text(value.to_string().into()))
+                .await
+                .unwrap();
+        }
+
+        async fn handshake(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
+            send_json(
+                ws,
+                json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}}),
+            )
+            .await;
+            let caps = next_json(ws).await;
+            assert_eq!(caps["method"], "client.capabilities");
+            send_json(
+                ws,
+                json!({"jsonrpc":"2.0","id":caps["id"],"result":{"server_requests":[]}}),
+            )
+            .await;
+        }
+
+        let listener_a = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_a = listener_a.local_addr().unwrap();
+        let listener_b = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_b = listener_b.local_addr().unwrap();
+
+        let server_a = tokio::spawn(async move {
+            let (stream, _) = listener_a.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            handshake(&mut ws).await;
+            let info = next_json(&mut ws).await;
+            assert_eq!(info["method"], "session.info");
+            assert_eq!(info["params"]["profile"], "renamed");
+            send_json(
+                &mut ws,
+                json!({"jsonrpc":"2.0","id":info["id"],"result":{"connection":"A"}}),
+            )
+            .await;
+            while let Ok(Some(Ok(Message::Close(_)))) =
+                tokio::time::timeout(Duration::from_secs(5), ws.next()).await
+            {
+                break;
+            }
+        });
+        let server_b = tokio::spawn(async move {
+            let (stream, _) = listener_b.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            handshake(&mut ws).await;
+            let info = next_json(&mut ws).await;
+            assert_eq!(info["method"], "session.info");
+            assert_eq!(info["params"]["profile"], "personal");
+            send_json(
+                &mut ws,
+                json!({"jsonrpc":"2.0","id":info["id"],"result":{"connection":"B"}}),
+            )
+            .await;
+            while let Ok(Some(Ok(Message::Close(_)))) =
+                tokio::time::timeout(Duration::from_secs(5), ws.next()).await
+            {
+                break;
+            }
+        });
+
+        let mut state = State::new(Endpoint::default(), None);
+        state.demo = true;
+        state.profile = "work".to_owned();
+        let target_a = hermes_protocol::resolve_remote(&format!("ws://{addr_a}"), None).unwrap();
+        let target_b = hermes_protocol::resolve_remote(&format!("ws://{addr_b}"), None).unwrap();
+        let info_a = state
+            .connections
+            .connect("work", "karolina", target_a, ClientIdentity::default())
+            .unwrap();
+        let info_b = state
+            .connections
+            .connect("personal", "personal", target_b, ClientIdentity::default())
+            .unwrap();
+        assert_eq!(info_a.profile, "karolina");
+        assert_eq!(info_b.profile, "personal");
+        assert_eq!(state.connections.keys(), ["personal", "work"]);
+        state.connection_key = Some("work".to_owned());
+        state.client = state.connections.client("work");
+
+        // Switching the active Hermes profile rekeys only that connection; the second profile
+        // remains live and independent in the registry.
+        state.select_profile("renamed");
+        assert_eq!(state.connection_key.as_deref(), Some("renamed"));
+        assert_eq!(state.connections.keys(), ["personal", "renamed"]);
+        assert_eq!(
+            state.connections.info("renamed").unwrap().profile,
+            "renamed"
+        );
+        assert_eq!(
+            state.connections.info("personal").unwrap().profile,
+            "personal"
+        );
+        let from_a = state
+            .connections
+            .request("renamed", "session.info", json!({"session_id": "a"}))
+            .unwrap();
+        let from_b = state
+            .connections
+            .request("personal", "session.info", json!({"session_id": "b"}))
+            .unwrap();
+        assert_eq!(from_a["connection"], "A");
+        assert_eq!(from_b["connection"], "B");
+
+        state.connections.clear();
+        state.client = None;
+        server_a.await.unwrap();
+        server_b.await.unwrap();
     }
 }

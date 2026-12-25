@@ -19,3 +19,8 @@ serde.workspace = true
 serde_json.workspace = true
 reqwest.workspace = true
 hermes-protocol = { path = "../../crates/hermes-protocol" }
+
+[dev-dependencies]
+futures-util.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+tokio-tungstenite.workspace = true

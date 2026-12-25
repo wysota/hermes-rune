@@ -348,6 +348,7 @@ dependencies = [
 name = "hermes-rune"
 version = "0.2.0-beta.1"
 dependencies = [
+ "futures-util",
  "hermes-protocol",
  "reqwest",
  "rune",
@@ -356,6 +357,8 @@ dependencies = [
  "rune-update",
  "serde",
  "serde_json",
+ "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]
