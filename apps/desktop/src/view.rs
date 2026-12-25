@@ -16,6 +16,7 @@ use rune_kit_core::{Kit, ScrollBar, ScrollBarStyle, Spinner, glyphs};
 use crate::agent_avatar::{self, AGENT_MASKS, AVATAR_GRID, AgentMask};
 use crate::agent_config::{self, FieldKind};
 
+use crate::keybindings::KeybindingAction;
 use crate::markdown::{
     Block, Inline, InlineLink, SyntaxClass, SyntaxSpan, TableAlign, highlight_code, parse_blocks,
     parse_blocks_streaming, parse_inline,
@@ -11380,7 +11381,115 @@ fn settings_nav_meta(
             "operations cron schedule usage billing logs maintenance capabilities messaging webhooks inbox starmap modules",
             &glyphs::INFO,
         ),
+        SettingsSection::Billing => (
+            "settings-nav-billing",
+            "Billing & usage",
+            "billing usage tokens cost subscription credits plan invoice",
+            &glyphs::INFO,
+        ),
+        SettingsSection::System => (
+            "settings-nav-system",
+            "System",
+            "system gateway runtime capabilities version logs status diagnostics",
+            &glyphs::INFO,
+        ),
     }
+}
+
+fn flatten_operational_value(
+    prefix: &str,
+    value: &serde_json::Value,
+    out: &mut Vec<(String, String)>,
+) {
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, item) in map {
+                let next = if prefix.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{prefix}.{key}")
+                };
+                flatten_operational_value(&next, item, out);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                flatten_operational_value(&format!("{prefix}[{index}]"), item, out);
+            }
+        }
+        serde_json::Value::Null => {}
+        serde_json::Value::Bool(value) => out.push((prefix.to_owned(), value.to_string())),
+        serde_json::Value::Number(value) => out.push((prefix.to_owned(), value.to_string())),
+        serde_json::Value::String(value) => out.push((prefix.to_owned(), value.clone())),
+    }
+}
+
+fn operational_page_rows(
+    prefix: &str,
+    loading: bool,
+    error: &Option<String>,
+    data: &Option<serde_json::Value>,
+    p: &Palette,
+) -> El {
+    if loading {
+        return text("Loading…")
+            .key(format!("{prefix}-loading"))
+            .w_full()
+            .wrap()
+            .font(BODY)
+            .color(p.text_muted);
+    }
+    if let Some(error) = error {
+        return text(error.clone())
+            .key(format!("{prefix}-error"))
+            .w_full()
+            .wrap()
+            .font(SMALL)
+            .color(p.danger);
+    }
+    if let Some(data) = data {
+        let mut lines = Vec::new();
+        flatten_operational_value("", data, &mut lines);
+        if lines.is_empty() {
+            return text("No data reported by the gateway.")
+                .key(format!("{prefix}-empty"))
+                .w_full()
+                .wrap()
+                .font(BODY)
+                .color(p.text_faint);
+        }
+        let mut rows = col().key(format!("{prefix}-content")).w_full().gap(5.0);
+        for (key, value) in lines.into_iter().take(120) {
+            rows = rows.child(
+                row()
+                    .w_full()
+                    .items_start()
+                    .gap(12.0)
+                    .child(
+                        text(key)
+                            .w(210.0)
+                            .font(TextStyle::new(12.0, 500.0).lh(18.0).mono())
+                            .color(p.text_muted),
+                    )
+                    .child(
+                        text(clip(&value, 300))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap()
+                            .font(SMALL)
+                            .color(p.text)
+                            .selectable(true),
+                    ),
+            );
+        }
+        return rows;
+    }
+    text("Press Refresh to load this page.")
+        .key(format!("{prefix}-empty"))
+        .w_full()
+        .wrap()
+        .font(BODY)
+        .color(p.text_faint)
 }
 
 fn settings_row(title: &str, description: &str, control: El, p: &Palette) -> El {
@@ -11842,6 +11951,8 @@ fn settings_popup(state: &State, p: &Palette) -> El {
         SettingsSection::LanguageBackup,
         SettingsSection::PluginsBilling,
         SettingsSection::Operations,
+        SettingsSection::Billing,
+        SettingsSection::System,
     ] {
         let (key, label, keywords, glyph) = settings_nav_meta(section);
         if !query.is_empty() && !label.to_lowercase().contains(&query) && !keywords.contains(&query)
@@ -12263,7 +12374,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 .child(settings_changelog_card(state, p))
         }
         SettingsSection::KeybindingsNotifications => {
-            let rows = vec![
+            let mut rows = vec![
                 settings_row(
                     "Notification sound",
                     "Play a subtle sound for approvals and completion alerts (safe preference only).",
@@ -12309,6 +12420,105 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                     p,
                 ),
             ];
+            for action in KeybindingAction::ALL {
+                let chord = state.keybinding_chord(action);
+                let control = if state.keybinding_editing == Some(action) {
+                    let input = text_input(
+                        &state.keybinding_draft,
+                        TextStyle::new(12.0, 400.0).lh(17.0).mono(),
+                    )
+                    .key("keybinding-draft-input")
+                    .label("New shortcut")
+                    .placeholder("cmd+shift+k", p.text_faint)
+                    .single_line()
+                    .color(p.text)
+                    .selection_color(p.selection)
+                    .w(170.0)
+                    .h(30.0)
+                    .px(8.0)
+                    .radius(8.0)
+                    .fill(p.panel)
+                    .border(1.0, p.border_soft)
+                    .focus_border(p.accent)
+                    .on_submit(|s: &mut State, _| s.apply_keybinding_edit())
+                    .on_edit(|s: &mut State| &mut s.keybinding_draft);
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(input)
+                        .child(agent_action_button(
+                            "keybinding-apply",
+                            "Save",
+                            true,
+                            p,
+                            |s| s.apply_keybinding_edit(),
+                        ))
+                        .child(agent_action_button(
+                            "keybinding-cancel",
+                            "Cancel",
+                            true,
+                            p,
+                            |s| s.cancel_keybinding_edit(),
+                        ))
+                } else {
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(
+                            text(chord)
+                                .font(TextStyle::new(12.0, 500.0).lh(17.0).mono())
+                                .color(p.text),
+                        )
+                        .child(agent_action_button(
+                            &format!("keybinding-edit-{}", action.id()),
+                            "Rebind",
+                            true,
+                            p,
+                            move |s| s.begin_keybinding_edit(action),
+                        ))
+                        .child(agent_action_button(
+                            &format!("keybinding-reset-{}", action.id()),
+                            "Reset",
+                            true,
+                            p,
+                            move |s| s.reset_keybinding(action),
+                        ))
+                };
+                rows.push(settings_row(
+                    action.title(),
+                    "Global shortcut; conflicts with another action are rejected.",
+                    control,
+                    p,
+                ));
+            }
+            if let Some(error) = &state.keybinding_error {
+                rows.push(
+                    text(error.clone())
+                        .key("keybinding-error")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.danger),
+                );
+            }
+            if let Some(status) = &state.keybinding_status {
+                rows.push(
+                    text(status.clone())
+                        .key("keybinding-status")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.success),
+                );
+            }
+            rows.push(settings_row(
+                "Reset shortcuts",
+                "Restore every global shortcut to its default.",
+                agent_action_button("keybindings-reset-all", "Reset all", true, p, |s| {
+                    s.reset_all_keybindings()
+                }),
+                p,
+            ));
             settings_card(
                 "settings-card-keybindings",
                 "Keybindings & notifications",
@@ -12317,7 +12527,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
             )
         }
         SettingsSection::LanguageBackup => {
-            let rows = vec![
+            let mut rows = vec![
                 settings_row(
                     "Language",
                     "Interface language preference (system follows the OS).",
@@ -12370,6 +12580,96 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                     p,
                 ),
             ];
+            let mut backup_controls = col()
+                .w_full()
+                .max_w(430.0)
+                .gap(6.0)
+                .child(
+                    text_input(
+                        &state.backup_path_draft,
+                        TextStyle::new(12.0, 400.0).lh(17.0).mono(),
+                    )
+                    .key("settings-backup-path")
+                    .label("Backup path")
+                    .placeholder("~/.config/hermes-rune/hermes-rune-backup.hrb", p.text_faint)
+                    .single_line()
+                    .color(p.text)
+                    .selection_color(p.selection)
+                    .w_full()
+                    .h(32.0)
+                    .px(8.0)
+                    .radius(8.0)
+                    .fill(p.panel)
+                    .border(1.0, p.border_soft)
+                    .focus_border(p.accent)
+                    .on_edit(|s: &mut State| &mut s.backup_path_draft),
+                )
+                .child(
+                    text_input(
+                        &state.backup_passphrase_draft,
+                        TextStyle::new(12.0, 400.0).lh(17.0).mono(),
+                    )
+                    .key("settings-backup-passphrase")
+                    .label("Backup passphrase")
+                    .placeholder("Passphrase (at least 8 characters)", p.text_faint)
+                    .single_line()
+                    .color(p.text)
+                    .selection_color(p.selection)
+                    .w_full()
+                    .h(32.0)
+                    .px(8.0)
+                    .radius(8.0)
+                    .fill(p.panel)
+                    .border(1.0, p.border_soft)
+                    .focus_border(p.accent)
+                    .on_submit(|s: &mut State, _| s.export_encrypted_backup())
+                    .on_edit(|s: &mut State| &mut s.backup_passphrase_draft),
+                )
+                .child(
+                    row()
+                        .items_center()
+                        .gap(6.0)
+                        .child(agent_action_button(
+                            "settings-backup-export",
+                            "Export backup",
+                            true,
+                            p,
+                            |s| s.export_encrypted_backup(),
+                        ))
+                        .child(agent_action_button(
+                            "settings-backup-import",
+                            "Import backup",
+                            true,
+                            p,
+                            |s| s.import_encrypted_backup(),
+                        )),
+                );
+            if let Some(error) = &state.backup_error {
+                backup_controls = backup_controls.child(
+                    text(error.clone())
+                        .key("settings-backup-error")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.danger),
+                );
+            }
+            if let Some(status) = &state.backup_status {
+                backup_controls = backup_controls.child(
+                    text(status.clone())
+                        .key("settings-backup-status")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.success),
+                );
+            }
+            rows.push(settings_row(
+                "Encrypted backup export / import",
+                "Exports only non-secret preferences (never tokens, cookies or headers) encrypted with the passphrase; the passphrase stays in memory and is cleared after use.",
+                backup_controls,
+                p,
+            ));
             settings_card(
                 "settings-card-language-backup",
                 "Language & backup",
@@ -12537,6 +12837,68 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 );
             }
             settings_card("settings-card-operations", "Operations", vec![body], p)
+        }
+        SettingsSection::Billing => {
+            let rows = vec![
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .child(agent_action_button(
+                        "billing-refresh",
+                        "Refresh billing",
+                        !state.billing_loading,
+                        p,
+                        |s| s.refresh_billing_page(),
+                    ))
+                    .child(
+                        text("Token usage, costs, credits and subscriptions from the gateway usage/billing module.")
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap()
+                            .font(SMALL)
+                            .color(p.text_muted),
+                    ),
+                operational_page_rows(
+                    "billing",
+                    state.billing_loading,
+                    &state.billing_error,
+                    &state.billing_data,
+                    p,
+                ),
+            ];
+            settings_card("settings-card-billing", "Billing & usage", rows, p)
+        }
+        SettingsSection::System => {
+            let rows = vec![
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .child(agent_action_button(
+                        "system-refresh",
+                        "Refresh system",
+                        !state.system_loading,
+                        p,
+                        |s| s.refresh_system_page(),
+                    ))
+                    .child(
+                        text("Gateway runtime capabilities, logs and session map from the operational modules.")
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .wrap()
+                            .font(SMALL)
+                            .color(p.text_muted),
+                    ),
+                operational_page_rows(
+                    "system",
+                    state.system_loading,
+                    &state.system_error,
+                    &state.system_data,
+                    p,
+                ),
+            ];
+            settings_card("settings-card-system", "System & gateway", rows, p)
         }
         SettingsSection::Privacy => {
             let prefs_path = crate::preferences::default_path()

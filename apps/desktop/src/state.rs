@@ -65,6 +65,7 @@ use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use crate::keybindings::KeybindingAction;
 use crate::preferences::ToolActionPreview;
 
 /// How long a newly arrived live action stays visibly previewed after its group is collapsed.
@@ -482,6 +483,8 @@ pub enum SettingsSection {
     LanguageBackup,
     PluginsBilling,
     Operations,
+    Billing,
+    System,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1281,6 +1284,23 @@ pub struct State {
     pub plugins_enabled: bool,
     pub usage_alerts: bool,
     pub cloud_region: String,
+    pub keybindings: BTreeMap<String, String>,
+    pub keybinding_editing: Option<KeybindingAction>,
+    pub keybinding_draft: TextEdit,
+    pub keybinding_error: Option<String>,
+    pub keybinding_status: Option<String>,
+    pub backup_path_draft: TextEdit,
+    pub backup_passphrase_draft: TextEdit,
+    pub backup_status: Option<String>,
+    pub backup_error: Option<String>,
+    pub billing_loading: bool,
+    pub billing_error: Option<String>,
+    pub billing_data: Option<Value>,
+    billing_seq: u64,
+    pub system_loading: bool,
+    pub system_error: Option<String>,
+    pub system_data: Option<Value>,
+    system_seq: u64,
     pub operations_module: OperationalModule,
     pub operations_loading: bool,
     pub operations_error: Option<String>,
@@ -1413,6 +1433,36 @@ fn run_gateway_slash_command(
     }
 }
 
+/// Call one module's read methods (guarded by `request_operation`), combining successful values
+/// and surfacing non-missing errors while tolerating older gateways that omit optional methods.
+fn collect_operation_methods(
+    client: &GatewayClient,
+    module: OperationalModule,
+    methods: &[&str],
+) -> Result<Value, ProtocolError> {
+    let mut out = serde_json::Map::new();
+    let mut last_error = None;
+    for method in methods {
+        match request_operation(client, module, method, json!({})) {
+            Ok(mut value) => {
+                redact_operation_value(&mut value);
+                out.insert((*method).to_owned(), value);
+            }
+            Err(error) if error.is_method_not_found() => {}
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if out.is_empty() {
+        return Err(last_error.unwrap_or_else(|| {
+            ProtocolError::Rejected(format!(
+                "The gateway did not report any {} data.",
+                module.title()
+            ))
+        }));
+    }
+    Ok(Value::Object(out))
+}
+
 /// Recursively mask fields that look like credentials before rendering operational module data.
 fn redact_operation_value(value: &mut Value) {
     match value {
@@ -1486,6 +1536,13 @@ fn reconnect_backoff(attempt: u32, client_seed: u64) -> Duration {
     let attempt_spread = (u64::from(attempt).wrapping_mul(137)) % 250;
     let jitter = (seed_jitter + attempt_spread) % 250;
     Duration::from_millis(base + jitter)
+}
+
+fn default_backup_path() -> String {
+    crate::preferences::default_path()
+        .and_then(|path| path.parent().map(|dir| dir.join("hermes-rune-backup.hrb")))
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| "hermes-rune-backup.hrb".to_owned())
 }
 
 impl State {
@@ -1667,6 +1724,23 @@ impl State {
             plugins_enabled: true,
             usage_alerts: true,
             cloud_region: "gateway".to_owned(),
+            keybindings: crate::keybindings::default_bindings(),
+            keybinding_editing: None,
+            keybinding_draft: TextEdit::new(""),
+            keybinding_error: None,
+            keybinding_status: None,
+            backup_path_draft: TextEdit::new(default_backup_path()),
+            backup_passphrase_draft: TextEdit::new("").secure(),
+            backup_status: None,
+            backup_error: None,
+            billing_loading: false,
+            billing_error: None,
+            billing_data: None,
+            billing_seq: 0,
+            system_loading: false,
+            system_error: None,
+            system_data: None,
+            system_seq: 0,
             operations_module: OperationalModule::default(),
             operations_loading: false,
             operations_error: None,
@@ -2389,14 +2463,33 @@ impl State {
         self.plugins_enabled = prefs.plugins_enabled;
         self.usage_alerts = prefs.usage_alerts;
         self.cloud_region = CloudAuthRegion::parse(&prefs.cloud_region).id().to_owned();
+        self.keybindings = crate::keybindings::default_bindings();
+        for (id, raw) in &prefs.keybindings {
+            if let Some(action) = KeybindingAction::from_id(id) {
+                let _ = crate::keybindings::rebind(&mut self.keybindings, action, raw);
+            }
+        }
+        self.keybinding_editing = None;
+        self.keybinding_draft = TextEdit::new("");
+        self.keybinding_error = None;
         self.updater.set_auto_check_pref(prefs.auto_check);
     }
 
-    fn persist_preferences(&self) {
-        // Demo fixtures never touch the user's real preferences file.
-        if self.demo {
-            return;
-        }
+    fn keybinding_overrides(&self) -> BTreeMap<String, String> {
+        let defaults = crate::keybindings::default_bindings();
+        self.keybindings
+            .iter()
+            .filter(|(id, chord)| defaults.get(*id) != Some(*chord))
+            .map(|(id, chord)| (id.clone(), chord.clone()))
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn keybinding_override_count_for_tests(&self) -> usize {
+        self.keybinding_overrides().len()
+    }
+
+    fn build_preferences(&self, include_last_seen: bool) -> crate::preferences::Preferences {
         let mut prefs = crate::preferences::Preferences::from_state(
             &self.profile,
             self.default_profile.as_deref(),
@@ -2407,7 +2500,9 @@ impl State {
             self.tool_action_preview_mode,
             self.updater.auto_check,
         );
-        prefs.last_seen_version = self.last_seen_version.clone();
+        if include_last_seen {
+            prefs.last_seen_version = self.last_seen_version.clone();
+        }
         prefs.notification_sound = self.notification_sound;
         prefs.compact_keybindings = self.compact_keybindings;
         prefs.locale = self.locale.clone();
@@ -2415,6 +2510,16 @@ impl State {
         prefs.plugins_enabled = self.plugins_enabled;
         prefs.usage_alerts = self.usage_alerts;
         prefs.cloud_region = self.cloud_region.clone();
+        prefs.keybindings = self.keybinding_overrides();
+        prefs
+    }
+
+    fn persist_preferences(&self) {
+        // Demo fixtures never touch the user's real preferences file.
+        if self.demo {
+            return;
+        }
+        let prefs = self.build_preferences(true);
         let _ = crate::preferences::save(&prefs);
     }
 
@@ -2567,6 +2672,16 @@ impl State {
             && !self.operations_loading
         {
             self.refresh_operations_module();
+        }
+        if section == SettingsSection::Billing
+            && self.billing_data.is_none()
+            && !self.billing_loading
+        {
+            self.refresh_billing_page();
+        }
+        if section == SettingsSection::System && self.system_data.is_none() && !self.system_loading
+        {
+            self.refresh_system_page();
         }
     }
 
@@ -3064,6 +3179,274 @@ impl State {
     pub fn set_compact_keybindings(&mut self, enabled: bool) {
         self.compact_keybindings = enabled;
         self.persist_preferences();
+    }
+
+    pub fn keybinding_chord(&self, action: KeybindingAction) -> String {
+        self.keybindings
+            .get(action.id())
+            .cloned()
+            .unwrap_or_else(|| action.default_chord().to_owned())
+    }
+
+    pub fn begin_keybinding_edit(&mut self, action: KeybindingAction) {
+        self.keybinding_editing = Some(action);
+        self.keybinding_draft = TextEdit::new(self.keybinding_chord(action));
+        self.keybinding_error = None;
+        self.keybinding_status = None;
+    }
+
+    pub fn cancel_keybinding_edit(&mut self) {
+        self.keybinding_editing = None;
+        self.keybinding_draft = TextEdit::new("");
+        self.keybinding_error = None;
+    }
+
+    pub fn apply_keybinding_edit(&mut self) {
+        let Some(action) = self.keybinding_editing else {
+            return;
+        };
+        match crate::keybindings::rebind(&mut self.keybindings, action, &self.keybinding_draft.text)
+        {
+            Ok(chord) => {
+                self.keybinding_editing = None;
+                self.keybinding_draft = TextEdit::new("");
+                self.keybinding_error = None;
+                self.keybinding_status = Some(format!("{} → {chord}", action.title()));
+                self.persist_preferences();
+            }
+            Err(error) => {
+                self.keybinding_error = Some(error);
+            }
+        }
+    }
+
+    pub fn reset_keybinding(&mut self, action: KeybindingAction) {
+        let default = crate::keybindings::default_bindings()
+            .get(action.id())
+            .cloned()
+            .unwrap_or_else(|| action.default_chord().to_owned());
+        self.keybindings
+            .insert(action.id().to_owned(), default.clone());
+        if self.keybinding_editing == Some(action) {
+            self.keybinding_editing = None;
+            self.keybinding_draft = TextEdit::new("");
+        }
+        self.keybinding_error = None;
+        self.keybinding_status = Some(format!("{} reset to {default}", action.title()));
+        self.persist_preferences();
+    }
+
+    pub fn reset_all_keybindings(&mut self) {
+        self.keybindings = crate::keybindings::default_bindings();
+        self.keybinding_editing = None;
+        self.keybinding_draft = TextEdit::new("");
+        self.keybinding_error = None;
+        self.keybinding_status = Some("All shortcuts reset to defaults.".to_owned());
+        self.persist_preferences();
+    }
+
+    pub fn keybinding_action_for_event(&self, event: &rune::KeyEvent) -> Option<KeybindingAction> {
+        KeybindingAction::ALL.into_iter().find(|action| {
+            crate::keybindings::KeyChord::parse(&self.keybinding_chord(*action))
+                .is_ok_and(|chord| chord.matches_event(event))
+        })
+    }
+
+    pub fn export_encrypted_backup(&mut self) {
+        let path = self.backup_path_draft.text.trim().to_owned();
+        let passphrase = self.backup_passphrase_draft.text.clone();
+        self.backup_passphrase_draft = TextEdit::new("").secure();
+        if path.is_empty() {
+            self.backup_status = None;
+            self.backup_error = Some("Enter a backup file path.".to_owned());
+            return;
+        }
+        let prefs = self.build_preferences(false);
+        let mut passphrase = passphrase;
+        let result = crate::backup::encrypt_preferences(&prefs, &passphrase).and_then(|envelope| {
+            std::fs::write(&path, envelope)
+                .map_err(|error| format!("Could not write backup: {error}"))
+        });
+        passphrase.clear();
+        match result {
+            Ok(()) => {
+                self.backup_error = None;
+                self.backup_status = Some(format!("Encrypted backup exported to {path}"));
+                self.note = self.backup_status.clone();
+            }
+            Err(error) => {
+                self.backup_status = None;
+                self.backup_error = Some(error.clone());
+                self.error = Some(error);
+            }
+        }
+    }
+
+    pub fn import_encrypted_backup(&mut self) {
+        let path = self.backup_path_draft.text.trim().to_owned();
+        let passphrase = self.backup_passphrase_draft.text.clone();
+        self.backup_passphrase_draft = TextEdit::new("").secure();
+        if path.is_empty() {
+            self.backup_status = None;
+            self.backup_error = Some("Enter a backup file path.".to_owned());
+            return;
+        }
+        let mut passphrase = passphrase;
+        let result = std::fs::read_to_string(&path)
+            .map_err(|error| format!("Could not read backup: {error}"))
+            .and_then(|text| crate::backup::decrypt_preferences(&text, &passphrase));
+        passphrase.clear();
+        match result {
+            Ok(prefs) => {
+                self.apply_preferences(prefs);
+                self.persist_preferences();
+                self.backup_error = None;
+                self.backup_status = Some(format!("Encrypted backup imported from {path}"));
+                self.note = self.backup_status.clone();
+            }
+            Err(error) => {
+                self.backup_status = None;
+                self.backup_error = Some(error.clone());
+                self.error = Some(error);
+            }
+        }
+    }
+
+    fn refresh_operational_page(
+        &mut self,
+        module: OperationalModule,
+        methods: &'static [&'static str],
+    ) {
+        let is_billing = module == OperationalModule::UsageBilling;
+        if self.demo {
+            let fixture = if is_billing {
+                json!({
+                    "usage.summary": {
+                        "input_tokens": 182400,
+                        "output_tokens": 42100,
+                        "total_tokens": 224500,
+                        "cost_usd": 1.87,
+                        "period": "this month"
+                    },
+                    "billing.status": {
+                        "plan": "plus",
+                        "credits_remaining_usd": 12.45,
+                        "renewal": "2027-01-01"
+                    }
+                })
+            } else {
+                json!({
+                    "runtime.describe": {
+                        "version": "0.2.0-beta.1",
+                        "protocol": 1,
+                        "status": "ready",
+                        "gateway": "local mock"
+                    },
+                    "logs.list": {
+                        "entries": 3,
+                        "level": "info",
+                        "last_message": "gateway ready"
+                    }
+                })
+            };
+            if is_billing {
+                self.billing_loading = false;
+                self.billing_error = None;
+                self.billing_data = Some(fixture);
+            } else {
+                self.system_loading = false;
+                self.system_error = None;
+                self.system_data = Some(fixture);
+            }
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            let message = "Connect to a gateway to load this page.".to_owned();
+            if is_billing {
+                self.billing_loading = false;
+                self.billing_error = Some(message);
+                self.billing_data = None;
+            } else {
+                self.system_loading = false;
+                self.system_error = Some(message);
+                self.system_data = None;
+            }
+            return;
+        };
+        let generation = self.connect_gen;
+        if is_billing {
+            self.billing_seq = self.billing_seq.wrapping_add(1);
+            let seq = self.billing_seq;
+            self.billing_loading = true;
+            self.billing_error = None;
+            self.billing_data = None;
+            let _ = rune::task::spawn("hermes billing page", move || {
+                let result = collect_operation_methods(&client, module, methods);
+                handle.update(move |s, tx| {
+                    if s.connect_gen != generation || s.billing_seq != seq {
+                        return;
+                    }
+                    s.billing_loading = false;
+                    match result {
+                        Ok(value) => {
+                            s.billing_data = Some(value);
+                            s.billing_error = None;
+                        }
+                        Err(error) => {
+                            s.billing_data = None;
+                            s.billing_error = Some(format!(
+                                "Could not load billing details: {}",
+                                friendly_error(&error)
+                            ));
+                        }
+                    }
+                    tx.instant();
+                });
+            });
+        } else {
+            self.system_seq = self.system_seq.wrapping_add(1);
+            let seq = self.system_seq;
+            self.system_loading = true;
+            self.system_error = None;
+            self.system_data = None;
+            let _ = rune::task::spawn("hermes system page", move || {
+                let result = collect_operation_methods(&client, module, methods);
+                handle.update(move |s, tx| {
+                    if s.connect_gen != generation || s.system_seq != seq {
+                        return;
+                    }
+                    s.system_loading = false;
+                    match result {
+                        Ok(value) => {
+                            s.system_data = Some(value);
+                            s.system_error = None;
+                        }
+                        Err(error) => {
+                            s.system_data = None;
+                            s.system_error = Some(format!(
+                                "Could not load system details: {}",
+                                friendly_error(&error)
+                            ));
+                        }
+                    }
+                    tx.instant();
+                });
+            });
+        }
+    }
+
+    pub fn refresh_billing_page(&mut self) {
+        self.refresh_operational_page(
+            OperationalModule::UsageBilling,
+            &["usage.summary", "billing.status", "subscription.status"],
+        );
+    }
+
+    pub fn refresh_system_page(&mut self) {
+        self.refresh_operational_page(
+            OperationalModule::Capabilities,
+            &["runtime.describe", "logs.list", "starmap.get"],
+        );
     }
 
     pub fn set_locale(&mut self, locale: &str) {
@@ -21536,5 +21919,125 @@ mod tests {
         state.switch_profile_state("beta");
         assert_eq!(state.selected.as_deref(), Some("stored-b"));
         assert_eq!(state.draft.text, "draft beta");
+    }
+    #[test]
+    fn keybinding_editor_rejects_conflicts_persists_and_resets() {
+        let mut state = State::demo_scene("empty");
+        assert_eq!(state.keybinding_chord(KeybindingAction::NewChat), "cmd+n");
+        state.begin_keybinding_edit(KeybindingAction::NewChat);
+        state.keybinding_draft = TextEdit::new("cmd+r");
+        state.apply_keybinding_edit();
+        assert!(
+            state
+                .keybinding_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Reconnect gateway"),
+            "unexpected error: {:?}",
+            state.keybinding_error
+        );
+        assert_eq!(state.keybinding_chord(KeybindingAction::NewChat), "cmd+n");
+        assert_eq!(state.keybinding_editing, Some(KeybindingAction::NewChat));
+
+        state.keybinding_draft = TextEdit::new("Cmd + Shift + K");
+        state.apply_keybinding_edit();
+        assert!(state.keybinding_error.is_none());
+        assert!(state.keybinding_editing.is_none());
+        assert_eq!(
+            state.keybinding_chord(KeybindingAction::NewChat),
+            "cmd+shift+k"
+        );
+        assert_eq!(
+            state.keybinding_action_for_event(&rune::KeyEvent {
+                key: rune::Key::Command('k'),
+                mods: rune::Mods::CMD | rune::Mods::SHIFT,
+            }),
+            Some(KeybindingAction::NewChat)
+        );
+        assert_eq!(state.keybinding_override_count_for_tests(), 1);
+
+        state.reset_keybinding(KeybindingAction::NewChat);
+        assert_eq!(state.keybinding_chord(KeybindingAction::NewChat), "cmd+n");
+        state.begin_keybinding_edit(KeybindingAction::ZoomIn);
+        state.keybinding_draft = TextEdit::new("cmd+shift+z");
+        state.apply_keybinding_edit();
+        assert_eq!(
+            state.keybinding_chord(KeybindingAction::ZoomIn),
+            "cmd+shift+z"
+        );
+        state.reset_all_keybindings();
+        assert_eq!(state.keybinding_chord(KeybindingAction::ZoomIn), "cmd+=");
+        assert_eq!(state.keybinding_override_count_for_tests(), 0);
+    }
+
+    #[test]
+    fn encrypted_backup_export_import_roundtrips_preferences_and_clears_passphrase() {
+        let path = std::env::temp_dir().join(format!(
+            "hermes-rune-backup-state-{}.hrb",
+            std::process::id()
+        ));
+        let mut state = State::demo_scene("empty");
+        state.locale = "pl".to_owned();
+        state.compact_keybindings = true;
+        state.keybindings.insert(
+            KeybindingAction::NewChat.id().to_owned(),
+            "cmd+shift+n".to_owned(),
+        );
+        state.backup_path_draft = TextEdit::new(path.display().to_string());
+        state.backup_passphrase_draft = TextEdit::new("correct horse battery").secure();
+        state.export_encrypted_backup();
+        assert!(state.backup_error.is_none(), "{:?}", state.backup_error);
+        assert!(
+            state
+                .backup_status
+                .as_deref()
+                .unwrap_or("")
+                .contains("exported")
+        );
+        assert!(state.backup_passphrase_draft.text.is_empty());
+        assert!(state.backup_passphrase_draft.is_secure());
+        let envelope = std::fs::read_to_string(&path).expect("backup file");
+        assert!(!envelope.contains("correct horse battery"));
+        assert!(!envelope.contains("compact_keybindings"));
+        assert!(!envelope.contains("cmd+shift+n"));
+
+        state.locale = "en".to_owned();
+        state.compact_keybindings = false;
+        state.reset_all_keybindings();
+        state.backup_passphrase_draft = TextEdit::new("wrong horse battery").secure();
+        state.import_encrypted_backup();
+        assert!(state.backup_error.is_some());
+        assert_eq!(state.locale, "en");
+        assert!(state.backup_passphrase_draft.text.is_empty());
+
+        state.backup_passphrase_draft = TextEdit::new("correct horse battery").secure();
+        state.import_encrypted_backup();
+        assert!(state.backup_error.is_none(), "{:?}", state.backup_error);
+        assert_eq!(state.locale, "pl");
+        assert!(state.compact_keybindings);
+        assert_eq!(
+            state.keybinding_chord(KeybindingAction::NewChat),
+            "cmd+shift+n"
+        );
+        assert!(state.backup_passphrase_draft.text.is_empty());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn billing_and_system_pages_use_operational_module_fixtures() {
+        let mut state = State::demo_scene("empty");
+        state.set_settings_section(SettingsSection::Billing);
+        assert!(!state.billing_loading);
+        assert!(state.billing_error.is_none());
+        let billing = state.billing_data.as_ref().expect("billing fixture");
+        assert!(billing.get("usage.summary").is_some());
+        assert!(billing.get("billing.status").is_some());
+
+        state.set_settings_section(SettingsSection::System);
+        assert!(!state.system_loading);
+        assert!(state.system_error.is_none());
+        let system = state.system_data.as_ref().expect("system fixture");
+        assert!(system.get("runtime.describe").is_some());
+        assert!(system.get("logs.list").is_some());
     }
 }

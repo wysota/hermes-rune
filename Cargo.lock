@@ -351,6 +351,7 @@ dependencies = [
  "futures-util",
  "hermes-protocol",
  "reqwest",
+ "ring",
  "rune",
  "rune-highlights",
  "rune-kit-core",

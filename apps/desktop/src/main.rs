@@ -8,7 +8,9 @@
 
 mod agent_avatar;
 mod agent_config;
+mod backup;
 mod changelog;
+mod keybindings;
 mod markdown;
 mod media;
 mod preferences;
@@ -207,64 +209,50 @@ fn print_help() {
 }
 
 fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if crate::view::is_ctrl_f(event) {
-        state.open_transcript_search();
-        tx.focus("transcript-search-input", true);
+    if let Some(action) = state.keybinding_action_for_event(event) {
+        match action {
+            crate::keybindings::KeybindingAction::TranscriptSearch => {
+                state.open_transcript_search();
+                tx.focus("transcript-search-input", true);
+                tx.instant();
+                return true;
+            }
+            crate::keybindings::KeybindingAction::ZoomIn => {
+                state.zoom_in();
+                tx.instant();
+                return true;
+            }
+            crate::keybindings::KeybindingAction::ZoomOut => {
+                state.zoom_out();
+                tx.instant();
+                return true;
+            }
+            crate::keybindings::KeybindingAction::ZoomReset => {
+                state.reset_zoom();
+                tx.instant();
+                return true;
+            }
+            crate::keybindings::KeybindingAction::NewChat => {
+                if !state.busy {
+                    state.new_chat();
+                    return true;
+                }
+                return false;
+            }
+            crate::keybindings::KeybindingAction::Reconnect => {
+                if state.phase == Phase::Disconnected && !state.demo {
+                    state.start_connect();
+                    return true;
+                }
+                return false;
+            }
+        }
+    }
+    if matches!(&event.key, Key::Escape) && state.dismiss_confirmations() {
         tx.instant();
         return true;
     }
-    match &event.key {
-        Key::Escape if state.dismiss_confirmations() => {
-            tx.instant();
-            true
-        }
-        Key::Command('=' | '+') => {
-            state.zoom_in();
-            tx.instant();
-            true
-        }
-        Key::Command('-') => {
-            state.zoom_out();
-            tx.instant();
-            true
-        }
-        Key::Command('0') => {
-            state.reset_zoom();
-            tx.instant();
-            true
-        }
-        // Some hosts/browser bridges deliver Ctrl/⌘ plus punctuation as text.
-        Key::Text(text)
-            if event.mods.primary() && matches!(text.as_str(), "=" | "+" | "-" | "0") =>
-        {
-            match text.as_str() {
-                "=" | "+" => {
-                    state.zoom_in();
-                }
-                "-" => {
-                    state.zoom_out();
-                }
-                "0" => {
-                    state.reset_zoom();
-                }
-                _ => {}
-            }
-            tx.instant();
-            true
-        }
-        Key::Command('n') => {
-            if !state.busy {
-                state.new_chat();
-                return true;
-            }
-            false
-        }
-        Key::Command('r') if state.phase == Phase::Disconnected && !state.demo => {
-            state.start_connect();
-            true
-        }
-        _ => false,
-    }
+    false
 }
 
 fn main() {

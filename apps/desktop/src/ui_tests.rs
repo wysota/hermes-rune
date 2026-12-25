@@ -5558,3 +5558,112 @@ fn queue_edit_save_and_cancel() {
     assert!(rt.find("queue-editor").is_none());
     assert!(rt.find("queue-row-q1").is_some());
 }
+
+#[test]
+fn keybinding_editor_rebinds_conflicts_and_resets_from_settings() {
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.settings_section = crate::state::SettingsSection::KeybindingsNotifications;
+    let mut rt = runtime(state, true);
+    assert!(rt.find("settings-card-keybindings").is_some());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("keybinding-edit-new_chat"))
+    );
+    click(&mut rt, "keybinding-edit-new_chat");
+    assert!(rt.find("keybinding-draft-input").is_some());
+    rt.state.keybinding_draft = rune::TextEdit::new("cmd+r");
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "keybinding-apply");
+    assert!(rt.find("keybinding-error").is_some());
+    assert_eq!(
+        rt.state
+            .keybinding_chord(crate::keybindings::KeybindingAction::NewChat),
+        "cmd+n"
+    );
+
+    rt.state.keybinding_draft = rune::TextEdit::new("cmd+shift+n");
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "keybinding-apply");
+    assert_eq!(
+        rt.state
+            .keybinding_chord(crate::keybindings::KeybindingAction::NewChat),
+        "cmd+shift+n"
+    );
+    assert!(rt.find("keybinding-status").is_some());
+    click(&mut rt, "keybinding-reset-new_chat");
+    assert_eq!(
+        rt.state
+            .keybinding_chord(crate::keybindings::KeybindingAction::NewChat),
+        "cmd+n"
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some("keybindings-reset-all"))
+    );
+}
+
+#[test]
+fn settings_backup_controls_export_an_encrypted_file() {
+    let path =
+        std::env::temp_dir().join(format!("hermes-rune-ui-backup-{}.hrb", std::process::id()));
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.settings_section = crate::state::SettingsSection::LanguageBackup;
+    state.backup_path_draft = rune::TextEdit::new(path.display().to_string());
+    state.backup_passphrase_draft = rune::TextEdit::new("correct horse battery").secure();
+    let mut rt = runtime(state, true);
+    for key in [
+        "settings-card-language-backup",
+        "settings-backup-path",
+        "settings-backup-passphrase",
+        "settings-backup-export",
+        "settings-backup-import",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    click(&mut rt, "settings-backup-export");
+    assert!(rt.find("settings-backup-status").is_some());
+    assert!(rt.state.backup_passphrase_draft.text.is_empty());
+    assert!(path.is_file());
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn settings_billing_and_system_pages_render_operational_modules() {
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.set_settings_section(crate::state::SettingsSection::Billing);
+    let mut rt = runtime(state, true);
+    assert!(rt.find("settings-nav-billing").is_some());
+    assert!(rt.find("settings-card-billing").is_some());
+    assert!(rt.find("billing-refresh").is_some());
+    assert!(rt.find("billing-content").is_some());
+    click(&mut rt, "billing-refresh");
+    assert!(rt.find("billing-content").is_some());
+
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.set_settings_section(crate::state::SettingsSection::System);
+    let rt = runtime(state, true);
+    assert!(rt.find("settings-nav-system").is_some());
+    assert!(rt.find("settings-card-system").is_some());
+    assert!(rt.find("system-refresh").is_some());
+    assert!(rt.find("system-content").is_some());
+
+    let mut loading = State::demo_scene("empty");
+    loading.settings_open = true;
+    loading.settings_section = crate::state::SettingsSection::Billing;
+    loading.billing_loading = true;
+    let rt = runtime(loading, true);
+    assert!(rt.find("billing-loading").is_some());
+
+    let mut failed = State::demo_scene("empty");
+    failed.settings_open = true;
+    failed.settings_section = crate::state::SettingsSection::System;
+    failed.system_error = Some("gateway refused".to_owned());
+    let rt = runtime(failed, true);
+    assert!(rt.find("system-error").is_some());
+}

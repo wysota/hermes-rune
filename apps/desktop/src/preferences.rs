@@ -4,6 +4,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::state::ModelChoice;
@@ -67,6 +69,9 @@ pub struct Preferences {
     pub usage_alerts: bool,
     #[serde(default = "default_cloud_region")]
     pub cloud_region: String,
+    /// Overrides for configurable global shortcuts (action id -> canonical chord).
+    #[serde(default)]
+    pub keybindings: BTreeMap<String, String>,
 }
 
 pub fn default_auto_check() -> bool {
@@ -104,6 +109,7 @@ impl Default for Preferences {
             plugins_enabled: true,
             usage_alerts: true,
             cloud_region: default_cloud_region(),
+            keybindings: BTreeMap::new(),
         }
     }
 }
@@ -144,6 +150,7 @@ impl Preferences {
             plugins_enabled: true,
             usage_alerts: true,
             cloud_region: default_cloud_region(),
+            keybindings: BTreeMap::new(),
         }
     }
 }

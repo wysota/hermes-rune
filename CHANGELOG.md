@@ -46,6 +46,15 @@ GitHub and shown inside the app are extracted from the matching version section.
 - Extended Settings sections for notification sound, compact keybindings, interface language,
   encrypted backup preference, plugins and usage/billing alerts, stored as non-secret
   preferences with headless UI coverage.
+- Configurable global shortcuts editor (`new_chat`, `transcript_search`, `zoom_in`,
+  `zoom_out`, `zoom_reset`, `reconnect`): chord validation, conflict rejection, reset one/all,
+  preference overrides and event matching driven from the settings UI.
+- Encrypted backup export/import in Settings → Language & backup: AES-256-GCM with
+  PBKDF2-HMAC-SHA256 over only the non-secret preferences document, passphrase cleared after
+  use and never persisted; tests cover roundtrip, wrong passphrase, tampering and redaction.
+- Billing & usage and System settings pages backed by guarded operational modules
+  (`usage.*`/`billing.*`/`subscription.*`, `runtime.*`/`logs.*`/`starmap.*`) with redacted
+  structured values, loading/error/empty states and demo fixtures.
 - Markdown transcript support for GFM task-list checkboxes, indented nested lists, footnote
   definition blocks, literal-safe HTML text and `mermaid` fences as source-code blocks (no
   diagram renderer yet).
