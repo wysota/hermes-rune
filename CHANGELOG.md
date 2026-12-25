@@ -11,6 +11,13 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Fixed
 
+- Connection supervision now has one owner per active profile: the desktop app registers its active
+  connection with registry supervision explicitly disabled (`register_with_policy` /
+  `set_auto_reconnect`), so State's backoff/retry loop and the registry supervisor cannot dial
+  competing hidden sockets during a gateway outage. After exhausting `max_attempts` the registry
+  supervisor stays alive in `Error` with its safe `last_error`, resumes a fresh backoff cycle after
+  `max_delay_ms` (or immediately on a policy change) and installs a fresh instance on recovery;
+  covered by protocol tests and a headless State + mock-gateway integration test.
 - Cancelling browser OAuth now aborts an in-flight authorize preflight request (async request
   future dropped with its worker) instead of leaving the thread until the 15 s timeout, with the
   slow-gateway cancellation test asserting a prompt return.

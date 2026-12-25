@@ -1149,3 +1149,209 @@ async fn supervisor_reports_safe_error_and_stops_retrying_on_remove() {
         "removed entry must not reconnect after retry backoff"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn register_with_policy_can_disable_and_reenable_supervision_explicitly() {
+    use hermes_protocol::{ConnectionStatus, GatewayClient, SupervisionPolicy};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_server = accepts.clone();
+    let server = tokio::spawn(async move {
+        // Initial socket: handshake, then drop to simulate a gateway crash.
+        let (stream, _) = listener.accept().await.unwrap();
+        accepts_server.fetch_add(1, Ordering::SeqCst);
+        let mut ws = accept_async(stream).await.unwrap();
+        handshake(&mut ws, json!({"server_requests": []})).await;
+        drop(ws);
+
+        // Second socket: only dialled once the caller hands supervision back to the registry.
+        let (stream, _) = listener.accept().await.unwrap();
+        accepts_server.fetch_add(1, Ordering::SeqCst);
+        let mut ws = accept_async(stream).await.unwrap();
+        handshake(&mut ws, json!({"server_requests": []})).await;
+        while read_json(&mut ws).await.is_some() {}
+    });
+
+    let target = resolve_remote(&format!("ws://{addr}"), None).unwrap();
+    let connection = GatewayClient::connect(target, ClientIdentity::default()).unwrap();
+    let mut registry = ConnectionRegistry::new();
+    let info = registry
+        .register_with_policy(
+            "owned".to_owned(),
+            "owned-profile".to_owned(),
+            connection,
+            SupervisionPolicy {
+                auto_reconnect: false,
+                max_attempts: 3,
+                base_delay_ms: 15,
+                max_delay_ms: 30,
+            },
+        )
+        .unwrap();
+    let policy = registry.supervision("owned").expect("policy readable");
+    assert!(!policy.auto_reconnect);
+    assert_eq!(policy.max_attempts, 3);
+    assert!(registry.supervision("missing").is_none());
+
+    // Once the socket closes, the disabled supervisor records Closed but never dials in the
+    // background.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let now = registry.info("owned").unwrap();
+        if now.status == ConnectionStatus::Closed {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "entry never reported Closed: {now:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "registry must not dial while auto_reconnect is disabled"
+    );
+
+    // Re-enabling wakes the supervisor, which reconnects with a fresh instance.
+    assert!(registry.set_auto_reconnect("owned", true));
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let now = registry.info("owned").unwrap();
+        if now.status == ConnectionStatus::Ready && now.instance != info.instance {
+            assert_eq!(now.profile, "owned-profile");
+            assert!(now.last_error.is_none());
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "enabled supervisor did not reconnect: {now:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+    assert!(registry.remove("owned"));
+    server.await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn supervisor_keeps_error_status_and_resumes_after_exhausting_attempts() {
+    use hermes_protocol::{ConnectionStatus, Endpoint, SupervisionPolicy};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let recover = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let recover_server = recover.clone();
+    let attempts_server = attempts.clone();
+    let server = tokio::spawn(async move {
+        // Initial socket succeeds, then drops.
+        let (stream, _) = listener.accept().await.unwrap();
+        attempts_server.fetch_add(1, Ordering::SeqCst);
+        let mut ws = accept_async(stream).await.unwrap();
+        handshake(&mut ws, json!({"server_requests": []})).await;
+        drop(ws);
+
+        // Failed attempts are accepted then dropped before the handshake completes (fast failure,
+        // like a gateway still restarting). Once `recover` is set, the next attempt handshakes.
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            attempts_server.fetch_add(1, Ordering::SeqCst);
+            if !recover_server.load(Ordering::SeqCst) {
+                drop(stream);
+                continue;
+            }
+            let mut ws = accept_async(stream).await.unwrap();
+            handshake(&mut ws, json!({"server_requests": []})).await;
+            while read_json(&mut ws).await.is_some() {}
+            return;
+        }
+    });
+
+    let mut registry = ConnectionRegistry::new();
+    let info = registry
+        .connect(
+            "flaky",
+            "flaky-profile",
+            resolve_remote(&format!("ws://{addr}"), None).unwrap(),
+            ClientIdentity::default(),
+        )
+        .unwrap();
+    let mut headers = BTreeMap::new();
+    headers.insert("X-Secret".to_owned(), "resume-secret-header".to_owned());
+    assert!(registry.set_route(
+        "flaky",
+        Endpoint::Remote {
+            url: format!("ws://{addr}"),
+            token: Some("resume-secret-token".to_owned()),
+            headers,
+        },
+        None,
+    ));
+    assert!(registry.set_supervision(
+        "flaky",
+        SupervisionPolicy {
+            auto_reconnect: true,
+            max_attempts: 1,
+            base_delay_ms: 10,
+            max_delay_ms: 25,
+        }
+    ));
+
+    // Exhaust the single attempt: status becomes Error with a safe diagnostic.
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let now = registry.info("flaky").unwrap();
+        if now.status == ConnectionStatus::Error {
+            let error = now
+                .last_error
+                .as_deref()
+                .expect("Error state must keep a diagnostic");
+            for secret in ["resume-secret-token", "resume-secret-header"] {
+                assert!(!error.contains(secret), "last_error leaked {secret}");
+            }
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "entry never reached Error: {now:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    // The supervisor thread stays alive and keeps retrying after Error without a manual
+    // reconnect call; the gateway now recovers and installs a new instance.
+    let attempts_at_error = attempts.load(Ordering::SeqCst);
+    recover.store(true, Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        let now = registry.info("flaky").unwrap();
+        if now.status == ConnectionStatus::Ready && now.instance != info.instance {
+            assert_eq!(now.profile, "flaky-profile");
+            assert!(
+                now.last_error.is_none(),
+                "successful reconnect must clear last_error: {now:?}"
+            );
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "supervisor did not resume after Error: {now:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    }
+    assert!(
+        attempts.load(Ordering::SeqCst) > attempts_at_error,
+        "a new retry cycle should have dialled after Error"
+    );
+    assert!(registry.remove("flaky"));
+    server.await.unwrap();
+}

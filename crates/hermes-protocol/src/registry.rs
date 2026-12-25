@@ -8,7 +8,14 @@
 //! status, then retries with capped exponential backoff plus per-entry jitter, resolving a fresh
 //! dial target from the entry's route (so one-use tickets and remote sessions are re-minted). A
 //! reconnect installs a new unique [`ConnectionInfo::instance`], so late notices from the old
-//! socket stay tagged with the old instance and never leak into the replacement.
+//! socket stay tagged with the old instance and never leak into the replacement. After a retry
+//! cycle reaches `Error` the supervisor stays alive, keeps the safe diagnostic and resumes a fresh
+//! backoff cycle after `max_delay_ms` (or sooner when its policy is changed).
+//!
+//! A caller that owns reconnect itself (the desktop app's active profile) must disable registry
+//! supervision for that entry with [`ConnectionRegistry::register_with_policy`] (or
+//! [`ConnectionRegistry::set_auto_reconnect`]) so there is exactly one dialling owner and no
+//! competing hidden socket.
 
 use std::collections::HashMap;
 use std::fmt;
@@ -473,6 +480,18 @@ impl ConnectionRegistry {
         self.entries.get(key).map(|entry| entry.lock().info.clone())
     }
 
+    /// Current automatic reconnect policy for one entry.
+    pub fn supervision(&self, key: &str) -> Option<SupervisionPolicy> {
+        let entry = self.entries.get(key)?;
+        let live = entry.lock();
+        Some(
+            *live
+                .policy
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
+    }
+
     /// Change the automatic reconnect policy for one entry without affecting others.
     pub fn set_supervision(&mut self, key: &str, policy: SupervisionPolicy) -> bool {
         let Some(entry) = self.entries.get(key) else {
@@ -685,7 +704,13 @@ impl ConnectionRegistry {
         let profile = normalize_profile(profile);
         let connection = GatewayClient::connect(target, identity.clone())?;
         connection.client.set_profile(Some(profile.as_str()));
-        self.register_inner(key, profile, connection, identity)
+        self.register_inner(
+            key,
+            profile,
+            connection,
+            identity,
+            SupervisionPolicy::default(),
+        )
     }
 
     /// Register an already established connection. Mostly useful to embed callers that built
@@ -696,7 +721,24 @@ impl ConnectionRegistry {
         profile: String,
         connection: Connection,
     ) -> Result<ConnectionInfo, ProtocolError> {
-        self.register_inner(key, profile, connection, ClientIdentity::default())
+        self.register_with_policy(key, profile, connection, SupervisionPolicy::default())
+    }
+
+    /// Register an already established connection with an explicit supervision policy.
+    ///
+    /// This is the race-free way to opt an entry out of registry-managed reconnect (for example
+    /// when the caller's own state machine owns reconnect for the active profile): pass a policy
+    /// with `auto_reconnect: false` so the entry never dials in the background while the caller
+    /// handles failure/backoff itself. Calling [`Self::set_auto_reconnect`] later can hand
+    /// supervision back to the registry at any time.
+    pub fn register_with_policy(
+        &mut self,
+        key: String,
+        profile: String,
+        connection: Connection,
+        policy: SupervisionPolicy,
+    ) -> Result<ConnectionInfo, ProtocolError> {
+        self.register_inner(key, profile, connection, ClientIdentity::default(), policy)
     }
 
     fn register_inner(
@@ -705,6 +747,7 @@ impl ConnectionRegistry {
         profile: String,
         connection: Connection,
         client_identity: ClientIdentity,
+        supervision: SupervisionPolicy,
     ) -> Result<ConnectionInfo, ProtocolError> {
         let key = normalize_key(&key)?;
         let profile = normalize_profile(&profile);
@@ -727,7 +770,7 @@ impl ConnectionRegistry {
             key: key.clone(),
             profile: profile.clone(),
         }));
-        let policy = Arc::new(Mutex::new(SupervisionPolicy::default()));
+        let policy = Arc::new(Mutex::new(supervision));
         let seed = self.next_seed;
         self.next_seed = mix64(self.next_seed);
         let mut connection = connection;
@@ -1104,18 +1147,33 @@ fn supervisor_loop(
                 wait_generation(&wake, &stop, Duration::from_millis(150));
                 continue;
             }
-            let next_attempt = attempts + 1;
-            if next_attempt > current_policy.max_attempts.max(1) {
-                let mut live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                live.info.status = ConnectionStatus::Error;
-                if live.info.last_error.is_none() {
-                    live.info.last_error = Some(format!(
-                        "reconnect failed after {} attempts",
-                        current_policy.max_attempts.max(1)
-                    ));
+            let max_attempts = current_policy.max_attempts.max(1);
+            if attempts >= max_attempts {
+                {
+                    let mut live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                    if live.client.is_closed() {
+                        live.info.status = ConnectionStatus::Error;
+                        if live.info.last_error.is_none() {
+                            live.info.last_error =
+                                Some(format!("reconnect failed after {max_attempts} attempts"));
+                        }
+                    }
                 }
-                return;
+                // Stay alive in Error, preserving the diagnostic, then start a fresh retry cycle
+                // after the capped backoff (a policy change wakes the wait sooner). Remove/stop
+                // still joins this thread immediately.
+                wait_generation(
+                    &wake,
+                    &stop,
+                    Duration::from_millis(current_policy.max_delay_ms.max(1)),
+                );
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                attempts = 0;
+                continue;
             }
+            let next_attempt = attempts + 1;
             // Backoff before every attempt (first retry included), interruptible by
             // stop/policy changes/manual reconnect (which stops this supervisor).
             let delay = current_policy.delay(next_attempt, seed);
@@ -1123,11 +1181,10 @@ fn supervisor_loop(
             if stop.load(Ordering::Acquire) {
                 return;
             }
-            if !policy
+            let current_policy = *policy
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .auto_reconnect
-            {
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !current_policy.auto_reconnect {
                 continue;
             }
             attempts = next_attempt;

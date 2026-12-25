@@ -55,10 +55,10 @@ use hermes_protocol::{
     SessionInfoLite, SessionInfoResult, SessionListResult, SessionMessagesResult,
     SessionResumeResult, SessionRow, SessionSearchHit, SessionSearchResult, SessionStats,
     SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry, SlashExecResult,
-    SubagentInterruptResult, SubagentListResult, SubagentSteerResult, SubagentTailResult, Timeline,
-    ToolsetEntry, base64_data_url, decode_data_url, encode_base64, encode_path_segment,
-    flatten_project_sessions, import_hermes_session_with_headers, is_supported_server_request,
-    normalize_remote_headers, oauth_session_from_tokens_with_headers,
+    SubagentInterruptResult, SubagentListResult, SubagentSteerResult, SubagentTailResult,
+    SupervisionPolicy, Timeline, ToolsetEntry, base64_data_url, decode_data_url, encode_base64,
+    encode_path_segment, flatten_project_sessions, import_hermes_session_with_headers,
+    is_supported_server_request, normalize_remote_headers, oauth_session_from_tokens_with_headers,
     probe_remote_auth_with_headers, read_gateway_media_for, request_operation, resolve_target,
     sign_in_remote_with_provider_with_headers, start_native_login,
 };
@@ -2575,6 +2575,7 @@ impl State {
                 // The target profile already owns a live connection. Switch to it and bump the
                 // generation so notices still bridged from the previous profile are ignored.
                 self.connections.remove(&key);
+                self.connections.set_auto_reconnect(&self.profile, false);
                 self.connect_gen += 1;
                 self.connection_key = Some(self.profile.clone());
                 self.client = Some(client);
@@ -8000,10 +8001,17 @@ impl State {
                 } else {
                     connect_endpoint
                 };
-                if let Err(error) = s.connections.register(
+                // State is the single reconnect owner for the active profile: register its entry
+                // with registry supervision disabled so no hidden supervisor dial competes with
+                // the State backoff/retry loop (background entries keep registry supervision).
+                if let Err(error) = s.connections.register_with_policy(
                     connection_profile.clone(),
                     connection_profile.clone(),
                     connection,
+                    SupervisionPolicy {
+                        auto_reconnect: false,
+                        ..SupervisionPolicy::default()
+                    },
                 ) {
                     s.fail_connect_attempt(is_auto, friendly_error(&error));
                     tx.instant();
@@ -24962,5 +24970,286 @@ mod tests {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         server.join().expect("mock server");
+    }
+
+    fn state_headless_runtime(mut state: State) -> (rune::Runtime<State>, rune::AppHandle<State>) {
+        let spec = rune::AppSpec::<State>::new(
+            "Hermes Rune State Test",
+            (1240.0, 800.0),
+            || unreachable!("init supplies state"),
+            crate::view::view,
+        );
+        let app = rune::App::new(spec);
+        let handle = app.handle();
+        state.handle = Some(handle.clone());
+        state.start_routed_notice_bridge();
+        let app = app.init(move || state);
+        let rt = app.headless_runtime(
+            (1240.0, 800.0),
+            rune::Env {
+                scale: 1.0,
+                system_dark: true,
+            },
+        );
+        (rt, handle)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn state_owns_active_reconnect_and_registry_supervision_stays_disabled() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        async fn handshake(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
+            ws.send(Message::Text(
+                json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            loop {
+                let Some(Ok(message)) = ws.next().await else {
+                    panic!("socket ended during handshake");
+                };
+                if let Message::Text(text) = message {
+                    let value: Value = serde_json::from_str(text.as_str()).unwrap();
+                    if value["method"] == "client.capabilities" {
+                        ws.send(Message::Text(
+                            json!({"jsonrpc":"2.0","id":value["id"],"result":{"server_requests":[]}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        return;
+                    }
+                }
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_server = accepts.clone();
+        let (ws_tx, mut ws_rx) = tokio::sync::mpsc::unbounded_channel();
+        // The listener also receives plain HTTP REST calls (for example the session list).
+        // Classify connections by their headers, answer plain HTTP with 404 and only hand
+        // WebSocket upgrades to the gateway script below.
+        let accept_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            loop {
+                let (mut stream, _) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(_) => return,
+                };
+                let mut header = Vec::new();
+                loop {
+                    let mut peeked = [0u8; 1024];
+                    let Ok(read) = stream.peek(&mut peeked).await else {
+                        break;
+                    };
+                    if read == 0 {
+                        break;
+                    }
+                    header = peeked[..read].to_vec();
+                    if header.windows(4).any(|window| window == b"\r\n\r\n")
+                        || header.len() >= peeked.len()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                let lower = String::from_utf8_lossy(&header).to_ascii_lowercase();
+                let is_websocket = lower.contains("upgrade:")
+                    && lower.contains("websocket")
+                    && lower.contains("sec-websocket-key");
+                if !is_websocket {
+                    let mut drain = [0u8; 4096];
+                    let _ = stream.read(&mut drain).await;
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+                        )
+                        .await;
+                    let _ = stream.shutdown().await;
+                    continue;
+                }
+                accepts_server.fetch_add(1, Ordering::SeqCst);
+                if ws_tx.send(stream).is_err() {
+                    return;
+                }
+            }
+        });
+        let (crash_tx, crash_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let first = ws_rx.recv().await.unwrap();
+            let mut ws = accept_async(first).await.unwrap();
+            handshake(&mut ws).await;
+            // Absorb initial RPCs until the test simulates a gateway crash.
+            tokio::select! {
+                _ = crash_rx => {}
+                _ = async {
+                    while let Some(message) = ws.next().await {
+                        match message {
+                            Ok(Message::Text(_)) | Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {}
+                            _ => break,
+                        }
+                    }
+                } => {}
+            }
+            drop(ws);
+
+            // A second WebSocket is the State-owned reconnect. Any extra WebSocket accept would
+            // be a hidden competing supervisor dial and fails the accept-count assertions.
+            let second = ws_rx.recv().await.unwrap();
+            let mut ws = accept_async(second).await.unwrap();
+            handshake(&mut ws).await;
+            while let Some(message) = ws.next().await {
+                match message {
+                    Ok(Message::Text(_)) | Ok(Message::Ping(_)) | Ok(Message::Pong(_)) => {}
+                    _ => break,
+                }
+            }
+        });
+
+        let endpoint = Endpoint::Remote {
+            url: format!("ws://{addr}"),
+            token: Some("integration-token".to_owned()),
+            headers: BTreeMap::new(),
+        };
+        let (mut rt, handle) = state_headless_runtime(State::new(endpoint, None));
+        rt.frame(0.0);
+        handle.update(|s, tx| {
+            s.start_connect();
+            tx.instant();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            rt.frame(1.0 / 60.0);
+            if rt.state.phase == Phase::Ready && rt.state.connection_key.is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "initial connect did not become ready: phase={:?} error={:?} note={:?}",
+                rt.state.phase,
+                rt.state.error,
+                rt.state.note
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let key = rt.state.connection_key.clone().unwrap();
+        let first_instance = rt.state.connection_instance.unwrap();
+        assert!(
+            !rt.state
+                .connections
+                .supervision(&key)
+                .expect("active entry policy")
+                .auto_reconnect,
+            "the active entry must opt out of registry supervision"
+        );
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // Drop the gateway socket: State receives the routed Closed notice, removes the dead
+        // registry entry and owns the backoff timer.
+        crash_tx.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            rt.frame(1.0 / 60.0);
+            if rt.state.connection_key.is_none() && rt.state.reconnect_attempt == 1 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "State did not schedule its reconnect: phase={:?} key={:?} attempt={}",
+                rt.state.phase,
+                rt.state.connection_key,
+                rt.state.reconnect_attempt
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(rt.state.phase, Phase::Connecting);
+        assert!(rt.state.connections.is_empty());
+        assert!(
+            rt.state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Retrying in")
+        );
+
+        // While State waits out its own initial backoff, the registry must not dial a hidden
+        // replacement in the background.
+        let quiet_until = std::time::Instant::now() + Duration::from_millis(150);
+        while std::time::Instant::now() < quiet_until {
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "disabled registry supervision dialled during State backoff"
+        );
+
+        // State's timer fires, reconnects once with a fresh instance and keeps registry
+        // supervision disabled on the replacement entry.
+        let deadline = std::time::Instant::now() + Duration::from_secs(4);
+        loop {
+            rt.frame(1.0 / 60.0);
+            if rt.state.phase == Phase::Ready
+                && rt
+                    .state
+                    .connection_instance
+                    .is_some_and(|instance| instance != first_instance)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "State did not reconnect: phase={:?} error={:?} note={:?}",
+                rt.state.phase,
+                rt.state.error,
+                rt.state.note
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let new_key = rt.state.connection_key.clone().unwrap();
+        assert!(
+            !rt.state
+                .connections
+                .supervision(&new_key)
+                .expect("reconnected entry policy")
+                .auto_reconnect
+        );
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+        assert!(rt.state.error.is_none(), "{:?}", rt.state.error);
+
+        let quiet_until = std::time::Instant::now() + Duration::from_millis(150);
+        while std::time::Instant::now() < quiet_until {
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            2,
+            "reconnected active entry spawned a hidden supervisor dial"
+        );
+
+        handle.update(|s, tx| {
+            s.connections.clear();
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        drop(rt);
+        tokio::time::timeout(Duration::from_secs(3), server)
+            .await
+            .expect("mock gateway should close after registry clear")
+            .unwrap();
+        accept_task.abort();
+        let _ = accept_task.await;
     }
 }
