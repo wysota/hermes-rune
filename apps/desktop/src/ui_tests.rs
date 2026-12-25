@@ -8209,3 +8209,63 @@ fn operations_card_content_is_inset_from_card_edges() {
         }
     }
 }
+
+#[test]
+fn usage_billing_summary_cards_fill_row_with_equal_heights() {
+    use hermes_protocol::OperationalModule;
+
+    fn rect(rt: &Runtime<State>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element `{key}`"))
+            .rect
+    }
+
+    for width in [1240.0_f32, 1024.0] {
+        let mut state = State::demo_scene("empty");
+        state.settings_open = true;
+        state.set_settings_section(crate::state::SettingsSection::Operations);
+        state.select_operations_module(OperationalModule::UsageBilling);
+        let rt = runtime_with_size(state, true, (width, 2400.0));
+        let row = rect(&rt, "usage-billing-cards");
+        let cards: Vec<[f32; 4]> = [
+            "usage-billing-card-tokens",
+            "usage-billing-card-cost",
+            "usage-billing-card-plan",
+        ]
+        .iter()
+        .map(|key| rect(&rt, key))
+        .collect();
+        for (index, card) in cards.iter().enumerate() {
+            assert!(
+                card[0] >= row[0] - 1.0 && card[0] + card[2] <= row[0] + row[2] + 1.0,
+                "{width}: card {index} leaves the summary row horizontally: card={card:?} row={row:?}"
+            );
+        }
+        // Cards on the same line share one height; the first line is equal-height.
+        let first_line: Vec<&[f32; 4]> = cards
+            .iter()
+            .filter(|card| (card[1] - cards[0][1]).abs() < 1.0)
+            .collect();
+        for card in &first_line {
+            assert!(
+                (card[3] - first_line[0][3]).abs() < 1.0,
+                "{width}: cards on one line must have equal heights: {first_line:?}"
+            );
+        }
+        if width >= 1100.0 {
+            assert_eq!(
+                first_line.len(),
+                3,
+                "wide layout should keep all cards on one line"
+            );
+            let right = cards.iter().map(|c| c[0] + c[2]).fold(f32::MIN, f32::max);
+            assert!(
+                (row[0] + row[2] - right).abs() < 2.0,
+                "wide layout should fill the row width: right={right} row_right={}",
+                row[0] + row[2]
+            );
+        }
+    }
+}

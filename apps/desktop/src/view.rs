@@ -14818,8 +14818,8 @@ fn usage_billing_row(key: &str, label: &str, value: Option<&str>, p: &Palette) -
 fn usage_billing_card(key: &str, title: &str, rows: Vec<El>, p: &Palette) -> El {
     let mut card = col()
         .key(key)
-        .w(220.0)
-        .min_w(0.0)
+        .grow(1.0)
+        .min_w(200.0)
         .gap(5.0)
         .px(10.0)
         .py(9.0)
@@ -15033,7 +15033,6 @@ fn operations_usage_billing_panel(
                 .w_full()
                 .min_w(0.0)
                 .flex_wrap()
-                .items_start()
                 .gap(8.0)
                 .child(tokens)
                 .child(cost)
