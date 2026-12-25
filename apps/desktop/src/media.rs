@@ -64,6 +64,7 @@ pub enum AttachmentPolicyError {
     TooLarge { bytes: usize, max: usize },
     ExtensionNotAllowed(String),
     WrongProfile(String),
+    UnsafeSource(String),
 }
 
 impl std::fmt::Display for AttachmentPolicyError {
@@ -83,6 +84,7 @@ impl std::fmt::Display for AttachmentPolicyError {
                     "attachment belongs to profile `{profile}` and cannot be used here"
                 )
             }
+            Self::UnsafeSource(reason) => write!(f, "media source rejected: {reason}"),
         }
     }
 }
@@ -119,6 +121,52 @@ impl AttachmentPolicy {
             if !allowed.iter().any(|item| item.eq_ignore_ascii_case(&ext)) {
                 return Err(AttachmentPolicyError::ExtensionNotAllowed(ext));
             }
+        }
+        Ok(())
+    }
+
+    /// Validate a `MEDIA:`/image source before it enters the media cache or is fetched from the
+    /// gateway. Rejects empty/control-character sources, traversal components and executable
+    /// schemes; local absolute paths, data:image and http(s) URLs remain allowed.
+    pub fn validate_media_source(&self, source: &str) -> Result<(), AttachmentPolicyError> {
+        let source = source.trim();
+        if source.is_empty() {
+            return Err(AttachmentPolicyError::UnsafeSource(
+                "source is empty".to_owned(),
+            ));
+        }
+        if source.chars().any(|c| c.is_control()) {
+            return Err(AttachmentPolicyError::UnsafeSource(
+                "source contains control characters".to_owned(),
+            ));
+        }
+        let lower = source.to_ascii_lowercase();
+        for scheme in [
+            "javascript:",
+            "vbscript:",
+            "data:text/html",
+            "data:image/svg+xml",
+        ] {
+            if lower.starts_with(scheme) {
+                return Err(AttachmentPolicyError::UnsafeSource(format!(
+                    "scheme or type `{scheme}` is not allowed"
+                )));
+            }
+        }
+        for part in source.split(['/', '\\']) {
+            if part == ".." {
+                return Err(AttachmentPolicyError::UnsafeSource(
+                    "path traversal component `..` is not allowed".to_owned(),
+                ));
+            }
+        }
+        if let Some(allowed) = self.allowed_extensions.as_ref()
+            && (lower.starts_with("http://") || lower.starts_with("https://"))
+            && let Some(ext) = extension(source)
+            && !ext.is_empty()
+            && !allowed.iter().any(|item| item.eq_ignore_ascii_case(&ext))
+        {
+            return Err(AttachmentPolicyError::ExtensionNotAllowed(ext));
         }
         Ok(())
     }
@@ -653,5 +701,30 @@ mod tests {
         );
         policy.allowed_extensions = None;
         assert_eq!(policy.validate("run.sh", 1, None), Ok(()));
+
+        let policy = AttachmentPolicy::default();
+        assert!(policy.validate_media_source("/tmp/plot.png").is_ok());
+        assert!(
+            policy
+                .validate_media_source("https://host.example/image.png")
+                .is_ok()
+        );
+        assert!(
+            policy
+                .validate_media_source("data:image/png;base64,AAAA")
+                .is_ok()
+        );
+        assert!(matches!(
+            policy.validate_media_source("../secret.png"),
+            Err(AttachmentPolicyError::UnsafeSource(_))
+        ));
+        assert!(matches!(
+            policy.validate_media_source("javascript:alert(1)"),
+            Err(AttachmentPolicyError::UnsafeSource(_))
+        ));
+        assert!(matches!(
+            policy.validate_media_source(""),
+            Err(AttachmentPolicyError::UnsafeSource(_))
+        ));
     }
 }

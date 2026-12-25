@@ -4903,9 +4903,11 @@ impl State {
                 return;
             }
         };
-        if let Err(error) =
-            crate::media::AttachmentPolicy::default().validate(&name, metadata.len() as usize, None)
-        {
+        let policy = crate::media::AttachmentPolicy {
+            profile: Some(self.profile.clone()),
+            ..crate::media::AttachmentPolicy::default()
+        };
+        if let Err(error) = policy.validate(&name, metadata.len() as usize, Some(&self.profile)) {
             self.note = Some(format!("{name}: {error}"));
             return;
         }
@@ -5020,9 +5022,11 @@ impl State {
         if bytes.is_empty() {
             return;
         }
-        if let Err(error) =
-            crate::media::AttachmentPolicy::default().validate(&name, bytes.len(), None)
-        {
+        let policy = crate::media::AttachmentPolicy {
+            profile: Some(self.profile.clone()),
+            ..crate::media::AttachmentPolicy::default()
+        };
+        if let Err(error) = policy.validate(&name, bytes.len(), Some(&self.profile)) {
             self.note = Some(format!("{name}: {error}"));
             return;
         }
@@ -5056,6 +5060,14 @@ impl State {
     }
 
     pub fn remove_attachment(&mut self, id: u64) {
+        if let Some(attachment) = self
+            .attachments
+            .iter()
+            .find(|attachment| attachment.id == id)
+        {
+            let preview_key = attachment.preview_key();
+            self.media.remove(&preview_key);
+        }
         self.attachments.retain(|attachment| attachment.id != id);
     }
 
@@ -5286,8 +5298,13 @@ impl State {
                 }
             }
         }
+        let source_policy = crate::media::AttachmentPolicy::default();
         for (path, session_id, profile) in paths {
             if self.media.contains(&path) {
+                continue;
+            }
+            if let Err(error) = source_policy.validate_media_source(&path) {
+                self.media.insert_failed(&path, error.to_string());
                 continue;
             }
             if path.starts_with("data:image/") {
@@ -15155,8 +15172,13 @@ mod tests {
         assert!(state.media.contains(&attachment.preview_key()));
         assert!(!state.draft.text.trim().is_empty() || state.can_send());
         let id = attachment.id;
+        let preview_key = attachment.preview_key();
         state.remove_attachment(id);
         assert!(state.attachments.is_empty());
+        assert!(
+            !state.media.contains(&preview_key),
+            "removing an attachment must free its decoded preview"
+        );
 
         state.add_attachment_bytes("notes.txt".to_owned(), b"hello".to_vec());
         assert_eq!(state.attachments[0].kind, AttachmentKind::File);
