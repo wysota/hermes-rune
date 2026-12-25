@@ -17,7 +17,10 @@ GitHub and shown inside the app are extracted from the matching version section.
 - Right-sidebar UI test helper scrolls against the actual `right-sidebar-content` viewport
   rectangle instead of fixed y bounds, making deterministic interaction checks reliable.
 - Release workflow caches Rust build artifacts (`Swatinem/rust-cache`), disables incremental
-  compilation and runs the workspace tests in one locked invocation to shorten setup/test time.
+  compilation, runs the workspace tests in one locked invocation and supports `workflow_dispatch`
+  `dry_run=true`. Measured for `v0.2.0-beta.1`: cold run `51814168390` 10m59s total (setup+tests
+  to Build release binary 4m55s); warm run `51815578521` 2m25s total (1m21s to Build release
+  binary), meeting the <3 min warm setup+test target.
 - Client-owned slash aliases (`/compress`, `/title`, `/fork`, `/new`, `/reset`) now route to the
   same local handlers and appear in the `/` completion popover, and `unsupported_command` refusals
   fall back to local handling for client-owned commands.

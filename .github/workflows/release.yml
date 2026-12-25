@@ -13,6 +13,11 @@ on:
         description: "Release notes"
         required: false
         default: ""
+      dry_run:
+        description: "Run build/tests/manifest without publishing release artifacts"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -58,7 +63,7 @@ jobs:
         with:
           shared-key: release-linux
           cache-on-failure: true
-          save-if: ${{ github.ref_type == 'tag' || github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name == 'workflow_dispatch' || github.ref_type == 'tag' || github.ref == 'refs/heads/main' }}
 
       - name: Verify tag matches crate version
         id: meta
@@ -140,7 +145,7 @@ jobs:
           (cd dist && sha256sum hermes-rune-linux-x64.tar.zst latest.json install-linux.sh > SHA256SUMS)
 
       - name: Upload beta manifest artifact
-        if: env.CHANNEL == 'beta'
+        if: env.CHANNEL == 'beta' && !inputs.dry_run
         uses: actions/upload-artifact@v4
         with:
           name: beta-manifest
@@ -149,6 +154,7 @@ jobs:
           retention-days: 1
 
       - name: Publish GitHub release
+        if: ${{ !inputs.dry_run }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -170,7 +176,7 @@ jobs:
   beta-manifest:
     name: Publish rolling beta manifest
     needs: linux
-    if: needs.linux.outputs.channel == 'beta'
+    if: needs.linux.outputs.channel == 'beta' && !inputs.dry_run
     runs-on: ubuntu-24.04
     concurrency:
       group: release-beta-manifest

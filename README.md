@@ -228,6 +228,7 @@ python3 scripts/changelog.py --version 0.1.0
 3. Tag the commit with a matching `vX.Y.Z` tag and push the tag; GitHub Actions runs the release workflow.
 4. The workflow extracts the matching `CHANGELOG.md` section for the GitHub release notes and the signed update manifest, runs the tests, builds the Linux release for the channel, packages `hermes-rune-linux-x64.tar.zst`, signs `latest.json`, and publishes the archive, manifest, checksum file and `install-linux.sh` to GitHub Releases.
 5. For a beta build use a semver prerelease such as `0.2.0-beta.1` in both `Cargo.toml` and a matching `## [0.2.0-beta.1] - YYYY-MM-DD` changelog section, then tag `v0.2.0-beta.1`. The workflow marks that GitHub release as a prerelease and also updates the rolling `beta` release manifest.
+6. `workflow_dispatch` accepts `dry_run=true` to run tests/build/manifest without publishing artifacts. Rust build artifacts are cached (`Swatinem/rust-cache`) and the workflow was measured on 2026-12-25 against `v0.2.0-beta.1`: cold cache run `51814168390` took 10m59s total (Start → Build release binary 4m55s), warm cache run `51815578521` took 2m25s total (Start → Build release binary 1m21s).
 
 The update manifest is signed with Ed25519. The matching public key is embedded in `apps/desktop/src/updater.rs`; the private key must never be committed. Generate a new pair with:
 
