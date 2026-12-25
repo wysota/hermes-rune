@@ -62,6 +62,11 @@ pub enum Block {
     Math {
         expression: String,
     },
+    /// `[^id]: text` footnote definition rendered as a compact note.
+    Footnote {
+        id: String,
+        text: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -259,13 +264,37 @@ fn parse_blocks_with(source: &str, preserve_lines: bool) -> Vec<Block> {
         }
 
         if let Some((marker, text)) = list_item(trimmed) {
+            let (marker, text) = if let Some(done) = text.strip_prefix("[ ] ") {
+                ("☐".to_owned(), done.trim_start().to_owned())
+            } else if let Some(done) = text
+                .strip_prefix("[x] ")
+                .or_else(|| text.strip_prefix("[X] "))
+            {
+                ("☑".to_owned(), done.trim_start().to_owned())
+            } else {
+                (marker.to_owned(), text.to_owned())
+            };
             blocks.push(Block::ListItem {
-                marker: marker.to_owned(),
+                marker,
                 indent: indent.min(12),
-                text: text.to_owned(),
+                text,
             });
             index += 1;
             continue;
+        }
+
+        if let Some(rest) = trimmed.strip_prefix("[^")
+            && let Some((id, text)) = rest.split_once("]:")
+        {
+            let id = id.trim();
+            if !id.is_empty() {
+                blocks.push(Block::Footnote {
+                    id: id.to_owned(),
+                    text: text.trim().to_owned(),
+                });
+                index += 1;
+                continue;
+            }
         }
 
         // GFM-style pipe table: header row followed by a delimiter row (`|---|:---:|---:|`).
@@ -2498,5 +2527,40 @@ mod tests {
     fn preview_markers_in_prose_are_removed_from_visible_text() {
         let inline = parse_inline("Look [Preview: report](#preview/%2Ftmp%2Freport.pdf) now");
         assert_eq!(inline.text, "Look  now");
+    }
+
+    #[test]
+    fn parses_task_list_checkboxes_nested_indent_footnotes_and_mermaid_fence() {
+        let blocks = parse_blocks(
+            "- [ ] first task\n- [x] done task\n  - [ ] nested task\n  - nested plain\n\n[^1]: Footnote body\n\n```mermaid\ngraph TD;\nA-->B;\n```",
+        );
+        assert!(
+            matches!(&blocks[0], Block::ListItem { marker, indent: 0, text } if marker == "☐" && text == "first task")
+        );
+        assert!(
+            matches!(&blocks[1], Block::ListItem { marker, indent: 0, text } if marker == "☑" && text == "done task")
+        );
+        assert!(
+            matches!(&blocks[2], Block::ListItem { marker, indent: 2, text } if marker == "☐" && text == "nested task")
+        );
+        assert!(
+            matches!(&blocks[3], Block::ListItem { marker, indent: 2, text } if marker == "-" && text == "nested plain")
+        );
+        assert!(
+            matches!(&blocks[4], Block::Footnote { id, text } if id == "1" && text == "Footnote body")
+        );
+        assert!(
+            matches!(&blocks[5], Block::Code { lang, code } if lang == "mermaid" && code.contains("A-->B"))
+        );
+    }
+
+    #[test]
+    fn raw_html_stays_literal_text_instead_of_executing_markup() {
+        let blocks = parse_blocks("<script>alert(1)</script>\n\nText <b>bold</b>");
+        assert!(
+            matches!(&blocks[0], Block::Paragraph(text) if text.contains("<script>alert(1)</script>"))
+        );
+        let inline = parse_inline("Text <b>bold</b>");
+        assert_eq!(inline.text, "Text <b>bold</b>");
     }
 }

@@ -5483,7 +5483,9 @@ fn thought_markdown(prefix: &str, source: &str, state: &State, p: &Palette) -> E
                 .pl(4.0 + *indent as f32)
                 .child(
                     text(
-                        if marker.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                        if marker.chars().next().is_some_and(|c| c.is_ascii_digit())
+                            || matches!(marker.as_str(), "☐" | "☑")
+                        {
                             marker.clone()
                         } else {
                             "•".to_owned()
@@ -5529,6 +5531,12 @@ fn thought_markdown(prefix: &str, source: &str, state: &State, p: &Palette) -> E
             } => preview_card(&key, target, label, *height, state, p),
             Block::Directive { name, attrs, .. } => directive_card(&key, name, attrs, p),
             Block::Math { expression } => math_block(&key, expression, p),
+            Block::Footnote { id, text: body } => row()
+                .key(key)
+                .w_full()
+                .gap(4.0)
+                .child(text(format!("[{id}]")).font(THOUGHT).color(p.text_faint))
+                .child(inline_text(parse_inline(body), THOUGHT, p, p.text_muted).grow(1.0)),
         };
         column = column.child(element);
     }
@@ -5625,7 +5633,9 @@ fn render_markdown_view(
                 .pl(8.0 + *indent as f32)
                 .child(
                     text(
-                        if marker.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+                        if marker.chars().next().is_some_and(|c| c.is_ascii_digit())
+                            || matches!(marker.as_str(), "☐" | "☑")
+                        {
                             marker.clone()
                         } else {
                             "•".to_owned()
@@ -5681,6 +5691,15 @@ fn render_markdown_view(
             } => preview_card(&key, target, label, *height, state, p),
             Block::Directive { name, attrs, .. } => directive_card(&key, name, attrs, p),
             Block::Math { expression } => math_block(&key, expression, p),
+            Block::Footnote { id, text: body } => row()
+                .key(key)
+                .w_full()
+                .gap(4.0)
+                .child(text(format!("[{id}]")).font(BODY).color(p.text_faint))
+                .child(maybe_reveal(
+                    inline_text(parse_inline(body), BODY, p, p.text_muted),
+                    fade,
+                )),
         };
         column = column.child(element);
     }
