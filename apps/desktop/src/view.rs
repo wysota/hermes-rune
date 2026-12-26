@@ -11138,7 +11138,104 @@ fn code_block(key: &str, lang: &str, code: &str, p: &Palette, streaming: bool) -
             }
         };
     }
+    if is_diff_label(&label) && chat_diff_has_changes(code) {
+        return chat_diff_block(key, &label, code, p);
+    }
     code_block_view(key, &label, code, p, true)
+}
+
+/// Fence labels that get the colored diff card (HER-272).
+fn is_diff_label(label: &str) -> bool {
+    matches!(label.to_ascii_lowercase().as_str(), "diff" | "patch")
+}
+
+/// Kind of one line of a chat diff block. `+++`/`---` file headers and `@@` hunks are structure,
+/// not changes; a bare `+` or `-` line is an added or removed line.
+pub(crate) fn chat_diff_line_kind(line: &str) -> DiffLineKind {
+    if line.starts_with("+++") || line.starts_with("---") {
+        DiffLineKind::FileHeader
+    } else if line.starts_with("@@") {
+        DiffLineKind::HunkHeader
+    } else if line.starts_with('+') {
+        DiffLineKind::Added
+    } else if line.starts_with('-') {
+        DiffLineKind::Removed
+    } else {
+        DiffLineKind::Context
+    }
+}
+
+/// A block gets the colored card only when it has added or removed lines; otherwise it stays plain
+/// code (HER-272).
+pub(crate) fn chat_diff_has_changes(code: &str) -> bool {
+    code.lines().any(|line| {
+        matches!(
+            chat_diff_line_kind(line),
+            DiffLineKind::Added | DiffLineKind::Removed
+        )
+    })
+}
+
+/// Fill and text color of one chat diff line, from the theme's diff colors.
+pub(crate) fn chat_diff_line_style(kind: DiffLineKind, p: &Palette) -> (Color, Color) {
+    match kind {
+        DiffLineKind::FileHeader => (p.code_header, p.accent),
+        DiffLineKind::HunkHeader => (p.panel_alt, p.syn_function),
+        DiffLineKind::Added => (p.diff_add_bg, p.success),
+        DiffLineKind::Removed => (p.diff_del_bg, p.danger),
+        DiffLineKind::Context => (p.code_bg, p.text),
+        DiffLineKind::Meta => (p.code_bg, p.text_faint),
+    }
+}
+
+fn chat_diff_block(key: &str, label: &str, code: &str, p: &Palette) -> El {
+    let copy_code = code.to_owned();
+    let mut lines = col().w_full().min_w(0.0).gap(0.0);
+    for (index, line) in code.lines().enumerate() {
+        let (fill, color) = chat_diff_line_style(chat_diff_line_kind(line), p);
+        let shown = if line.is_empty() { " " } else { line };
+        lines = lines.child(
+            text(shown.to_owned())
+                .key(format!("{key}-line-{index}"))
+                .w_full()
+                .min_w(0.0)
+                .wrap()
+                .selectable(true)
+                .selection_color(p.selection)
+                .px(12.0)
+                .py(1.0)
+                .fill(fill)
+                .font(CODE)
+                .color(color),
+        );
+    }
+    col()
+        .key(key)
+        .w_full()
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .fill(p.code_bg)
+        .border(1.0, p.border_soft)
+        .child(
+            row()
+                .w_full()
+                .h(30.0)
+                .items_center()
+                .px(12.0)
+                .fill(p.code_header)
+                .child(
+                    text(label.to_lowercase())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .font(CODE_LABEL)
+                        .color(p.text_faint),
+                )
+                .child(
+                    entry_action_button(format!("{key}-copy"), "Copy", p)
+                        .on_press(move |_: &mut State, tx: &mut rune::Tx| tx.copy(&copy_code)),
+                ),
+        )
+        .child(col().w_full().py(4.0).child(lines))
 }
 
 fn mermaid_fallback(key: &str, code: &str, error: &str, p: &Palette) -> El {

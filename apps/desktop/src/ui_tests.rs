@@ -7709,6 +7709,93 @@ fn connection_dialog_adds_switches_and_deletes_without_showing_secrets() {
 }
 
 #[test]
+fn chat_diff_lines_are_classified_and_colored_by_the_theme() {
+    use crate::diff::DiffLineKind;
+    use crate::view::{chat_diff_has_changes, chat_diff_line_kind, chat_diff_line_style};
+
+    assert_eq!(
+        chat_diff_line_kind("--- a/src/lib.rs"),
+        DiffLineKind::FileHeader
+    );
+    assert_eq!(
+        chat_diff_line_kind("+++ b/src/lib.rs"),
+        DiffLineKind::FileHeader
+    );
+    assert_eq!(chat_diff_line_kind("@@ -1 +1 @@"), DiffLineKind::HunkHeader);
+    assert_eq!(chat_diff_line_kind("+let x = 1;"), DiffLineKind::Added);
+    assert_eq!(chat_diff_line_kind("-let x = 0;"), DiffLineKind::Removed);
+    assert_eq!(chat_diff_line_kind(" unchanged"), DiffLineKind::Context);
+
+    // Only file headers and hunks: nothing changed, so the block stays plain code.
+    assert!(!chat_diff_has_changes(
+        "--- a/x\n+++ b/x\n@@ -1 +1 @@\n unchanged"
+    ));
+    assert!(chat_diff_has_changes(
+        "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new"
+    ));
+
+    let p = crate::theme::palette(true);
+    assert_eq!(
+        chat_diff_line_style(DiffLineKind::Added, &p).0,
+        p.diff_add_bg
+    );
+    assert_eq!(
+        chat_diff_line_style(DiffLineKind::Removed, &p).0,
+        p.diff_del_bg
+    );
+    assert_ne!(
+        chat_diff_line_style(DiffLineKind::Added, &p).0,
+        chat_diff_line_style(DiffLineKind::Removed, &p).0,
+        "added and removed lines must be distinguishable"
+    );
+}
+
+fn chat_message_keys(text: &str, dark: bool) -> Vec<String> {
+    let mut state = State::demo_scene("empty");
+    state.timeline = hermes_protocol::Timeline::new();
+    state
+        .timeline
+        .apply_event(&hermes_protocol::GatewayEvent::new(
+            "message.complete",
+            None,
+            json!({ "text": text }),
+        ));
+    let rt = runtime_with_size(state, dark, (1240.0, 1200.0));
+    rt.elements()
+        .iter()
+        .filter_map(|element| element.key.clone())
+        .collect()
+}
+
+#[test]
+fn chat_code_block_diff_colors_changed_lines_and_keeps_plain_blocks_plain() {
+    for dark in [true, false] {
+        // A diff fence with changes gets one keyed row per line.
+        let keys = chat_message_keys(
+            "```diff\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old line\n+new line\n context\n```",
+            dark,
+        );
+        let lines = keys.iter().filter(|key| key.contains("-line-")).count();
+        assert_eq!(lines, 6, "every diff line is a row (dark={dark}): {keys:?}");
+
+        // A diff fence without +/- lines stays a plain code block: no diff rows, still copyable.
+        let keys = chat_message_keys("```diff\n context only\n more context\n```", dark);
+        assert!(
+            !keys.iter().any(|key| key.contains("-line-")),
+            "no changed lines means plain code (dark={dark}): {keys:?}"
+        );
+        assert!(keys.iter().any(|key| key.ends_with("-copy")));
+
+        // A non-diff fence with leading `+` text is not a diff.
+        let keys = chat_message_keys("```text\n+ item one\n- item two\n```", dark);
+        assert!(
+            !keys.iter().any(|key| key.contains("-line-")),
+            "only diff-labelled fences get the card (dark={dark}): {keys:?}"
+        );
+    }
+}
+
+#[test]
 fn mermaid_fences_render_native_diagrams_or_code_fallback_and_html_stays_literal() {
     for dark in [true, false] {
         let mut state = State::demo_scene("empty");

@@ -24,6 +24,8 @@ GitHub and shown inside the app are extracted from the matching version section.
   tests cover newest/multiline/Unicode/blank matching, all three accept keys, modifiers, second
   Tab, selection/IME/popup/focus/preference, undo, light/dark themes, attachments and narrow
   wrapping; the `autopredict-history` demo scene renders it.
+- Fenced `diff` and `patch` blocks in chat show added and removed lines in the theme's diff colors. Blocks with
+  no added or removed lines stay plain code.
 - The archived session preview shows tool calls and images as short placeholders, and a **Load older messages** control fetches the next older page with the gateway cursor without changing the selected session.
 - **Composer autopredict** preference (default On) in Settings → Preferences → General: On/Off
   toggle with `settings-composer-autopredict-on/off`, accessible state and settings search keywords
