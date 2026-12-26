@@ -7907,13 +7907,14 @@ fn group_room_list_sidebar_renders_rooms_empty_error_loading_and_selection() {
     assert!(rt.find("group-create-dialog").is_none());
     assert!(rt.state.group_create_error.is_none());
 
-    // Clicking a room binds its exact identity and opens the workspace placeholder; returning
-    // keeps the selected binding and row highlight.
+    // Clicking a room binds its exact identity and opens the room workspace; Back returns to
+    // the capability panel and clears the selection.
     click(&mut rt, "group-room-0");
     assert!(rt.find("groups-panel").is_some());
-    assert!(rt.find("group-room-selection").is_some());
-    assert!(rt.find("group-room-selection-title").is_some());
-    assert!(rt.find("group-room-selection-binding").is_some());
+    assert!(rt.find("group-room-workspace").is_some());
+    assert!(rt.find("group-room-title").is_some());
+    assert!(rt.find("group-room-binding").is_some());
+    assert!(rt.find("group-room-members").is_some());
     let selection = rt.state.selected_group_room.clone().expect("selected room");
     assert_eq!(selection.connection_id, "demo");
     assert_eq!(selection.profile, "default");
@@ -7924,21 +7925,18 @@ fn group_room_list_sidebar_renders_rooms_empty_error_loading_and_selection() {
         .filter_map(|element| element.text.clone())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(
-        rendered.contains("Open group chat: Release room"),
-        "{rendered}"
-    );
+    assert!(rendered.contains("Release room"), "{rendered}");
     assert!(
         rendered.contains("default · demo · demo-release"),
         "{rendered}"
     );
-    assert!(
-        rendered.contains("room workspace and transcript will appear here"),
-        "{rendered}"
-    );
+    assert!(rendered.contains("Round 2 of 3"), "{rendered}");
+    click(&mut rt, "group-room-back");
+    assert!(rt.find("groups-panel").is_some());
+    assert!(rt.find("groups-capabilities-ready").is_some());
+    assert!(rt.state.selected_group_room.is_none());
     click(&mut rt, "groups-back-to-app");
     assert!(rt.find("groups-panel").is_none());
-    assert_eq!(rt.state.selected_group_room, Some(selection));
     assert!(rt.find("group-room-0").is_some());
 
     // Empty state is explicit (no rows, no error).
@@ -8065,7 +8063,7 @@ fn group_create_dialog_validates_filters_busy_states_and_creates_in_demo() {
     click(&mut rt, "group-create-submit");
     assert!(rt.find("group-create-dialog").is_none());
     assert!(rt.find("groups-panel").is_some());
-    assert!(rt.find("group-room-selection").is_some());
+    assert!(rt.find("group-room-workspace").is_some());
     let binding = rt
         .state
         .selected_group_room
@@ -8082,14 +8080,13 @@ fn group_create_dialog_validates_filters_busy_states_and_creates_in_demo() {
         .filter_map(|element| element.text.clone())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(
-        rendered.contains("Open group chat: Release planning"),
-        "{rendered}"
-    );
+    assert!(rendered.contains("Release planning"), "{rendered}");
     assert!(
         rendered.contains(&format!("default · demo · {}", binding.room_id)),
         "{rendered}"
     );
+    click(&mut rt, "group-room-back");
+    assert!(rt.state.selected_group_room.is_none());
     click(&mut rt, "groups-back-to-app");
     assert!(rt.find("groups-panel").is_none());
     let rendered = rt
@@ -8822,4 +8819,412 @@ fn artifact_gallery_lists_previews_saves_files_and_rejects_bad_sources() {
     let light = runtime(State::demo_scene("artifacts"), false);
     assert!(light.find("right-sidebar-artifacts").is_some());
     assert!(light.find("artifact-0-preview").is_some());
+}
+
+#[test]
+fn group_room_view_workspace_renders_header_members_transcript_threads_and_composer() {
+    let mut rt = runtime(State::demo_scene("group-room"), true);
+    for key in [
+        "groups-panel",
+        "group-room-workspace",
+        "group-room-header",
+        "group-room-back",
+        "group-room-title",
+        "group-room-binding",
+        "group-room-members",
+        "group-member-hermes",
+        "group-member-reviewer",
+        "group-member-scribe",
+        "group-room-attention",
+        "group-room-cycle",
+        "group-room-transcript",
+        "group-event-1",
+        "group-event-2",
+        "group-event-3",
+        "group-event-6",
+        "group-event-7",
+        "group-event-8",
+        "group-event-9",
+        "group-event-10",
+        "group-event-11",
+        "group-event-12",
+        "group-event-3-reply",
+        "group-event-3-tools",
+        "group-handoff-3-scribe",
+        "group-composer",
+        "group-composer-input",
+        "group-composer-send",
+        "group-composer-cycle",
+        "group-composer-note",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    assert!(rt.find_by_role("log", "Transcript of Release room").is_ok());
+    let reviewer = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("group-member-reviewer"))
+        .expect("reviewer chip");
+    assert_eq!(reviewer.role, "status");
+    assert!(
+        reviewer
+            .label
+            .as_deref()
+            .unwrap_or("")
+            .contains("Reviewer: working · terminal"),
+        "{:?}",
+        reviewer.label
+    );
+    let btn = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("group-event-3-reply"))
+        .expect("reply button");
+    assert_eq!(btn.role, "button");
+    assert!(element_disabled(&rt, "group-composer-send"));
+    for action in [
+        "group-room-action-stop",
+        "group-room-action-rename",
+        "group-room-action-members",
+        "group-room-action-settings",
+        "group-room-action-disband",
+    ] {
+        assert!(rt.find(action).is_some(), "missing action `{action}`");
+    }
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for expected in [
+        "Release room",
+        "default · demo · demo-release",
+        "Hermes",
+        "queued",
+        "Reviewer",
+        "working · terminal",
+        "Scribe",
+        "failed · provider_rate_limit",
+        "1 approval waiting",
+        "Round 2 of 3",
+        "You",
+        "Please review the release notes before we ship.",
+        "Legacy Helper",
+        "Earlier review note from a member who later left.",
+        "On it — checking the checklist.",
+        "Tools: terminal ok, read_file ok",
+        "Scribe · Turn failed: provider_rate_limit",
+        "Reviewer handed off to Scribe",
+        "Assigned to Reviewer, Scribe",
+        "Legacy Helper left the group chat",
+        "Scribe joined the group chat",
+        "Work limit reached",
+        "Discussion continued",
+        "Hermes gave this to Reviewer, Scribe",
+        "Hermes · Turn deferred: The bot did not answer",
+        "Sending and attachments arrive in a later task.",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "missing `{expected}` in:{rendered}"
+        );
+    }
+
+    // Reply sets the chip, thread id and @handle prefix; New message returns to a fresh thread.
+    click(&mut rt, "group-event-3-reply");
+    assert!(rt.find("group-reply-chip").is_some());
+    assert!(rt.find("group-reply-thread").is_some());
+    assert!(rt.find("group-thread-new-message").is_some());
+    assert_eq!(
+        rt.state.group_room_composer_thread_id().as_deref(),
+        Some("thread-release")
+    );
+    assert_eq!(rt.state.group_composer_draft.text, "@reviewer ");
+    let reply = rt.state.group_reply.clone().unwrap();
+    assert_eq!(reply.author, "Reviewer");
+    assert!(element_text(&rt, "group-reply-thread").contains("3 messages"));
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("Replying to Reviewer"), "{rendered}");
+    click(&mut rt, "group-thread-new-message");
+    assert!(rt.state.group_reply.is_none());
+    assert!(rt.find("group-reply-chip").is_none());
+
+    // Reply to a user message, then cancel from the chip.
+    click(&mut rt, "group-event-1-reply");
+    assert_eq!(rt.state.group_reply.as_ref().unwrap().author, "You");
+    click(&mut rt, "group-reply-cancel");
+    assert!(rt.state.group_reply.is_none());
+    assert!(rt.find("group-reply-chip").is_none());
+
+    // Removed historical member can still be replied to in the same thread.
+    click(&mut rt, "group-event-2-reply");
+    let reply = rt.state.group_reply.clone().unwrap();
+    assert_eq!(reply.author, "Legacy Helper");
+    assert_eq!(reply.thread_id.as_deref(), Some("thread-release"));
+
+    // Light theme renders the same workspace.
+    let light = runtime(State::demo_scene("group-room"), false);
+    assert!(light.find("group-room-workspace").is_some());
+    assert!(light.find("group-room-transcript").is_some());
+    assert!(light.find("group-event-1").is_some());
+}
+
+#[test]
+fn group_room_view_workspace_renders_all_notices_unknown_events_and_state_banners() {
+    let mut state = State::demo_scene("group-room");
+    let mut feed = state.active_group_room_feed().unwrap();
+    feed.events = vec![
+    json!({
+        "seq": 1, "event_id": "cron-digest", "room_id": "demo-release",
+        "kind": "message.user",
+        "payload": {"text": "Daily repository digest"},
+        "actor": {"kind": "user", "id": "cron:daily", "display_name": "Morning digest"},
+        "created_at": 1.0
+    }),
+    json!({
+        "seq": 2, "event_id": "cancelled", "room_id": "demo-release",
+        "kind": "turn.cancelled",
+        "payload": {"member_id": "scribe", "discussion_event_id": "discuss-release"},
+        "created_at": 2.0
+    }),
+    json!({
+        "seq": 3, "event_id": "unavailable", "room_id": "demo-release",
+        "kind": "member.unavailable",
+        "payload": {"error": "prepare failed", "reason_code": "prepare_failed"},
+        "created_at": 3.0
+    }),
+    json!({
+        "seq": 4, "event_id": "stop", "room_id": "demo-release",
+        "kind": "room.stop_requested", "payload": {}, "created_at": 4.0
+    }),
+    json!({
+        "seq": 5, "event_id": "cap", "room_id": "demo-release",
+        "kind": "room.activity",
+        "payload": {"discussion_event_id": "discuss-release", "status": "bounded", "reason_code": "max_messages"},
+        "created_at": 5.0
+    }),
+    json!({
+        "seq": 6, "event_id": "settled", "room_id": "demo-release",
+        "kind": "room.activity",
+        "payload": {"discussion_event_id": "discuss-release", "status": "settled"},
+        "created_at": 6.0
+    }),
+    json!({
+        "seq": 7, "event_id": "disbanded", "room_id": "demo-release",
+        "kind": "room.disbanded", "payload": {}, "created_at": 7.0
+    }),
+    json!({
+        "seq": 8, "event_id": "lost", "room_id": "demo-release",
+        "kind": "authority.lost", "payload": {}, "created_at": 8.0
+    }),
+    json!({
+        "seq": 9, "event_id": "routed-all", "room_id": "demo-release",
+        "kind": "room.routed",
+        "payload": {"member_ids": [], "everyone": true, "fallback": false},
+        "created_at": 9.0
+    }),
+    json!({
+        "seq": 10, "event_id": "routed-fallback", "room_id": "demo-release",
+        "kind": "room.routed",
+        "payload": {"member_ids": [], "everyone": false, "fallback": true},
+        "created_at": 10.0
+    }),
+    json!({
+        "seq": 11, "event_id": "assignment-fallback", "room_id": "demo-release",
+        "kind": "room.assignment",
+        "payload": {"lead_member_id": "hermes", "member_ids": ["hermes"], "fallback": true},
+        "created_at": 11.0
+    }),
+    json!({
+        "seq": 12, "event_id": "ghost-message", "room_id": "demo-release",
+        "kind": "message.member",
+        "payload": {"text": "Ghost wrote this", "thread_id": "thread-ghost"},
+        "actor": {"kind": "member", "id": "ghost", "display_name": "Ghost"},
+        "created_at": 12.0
+    }),
+    json!({
+        "seq": 13, "event_id": "raw-transport", "room_id": "demo-release",
+        "kind": "transport.raw",
+        "payload": {"secret": "raw transport text"},
+        "created_at": 13.0
+    }),
+    json!({
+        "seq": 14, "event_id": "failed-no-code", "room_id": "demo-release",
+        "kind": "turn.failed",
+        "payload": {"member_id": "reviewer", "error": "first line boom\nsecond line hidden"},
+        "created_at": 14.0
+    }),
+    json!({
+        "seq": 15, "event_id": "deferred-queued", "room_id": "demo-release",
+        "kind": "turn.deferred",
+        "payload": {"member_id": "scribe", "reason": "queued_expired"},
+        "created_at": 15.0
+    }),
+    json!({
+        "seq": 16, "event_id": "members", "room_id": "demo-release",
+        "kind": "room.members_changed",
+        "payload": {
+            "previous_members": [
+                {"member_id": "legacy", "display_name": "Legacy Helper", "handle": "legacy"},
+                {"member_id": "hermes", "display_name": "Hermes", "handle": "hermes"}
+            ],
+            "members": [
+                {"member_id": "hermes", "display_name": "Hermes", "handle": "hermes"},
+                {"member_id": "reviewer", "display_name": "Reviewer", "handle": "reviewer"}
+            ]
+        },
+        "created_at": 16.0
+    }),
+]
+.into_iter()
+.map(|value| serde_json::from_value::<hermes_protocol::GroupLogEvent>(value).unwrap())
+.collect();
+    if let Some(snapshot) = feed.snapshot.as_mut() {
+        snapshot.driver_status = None;
+        snapshot.room.disbanded_at = Some(99.0);
+    }
+    state.seed_group_room_feed_for_test(feed);
+    let rt = runtime(state, true);
+    for key in [
+        "group-event-1-badge",
+        "group-event-2-notice",
+        "group-event-3-notice",
+        "group-event-4-notice",
+        "group-event-5-notice",
+        "group-event-6-notice",
+        "group-event-7-notice",
+        "group-event-8-notice",
+        "group-event-9-routed",
+        "group-event-10-routed",
+        "group-event-11-assignment",
+        "group-event-12-author",
+        "group-event-12-text",
+        "group-event-15-notice",
+        "group-event-16-removed-legacy",
+        "group-event-16-added-reviewer",
+        "group-room-driver-unavailable",
+        "group-room-disbanded",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    assert!(
+        rt.find("group-event-13").is_none(),
+        "unknown transport event must not render a row"
+    );
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for expected in [
+        "Morning digest",
+        "Scheduled",
+        "Daily repository digest",
+        "Scribe · Turn cancelled",
+        "Member unavailable: prepare failed",
+        "Stop requested",
+        "Message limit reached",
+        "Discussion settled",
+        "This group chat was disbanded",
+        "Room authority was lost",
+        "Everyone was asked",
+        "Routing fell back to everyone",
+        "Hermes fell back to everyone",
+        "Ghost",
+        "Ghost wrote this",
+        "Reviewer · Turn failed: first line boom",
+        "Scribe · Turn deferred: queued_expired",
+        "Legacy Helper left the group chat",
+        "Reviewer joined the group chat",
+        "Group chat driver is unavailable on this gateway.",
+        "This group chat was disbanded.",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "missing `{expected}` in:{rendered}"
+        );
+    }
+    assert!(!rendered.contains("raw transport text"), "{rendered}");
+    assert!(!rendered.contains("second line hidden"), "{rendered}");
+
+    // Error state keeps the last good transcript, shows static timeout text + Refresh; Refresh clears it.
+    let mut rt = runtime(State::demo_scene("group-room-error"), true);
+    assert!(rt.find("group-room-read-error").is_some());
+    assert!(rt.find("group-room-refresh").is_some());
+    assert!(rt.find("group-event-1").is_some());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("bot's computer"), "{rendered}");
+    click(&mut rt, "group-room-refresh");
+    assert!(rt.find("group-room-read-error").is_none());
+    assert!(rt.find("group-event-1").is_some());
+
+    // Empty and loading states are explicit and distinct.
+    let empty = runtime(State::demo_scene("group-room-empty"), true);
+    assert!(empty.find("group-room-empty").is_some());
+    assert!(empty.find("group-room-loading").is_none());
+    assert!(empty.find("group-event-1").is_none());
+    assert!(empty.find("group-room-read-error").is_none());
+    let loading = runtime(State::demo_scene("group-room-loading"), true);
+    assert!(loading.find("group-room-loading").is_some());
+    assert!(loading.find("group-room-empty").is_none());
+
+    // Stop requested remains visible until the gateway confirms no work remains.
+    let mut stop = State::demo_scene("group-room");
+    let mut feed = stop.active_group_room_feed().unwrap();
+    if let Some(driver) = feed
+        .snapshot
+        .as_mut()
+        .and_then(|snapshot| snapshot.driver_status.as_mut())
+    {
+        driver.counts.insert("stopping".to_owned(), 1);
+    }
+    stop.seed_group_room_feed_for_test(feed);
+    let rt = runtime(stop, true);
+    assert!(rt.find("group-composer-stop-requested").is_some());
+}
+
+#[test]
+fn group_room_view_workspace_gates_header_actions_by_confirmed_methods() {
+    let mut state = State::demo_scene("group-room");
+    let assessment = hermes_protocol::assess_group_capabilities(&json!({
+        "protocol_version": 2,
+        "driver": true,
+        "persistent_process": true,
+        "authority_gateway_id": "install:demo",
+        "features": ["room_identity", "monotonic_log"],
+        "methods": ["groups.capabilities", "groups.list", "groups.state", "groups.log"],
+        "max_log_limit": 500,
+        "seatable_profiles": ["default"]
+    }));
+    state.seed_group_capabilities_status_for_test(crate::state::GroupCapabilitiesStatus::Ready(
+        assessment,
+    ));
+    let rt = runtime(state, true);
+    assert!(rt.find("group-room-workspace").is_some());
+    for action in [
+        "group-room-action-stop",
+        "group-room-action-rename",
+        "group-room-action-members",
+        "group-room-action-settings",
+        "group-room-action-disband",
+    ] {
+        assert!(
+            rt.find(action).is_none(),
+            "ungated group action `{action}` was shown"
+        );
+    }
+    assert!(rt.find("group-composer-send").is_some());
+    assert!(element_disabled(&rt, "group-composer-send"));
 }

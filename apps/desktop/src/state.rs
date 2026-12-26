@@ -44,8 +44,9 @@ use hermes_protocol::{
     DEFAULT_LOGIN_TIMEOUT, DetachedHold, Endpoint, Entry, FileAttachResult, GROUPS_CAPABILITIES,
     GROUPS_CREATE, GROUPS_LIST, GROUPS_LOG, GROUPS_STATE, GatewayClient, GatewayEvent,
     GroupCapabilitiesAssessment, GroupDriverStatus, GroupExecutionMode, GroupListPage,
-    GroupLogEvent, GroupLogPage, GroupMethods, GroupRoom, GroupRoomMemberInput, GroupRoomResult,
-    GroupState, GroupTombstone, GroupUnavailableReason, GroupsChangedRouter, LocalGroupMemberSeed,
+    GroupLogEvent, GroupLogPage, GroupMemberActivity, GroupMemberStatus, GroupMethods, GroupRoom,
+    GroupRoomCycle, GroupRoomHandoff, GroupRoomMemberInput, GroupRoomResult, GroupState,
+    GroupTombstone, GroupUnavailableReason, GroupsChangedRouter, LocalGroupMemberSeed,
     LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt, ModelOptionsResult,
     ModelProvider, Notice, OpenRequestEntry, OperationAction, OperationalModule, PaginatedSessions,
     ProfileModelPin, ProfileRow, ProfilesConfigureResult, ProfilesCreateResult,
@@ -63,8 +64,9 @@ use hermes_protocol::{
     SupervisionPolicy, Timeline, ToolsetEntry, assess_group_capabilities, base64_data_url,
     build_local_group_roster, classify_group_capabilities_protocol_error, decode_data_url,
     encode_base64, encode_path_segment, flatten_project_sessions, group_log_page_after,
-    group_log_should_reset, groups_capabilities_params, groups_create_params, groups_list_params,
-    groups_log_params, groups_state_params, import_hermes_session_with_headers,
+    group_log_should_reset, group_member_outcomes, group_member_status, group_room_cycle,
+    group_room_handoffs, group_stop_confirmed, groups_capabilities_params, groups_create_params,
+    groups_list_params, groups_log_params, groups_state_params, import_hermes_session_with_headers,
     is_supported_server_request, normalize_remote_headers, oauth_session_from_tokens_with_headers,
     probe_remote_auth_with_headers, read_gateway_media_for, request_operation, resolve_target,
     sign_in_remote_with_provider_with_headers, start_native_login,
@@ -1811,6 +1813,16 @@ pub struct GroupRoomRead {
     pub reset: bool,
 }
 
+/// The message/thread a room composer is replying to. `thread_id` is the composer's
+/// `thread_id` while set; clearing the reply returns to a new discussion (no thread).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRoomReply {
+    pub member_id: Option<String>,
+    pub author: String,
+    pub quote: String,
+    pub thread_id: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GroupRoomReadFlight {
     token: u64,
@@ -2328,6 +2340,9 @@ pub struct State {
     group_create_seq: u64,
     group_create_blocked_after_retry_refusal: bool,
     pub group_room_owners: Vec<GroupRoomOwnerRecord>,
+    /// Group room composer skeleton draft and reply chip/thread selection.
+    pub group_composer_draft: TextEdit,
+    pub group_reply: Option<GroupRoomReply>,
     /// Source path and matched-motion id of the image open in the full-window preview overlay.
     pub image_viewer: Option<ImageViewer>,
     pub diagram_viewer: Option<DiagramViewer>,
@@ -3317,6 +3332,8 @@ impl State {
             group_create_seq: 0,
             group_create_blocked_after_retry_refusal: false,
             group_room_owners: Vec::new(),
+            group_composer_draft: TextEdit::new(""),
+            group_reply: None,
             image_viewer: None,
             diagram_viewer: None,
             last_event_seq: None,
@@ -10520,6 +10537,12 @@ impl State {
     }
 
     #[allow(dead_code)]
+    #[cfg(test)]
+    pub(crate) fn seed_group_room_feed_for_test(&mut self, feed: GroupRoomFeed) {
+        self.group_room_feeds.insert(feed.binding.clone(), feed);
+    }
+
+    #[allow(dead_code)]
     pub fn group_rooms_for_route(
         &self,
         route: &GroupCapabilitiesRoute,
@@ -10586,6 +10609,10 @@ impl State {
             return;
         }
         let binding = GroupRoomBinding::from_route(&route, room_id);
+        if self.selected_group_room.as_ref() != Some(&binding) {
+            self.group_reply = None;
+            self.group_composer_draft = TextEdit::new("");
+        }
         self.group_room_feeds
             .entry(binding.clone())
             .or_insert_with(|| GroupRoomFeed::new(binding.clone()));
@@ -11467,16 +11494,20 @@ impl State {
                 .group_room_feeds
                 .entry(binding.clone())
                 .or_insert_with(|| GroupRoomFeed::new(binding.clone()));
-            if let Some(room) = room
-                && feed.snapshot.is_none()
-            {
-                feed.epoch = Some(room.authority_epoch);
-                feed.snapshot = Some(GroupState {
-                    room,
-                    ..GroupState::default()
-                });
+            if feed.snapshot.is_none() {
+                if binding.room_id == "demo-release" {
+                    *feed = demo_group_room_feed(&binding);
+                } else if binding.room_id == "demo-research" {
+                    *feed = demo_group_room_empty_feed(&binding);
+                } else if let Some(room) = room {
+                    feed.epoch = Some(room.authority_epoch);
+                    feed.snapshot = Some(GroupState {
+                        room,
+                        ..GroupState::default()
+                    });
+                    feed.loaded = true;
+                }
             }
-            feed.loaded = true;
             feed.loading = false;
             feed.error = None;
             return;
@@ -11673,6 +11704,356 @@ impl State {
         {
             feed.loading = false;
         }
+    }
+
+    /// Leave the room workspace and return to the group chat capability panel.
+    pub fn close_group_room_workspace(&mut self) {
+        self.selected_group_room = None;
+        self.group_reply = None;
+        self.group_composer_draft = TextEdit::new("");
+        self.cancel_group_room_feed_reads();
+    }
+
+    /// Members to attribute history to: historical `room.members_changed.previous_members`
+    /// first, then the current `groups.state` roster (which wins on the same member id).
+    pub fn group_room_roster(&self) -> Vec<hermes_protocol::GroupRoomMember> {
+        let Some(feed) = self.active_group_room_feed() else {
+            return Vec::new();
+        };
+        let mut roster: Vec<hermes_protocol::GroupRoomMember> = Vec::new();
+        let mut index: HashMap<String, usize> = HashMap::new();
+        let mut push = |member: hermes_protocol::GroupRoomMember| {
+            if member.member_id.trim().is_empty() {
+                return;
+            }
+            if let Some(existing) = index.get(&member.member_id).copied() {
+                roster[existing] = member;
+            } else {
+                index.insert(member.member_id.clone(), roster.len());
+                roster.push(member);
+            }
+        };
+        for event in &feed.events {
+            if event.kind != "room.members_changed" {
+                continue;
+            }
+            if let Some(previous) = event
+                .payload
+                .get("previous_members")
+                .and_then(Value::as_array)
+            {
+                for value in previous {
+                    if let Ok(member) =
+                        serde_json::from_value::<hermes_protocol::GroupRoomMember>(value.clone())
+                    {
+                        push(member);
+                    }
+                }
+            }
+        }
+        if let Some(room) = feed.room() {
+            for member in &room.members {
+                push(member.clone());
+            }
+        }
+        roster
+    }
+
+    /// The selected room's current members (for the live header chips).
+    #[allow(dead_code)]
+    pub fn group_room_current_members(&self) -> Vec<hermes_protocol::GroupRoomMember> {
+        self.active_group_room_feed()
+            .and_then(|feed| feed.room().cloned())
+            .map(|room| room.members)
+            .unwrap_or_default()
+    }
+
+    pub fn group_room_member_statuses(&self) -> HashMap<String, GroupMemberStatus> {
+        let Some(feed) = self.active_group_room_feed() else {
+            return HashMap::new();
+        };
+        let outcomes = group_member_outcomes(&feed.events);
+        let activity = feed
+            .driver_status()
+            .map(|driver| driver.member_activity.as_slice())
+            .unwrap_or(&[]);
+        let mut statuses = HashMap::new();
+        for member in self.group_room_roster() {
+            let status = group_member_status(&member.member_id, activity, &outcomes);
+            statuses.insert(member.member_id, status);
+        }
+        statuses
+    }
+
+    pub fn group_room_cycle(&self) -> Option<GroupRoomCycle> {
+        let feed = self.active_group_room_feed()?;
+        let driver = feed.driver_status();
+        let focus = self
+            .group_reply
+            .as_ref()
+            .and_then(|reply| reply.thread_id.clone())
+            .or_else(|| hermes_protocol::group_focus_thread(&feed.events, None));
+        let activity = driver
+            .map(|driver| driver.member_activity.as_slice())
+            .unwrap_or(&[]);
+        group_room_cycle(
+            &feed.events,
+            activity,
+            driver.and_then(|driver| driver.max_rounds),
+            focus.as_deref(),
+            group_stop_confirmed(driver),
+        )
+    }
+
+    pub fn group_room_working(&self) -> bool {
+        let Some(feed) = self.active_group_room_feed() else {
+            return false;
+        };
+        feed.driver_status()
+            .is_some_and(|driver| driver.working || !driver.member_activity.is_empty())
+    }
+
+    /// Human-readable "what is this room waiting on" summary (blocked/approvals/other actions).
+    pub fn group_room_attention(&self) -> Vec<String> {
+        let Some(feed) = self.active_group_room_feed() else {
+            return Vec::new();
+        };
+        let Some(driver) = feed.driver_status() else {
+            return Vec::new();
+        };
+        let mut parts = Vec::new();
+        let stopping = driver.counts.get("stopping").copied().unwrap_or(0);
+        let indeterminate = driver.counts.get("indeterminate").copied().unwrap_or(0);
+        if driver.blocked && (indeterminate > 0 || stopping == 0) {
+            parts.push("Blocked".to_owned());
+        }
+        let approvals = driver
+            .pending_actions
+            .iter()
+            .filter(|action| action.kind == hermes_protocol::GroupPendingActionKind::Approval)
+            .count();
+        if approvals > 0 {
+            parts.push(format!(
+                "{approvals} approval{} waiting",
+                if approvals == 1 { "" } else { "s" }
+            ));
+        }
+        if driver.pending_actions.len() > approvals {
+            let other = driver.pending_actions.len() - approvals;
+            parts.push(format!(
+                "{other} pending action{}",
+                if other == 1 { "" } else { "s" }
+            ));
+        }
+        parts
+    }
+
+    pub fn group_room_stop_requested(&self) -> bool {
+        let Some(feed) = self.active_group_room_feed() else {
+            return false;
+        };
+        let driver = feed.driver_status();
+        let stopping = driver
+            .and_then(|driver| driver.counts.get("stopping"))
+            .copied()
+            .unwrap_or(0);
+        stopping > 0 && !group_stop_confirmed(driver)
+    }
+
+    pub fn group_room_handoffs(&self) -> Vec<GroupRoomHandoff> {
+        let Some(feed) = self.active_group_room_feed() else {
+            return Vec::new();
+        };
+        group_room_handoffs(&feed.events, &self.group_room_roster())
+    }
+
+    fn group_room_author_and_member(
+        &self,
+        event: &GroupLogEvent,
+        roster: &[hermes_protocol::GroupRoomMember],
+    ) -> (String, Option<String>, Option<String>) {
+        let is_message = matches!(
+            event.kind.as_str(),
+            "message" | "message.user" | "message.member"
+        );
+        let is_scheduled = event.kind == "message.user"
+            && (event.actor.id.starts_with("cron:") || event.actor.id.starts_with("cron-notice:"));
+        let is_own = event.kind == "message.user"
+            && !is_scheduled
+            && (event.actor.kind == "user" || event.actor.id.is_empty());
+        let member_id = if is_message {
+            if event.actor.kind == "member" && !event.actor.id.is_empty() {
+                Some(event.actor.id.clone())
+            } else {
+                None
+            }
+        } else {
+            let id = event
+                .payload
+                .get("member_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            (!id.is_empty()).then(|| id.to_owned())
+        };
+        let member = member_id
+            .as_deref()
+            .and_then(|id| roster.iter().find(|member| member.member_id == id));
+        let handle = member
+            .map(|member| member.handle.clone())
+            .filter(|handle| !handle.trim().is_empty());
+        let author = if is_own {
+            "You".to_owned()
+        } else if is_scheduled {
+            if !event.actor.display_name.trim().is_empty() {
+                event.actor.display_name.clone()
+            } else {
+                "Scheduled".to_owned()
+            }
+        } else if is_message && !event.actor.display_name.trim().is_empty() {
+            event.actor.display_name.clone()
+        } else if let Some(member) = member {
+            if !member.display_name.trim().is_empty() {
+                member.display_name.clone()
+            } else if !member.handle.trim().is_empty() {
+                member.handle.clone()
+            } else {
+                member.member_id.clone()
+            }
+        } else if is_message && !event.actor.id.trim().is_empty() {
+            event.actor.id.clone()
+        } else {
+            member_id.clone().unwrap_or_default()
+        };
+        (author, handle, member_id)
+    }
+
+    /// Reply to a room message/event: sets the reply chip, its thread id (when the event has
+    /// one) and prefixes the composer with the active member's `@handle`.
+    pub fn reply_to_group_event(&mut self, seq: i64) -> bool {
+        let Some(feed) = self.active_group_room_feed() else {
+            return false;
+        };
+        let Some(event) = feed.events.iter().find(|event| event.seq == seq).cloned() else {
+            return false;
+        };
+        let text = {
+            let text = event
+                .payload
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if !text.is_empty() {
+                text
+            } else {
+                event
+                    .payload
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+            }
+        };
+        let quote = text
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or_default();
+        if quote.is_empty() {
+            return false;
+        }
+        let roster = self.group_room_roster();
+        let (author, _, member_id) = self.group_room_author_and_member(&event, &roster);
+        let thread_id = event
+            .payload
+            .get("thread_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|thread| !thread.is_empty())
+            .map(str::to_owned);
+        if let Some(member_id) = member_id.as_deref()
+            && let Some(member) = feed.room().and_then(|room| {
+                room.members
+                    .iter()
+                    .find(|member| member.member_id == member_id)
+            })
+            && !member.handle.trim().is_empty()
+        {
+            let tag = format!("@{}", member.handle.trim());
+            if !self
+                .group_composer_draft
+                .text
+                .trim_start()
+                .starts_with(&tag)
+            {
+                let existing = self.group_composer_draft.text.trim();
+                let next = if existing.is_empty() {
+                    format!("{tag} ")
+                } else {
+                    format!("{tag} {existing}")
+                };
+                self.group_composer_draft.replace_text(next);
+            }
+        }
+        self.group_reply = Some(GroupRoomReply {
+            member_id,
+            author: author.trim().to_owned(),
+            quote: clip(quote, 160),
+            thread_id,
+        });
+        true
+    }
+
+    pub fn clear_group_room_reply(&mut self) {
+        self.group_reply = None;
+    }
+
+    /// Return the composer to a fresh message (no reply chip / thread), keeping any draft text.
+    pub fn focus_group_room_new_message(&mut self) -> bool {
+        let had_reply = self.group_reply.is_some();
+        self.group_reply = None;
+        had_reply
+    }
+
+    #[allow(dead_code)]
+    pub fn group_room_composer_thread_id(&self) -> Option<String> {
+        self.group_reply
+            .as_ref()
+            .and_then(|reply| reply.thread_id.clone())
+    }
+
+    /// The thread the room is currently read in: the reply thread when composing a reply, else
+    /// the newest user message's thread (and `None` when the room has no user message).
+    #[allow(dead_code)]
+    pub fn group_room_focus_thread(&self) -> Option<String> {
+        if let Some(thread) = self.group_room_composer_thread_id() {
+            return Some(thread);
+        }
+        self.active_group_room_feed()
+            .and_then(|feed| hermes_protocol::group_focus_thread(&feed.events, None))
+    }
+
+    pub fn group_room_thread_message_count(&self, thread_id: &str) -> usize {
+        self.active_group_room_feed()
+            .map(|feed| {
+                feed.events
+                    .iter()
+                    .filter(|event| {
+                        matches!(
+                            event.kind.as_str(),
+                            "message" | "message.user" | "message.member"
+                        ) && event.payload.get("thread_id").and_then(Value::as_str)
+                            == Some(thread_id)
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn group_room_disbanded(&self) -> bool {
+        self.active_group_room_feed()
+            .and_then(|feed| feed.room().cloned())
+            .and_then(|room| room.disbanded_at)
+            .is_some_and(f64::is_finite)
     }
 
     pub fn attachments_ready(&self) -> bool {
@@ -22016,7 +22397,8 @@ impl State {
     pub fn demo_scene(name: &str) -> Self {
         let mut state = Self::new(Endpoint::default(), None);
         state.demo = true;
-        state.appearance = Some(name != "light" && name != "palette-light");
+        state.appearance =
+            Some(name != "light" && name != "palette-light" && name != "group-room-light");
         state.phase = Phase::Ready;
         state.host = "demo fixtures".to_owned();
         state.auto_selected = true;
@@ -22420,7 +22802,7 @@ impl State {
         if name == "groups-sidebar-error" {
             state.title = "Group chats error demo".to_owned();
             state.group_rooms.insert(
-                demo_group_route,
+                demo_group_route.clone(),
                 GroupRoomListState {
                     rooms: demo_group_rooms(),
                     loading: false,
@@ -22428,6 +22810,38 @@ impl State {
                     error: Some(GROUP_ROOMS_ERROR_GENERIC.to_owned()),
                 },
             );
+        }
+        if matches!(
+            name,
+            "group-room"
+                | "group-room-light"
+                | "group-room-empty"
+                | "group-room-error"
+                | "group-room-loading"
+        ) {
+            state.title = "Group chat workspace demo".to_owned();
+            state.groups_open = true;
+            let room_id = if name == "group-room-empty" {
+                "demo-research"
+            } else {
+                "demo-release"
+            };
+            let binding = GroupRoomBinding::from_route(&demo_group_route, room_id);
+            let feed = if name == "group-room-loading" {
+                let mut feed = GroupRoomFeed::new(binding.clone());
+                feed.loading = true;
+                feed
+            } else if name == "group-room-empty" {
+                demo_group_room_empty_feed(&binding)
+            } else {
+                let mut feed = demo_group_room_feed(&binding);
+                if name == "group-room-error" {
+                    feed.error = Some(GROUP_ROOM_READ_TIMEOUT_MESSAGE.to_owned());
+                }
+                feed
+            };
+            state.group_room_feeds.insert(binding.clone(), feed);
+            state.selected_group_room = Some(binding);
         }
         if name == "groups-create" {
             state.title = "New group chat demo".to_owned();
@@ -24324,6 +24738,206 @@ pub fn demo_group_rooms() -> Vec<GroupRoom> {
             latest_seq: Some(4),
         },
     ]
+}
+
+fn demo_group_event(value: Value) -> GroupLogEvent {
+    serde_json::from_value(value).expect("demo group log event")
+}
+
+fn demo_group_room_feed(binding: &GroupRoomBinding) -> GroupRoomFeed {
+    let now = unix_now();
+    let mut room = demo_group_rooms()
+        .into_iter()
+        .find(|room| room.room_id == binding.room_id)
+        .unwrap_or_else(|| {
+            demo_group_rooms()
+                .into_iter()
+                .next()
+                .expect("demo group room")
+        });
+    room.latest_seq = Some(12);
+    let events = vec![
+        demo_group_event(json!({
+            "seq": 1, "event_id": "discuss-release", "room_id": "demo-release",
+            "kind": "message.user",
+            "payload": {"text": "Please review the release notes before we ship.", "thread_id": "thread-release"},
+            "actor": {"kind": "user", "id": "desktop", "display_name": "", "profile": "", "connection_id": ""},
+            "created_at": now - 240.0
+        })),
+        demo_group_event(json!({
+            "seq": 2, "event_id": "legacy-note", "room_id": "demo-release",
+            "kind": "message.member",
+            "payload": {"text": "Earlier review note from a member who later left.", "thread_id": "thread-release", "discussion_event_id": "discuss-release"},
+            "actor": {"kind": "member", "id": "legacy", "display_name": "Legacy Helper"},
+            "created_at": now - 220.0
+        })),
+        demo_group_event(json!({
+            "seq": 3, "event_id": "reply-review", "room_id": "demo-release",
+            "kind": "message.member",
+            "payload": {"text": "On it — checking the checklist.\n@scribe please add a summary.", "thread_id": "thread-release", "discussion_event_id": "discuss-release"},
+            "actor": {"kind": "member", "id": "reviewer", "display_name": "Reviewer"},
+            "created_at": now - 180.0
+        })),
+        demo_group_event(json!({
+            "seq": 4, "event_id": "tools-review", "room_id": "demo-release",
+            "kind": "turn.tools",
+            "payload": {"message_event_id": "reply-review", "tools": [
+                {"name": "terminal", "ok": true, "summary": "cargo test"},
+                {"name": "read_file", "ok": true, "summary": "CHANGELOG.md"}
+            ]},
+            "created_at": now - 175.0
+        })),
+        demo_group_event(json!({
+            "seq": 5, "event_id": "turn-review", "room_id": "demo-release",
+            "kind": "turn.settled",
+            "payload": {"member_id": "reviewer", "discussion_event_id": "discuss-release", "thread_id": "thread-release", "round_index": 0, "passed": true},
+            "created_at": now - 170.0
+        })),
+        demo_group_event(json!({
+            "seq": 6, "event_id": "turn-scribe", "room_id": "demo-release",
+            "kind": "turn.failed",
+            "payload": {"member_id": "scribe", "discussion_event_id": "discuss-release", "thread_id": "thread-release", "round_index": 0, "reason_code": "provider_rate_limit", "error": "Provider rate limited the request\nretry later"},
+            "created_at": now - 165.0
+        })),
+        demo_group_event(json!({
+            "seq": 7, "event_id": "routed-release", "room_id": "demo-release",
+            "kind": "room.routed",
+            "payload": {"discussion_event_id": "discuss-release", "thread_id": "thread-release", "member_ids": ["reviewer", "scribe"], "everyone": false, "fallback": false},
+            "created_at": now - 160.0
+        })),
+        demo_group_event(json!({
+            "seq": 8, "event_id": "members-release", "room_id": "demo-release",
+            "kind": "room.members_changed",
+            "payload": {
+                "previous_members": [
+                    {"member_id": "legacy", "profile": "default", "handle": "legacy", "display_name": "Legacy Helper"},
+                    {"member_id": "hermes", "profile": "default", "handle": "hermes", "display_name": "Hermes"},
+                    {"member_id": "reviewer", "profile": "default", "handle": "reviewer", "display_name": "Reviewer"}
+                ],
+                "members": room.members.clone()
+            },
+            "created_at": now - 150.0
+        })),
+        demo_group_event(json!({
+            "seq": 9, "event_id": "bounded-release", "room_id": "demo-release",
+            "kind": "room.activity",
+            "payload": {"discussion_event_id": "discuss-release", "thread_id": "thread-release", "status": "bounded", "reason_code": "max_rounds"},
+            "created_at": now - 140.0
+        })),
+        demo_group_event(json!({
+            "seq": 10, "event_id": "continued-release", "room_id": "demo-release",
+            "kind": "room.continued",
+            "payload": {"discussion_event_id": "discuss-release", "thread_id": "thread-release", "grant": 1},
+            "created_at": now - 130.0
+        })),
+        demo_group_event(json!({
+            "seq": 11, "event_id": "assignment-release", "room_id": "demo-release",
+            "kind": "room.assignment",
+            "payload": {"discussion_event_id": "discuss-release", "thread_id": "thread-release", "lead_member_id": "hermes", "member_ids": ["reviewer", "scribe"], "fallback": false},
+            "created_at": now - 120.0
+        })),
+        demo_group_event(json!({
+            "seq": 12, "event_id": "deferred-hermes", "room_id": "demo-release",
+            "kind": "turn.deferred",
+            "payload": {"member_id": "hermes", "discussion_event_id": "discuss-release", "thread_id": "thread-release", "round_index": 0, "reason": "member_unavailable"},
+            "created_at": now - 110.0
+        })),
+    ];
+    let driver = GroupDriverStatus {
+        running: true,
+        working: true,
+        blocked: false,
+        counts: HashMap::from([("running".to_owned(), 1), ("queued".to_owned(), 1)]),
+        pending_actions: vec![hermes_protocol::GroupPendingAction {
+            kind: hermes_protocol::GroupPendingActionKind::Approval,
+            member_id: "reviewer".to_owned(),
+            task_id: "task-release".to_owned(),
+            execution_generation: 1,
+            request_id: Some("request-release".to_owned()),
+            approval: Some(hermes_protocol::GroupApprovalPreview {
+                request_id: Some("request-release".to_owned()),
+                prompt_id: None,
+                command: Some("cargo test --workspace".to_owned()),
+                description: Some("Run the release check suite.".to_owned()),
+                choices: vec!["once".to_owned(), "deny".to_owned()],
+            }),
+        }],
+        member_activity: vec![
+            GroupMemberActivity {
+                member_id: "reviewer".to_owned(),
+                status: "running".to_owned(),
+                thread_id: Some("thread-release".to_owned()),
+                round_index: Some(1),
+                started_at: Some(now - 45.0),
+                tool: Some("terminal".to_owned()),
+                progress_at: Some(now - 5.0),
+            },
+            GroupMemberActivity {
+                member_id: "hermes".to_owned(),
+                status: "queued".to_owned(),
+                thread_id: Some("thread-release".to_owned()),
+                round_index: Some(1),
+                ..GroupMemberActivity::default()
+            },
+        ],
+        last_error: None,
+        max_rounds: Some(3),
+        max_continues: Some(2),
+        routing_modes: Some(vec![
+            "everyone".to_owned(),
+            "lead".to_owned(),
+            "auto".to_owned(),
+        ]),
+        peer_routes: Vec::new(),
+    };
+    GroupRoomFeed {
+        binding: binding.clone(),
+        epoch: Some(room.authority_epoch),
+        snapshot: Some(GroupState {
+            room,
+            context: Some(hermes_protocol::GroupContext {
+                purpose: "Release reviews".to_owned(),
+                notes: String::new(),
+                routing: hermes_protocol::GroupRouting::default(),
+                lead_member_id: "hermes".to_owned(),
+            }),
+            driver_status: Some(driver),
+            change_events: Some(true),
+        }),
+        events,
+        loaded: true,
+        loading: false,
+        error: None,
+        change_events: true,
+    }
+}
+
+fn demo_group_room_empty_feed(binding: &GroupRoomBinding) -> GroupRoomFeed {
+    let mut room = demo_group_rooms()
+        .into_iter()
+        .find(|room| room.room_id == binding.room_id)
+        .unwrap_or_else(|| {
+            demo_group_rooms()
+                .into_iter()
+                .next()
+                .expect("demo group room")
+        });
+    room.latest_seq = Some(0);
+    GroupRoomFeed {
+        binding: binding.clone(),
+        epoch: Some(room.authority_epoch),
+        snapshot: Some(GroupState {
+            room,
+            context: None,
+            driver_status: Some(GroupDriverStatus::default()),
+            change_events: Some(true),
+        }),
+        events: Vec::new(),
+        loaded: true,
+        loading: false,
+        error: None,
+        change_events: true,
+    }
 }
 
 pub fn demo_sessions() -> Vec<SessionRow> {
@@ -37412,5 +38026,165 @@ mod tests {
         drop(rt);
         connection.join();
         server.await.expect("mock gateway");
+    }
+
+    #[test]
+    fn group_room_view_derives_member_statuses_cycle_attention_and_thread_replies() {
+        let mut state = State::demo_scene("group-room");
+        let feed = state.active_group_room_feed().expect("demo room feed");
+        assert!(feed.loaded && feed.events.len() >= 10);
+        let statuses = state.group_room_member_statuses();
+        assert!(matches!(
+            statuses.get("reviewer"),
+            Some(GroupMemberStatus::Working { tool: Some(tool), .. }) if tool == "terminal"
+        ));
+        assert_eq!(statuses.get("hermes"), Some(&GroupMemberStatus::Queued));
+        assert!(matches!(
+            statuses.get("scribe"),
+            Some(GroupMemberStatus::Failed { reason: Some(reason), .. }) if reason == "provider_rate_limit"
+        ));
+        assert_eq!(state.group_room_attention(), vec!["1 approval waiting"]);
+        assert!(state.group_room_working());
+        assert_eq!(
+            state.group_room_cycle(),
+            Some(GroupRoomCycle::Working {
+                round: 2,
+                max_rounds: Some(3),
+                members: vec!["reviewer".to_owned()],
+            })
+        );
+        let handoffs = state.group_room_handoffs();
+        assert!(handoffs.iter().any(|handoff| handoff.after_seq == 3
+            && handoff.from == "reviewer"
+            && handoff.to == "scribe"));
+        assert_eq!(
+            state.group_room_focus_thread().as_deref(),
+            Some("thread-release")
+        );
+        assert_eq!(state.group_room_thread_message_count("thread-release"), 3);
+        // Historical members stay attributable after being removed from the current roster.
+        let roster = state.group_room_roster();
+        assert!(
+            roster.iter().any(
+                |member| member.member_id == "legacy" && member.display_name == "Legacy Helper"
+            )
+        );
+        assert!(
+            state
+                .group_room_current_members()
+                .iter()
+                .all(|member| member.member_id != "legacy")
+        );
+
+        // Reply to a user message: chip + thread, no member mention prefix.
+        assert!(state.reply_to_group_event(1));
+        let reply = state.group_reply.clone().expect("reply chip");
+        assert_eq!(reply.author, "You");
+        assert_eq!(reply.member_id, None);
+        assert_eq!(
+            reply.quote,
+            "Please review the release notes before we ship."
+        );
+        assert_eq!(reply.thread_id.as_deref(), Some("thread-release"));
+        assert_eq!(
+            state.group_room_composer_thread_id().as_deref(),
+            Some("thread-release")
+        );
+        assert_eq!(state.group_composer_draft.text, "");
+
+        // Reply to a current member prefixes their @handle once; repeated replies do not duplicate.
+        assert!(state.reply_to_group_event(3));
+        let reply = state.group_reply.clone().unwrap();
+        assert_eq!(reply.author, "Reviewer");
+        assert_eq!(reply.member_id.as_deref(), Some("reviewer"));
+        assert_eq!(reply.quote, "On it — checking the checklist.");
+        assert_eq!(reply.thread_id.as_deref(), Some("thread-release"));
+        assert_eq!(state.group_composer_draft.text, "@reviewer ");
+        assert!(state.reply_to_group_event(3));
+        assert_eq!(state.group_composer_draft.text, "@reviewer ");
+
+        // Returning to a new message clears the thread but keeps the draft and newest discussion focus.
+        state
+            .group_composer_draft
+            .replace_text("@reviewer Please summarize next steps");
+        assert!(state.focus_group_room_new_message());
+        assert!(state.group_reply.is_none());
+        assert_eq!(state.group_room_composer_thread_id(), None);
+        assert_eq!(
+            state.group_room_focus_thread().as_deref(),
+            Some("thread-release")
+        );
+        assert_eq!(
+            state.group_composer_draft.text,
+            "@reviewer Please summarize next steps"
+        );
+
+        // Replying to a removed member still continues the same thread without minting a new mention.
+        state.group_composer_draft.replace_text("");
+        assert!(state.reply_to_group_event(2));
+        let reply = state.group_reply.clone().unwrap();
+        assert_eq!(reply.author, "Legacy Helper");
+        assert_eq!(reply.member_id.as_deref(), Some("legacy"));
+        assert_eq!(reply.thread_id.as_deref(), Some("thread-release"));
+        assert_eq!(state.group_composer_draft.text, "");
+        state.clear_group_room_reply();
+        assert!(state.group_reply.is_none());
+
+        // Stop requested only shows while the gateway still reports stopping work; a stopped task
+        // settling is not reported as "blocked".
+        let mut feed = state.active_group_room_feed().unwrap();
+        let driver = feed
+            .snapshot
+            .as_mut()
+            .and_then(|snapshot| snapshot.driver_status.as_mut())
+            .expect("driver");
+        driver.blocked = true;
+        driver.counts.insert("stopping".to_owned(), 1);
+        state.seed_group_room_feed_for_test(feed.clone());
+        assert!(state.group_room_stop_requested());
+        assert_eq!(state.group_room_attention(), vec!["1 approval waiting"]);
+        driver_blocked_indeterminate(&mut feed);
+        state.seed_group_room_feed_for_test(feed);
+        assert!(
+            state
+                .group_room_attention()
+                .iter()
+                .any(|part| part == "Blocked")
+        );
+
+        // Leaving the workspace clears selection/reply/draft; empty/error/loading fixtures are explicit.
+        state.close_group_room_workspace();
+        assert!(state.selected_group_room.is_none());
+        assert!(state.group_reply.is_none());
+        let empty = State::demo_scene("group-room-empty");
+        assert!(
+            empty
+                .active_group_room_feed()
+                .is_some_and(|feed| feed.loaded && feed.events.is_empty())
+        );
+        let error = State::demo_scene("group-room-error");
+        assert_eq!(
+            error
+                .active_group_room_feed()
+                .and_then(|feed| feed.error)
+                .as_deref(),
+            Some(GROUP_ROOM_READ_TIMEOUT_MESSAGE)
+        );
+        let loading = State::demo_scene("group-room-loading");
+        assert!(
+            loading
+                .active_group_room_feed()
+                .is_some_and(|feed| feed.loading && !feed.loaded)
+        );
+    }
+
+    fn driver_blocked_indeterminate(feed: &mut GroupRoomFeed) {
+        if let Some(driver) = feed
+            .snapshot
+            .as_mut()
+            .and_then(|snapshot| snapshot.driver_status.as_mut())
+        {
+            driver.counts.insert("indeterminate".to_owned(), 1);
+        }
     }
 }

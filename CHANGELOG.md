@@ -70,6 +70,24 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Native group chat room workspace view: a full-page room header with Back, room name/binding,
+  member chips showing live tool/time/outcome/stalled status, waiting/blocked/approval summary
+  (a stopping-only settlement is not called blocked), driver-unavailable and disbanded banners,
+  and Stop/Rename/Members/Settings/Dissolve skeleton actions gated by confirmed gateway methods.
+  The transcript renders user messages as “You”, scheduler posts with a **Scheduled** badge,
+  member messages with historical roster attribution, `@handle`/time/thread labels and
+  `turn.tools`, turn failed/cancelled/deferred, member unavailable, stop requested, bounded/
+  settled/message-cap activity notices, member added/removed rows, routed/continued/assignment
+  rows and `@mention` handoffs while dropping unknown/transport events so raw payloads never
+  appear. Thread state adds a reply chip with thread id/message count, persists the reply
+  `thread_id` in the composer (and `@handle` prefix for active members), supports replying to
+  departed historical members in their old thread and **New message** reset; cycle focus follows
+  the reply/newest user thread. Loading, empty, read error + Refresh, timeout and disbanded states
+  keep the last good log visible; the composer skeleton is multiline with a disabled Send, round/
+  limit footer, Stop requested indicator while stopping, and a note that sending/attachments are
+  later tasks. Includes state tests (`group_room_view`) and headless Rune tests for all event
+  kinds, threads, gating and light/dark scenes `group-room`, `group-room-light`, `group-room-empty`,
+  `group-room-error`, `group-room-loading` with render/tree outputs.
 - Gateway group chat room feed sync (`groups.state` + `groups.log`): one serialized read with one
   queued follow-up shared by push/poll/refresh/retry callers, mutation invalidation that drops an
   in-flight result and forces a fresh read, and rejection of stale replies from another

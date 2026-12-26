@@ -1,12 +1,13 @@
 //! All Rune views for the Phase 0 Hermes client.
 
+use std::collections::{HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
 use hermes_protocol::{
-    Entry, EntryNotice, EntryRole, EntryStatus, ProfileRow, RollbackCheckpoint, SessionRow,
-    ToolGroup,
+    Entry, EntryNotice, EntryRole, EntryStatus, GroupLogEvent, GroupMemberStatus, GroupRoomCycle,
+    GroupRoomMember, ProfileRow, RollbackCheckpoint, SessionRow, ToolGroup,
 };
 use rune::{
     Align, Color, Cursor, Curve, Cx, Drag, Easing, El, FileDialogOptions, GridTrack, HasPopup,
@@ -12172,6 +12173,9 @@ fn groups_method_chip(key: &str, label: &str, p: &Palette) -> El {
 }
 
 fn groups_panel(state: &State, p: &Palette) -> El {
+    if state.selected_group_room.is_some() {
+        return group_room_workspace(state, p);
+    }
     let status = state.group_capabilities_status();
     let route_text = match state.active_group_capabilities_route() {
         Some(route) => format!(
@@ -12198,62 +12202,6 @@ fn groups_panel(state: &State, p: &Palette) -> El {
                 .font(SMALL)
                 .color(p.text_muted),
         );
-    if let Some(selection) = state.selected_group_room.clone() {
-        let room = state.selected_group_room_room();
-        let name = room
-            .as_ref()
-            .map(|room| room.name.clone())
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| selection.room_id.clone());
-        let detail = room.as_ref().map_or_else(
-            || "Room workspace and transcript will appear here in a later task.".to_owned(),
-            |room| {
-                let count = room.members.len();
-                format!(
-                    "{count} member{} · room workspace and transcript will appear here in a later task.",
-                    if count == 1 { "" } else { "s" }
-                )
-            },
-        );
-        body = body.child(
-            col()
-                .key("group-room-selection")
-                .w_full()
-                .gap(5.0)
-                .px(14.0)
-                .py(12.0)
-                .radius(10.0)
-                .fill(p.panel_alt)
-                .border(1.0, p.border)
-                .child(
-                    text(format!("Open group chat: {name}"))
-                        .key("group-room-selection-title")
-                        .w_full()
-                        .wrap()
-                        .font(H3)
-                        .color(p.text),
-                )
-                .child(
-                    text(format!(
-                        "{} · {} · {}",
-                        selection.profile, selection.connection_id, selection.room_id
-                    ))
-                    .key("group-room-selection-binding")
-                    .w_full()
-                    .wrap()
-                    .font(SMALL)
-                    .color(p.text_muted),
-                )
-                .child(
-                    text(detail)
-                        .key("group-room-selection-placeholder")
-                        .w_full()
-                        .wrap()
-                        .font(SMALL)
-                        .color(p.text_faint),
-                ),
-        );
-    }
     match &status {
         crate::state::GroupCapabilitiesStatus::Checking => {
             body = body.child(
@@ -12456,6 +12404,1095 @@ fn groups_panel(state: &State, p: &Palette) -> El {
                 .color(p.text_faint),
         )
         .child(body)
+}
+
+fn group_room_inline_button(
+    key: &str,
+    label: &str,
+    p: &Palette,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .focusable(true)
+        .press_on_return()
+        .h(24.0)
+        .px(8.0)
+        .center()
+        .radius(6.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .hover_fill(p.hover)
+        .press_fill(p.selected)
+        .on_press(move |s: &mut State| on_press(s))
+        .child(text(label).font(SMALL_STRONG).color(p.text_muted))
+}
+
+fn group_room_member_name(member: &GroupRoomMember) -> String {
+    if !member.display_name.trim().is_empty() {
+        member.display_name.clone()
+    } else if !member.handle.trim().is_empty() {
+        member.handle.clone()
+    } else {
+        member.member_id.clone()
+    }
+}
+
+fn group_room_name_for_id(roster: &[GroupRoomMember], id: &str) -> String {
+    roster
+        .iter()
+        .find(|member| member.member_id == id)
+        .map(group_room_member_name)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| id.to_owned())
+}
+
+fn group_room_message_kind(event: &GroupLogEvent) -> bool {
+    matches!(
+        event.kind.as_str(),
+        "message" | "message.user" | "message.member"
+    )
+}
+
+fn group_room_scheduled(event: &GroupLogEvent) -> bool {
+    event.kind == "message.user"
+        && (event.actor.id.starts_with("cron:") || event.actor.id.starts_with("cron-notice:"))
+}
+
+fn group_room_author(
+    event: &GroupLogEvent,
+    roster: &[GroupRoomMember],
+) -> (String, Option<String>, bool) {
+    let is_message = group_room_message_kind(event);
+    let scheduled = group_room_scheduled(event);
+    let own = event.kind == "message.user"
+        && !scheduled
+        && (event.actor.kind == "user" || event.actor.id.is_empty());
+    let member_id = if is_message {
+        (event.actor.kind == "member" && !event.actor.id.is_empty()).then(|| event.actor.id.clone())
+    } else {
+        event
+            .payload
+            .get("member_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned)
+    };
+    let member = member_id
+        .as_deref()
+        .and_then(|id| roster.iter().find(|member| member.member_id == id));
+    let handle = member
+        .map(|member| member.handle.clone())
+        .filter(|handle| !handle.trim().is_empty());
+    let author = if own {
+        "You".to_owned()
+    } else if scheduled {
+        if !event.actor.display_name.trim().is_empty() {
+            event.actor.display_name.clone()
+        } else {
+            "Scheduled".to_owned()
+        }
+    } else if is_message && !event.actor.display_name.trim().is_empty() {
+        event.actor.display_name.clone()
+    } else if let Some(member) = member {
+        group_room_member_name(member)
+    } else if is_message && !event.actor.id.trim().is_empty() {
+        event.actor.id.clone()
+    } else {
+        member_id.unwrap_or_default()
+    };
+    (author, handle, scheduled)
+}
+
+fn group_room_format_elapsed(seconds: f64) -> String {
+    let seconds = seconds.max(0.0).floor() as u64;
+    if seconds < 60 {
+        format!("{seconds}s")
+    } else if seconds < 3_600 {
+        format!("{}m{:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{}h{:02}m", seconds / 3_600, (seconds % 3_600) / 60)
+    }
+}
+
+fn group_room_status_text(status: &GroupMemberStatus, now: f64) -> String {
+    match status {
+        GroupMemberStatus::Idle => "idle".to_owned(),
+        GroupMemberStatus::Queued => "queued".to_owned(),
+        GroupMemberStatus::Working { .. } => match hermes_protocol::group_busy_at(status, now) {
+            Some(busy) if busy.stalled => format!(
+                "stalled {}",
+                group_room_format_elapsed(busy.quiet_s.unwrap_or(0.0))
+            ),
+            Some(busy) => {
+                let mut parts = vec!["working".to_owned()];
+                if let Some(tool) = busy.tool.filter(|tool| !tool.trim().is_empty()) {
+                    parts.push(tool);
+                }
+                if let Some(elapsed) = busy.elapsed_s {
+                    parts.push(group_room_format_elapsed(elapsed));
+                }
+                parts.join(" · ")
+            }
+            None => "working".to_owned(),
+        },
+        GroupMemberStatus::Passed => "passed".to_owned(),
+        GroupMemberStatus::Replied => "replied".to_owned(),
+        GroupMemberStatus::Cancelled => "cancelled".to_owned(),
+        GroupMemberStatus::Unavailable => "unavailable".to_owned(),
+        GroupMemberStatus::Failed { reason, detail } => {
+            let reason = reason
+                .as_deref()
+                .map(str::trim)
+                .filter(|reason| !reason.is_empty())
+                .or_else(|| {
+                    detail.as_deref().and_then(|detail| {
+                        detail.lines().map(str::trim).find(|line| !line.is_empty())
+                    })
+                });
+            match reason {
+                Some(reason) => format!("failed · {reason}"),
+                None => "failed".to_owned(),
+            }
+        }
+    }
+}
+
+fn group_room_cycle_label(cycle: &GroupRoomCycle) -> String {
+    match cycle {
+        GroupRoomCycle::Working {
+            round, max_rounds, ..
+        } => match max_rounds {
+            Some(max) => format!("Round {round} of {max}"),
+            None => format!("Round {round}"),
+        },
+        GroupRoomCycle::Bounded => "Work limit reached".to_owned(),
+        GroupRoomCycle::MessageCap => "Message limit reached".to_owned(),
+        GroupRoomCycle::Settled => "Discussion settled".to_owned(),
+        GroupRoomCycle::Stopped => "Stopped".to_owned(),
+        GroupRoomCycle::StopRequested => "Stop requested".to_owned(),
+    }
+}
+
+fn group_room_activity_row(key: String, text_value: String, p: &Palette) -> El {
+    row()
+        .key(key)
+        .w_full()
+        .justify_center()
+        .py(2.0)
+        .child(text(text_value).wrap().font(SMALL).color(p.text_faint))
+}
+
+fn group_room_workspace(state: &State, p: &Palette) -> El {
+    let binding = state
+        .selected_group_room
+        .clone()
+        .expect("selected group room");
+    let feed = state.active_group_room_feed();
+    let room = feed
+        .as_ref()
+        .and_then(|feed| feed.room().cloned())
+        .or_else(|| state.selected_group_room_room());
+    let room_name = room
+        .as_ref()
+        .map(|room| room.name.clone())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| binding.room_id.clone());
+    let roster = state.group_room_roster();
+    let current_members = room
+        .as_ref()
+        .map(|room| room.members.clone())
+        .unwrap_or_default();
+    let statuses = state.group_room_member_statuses();
+    let driver = feed.as_ref().and_then(|feed| feed.driver_status().cloned());
+    let cycle = state.group_room_cycle();
+    let attention = state.group_room_attention();
+    let handoffs = state.group_room_handoffs();
+    let now = unix_now_seconds();
+
+    let title_col = col()
+        .key("group-room-selection")
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(
+            text(room_name.clone())
+                .key("group-room-title")
+                .w_full()
+                .truncate()
+                .font(H2)
+                .color(p.text),
+        )
+        .child(
+            text(format!(
+                "{} · {} · {}",
+                binding.profile, binding.connection_id, binding.room_id
+            ))
+            .key("group-room-binding")
+            .w_full()
+            .truncate()
+            .font(SMALL)
+            .color(p.text_muted),
+        );
+
+    let mut header_actions = row().items_center().gap(6.0);
+    if state.group_offers_safety_method(hermes_protocol::GROUPS_STOP) {
+        header_actions = header_actions.child(agent_action_button(
+            "group-room-action-stop",
+            "Stop",
+            driver.is_some() && state.group_room_working(),
+            p,
+            |_| {},
+        ));
+    }
+    if state.group_offers_method(hermes_protocol::GROUPS_RENAME) {
+        header_actions = header_actions.child(agent_action_button(
+            "group-room-action-rename",
+            "Rename",
+            true,
+            p,
+            |_| {},
+        ));
+    }
+    if state.group_offers_method(hermes_protocol::GROUPS_MEMBERS_UPDATE) {
+        header_actions = header_actions.child(agent_action_button(
+            "group-room-action-members",
+            "Members",
+            true,
+            p,
+            |_| {},
+        ));
+    }
+    if state.group_offers_method(hermes_protocol::GROUPS_CONTEXT) {
+        header_actions = header_actions.child(agent_action_button(
+            "group-room-action-settings",
+            "Settings",
+            true,
+            p,
+            |_| {},
+        ));
+    }
+    if state.group_offers_method(hermes_protocol::GROUPS_DISBAND) {
+        header_actions = header_actions.child(agent_action_button(
+            "group-room-action-disband",
+            "Dissolve",
+            true,
+            p,
+            |_| {},
+        ));
+    }
+
+    let header = row()
+        .key("group-room-header")
+        .w_full()
+        .items_center()
+        .gap(10.0)
+        .pb(8.0)
+        .child(group_room_inline_button(
+            "group-room-back",
+            "Back",
+            p,
+            |s| s.close_group_room_workspace(),
+        ))
+        .child(title_col)
+        .child(header_actions);
+
+    let mut top = col().key("group-room-top").w_full().gap(6.0).child(header);
+    let mut chips = row()
+        .key("group-room-members")
+        .w_full()
+        .flex_wrap()
+        .items_center()
+        .gap(6.0);
+    for member in &current_members {
+        let status = statuses
+            .get(&member.member_id)
+            .cloned()
+            .unwrap_or(GroupMemberStatus::Idle);
+        let status_text = group_room_status_text(&status, now);
+        let name = group_room_member_name(member);
+        let initial = name
+            .chars()
+            .next()
+            .and_then(|ch| ch.to_uppercase().next())
+            .unwrap_or('B')
+            .to_string();
+        let chip = row()
+            .key(format!("group-member-{}", member.member_id))
+            .role("status")
+            .label(format!("{name}: {status_text}"))
+            .items_center()
+            .gap(5.0)
+            .px(8.0)
+            .py(4.0)
+            .radius(14.0)
+            .fill(p.panel_alt)
+            .border(1.0, p.border_soft)
+            .child(
+                el().size(20.0, 20.0)
+                    .radius(10.0)
+                    .fill(p.panel)
+                    .border(1.0, p.border_soft)
+                    .center()
+                    .child(text(initial).font(CODE_LABEL).color(p.text_muted)),
+            )
+            .child(text(name).font(SMALL_STRONG).color(p.text))
+            .child(
+                text(status_text)
+                    .key(format!("group-member-{}-status", member.member_id))
+                    .font(SMALL)
+                    .color(if matches!(status, GroupMemberStatus::Failed { .. }) {
+                        p.danger
+                    } else if matches!(status, GroupMemberStatus::Working { .. }) {
+                        p.accent
+                    } else {
+                        p.text_muted
+                    }),
+            );
+        chips = chips.child(chip);
+    }
+    top = top.child(chips);
+    if !attention.is_empty() {
+        top = top.child(
+            text(attention.join(" · "))
+                .key("group-room-attention")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL_STRONG)
+                .color(p.warning),
+        );
+    }
+    if feed.as_ref().is_some_and(|feed| feed.snapshot.is_some()) && driver.is_none() {
+        top = top.child(
+            text("Group chat driver is unavailable on this gateway.".to_owned())
+                .key("group-room-driver-unavailable")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.warning),
+        );
+    }
+    if state.group_room_disbanded() {
+        top = top.child(
+            text("This group chat was disbanded.".to_owned())
+                .key("group-room-disbanded")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL_STRONG)
+                .color(p.warning),
+        );
+    }
+    if let Some(cycle) = cycle.as_ref() {
+        top = top.child(
+            text(group_room_cycle_label(cycle))
+                .key("group-room-cycle")
+                .role("status")
+                .font(SMALL_STRONG)
+                .color(p.text_muted),
+        );
+    }
+    if let Some(error) = feed.as_ref().and_then(|feed| feed.error.clone()) {
+        top = top.child(
+            row()
+                .key("group-room-read-error")
+                .role("alert")
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .px(10.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(p.danger_bg)
+                .border(1.0, p.danger)
+                .child(
+                    text(error)
+                        .key("group-room-read-error-text")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.danger),
+                )
+                .child(group_room_inline_button(
+                    "group-room-refresh",
+                    "Refresh",
+                    p,
+                    |s| s.refresh_group_room_feed(),
+                )),
+        );
+    }
+
+    let mut tools: HashMap<String, Vec<(String, bool)>> = HashMap::new();
+    if let Some(feed) = feed.as_ref() {
+        for event in &feed.events {
+            if event.kind != "turn.tools" {
+                continue;
+            }
+            let Some(message_id) = event
+                .payload
+                .get("message_event_id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+            else {
+                continue;
+            };
+            let Some(items) = event.payload.get("tools").and_then(Value::as_array) else {
+                continue;
+            };
+            let records = items
+                .iter()
+                .filter_map(|item| {
+                    let name = item.get("name").and_then(Value::as_str)?.to_owned();
+                    let ok = item.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                    Some((name, ok))
+                })
+                .collect::<Vec<_>>();
+            if !records.is_empty() {
+                tools.insert(message_id.to_owned(), records);
+            }
+        }
+    }
+
+    let mut transcript_col = col()
+        .key("group-room-transcript-column")
+        .w_full()
+        .max_w(760.0)
+        .self_center()
+        .gap(3.0)
+        .py(10.0);
+    let loaded = feed.as_ref().is_some_and(|feed| feed.loaded);
+    let loading = feed
+        .as_ref()
+        .is_none_or(|feed| feed.loading && !feed.loaded);
+    let events = feed
+        .as_ref()
+        .map(|feed| feed.events.as_slice())
+        .unwrap_or(&[]);
+    if loading && events.is_empty() {
+        transcript_col = transcript_col.child(
+            text("Loading group chat…".to_owned())
+                .key("group-room-loading")
+                .role("status")
+                .w_full()
+                .py(20.0)
+                .center()
+                .font(BODY)
+                .color(p.text_muted),
+        );
+    } else if loaded && events.is_empty() && feed.as_ref().is_some_and(|feed| feed.error.is_none())
+    {
+        transcript_col = transcript_col.child(
+            col()
+                .key("group-room-empty")
+                .w_full()
+                .items_center()
+                .gap(4.0)
+                .py(24.0)
+                .child(
+                    text("No messages in this group chat yet.".to_owned())
+                        .font(SMALL_STRONG)
+                        .color(p.text_muted),
+                )
+                .child(
+                    text("Start the discussion from the composer below.".to_owned())
+                        .font(SMALL)
+                        .color(p.text_faint),
+                ),
+        );
+    } else {
+        let mut handoffs_by_seq: HashMap<i64, Vec<&hermes_protocol::GroupRoomHandoff>> =
+            HashMap::new();
+        for handoff in &handoffs {
+            handoffs_by_seq
+                .entry(handoff.after_seq)
+                .or_default()
+                .push(handoff);
+        }
+        for event in events {
+            if let Some(rendered) = group_room_event_row(state, event, &roster, &tools, p) {
+                transcript_col = transcript_col.child(rendered);
+            }
+            if let Some(after) = handoffs_by_seq.get(&event.seq) {
+                for handoff in after {
+                    let from = group_room_name_for_id(&roster, &handoff.from);
+                    let to = group_room_name_for_id(&roster, &handoff.to);
+                    transcript_col = transcript_col.child(group_room_activity_row(
+                        format!("group-handoff-{}-{}", handoff.after_seq, handoff.to),
+                        format!("{from} handed off to {to}"),
+                        p,
+                    ));
+                }
+            }
+        }
+    }
+
+    let bar = ScrollBarStyle::native(p.text_faint, p.text_muted)
+        .inside()
+        .width(6.0)
+        .hover_width(8.0)
+        .track_inset(6.0)
+        .min_thumb(36.0)
+        .fade(
+            Curve::tween(0.16, Easing::EASE),
+            Curve::tween(0.24, Easing::EASE),
+        );
+    let transcript = el()
+        .key("group-room-transcript")
+        .role("log")
+        .label(format!("Transcript of {room_name}"))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .scroll(ScrollSpec::stick_bottom())
+        .scroll_anchor()
+        .scroll_edge_fade(18.0)
+        .scroll_bar_styled(bar)
+        .px(4.0)
+        .child(transcript_col);
+
+    let mut composer = col()
+        .key("group-composer")
+        .w_full()
+        .gap(6.0)
+        .px(10.0)
+        .py(8.0)
+        .radius(14.0)
+        .fill(p.panel)
+        .border(1.0, p.border);
+    if let Some(reply) = state.group_reply.as_ref() {
+        let mut chip = row()
+            .key("group-reply-chip")
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .px(8.0)
+            .py(5.0)
+            .radius(8.0)
+            .fill(p.accent_soft)
+            .border(1.0, p.accent)
+            .child(
+                text(format!("Replying to {}: \"{}\"", reply.author, reply.quote))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.accent),
+            );
+        if let Some(thread) = reply.thread_id.as_deref() {
+            let count = state.group_room_thread_message_count(thread);
+            chip = chip.child(
+                text(format!(
+                    "Thread · {count} message{}",
+                    if count == 1 { "" } else { "s" }
+                ))
+                .key("group-reply-thread")
+                .font(SMALL)
+                .color(p.text_muted),
+            );
+        }
+        chip = chip
+            .child(group_room_inline_button(
+                "group-thread-new-message",
+                "New message",
+                p,
+                |s| {
+                    s.focus_group_room_new_message();
+                },
+            ))
+            .child(group_room_inline_button(
+                "group-reply-cancel",
+                "Cancel",
+                p,
+                |s| s.clear_group_room_reply(),
+            ));
+        composer = composer.child(chip);
+    }
+    let field = text_input(
+        &state.group_composer_draft,
+        TextStyle::new(14.0, 400.0).lh(21.5),
+    )
+    .key("group-composer-input")
+    .label("Message group chat")
+    .placeholder(
+        "Message group chat (sending arrives in a later task)…",
+        p.text_faint,
+    )
+    .color(p.text)
+    .selection_color(p.selection)
+    .grow(1.0)
+    .min_w(0.0)
+    .min_h(42.0)
+    .max_h(120.0)
+    .px(8.0)
+    .py(7.0)
+    .on_edit(|s: &mut State| &mut s.group_composer_draft);
+    let send = button(
+        "group-composer-send",
+        "Send",
+        p,
+        ButtonKind::Primary,
+        false,
+        |_| {},
+    );
+    composer = composer.child(row().w_full().items_end().gap(8.0).child(field).child(send));
+    let mut footer = row()
+        .key("group-composer-footer")
+        .w_full()
+        .flex_wrap()
+        .items_center()
+        .gap(8.0)
+        .px(2.0);
+    if let Some(cycle) = cycle.as_ref() {
+        footer = footer.child(
+            text(group_room_cycle_label(cycle))
+                .key("group-composer-cycle")
+                .font(SMALL_STRONG)
+                .color(p.text_muted),
+        );
+    }
+    if state.group_room_stop_requested() {
+        footer = footer.child(
+            text("Stop requested — waiting for the gateway to confirm no work remains.".to_owned())
+                .key("group-composer-stop-requested")
+                .font(SMALL)
+                .color(p.warning),
+        );
+    }
+    footer = footer.child(el().grow(1.0)).child(
+        text("Sending and attachments arrive in a later task.".to_owned())
+            .key("group-composer-note")
+            .font(SMALL)
+            .color(p.text_faint),
+    );
+    composer = composer.child(footer);
+
+    col()
+        .key("groups-panel")
+        .w_full()
+        .h_full()
+        .fill(p.bg)
+        .child(
+            col()
+                .key("group-room-workspace")
+                .w_full()
+                .h_full()
+                .max_w(960.0)
+                .min_h(0.0)
+                .self_center()
+                .px(24.0)
+                .pt(16.0)
+                .pb(12.0)
+                .gap(6.0)
+                .child(top)
+                .child(transcript)
+                .child(composer),
+        )
+}
+
+fn group_room_event_row(
+    state: &State,
+    event: &GroupLogEvent,
+    roster: &[GroupRoomMember],
+    tools: &HashMap<String, Vec<(String, bool)>>,
+    p: &Palette,
+) -> Option<El> {
+    // Reuse the main renderer with a palette captured by replacing the temporary helper below.
+    // (Implemented inline by the palette-carrying copy below.)
+    let seq = event.seq;
+    let parent_key = format!("group-event-{seq}");
+    if event.kind == "room.members_changed" {
+        let parse = |key: &str| -> Vec<GroupRoomMember> {
+            event
+                .payload
+                .get(key)
+                .and_then(Value::as_array)
+                .and_then(|items| {
+                    serde_json::from_value::<Vec<GroupRoomMember>>(Value::Array(items.clone())).ok()
+                })
+                .unwrap_or_default()
+        };
+        let previous = parse("previous_members");
+        let current = parse("members");
+        let before: HashSet<&str> = previous.iter().map(|m| m.member_id.as_str()).collect();
+        let after: HashSet<&str> = current.iter().map(|m| m.member_id.as_str()).collect();
+        let removed: Vec<&GroupRoomMember> = previous
+            .iter()
+            .filter(|m| !after.contains(m.member_id.as_str()))
+            .collect();
+        let added: Vec<&GroupRoomMember> = current
+            .iter()
+            .filter(|m| !before.contains(m.member_id.as_str()))
+            .collect();
+        if removed.is_empty() && added.is_empty() {
+            return None;
+        }
+        let mut rows = col().key(parent_key).w_full().gap(2.0);
+        for member in removed {
+            rows = rows.child(group_room_activity_row(
+                format!("group-event-{seq}-removed-{}", member.member_id),
+                format!("{} left the group chat", group_room_member_name(member)),
+                p,
+            ));
+        }
+        for member in added {
+            rows = rows.child(group_room_activity_row(
+                format!("group-event-{seq}-added-{}", member.member_id),
+                format!("{} joined the group chat", group_room_member_name(member)),
+                p,
+            ));
+        }
+        return Some(rows);
+    }
+    if event.kind == "room.routed" {
+        let ids: Vec<String> = event
+            .payload
+            .get("member_ids")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let names: Vec<String> = ids
+            .iter()
+            .filter_map(|id| {
+                roster
+                    .iter()
+                    .find(|member| &member.member_id == id)
+                    .map(group_room_member_name)
+            })
+            .filter(|name| !name.is_empty())
+            .collect();
+        let everyone = event
+            .payload
+            .get("everyone")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let fallback = event
+            .payload
+            .get("fallback")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let text_value = if fallback {
+            "Routing fell back to everyone".to_owned()
+        } else if everyone {
+            "Everyone was asked".to_owned()
+        } else if names.is_empty() {
+            return None;
+        } else {
+            format!("Assigned to {}", names.join(", "))
+        };
+        return Some(
+            row()
+                .key(parent_key.clone())
+                .w_full()
+                .justify_center()
+                .py(2.0)
+                .child(
+                    text(text_value)
+                        .key(format!("group-event-{seq}-routed"))
+                        .font(SMALL)
+                        .color(p.text_faint),
+                ),
+        );
+    }
+    if event.kind == "room.continued" {
+        return Some(
+            row()
+                .key(parent_key)
+                .w_full()
+                .justify_center()
+                .py(2.0)
+                .child(
+                    text("Discussion continued".to_owned())
+                        .key(format!("group-event-{seq}-continued"))
+                        .font(SMALL)
+                        .color(p.text_muted),
+                ),
+        );
+    }
+    if event.kind == "room.assignment" {
+        let lead = event
+            .payload
+            .get("lead_member_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let lead_name = if lead.is_empty() {
+            "Lead".to_owned()
+        } else {
+            group_room_name_for_id(roster, lead)
+        };
+        let names: Vec<String> = event
+            .payload
+            .get("member_ids")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(|id| group_room_name_for_id(roster, id))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let fallback = event
+            .payload
+            .get("fallback")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let text_value = if fallback {
+            format!("{lead_name} fell back to everyone")
+        } else if names.is_empty() {
+            format!("{lead_name} made no assignment")
+        } else {
+            format!("{lead_name} gave this to {}", names.join(", "))
+        };
+        return Some(
+            row()
+                .key(parent_key)
+                .w_full()
+                .justify_center()
+                .py(2.0)
+                .child(
+                    text(text_value)
+                        .key(format!("group-event-{seq}-assignment"))
+                        .font(SMALL)
+                        .color(p.text_muted),
+                ),
+        );
+    }
+    let notice = match event.kind.as_str() {
+        "turn.failed" => {
+            let reason_code = event
+                .payload
+                .get("reason_code")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let error = event
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let reason = if !reason_code.is_empty() {
+                reason_code.to_owned()
+            } else {
+                error
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            Some(("Turn failed", reason))
+        }
+        "turn.cancelled" => Some(("Turn cancelled", String::new())),
+        "turn.deferred" => {
+            let reason = event
+                .payload
+                .get("reason")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let detail = if reason == "member_unavailable" {
+                "The bot did not answer".to_owned()
+            } else {
+                reason.to_owned()
+            };
+            Some(("Turn deferred", detail))
+        }
+        "member.unavailable" => {
+            let reason = event
+                .payload
+                .get("error")
+                .and_then(Value::as_str)
+                .or_else(|| event.payload.get("reason_code").and_then(Value::as_str))
+                .unwrap_or("")
+                .trim();
+            Some(("Member unavailable", reason.to_owned()))
+        }
+        "room.stop_requested" => Some(("Stop requested", String::new())),
+        "room.disbanded" => Some(("This group chat was disbanded", String::new())),
+        "authority.lost" => Some(("Room authority was lost", String::new())),
+        "room.activity" => match event
+            .payload
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+        {
+            "settled" => Some(("Discussion settled", String::new())),
+            "bounded" => {
+                if event.payload.get("reason_code").and_then(Value::as_str) == Some("max_messages")
+                {
+                    Some(("Message limit reached", String::new()))
+                } else {
+                    Some(("Work limit reached", String::new()))
+                }
+            }
+            _ => None,
+        },
+        _ => None,
+    };
+    if let Some((label, detail)) = notice {
+        let author = group_room_author(event, roster).0;
+        let headline = if author.trim().is_empty() {
+            label.to_owned()
+        } else {
+            format!("{author} · {label}")
+        };
+        let body = if detail.trim().is_empty() {
+            headline
+        } else {
+            format!("{headline}: {}", detail.trim())
+        };
+        return Some(
+            row().key(parent_key).w_full().items_start().pt(2.0).child(
+                text(body)
+                    .key(format!("group-event-{seq}-notice"))
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.text_muted),
+            ),
+        );
+    }
+    if !group_room_message_kind(event) {
+        return None;
+    }
+    let (author, handle, scheduled) = group_room_author(event, roster);
+    let text_value = {
+        let text = event
+            .payload
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if !text.is_empty() {
+            text
+        } else {
+            event
+                .payload
+                .get("content")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+        }
+    };
+    let is_user = event.kind == "message.user" && event.actor.kind != "member";
+    let mut meta = row().items_center().gap(6.0);
+    meta = meta.child(
+        text(author.clone())
+            .key(format!("group-event-{seq}-author"))
+            .font(SMALL_STRONG)
+            .color(if is_user { p.text_muted } else { p.text }),
+    );
+    if let Some(handle) = handle.as_ref() {
+        let show_handle = !author.eq_ignore_ascii_case(handle)
+            && !author
+                .to_lowercase()
+                .contains(&format!("@{}", handle.to_lowercase()));
+        if show_handle {
+            meta = meta.child(text(format!("@{handle}")).font(SMALL).color(p.text_faint));
+        }
+    }
+    if scheduled {
+        meta = meta.child(
+            text("Scheduled".to_owned())
+                .key(format!("group-event-{seq}-badge"))
+                .font(CODE_LABEL)
+                .color(p.accent),
+        );
+    }
+    if event.created_at.is_finite() && event.created_at > 0.0 {
+        let stamp = relative_time(event.created_at);
+        if !stamp.is_empty() {
+            meta = meta.child(text(stamp).font(SMALL).color(p.text_faint));
+        }
+    }
+    if let Some(thread) = event
+        .payload
+        .get("thread_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|thread| !thread.is_empty())
+    {
+        meta = meta.child(
+            text(format!("Thread · {thread}"))
+                .key(format!("group-event-{seq}-thread"))
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+    }
+    if !text_value.trim().is_empty() {
+        meta = meta.child(group_room_inline_button(
+            &format!("group-event-{seq}-reply"),
+            "Reply",
+            p,
+            move |s: &mut State| {
+                s.reply_to_group_event(seq);
+            },
+        ));
+    }
+    let mut body = col().min_w(0.0).gap(3.0).grow(1.0).child(meta).child(
+        text(text_value.to_owned())
+            .key(format!("group-event-{seq}-text"))
+            .w_full()
+            .wrap()
+            .font(BODY)
+            .color(p.text),
+    );
+    if let Some(records) = tools
+        .get(&event.event_id)
+        .filter(|records| !records.is_empty())
+    {
+        let summary = records
+            .iter()
+            .map(|(name, ok)| format!("{name} {}", if *ok { "ok" } else { "failed" }))
+            .collect::<Vec<_>>()
+            .join(", ");
+        body = body.child(
+            text(format!("Tools: {summary}"))
+                .key(format!("group-event-{seq}-tools"))
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+    }
+    let mut row_el = row()
+        .key(parent_key)
+        .w_full()
+        .items_start()
+        .gap(9.0)
+        .py(4.0);
+    if is_user {
+        row_el = row_el.justify_end();
+        body = body.max_w(640.0);
+    } else {
+        let initial = author
+            .chars()
+            .next()
+            .and_then(|ch| ch.to_uppercase().next())
+            .unwrap_or('B')
+            .to_string();
+        row_el = row_el.child(
+            el().size(28.0, 28.0)
+                .radius(14.0)
+                .fill(p.panel_alt)
+                .border(1.0, p.border_soft)
+                .center()
+                .child(text(initial).font(SMALL_STRONG).color(p.text_muted)),
+        );
+    }
+    let _ = state;
+    Some(row_el.child(body))
 }
 
 fn agents_panel(state: &State, p: &Palette) -> El {

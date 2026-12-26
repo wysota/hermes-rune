@@ -388,6 +388,19 @@ fn main() {
                 *s = State::demo_scene("groups-sidebar-error")
             }),
             ("groups-create", |s| *s = State::demo_scene("groups-create")),
+            ("group-room", |s| *s = State::demo_scene("group-room")),
+            ("group-room-light", |s| {
+                *s = State::demo_scene("group-room-light")
+            }),
+            ("group-room-empty", |s| {
+                *s = State::demo_scene("group-room-empty")
+            }),
+            ("group-room-error", |s| {
+                *s = State::demo_scene("group-room-error")
+            }),
+            ("group-room-loading", |s| {
+                *s = State::demo_scene("group-room-loading")
+            }),
         ],
         on_key: Some(on_key),
         ..AppSpec::new(
