@@ -9525,3 +9525,88 @@ fn archived_session_preview_is_read_only_and_closes_without_selecting() {
     assert!(rt.find("archived-preview-panel").is_none());
     assert_eq!(rt.state.selected, selected_before);
 }
+
+#[test]
+fn operations_messaging_panel_renders_platforms_empty_error_and_light_theme() {
+    let rt = runtime(State::demo_scene("operations-messaging"), true);
+    for key in [
+        "messaging-panel",
+        "messaging-summary",
+        "messaging-platform-0",
+        "messaging-platform-0-name",
+        "messaging-platform-0-status",
+        "messaging-platform-0-mode",
+        "messaging-platform-0-activity",
+        "messaging-platform-0-counts",
+        "messaging-platform-1",
+        "messaging-platform-1-status",
+        "messaging-platform-2",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for expected in [
+        "Messaging · 3 platform(s)",
+        "Telegram",
+        "Connected",
+        "Discord",
+        "Disconnected",
+        "Mode: gateway",
+        "Last activity: 2026-12-25T09:14:02Z",
+        "14 conversation(s) · 2 channel(s)",
+        "Slack",
+        "Mode: socket",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "missing `{expected}` in: {rendered}"
+        );
+    }
+    assert!(!rendered.contains("demo-secret-messaging"), "{rendered}");
+
+    let light = runtime(State::demo_scene("operations-messaging"), false);
+    assert!(light.find("messaging-panel").is_some());
+    assert!(light.find("messaging-platform-0").is_some());
+
+    let mut empty = State::demo_scene("empty");
+    empty.settings_open = true;
+    empty.set_settings_section(crate::state::SettingsSection::Operations);
+    empty.select_operations_module(hermes_protocol::OperationalModule::Messaging);
+    empty.operations_data = Some(serde_json::json!({"module": "messaging", "platforms": []}));
+    let empty = runtime(empty, true);
+    assert!(empty.find("messaging-empty").is_some());
+    assert!(empty.find("messaging-platform-0").is_none());
+
+    let mut loading = State::demo_scene("empty");
+    loading.settings_open = true;
+    loading.set_settings_section(crate::state::SettingsSection::Operations);
+    loading.operations_module = hermes_protocol::OperationalModule::Messaging;
+    loading.operations_loading = true;
+    let loading = runtime(loading, true);
+    assert!(loading.find("operations-loading").is_some());
+    assert!(loading.find("messaging-panel").is_none());
+
+    let mut error = State::demo_scene("empty");
+    error.settings_open = true;
+    error.set_settings_section(crate::state::SettingsSection::Operations);
+    error.select_operations_module(hermes_protocol::OperationalModule::Messaging);
+    error.operations_data = None;
+    error.operations_loading = false;
+    error.operations_error = Some("Could not load Messaging: gateway offline".to_owned());
+    let mut error = runtime(error, true);
+    assert!(error.find("operations-error").is_some());
+    assert!(error.find("messaging-panel").is_none());
+    assert!(error.find("operations-refresh").is_some());
+    error.update(|s, tx| {
+        s.refresh_operations_module();
+        tx.instant();
+    });
+    error.frame(1.0 / 60.0);
+    assert!(error.find("operations-error").is_none());
+    assert!(error.find("messaging-panel").is_some());
+}

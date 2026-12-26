@@ -16778,6 +16778,115 @@ fn log_level_color(level: &str, p: &Palette) -> Color {
     }
 }
 
+fn operations_messaging_panel(state: &State, p: &Palette) -> El {
+    let platforms = state.operations_messaging_platforms();
+    let mut panel = col()
+        .key("messaging-panel")
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .px(12.0)
+        .py(10.0)
+        .radius(10.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .child(
+            text(format!("Messaging · {} platform(s)", platforms.len()))
+                .key("messaging-summary")
+                .font(SMALL_STRONG)
+                .color(p.text),
+        );
+    if platforms.is_empty() {
+        return panel.child(
+            text("No messaging platforms configured.".to_owned())
+                .key("messaging-empty")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        );
+    }
+    for (index, platform) in platforms.iter().enumerate() {
+        let (state_text, tone) = match platform.connected {
+            Some(true) => ("Connected", p.success),
+            Some(false) => ("Disconnected", p.danger),
+            None => ("Unknown", p.text_muted),
+        };
+        let mut card = col()
+            .key(format!("messaging-platform-{index}"))
+            .w_full()
+            .min_w(0.0)
+            .gap(3.0)
+            .px(9.0)
+            .py(7.0)
+            .radius(8.0)
+            .fill(p.panel)
+            .border(1.0, p.border_soft)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        text(platform.name.clone())
+                            .key(format!("messaging-platform-{index}-name"))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .font(SMALL_STRONG)
+                            .color(p.text),
+                    )
+                    .child(
+                        text(state_text.to_owned())
+                            .key(format!("messaging-platform-{index}-status"))
+                            .font(SMALL_STRONG)
+                            .color(tone),
+                    ),
+            )
+            .child(
+                text(format!(
+                    "{} · Mode: {}",
+                    clip(&platform.platform, 48),
+                    clip(&platform.mode, 48)
+                ))
+                .key(format!("messaging-platform-{index}-mode"))
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+            );
+        if let Some(last) = platform.last_activity.as_ref() {
+            card = card.child(
+                text(format!("Last activity: {}", clip(last, 96)))
+                    .key(format!("messaging-platform-{index}-activity"))
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.text_faint),
+            );
+        }
+        let mut counts = Vec::new();
+        if let Some(conversations) = platform.conversations {
+            counts.push(format!("{conversations} conversation(s)"));
+        }
+        if let Some(channels) = platform.channels {
+            counts.push(format!("{channels} channel(s)"));
+        }
+        if !counts.is_empty() {
+            card = card.child(
+                text(counts.join(" · "))
+                    .key(format!("messaging-platform-{index}-counts"))
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.text_faint),
+            );
+        }
+        panel = panel.child(card);
+    }
+    panel
+}
+
 fn operations_logs_panel(state: &State, p: &Palette) -> El {
     let all = state.operations_logs_entries();
     let filtered = state.visible_operations_logs();
@@ -19169,6 +19278,9 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 }
                 if state.operations_module == hermes_protocol::OperationalModule::Logs {
                     body = body.child(operations_logs_panel(state, p));
+                }
+                if state.operations_module == hermes_protocol::OperationalModule::Messaging {
+                    body = body.child(operations_messaging_panel(state, p));
                 }
                 let rendered =
                     serde_json::to_string_pretty(data).unwrap_or_else(|_| data.to_string());

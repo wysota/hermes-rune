@@ -1596,6 +1596,185 @@ pub fn parse_operations_logs(data: &Value) -> Vec<OperationsLogEntry> {
     parsed
 }
 
+/// One platform/channel row in the Operations → Messaging panel.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OperationsMessagingPlatform {
+    pub name: String,
+    pub platform: String,
+    /// `None` when the gateway did not report a recognizable connection state.
+    pub connected: Option<bool>,
+    pub mode: String,
+    pub last_activity: Option<String>,
+    pub conversations: Option<u64>,
+    pub channels: Option<u64>,
+}
+
+fn messaging_text(value: &Value, keys: &[&str]) -> Option<String> {
+    for key in keys {
+        if let Some(found) = value.get(*key).and_then(log_scalar_text) {
+            let trimmed = found.trim();
+            if !trimmed.is_empty() {
+                return Some(clip(trimmed, 120));
+            }
+        }
+    }
+    None
+}
+
+fn messaging_bool(value: &Value, keys: &[&str]) -> Option<bool> {
+    for key in ["connected", "online"] {
+        if let Some(found) = value.get(key).and_then(Value::as_bool) {
+            return Some(found);
+        }
+    }
+    for key in ["status", "state", "connection_status"] {
+        if let Some(status) = value.get(key).and_then(Value::as_str) {
+            let lower = status.trim().to_ascii_lowercase();
+            let tokens = lower
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .filter(|token| !token.is_empty())
+                .collect::<Vec<_>>();
+            let has = |word: &str| tokens.contains(&word);
+            if has("disconnected")
+                || has("offline")
+                || has("stopped")
+                || has("error")
+                || has("failed")
+                || has("disabled")
+                || has("inactive")
+                || has("down")
+                || has("refused")
+                || has("unavailable")
+                || has("unconfigured")
+                || (has("not") && (has("configured") || has("connected") || has("ready")))
+            {
+                return Some(false);
+            }
+            if has("connected")
+                || has("online")
+                || has("ready")
+                || has("running")
+                || has("active")
+                || has("ok")
+            {
+                return Some(true);
+            }
+        }
+    }
+    for key in keys {
+        if let Some(found) = value.get(*key).and_then(Value::as_bool) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn messaging_count(value: &Value, keys: &[&str]) -> Option<u64> {
+    for key in keys {
+        let Some(field) = value.get(*key) else {
+            continue;
+        };
+        if let Some(number) = field.as_u64() {
+            return Some(number);
+        }
+        if let Some(text) = field.as_str()
+            && let Ok(number) = text.trim().parse::<u64>()
+        {
+            return Some(number);
+        }
+        if let Some(items) = field.as_array() {
+            return Some(items.len() as u64);
+        }
+        if let Some(map) = field.as_object() {
+            return Some(map.len() as u64);
+        }
+    }
+    None
+}
+
+/// Parse `messaging.status` defensively into platform/channel cards. Accepts `platforms`,
+/// `channels`, `connections`, `integrations` or `services` arrays (or an object keyed by name),
+/// common field aliases and a bare array. Only display-safe fields are retained.
+pub fn parse_operations_messaging(data: &Value) -> Vec<OperationsMessagingPlatform> {
+    let entries = [
+        "platforms",
+        "channels",
+        "connections",
+        "integrations",
+        "services",
+    ]
+    .iter()
+    .find_map(|key| {
+        data.get(*key)
+            .filter(|value| value.is_array() || value.is_object())
+    })
+    .or_else(|| data.as_array().map(|_| data));
+    let mut out = Vec::new();
+    let mut push = |fallback_name: &str, item: &Value| {
+        if !item.is_object() {
+            return;
+        }
+        let platform = messaging_text(item, &["platform", "kind", "type", "service", "provider"]);
+        let name = messaging_text(item, &["name", "display_name", "platform_name", "id"])
+            .or_else(|| (!fallback_name.trim().is_empty()).then(|| clip(fallback_name.trim(), 120)))
+            .or_else(|| platform.clone())
+            .unwrap_or_else(|| "Platform".to_owned());
+        let platform = platform.unwrap_or_else(|| name.clone());
+        let connected = messaging_bool(item, &["connected", "online", "enabled", "ready"]);
+        let mode = messaging_text(
+            item,
+            &["mode", "transport", "delivery", "method", "webhook_mode"],
+        )
+        .unwrap_or_else(|| "—".to_owned());
+        let last_activity = messaging_text(
+            item,
+            &[
+                "last_activity_at",
+                "last_activity",
+                "last_message_at",
+                "last_seen_at",
+                "last_event_at",
+                "updated_at",
+                "connected_at",
+            ],
+        );
+        let conversations = messaging_count(
+            item,
+            &[
+                "conversations",
+                "conversation_count",
+                "active_conversations",
+                "chats",
+                "chat_count",
+            ],
+        );
+        let channels = messaging_count(item, &["channels", "channel_count", "active_channels"]);
+        out.push(OperationsMessagingPlatform {
+            name,
+            platform,
+            connected,
+            mode,
+            last_activity,
+            conversations,
+            channels,
+        });
+    };
+    match entries {
+        Some(Value::Array(items)) => {
+            for item in items.iter().take(100) {
+                push("", item);
+            }
+        }
+        Some(Value::Object(map)) => {
+            for (key, item) in map.iter().take(100) {
+                push(key, item);
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
 /// Filter already-parsed rows by level class (`all`/empty matches everything) and a
 /// case-insensitive text query over message, source, level, timestamp and metadata.
 pub fn filter_operations_logs<'a>(
@@ -4582,6 +4761,40 @@ impl State {
                         }
                     ]
                 }),
+                OperationalModule::Messaging => json!({
+                    "module": module.id(),
+                    "demo": true,
+                    "total": 3,
+                    "platforms": [
+                        {
+                            "name": "Telegram",
+                            "platform": "telegram",
+                            "connected": true,
+                            "mode": "webhook",
+                            "last_activity_at": "2026-12-25T09:14:02Z",
+                            "conversations": 14,
+                            "channels": 2,
+                            "bot_token": "demo-secret-messaging-token"
+                        },
+                        {
+                            "name": "Discord",
+                            "platform": "discord",
+                            "status": "disconnected",
+                            "mode": "gateway",
+                            "last_activity_at": "2026-12-24T18:03:19Z",
+                            "conversations": 0,
+                            "webhook_secret": "demo-secret-messaging-webhook"
+                        },
+                        {
+                            "name": "Slack",
+                            "platform": "slack",
+                            "connected": false,
+                            "mode": "socket",
+                            "last_error": "not configured",
+                            "api_key": "demo-secret-messaging-key"
+                        }
+                    ]
+                }),
                 _ => json!({
                     "module": module.id(),
                     "demo": true,
@@ -4794,6 +5007,14 @@ impl State {
         self.operations_logs_query = TextEdit::new("");
         self.operations_logs_expanded.clear();
         self.operations_logs_show_all = false;
+    }
+
+    /// Structured messaging platform/channel cards for the current module response.
+    pub fn operations_messaging_platforms(&self) -> Vec<OperationsMessagingPlatform> {
+        self.operations_data
+            .as_ref()
+            .map(parse_operations_messaging)
+            .unwrap_or_default()
     }
 
     /// Normalized log rows currently returned by the module (before panel filters).
@@ -23563,6 +23784,15 @@ impl State {
             state.set_settings_section(SettingsSection::Operations);
             state.select_operations_module(OperationalModule::Logs);
         }
+        if name == "operations-messaging" {
+            state.selected = Some("demo-rust".to_owned());
+            state.title = "Messaging operations demo".to_owned();
+            state.timeline = demo_timeline();
+            state.draft = TextEdit::new("Explain the approval bridge");
+            state.settings_open = true;
+            state.set_settings_section(SettingsSection::Operations);
+            state.select_operations_module(OperationalModule::Messaging);
+        }
         if name == "screenshot" {
             state.selected = Some("demo-rust".to_owned());
             state.title = "Screenshot attachment demo".to_owned();
@@ -27798,6 +28028,71 @@ mod tests {
         // Actions from another module are ignored even if called directly.
         state.begin_operations_action(OperationAction::CronRemove);
         assert!(state.operations_action_confirm.is_none());
+    }
+
+    #[test]
+    fn operations_messaging_panel_parses_tolerantly_redacts_and_renders_fixture() {
+        let mut state = State::demo_scene("empty");
+        state.select_operations_module(OperationalModule::Messaging);
+        let platforms = state.operations_messaging_platforms();
+        assert_eq!(platforms.len(), 3);
+        assert_eq!(platforms[0].name, "Telegram");
+        assert_eq!(platforms[0].mode, "webhook");
+        assert_eq!(platforms[0].connected, Some(true));
+        assert_eq!(platforms[0].conversations, Some(14));
+        assert_eq!(platforms[0].channels, Some(2));
+        assert_eq!(platforms[1].name, "Discord");
+        assert_eq!(platforms[1].connected, Some(false));
+        assert_eq!(platforms[1].conversations, Some(0));
+        assert_eq!(platforms[2].name, "Slack");
+        assert_eq!(platforms[2].mode, "socket");
+        assert_eq!(platforms[2].last_activity, None);
+        let rendered = state.operations_data.as_ref().unwrap().to_string();
+        assert!(!rendered.contains("demo-secret-messaging"), "{rendered}");
+
+        let parsed = parse_operations_messaging(&json!({
+            "channels": {
+                "Signal": {"online": true, "transport": "bridge", "chat_count": "7", "last_seen_at": "09:00"},
+                "Refused": {"status": "connection refused", "platform": "slack"},
+                "Unknown": {"status": "warming up", "channels": "not-a-number"},
+                "Broken": 7
+            }
+        }));
+        assert_eq!(parsed.len(), 3);
+        let by_name = |name: &str| {
+            parsed
+                .iter()
+                .find(|platform| platform.name == name)
+                .unwrap_or_else(|| panic!("missing platform {name}"))
+        };
+        let signal = by_name("Signal");
+        assert_eq!(signal.connected, Some(true));
+        assert_eq!(signal.mode, "bridge");
+        assert_eq!(signal.conversations, Some(7));
+        assert_eq!(signal.last_activity.as_deref(), Some("09:00"));
+        let refused = by_name("Refused");
+        assert_eq!(refused.platform, "slack");
+        assert_eq!(refused.connected, Some(false));
+        let unknown = by_name("Unknown");
+        assert_eq!(unknown.connected, None);
+        assert_eq!(unknown.channels, None);
+        let sms = parse_operations_messaging(&json!([{"enabled": true, "name": "SMS"}]));
+        assert_eq!(sms.len(), 1);
+        assert_eq!(sms[0].connected, Some(true));
+        let list_counts = parse_operations_messaging(&json!({
+            "platforms": null,
+            "channels": [{
+                "name": "Matrix",
+                "channels": [{"id": "a"}, {"id": "b"}],
+                "conversations": [{"id": "c"}]
+            }]
+        }));
+        assert_eq!(list_counts.len(), 1);
+        assert_eq!(list_counts[0].name, "Matrix");
+        assert_eq!(list_counts[0].channels, Some(2));
+        assert_eq!(list_counts[0].conversations, Some(1));
+        assert!(parse_operations_messaging(&json!({"platforms": "bad"})).is_empty());
+        assert!(parse_operations_messaging(&Value::Null).is_empty());
     }
 
     #[test]

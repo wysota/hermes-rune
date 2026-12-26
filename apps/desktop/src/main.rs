@@ -375,6 +375,9 @@ fn main() {
             ("operations-logs", |s| {
                 *s = State::demo_scene("operations-logs")
             }),
+            ("operations-messaging", |s| {
+                *s = State::demo_scene("operations-messaging")
+            }),
             ("screenshot", |s| *s = State::demo_scene("screenshot")),
             ("groups-capabilities", |s| {
                 *s = State::demo_scene("groups-capabilities")

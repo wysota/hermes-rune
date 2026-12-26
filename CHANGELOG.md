@@ -11,6 +11,12 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Dedicated Operations → Messaging panel for `messaging.status`: tolerant parser accepts platform/channel
+  arrays or name-keyed maps and common field aliases, then renders structured cards with name,
+  connected/disconnected/unknown status, mode, last activity and conversation/channel counts.
+  Credentials in the raw response are redacted before storage/display, with explicit empty/loading/error
+  and Refresh states; demo scene `operations-messaging` plus state and headless tests cover cards,
+  redaction, alternate shapes, empty/error refresh and light/dark themes.
 - Message-level **Branch from here** now always opens a preview card with the copied-message count,
   the last copied message, and an optional branch title (trimmed; empty leaves the gateway's
   default title, over 200 characters is rejected inline). Confirmation sends the title in
