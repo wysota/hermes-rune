@@ -5836,20 +5836,27 @@ impl State {
                     if s.operations_logs_tail_seq != seq {
                         return;
                     }
-                    if !s.operations_logs_tail_active() {
-                        s.operations_logs_tail = false;
-                        tx.instant();
-                        return;
+                    if s.operations_logs_tail_tick() {
+                        s.schedule_operations_logs_tail();
                     }
-                    // Paged-back views stay put; a tick never overlaps a manual load.
-                    if s.operations_logs_offset == 0 && !s.operations_loading {
-                        s.load_operations_module(true);
-                    }
-                    s.schedule_operations_logs_tail();
                     tx.instant();
                 });
             },
         );
+    }
+
+    /// One live-tail tick (HER-277). Stops the tail when the Logs view is no longer open, otherwise
+    /// re-reads the newest page silently. Returns true when the next tick should be scheduled.
+    fn operations_logs_tail_tick(&mut self) -> bool {
+        if !self.operations_logs_tail_active() {
+            self.operations_logs_tail = false;
+            return false;
+        }
+        // Paged-back views stay put; a tick never overlaps a manual load.
+        if self.operations_logs_offset == 0 && !self.operations_loading {
+            self.load_operations_module(true);
+        }
+        true
     }
 
     pub fn refresh_operations_module(&mut self) {
@@ -49643,5 +49650,130 @@ mod capabilities_required_tests {
                 .iter()
                 .all(|(_, status)| *status == RequiredFeatureStatus::NotReported)
         );
+    }
+}
+
+#[cfg(test)]
+mod operations_logs_tick_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    /// Polls the runtime until `done` holds or two seconds pass.
+    fn pump_until(rt: &mut rune::Runtime<State>, mut done: impl FnMut(&State) -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            rt.frame(1.0 / 60.0);
+            if done(&rt.state) {
+                return true;
+            }
+            if std::time::Instant::now() > deadline {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn operations_logs_live_tail_tick_reads_page_zero_silently_and_stops_when_closed() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+        // Mock gateway: records the `offset` of every logs.list and answers "tick-<n>".
+        let offsets: Arc<Mutex<Vec<u64>>> = Arc::default();
+        let recorded = offsets.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            ws.send(Message::Text(
+                json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let request: Value = serde_json::from_str(text.as_str()).unwrap();
+                let reply = match request["method"].as_str().unwrap_or("") {
+                    "client.capabilities" => {
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{"server_requests":[]}})
+                    }
+                    "logs.list" => {
+                        let mut seen = recorded.lock().unwrap();
+                        seen.push(request["params"]["offset"].as_u64().unwrap_or(u64::MAX));
+                        let n = seen.len();
+                        json!({"jsonrpc":"2.0","id":request["id"],"result":{
+                            "entries":[{"id":"log-1","level":"info","message":format!("tick-{n}")}]
+                        }})
+                    }
+                    _ => json!({"jsonrpc":"2.0","id":request["id"],
+                        "error":{"code":-32601,"message":"method not found"}}),
+                };
+                ws.send(Message::Text(reply.to_string().into()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let connection = hermes_protocol::GatewayClient::connect(
+            hermes_protocol::resolve_remote(&format!("ws://{addr}"), None).unwrap(),
+            ClientIdentity::default(),
+        )
+        .unwrap();
+        let mut state = State::demo_scene("empty");
+        state.demo = false;
+        state.client = Some(connection.client.clone());
+        state.settings_open = true;
+        state.select_operations_module(OperationalModule::Logs);
+        let (mut rt, _handle) = super::tests::state_headless_runtime(state);
+        // The module was selected before the runtime existed, so its first read starts here.
+        rt.state.refresh_operations_module();
+        assert!(pump_until(&mut rt, |s| s.operations_data.is_some()));
+        rt.state.operations_logs_expanded.insert(1);
+        rt.state.operations_logs_tail = true;
+
+        // A tick re-reads page 0 without clearing the list or the expanded row.
+        assert!(
+            rt.state.operations_logs_tail_tick(),
+            "an open tail reschedules"
+        );
+        assert!(pump_until(&mut rt, |s| {
+            s.operations_data
+                .as_ref()
+                .is_some_and(|data| data.to_string().contains("tick-2"))
+        }));
+        {
+            let seen = offsets.lock().unwrap().clone();
+            assert!(seen.len() >= 2, "initial read and one tick: {seen:?}");
+            assert!(
+                seen.iter().all(|offset| *offset == 0),
+                "every read is page 0: {seen:?}"
+            );
+        }
+        assert!(
+            rt.state.operations_logs_expanded.contains(&1),
+            "a silent tick keeps expanded rows"
+        );
+        assert!(rt.state.operations_logs_tail);
+
+        // Closing Settings stops the tail on the next tick and sends no more reads.
+        let before = offsets.lock().unwrap().len();
+        rt.state.settings_open = false;
+        assert!(!rt.state.operations_logs_tail_tick());
+        assert!(!rt.state.operations_logs_tail);
+        for _ in 0..5 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(offsets.lock().unwrap().len(), before, "no read after close");
+
+        // Changing the module also stops it.
+        rt.state.settings_open = true;
+        rt.state.operations_logs_tail = true;
+        rt.state.select_operations_module(OperationalModule::Cron);
+        assert!(!rt.state.operations_logs_tail_tick());
+        assert!(!rt.state.operations_logs_tail);
+        drop(connection);
     }
 }
