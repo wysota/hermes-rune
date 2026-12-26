@@ -11,6 +11,7 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- A gateway WebSocket close with code 4403, 4404 or 4500 shows a readable reason ("the gateway refused this connection" and so on) with the code kept in brackets, instead of the raw close text.
 - Gateway group chat management: header **Rename**, **Members**, **Settings** and **Dissolve**
   actions appear only when the gateway advertises their methods and operate on the bound room
   without losing transcript, attachments or member identities. **Members**

@@ -37,6 +37,25 @@ pub const WS_CLOSE_GATEWAY_UNAVAILABLE: u16 = 4513;
 pub const WS_CLOSE_GATEWAY_LOST: u16 = 4514;
 use crate::server_requests::is_supported_server_request;
 
+/// Gateway close: the connection was refused (chat disabled, origin or peer checks, no authority).
+pub const WS_CLOSE_FORBIDDEN: u16 = 4403;
+/// Gateway close: the gateway removed this connection (`Gateway removed`).
+pub const WS_CLOSE_GATEWAY_REMOVED: u16 = 4404;
+/// Gateway close: the gateway could not complete the connection.
+pub const WS_CLOSE_INTERNAL_ERROR: u16 = 4500;
+
+/// Readable text for the gateway's own close codes (HER-297). Other codes keep the raw reason.
+pub fn gateway_close_message(code: u16) -> Option<&'static str> {
+    match code {
+        WS_CLOSE_FORBIDDEN => {
+            Some("the gateway refused this connection (chat is off or access is not allowed)")
+        }
+        WS_CLOSE_GATEWAY_REMOVED => Some("the gateway removed this connection"),
+        WS_CLOSE_INTERNAL_ERROR => Some("the gateway could not complete this connection"),
+        _ => None,
+    }
+}
+
 /// True for close codes emitted by the relay when the upstream gateway is unavailable or lost.
 pub fn is_relay_gateway_close_code(code: Option<u16>) -> bool {
     matches!(
@@ -707,10 +726,15 @@ async fn connection_main(
                         let (message, code) = match frame {
                             Some(frame) => {
                                 let code = u16::from(frame.code);
-                                (
-                                    format!("gateway closed the socket ({code} {})", frame.reason),
-                                    Some(code),
-                                )
+                                let message = match gateway_close_message(code) {
+                                    Some(readable) => {
+                                        format!("gateway closed the socket: {readable} (code {code})")
+                                    }
+                                    None => {
+                                        format!("gateway closed the socket ({code} {})", frame.reason)
+                                    }
+                                };
+                                (message, Some(code))
                             }
                             None => ("gateway closed the socket".to_owned(), None),
                         };
@@ -1171,6 +1195,109 @@ mod tests {
             closed.0
         );
         assert_eq!(closed.1, None);
+        connection.join();
+        let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+    }
+}
+
+#[cfg(test)]
+mod ws_close_tests {
+    use super::*;
+
+    #[test]
+    fn ws_close_codes_have_readable_messages_and_others_keep_the_raw_reason() {
+        assert!(
+            gateway_close_message(WS_CLOSE_FORBIDDEN)
+                .unwrap()
+                .contains("refused")
+        );
+        assert!(
+            gateway_close_message(WS_CLOSE_GATEWAY_REMOVED)
+                .unwrap()
+                .contains("removed")
+        );
+        assert!(
+            gateway_close_message(WS_CLOSE_INTERNAL_ERROR)
+                .unwrap()
+                .contains("could not")
+        );
+        assert_eq!(gateway_close_message(1000), None);
+        assert_eq!(
+            gateway_close_message(4513),
+            None,
+            "relay codes keep their own classification"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refusal_close_frame_reaches_the_ui_with_a_readable_message_and_its_code() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+        use crate::resolve_remote;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            ws.send(Message::Text(
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "event",
+                    "params": {"type": "gateway.ready", "payload": {}}
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+            loop {
+                if let Some(Ok(Message::Text(text))) = ws.next().await {
+                    let frame: Value = serde_json::from_str(text.as_str()).unwrap();
+                    if frame["method"] == "client.capabilities" {
+                        ws.send(Message::Text(
+                            json!({"jsonrpc": "2.0", "id": frame["id"], "result": {}})
+                                .to_string()
+                                .into(),
+                        ))
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                }
+            }
+            ws.send(Message::Close(Some(CloseFrame {
+                code: CloseCode::from(WS_CLOSE_FORBIDDEN),
+                reason: "".into(),
+            })))
+            .await
+            .unwrap();
+            let _ = ws.next().await;
+        });
+
+        let target = resolve_remote(&format!("ws://{addr}"), None).unwrap();
+        let mut connection = GatewayClient::connect_with_heartbeat(
+            target,
+            ClientIdentity::default(),
+            Heartbeat::default(),
+        )
+        .unwrap();
+        let notices = connection.take_notices().expect("notices available");
+        let (reason, code) = loop {
+            let notice = notices
+                .recv_timeout(Duration::from_secs(2))
+                .expect("close notice before the deadline");
+            if let Notice::Closed { reason, code } = notice {
+                break (reason, code);
+            }
+        };
+        assert_eq!(code, Some(WS_CLOSE_FORBIDDEN));
+        assert!(reason.contains("refused this connection"), "{reason}");
+        assert!(reason.contains("(code 4403)"), "{reason}");
         connection.join();
         let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
     }
