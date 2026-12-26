@@ -20,6 +20,9 @@ use rune_kit_core::{Kit, ScrollBar, ScrollBarStyle, Spinner, glyphs};
 use crate::agent_avatar::{self, AGENT_MASKS, AVATAR_GRID, AgentMask};
 use crate::agent_config::{self, FieldKind};
 use crate::diff::{DiffLineKind, ParsedDiff, parse_unified_diff};
+use crate::group_content::{
+    GroupLinkBlockReason, classify_group_link, group_handle_ranges, rich_group_fence,
+};
 
 use crate::keybindings::KeybindingAction;
 use crate::markdown::{
@@ -4701,13 +4704,11 @@ fn archived_preview_panel(preview: &crate::state::ArchivedPreview, p: &Palette) 
                     .w_full()
                     .gap(1.0)
                     .child(text(role.clone()).font(SMALL).color(p.text_faint))
-                    .child(
-                        text(message.clone())
-                            .w_full()
-                            .wrap()
-                            .font(SMALL)
-                            .color(p.text),
-                    ),
+                    .child(render_group_safe_markdown(
+                        &format!("archived-preview-message-{index}-content"),
+                        message,
+                        p,
+                    )),
             );
         }
     }
@@ -8809,6 +8810,391 @@ fn render_markdown_view(
                     inline_text(parse_inline(body), BODY, p, p.text_muted),
                     fade,
                 )),
+        };
+        column = column.child(element);
+    }
+    if blocks.is_empty() {
+        column = column.child(text("").font(BODY).color(p.text));
+    }
+    column
+}
+
+fn group_safe_inline_text(
+    key_prefix: &str,
+    inline: Inline,
+    style: TextStyle,
+    p: &Palette,
+    base_color: Color,
+) -> El {
+    let mut spans: Vec<Span> = inline
+        .spans
+        .iter()
+        .map(|span| {
+            let mut run = Span::new(span.start, span.end);
+            if span.style.bold {
+                run = run.weight((style.weight + 200.0).min(700.0));
+            }
+            if span.style.italic {
+                run = run.italic();
+            }
+            if span.style.code {
+                run = run
+                    .mono()
+                    .size((style.size - 1.0).max(11.0))
+                    .color(p.text)
+                    .bg(p.code_bg, 3.0);
+            }
+            run
+        })
+        .collect();
+    let mention_ranges: Vec<(usize, usize)> = inline
+        .mentions
+        .iter()
+        .map(|mention| (mention.start, mention.end))
+        .collect();
+    let mut occupied = mention_ranges.clone();
+    occupied.extend(inline.links.iter().map(|link| (link.start, link.end)));
+    let handle_ranges = group_handle_ranges(&inline.text, &occupied);
+    for mention in &inline.mentions {
+        spans.push(
+            Span::new(mention.start, mention.end)
+                .color(p.text)
+                .weight((style.weight + 100.0).min(700.0))
+                .bg(p.accent_soft, 4.0),
+        );
+    }
+    for (start, end) in &handle_ranges {
+        spans.push(
+            Span::new(*start, *end)
+                .color(p.text)
+                .weight((style.weight + 100.0).min(700.0))
+                .bg(p.accent_soft, 4.0),
+        );
+    }
+    let mut clickable: Vec<(usize, usize, String)> = Vec::new();
+    let mut blocked: Vec<&'static str> = Vec::new();
+    for link in &inline.links {
+        if mention_ranges
+            .iter()
+            .any(|(start, end)| *start < link.end && *end > link.start)
+        {
+            continue;
+        }
+        if link.start > 0 && inline.text.as_bytes().get(link.start - 1) == Some(&b'!') {
+            let message = GroupLinkBlockReason::InlineImage.message();
+            if !blocked.contains(&message) {
+                blocked.push(message);
+            }
+            spans.push(Span::new(link.start, link.end).color(p.warning));
+            continue;
+        }
+        match classify_group_link(&link.target) {
+            Ok(target) => {
+                clickable.push((link.start, link.end, target));
+                spans.push(
+                    Span::new(link.start, link.end)
+                        .color(p.syn_function)
+                        .underline(p.syn_function),
+                );
+            }
+            Err(reason) => {
+                let message = reason.message();
+                if !blocked.contains(&message) {
+                    blocked.push(message);
+                }
+                spans.push(Span::new(link.start, link.end).color(p.warning));
+            }
+        }
+    }
+    spans.sort_by_key(|span| span.start);
+    let mut body = rich(inline.text, spans)
+        .w_full()
+        .wrap_anywhere()
+        .selectable(true)
+        .selection_color(p.selection)
+        .font(style)
+        .color(base_color);
+    for (start, end, target) in clickable {
+        body = body.link(
+            Link::new(start..end, target.clone())
+                .href(target.clone())
+                .help(target),
+        );
+    }
+    body = body.on_link(|state: &mut State, url: &str, tx: &mut rune::Tx| {
+        match classify_group_link(url) {
+            Ok(target) => {
+                let reopened = tx.open_url_then(&target, |state: &mut State, result, tx| {
+                    if let Err(error) = result {
+                        state.error = Some(format!("Could not open link: {error}"));
+                        tx.instant();
+                    }
+                });
+                if let Err(error) = reopened {
+                    state.error = Some(format!("Could not open link: {error}"));
+                }
+            }
+            Err(reason) => {
+                state.note = Some(reason.message().to_owned());
+            }
+        }
+        tx.instant();
+    });
+    let mut column = col()
+        .key(format!("{key_prefix}-inline"))
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(body);
+    for (index, message) in blocked.into_iter().enumerate() {
+        column = column.child(
+            text(format!("Link blocked: {message}"))
+                .key(format!("{key_prefix}-blocked-link-{index}"))
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.warning),
+        );
+    }
+    column
+}
+
+fn group_safe_code_block(key: &str, lang: &str, code: &str, p: &Palette) -> El {
+    let lang = lang.trim();
+    let label = if lang.is_empty() {
+        "code".to_owned()
+    } else if rich_group_fence(lang) {
+        format!("{} · source only", lang.to_ascii_lowercase())
+    } else {
+        lang.to_ascii_lowercase()
+    };
+    code_block_view(key, &label, code, p, false)
+}
+
+fn group_safe_source_card(key: &str, title: &str, source: &str, p: &Palette) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .px(10.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .child(
+            text(title.to_owned())
+                .key(format!("{key}-title"))
+                .w_full()
+                .wrap()
+                .font(CODE_LABEL)
+                .color(p.warning),
+        )
+        .child(
+            text(clip(source, 2000))
+                .key(format!("{key}-source"))
+                .w_full()
+                .wrap()
+                .selectable(true)
+                .selection_color(p.selection)
+                .font(CODE)
+                .color(p.text_muted),
+        )
+}
+
+fn group_safe_table(
+    key: &str,
+    headers: &[String],
+    alignments: &[TableAlign],
+    rows: &[Vec<String>],
+    p: &Palette,
+) -> El {
+    if headers.is_empty() {
+        return el().key(key);
+    }
+    let columns = headers.len();
+    let tracks: Vec<GridTrack> = vec![GridTrack::new(0.0, 4.0); columns];
+    let mut grid = col()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .gap(1.0)
+        .fill(p.border_soft)
+        .radius(10.0)
+        .clip_rounded(10.0)
+        .border(1.0, p.border_soft)
+        .grid_columns(&tracks);
+    let cell = |cell_key: String,
+                content: &str,
+                align: TableAlign,
+                style: TextStyle,
+                fill: Color,
+                p: &Palette| {
+        let inline = group_safe_inline_text(&cell_key, parse_inline(content), style, p, p.text);
+        col()
+            .key(format!("{cell_key}-cell"))
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(7.0)
+            .fill(fill)
+            .child(match align {
+                TableAlign::Left => inline.align(Align::Start),
+                TableAlign::Center => inline.align(Align::Center),
+                TableAlign::Right => inline.align(Align::End),
+            })
+    };
+    for (column, header) in headers.iter().enumerate() {
+        let align = alignments.get(column).copied().unwrap_or(TableAlign::Left);
+        grid = grid.child(cell(
+            format!("{key}-r0c{column}"),
+            header,
+            align,
+            TABLE_HEADER,
+            p.panel_alt,
+            p,
+        ));
+    }
+    for (row_index, row) in rows.iter().enumerate() {
+        for column in 0..columns {
+            let content = row.get(column).map(String::as_str).unwrap_or("");
+            let align = alignments.get(column).copied().unwrap_or(TableAlign::Left);
+            grid = grid.child(cell(
+                format!("{key}-r{}c{column}", row_index + 1),
+                content,
+                align,
+                TABLE_TEXT,
+                p.panel,
+                p,
+            ));
+        }
+    }
+    grid
+}
+
+fn render_group_safe_markdown(prefix: &str, source: &str, p: &Palette) -> El {
+    let blocks = parse_blocks(source);
+    let mut column = col().key(prefix).w_full().min_w(0.0).gap(8.0);
+    for (index, block) in blocks.iter().enumerate() {
+        let key = format!("{prefix}-b{index}");
+        let element = match block {
+            Block::Paragraph(markdown) => {
+                group_safe_inline_text(&format!("{key}-p"), parse_inline(markdown), BODY, p, p.text)
+            }
+            Block::Heading { level, text } => {
+                let style = match level {
+                    1 => H1,
+                    2 => H2,
+                    3 => H3,
+                    _ => TextStyle::new(14.5, 600.0).lh(21.0),
+                };
+                group_safe_inline_text(&format!("{key}-h"), parse_inline(text), style, p, p.text)
+            }
+            Block::Code { lang, code } => group_safe_code_block(&key, lang, code, p),
+            Block::ListItem {
+                marker,
+                indent,
+                text: content,
+            } => row()
+                .key(key.as_str())
+                .w_full()
+                .items_start()
+                .gap(8.0)
+                .pl(8.0 + *indent as f32)
+                .child(
+                    text(
+                        if marker.chars().next().is_some_and(|c| c.is_ascii_digit())
+                            || matches!(marker.as_str(), "☐" | "☑")
+                        {
+                            marker.clone()
+                        } else {
+                            "•".to_owned()
+                        },
+                    )
+                    .font(BULLET)
+                    .color(p.text_muted)
+                    .w(24.0),
+                )
+                .child(col().key(format!("{key}-li")).grow(1.0).min_w(0.0).child(
+                    group_safe_inline_text(
+                        &format!("{key}-li-inline"),
+                        parse_inline(content),
+                        BODY,
+                        p,
+                        p.text,
+                    ),
+                )),
+            Block::Quote(text) => row()
+                .key(key.as_str())
+                .w_full()
+                .gap(0.0)
+                .child(el().w(3.0).radius(1.5).fill(p.border))
+                .child(
+                    col()
+                        .key(format!("{key}-quote"))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .px(11.0)
+                        .py(7.0)
+                        .radius(8.0)
+                        .fill(p.panel_alt)
+                        .child(group_safe_inline_text(
+                            &format!("{key}-quote-inline"),
+                            parse_inline(text),
+                            TextStyle::new(14.0, 400.0).lh(21.5).italic(),
+                            p,
+                            p.text_muted,
+                        )),
+                ),
+            Block::Table {
+                headers,
+                alignments,
+                rows,
+            } => group_safe_table(&key, headers, alignments, rows, p),
+            Block::Rule => el()
+                .key(key.as_str())
+                .w_full()
+                .h(1.0)
+                .fill(p.border_soft)
+                .mt(3.0)
+                .mb(3.0),
+            Block::Media { path } => group_safe_source_card(
+                &key,
+                "MEDIA reference · not loaded in group chats",
+                &format!("MEDIA:{path}"),
+                p,
+            ),
+            Block::Image { alt, url } => group_safe_source_card(
+                &key,
+                "Image · not loaded in group chats",
+                &format!("![{alt}]({url})"),
+                p,
+            ),
+            Block::Preview { target, label, .. } => group_safe_source_card(
+                &key,
+                "Preview · not opened in group chats",
+                &format!("[Preview: {label}]({target})"),
+                p,
+            ),
+            Block::Directive { name, source, .. } => group_safe_source_card(
+                &key,
+                &format!("Directive ::{name} · not executed in group chats"),
+                source,
+                p,
+            ),
+            Block::Math { expression } => group_safe_code_block(&key, "math", expression, p),
+            Block::Footnote { id, text: body } => row()
+                .key(key.as_str())
+                .w_full()
+                .gap(4.0)
+                .child(text(format!("[{id}]")).font(BODY).color(p.text_faint))
+                .child(col().grow(1.0).min_w(0.0).child(group_safe_inline_text(
+                    &format!("{key}-footnote"),
+                    parse_inline(body),
+                    BODY,
+                    p,
+                    p.text_muted,
+                ))),
         };
         column = column.child(element);
     }
@@ -14339,12 +14725,15 @@ fn group_room_event_row(
         ));
     }
     let mut body = col().min_w(0.0).gap(3.0).grow(1.0).child(meta).child(
-        text(text_value.to_owned())
+        col()
             .key(format!("group-event-{seq}-text"))
             .w_full()
-            .wrap()
-            .font(BODY)
-            .color(p.text),
+            .min_w(0.0)
+            .child(render_group_safe_markdown(
+                &format!("group-event-{seq}-content"),
+                text_value,
+                p,
+            )),
     );
     if let Some(records) = tools
         .get(&event.event_id)

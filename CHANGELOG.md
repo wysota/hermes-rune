@@ -11,6 +11,16 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Group room content safety: room messages and read-only archived history render Markdown through
+  a restricted mode that keeps raw HTML literal, shows `MEDIA:`/images/previews/directives and rich
+  `listing`/`mermaid`/`svg` fences as inert source only (no media/image loading, directive cards or
+  diagram renderer), highlights `@handle`/reference mentions without links or auto-addressing, and
+  only opens explicit public `http(s)` links after click. Localhost/`.local`, file/app/mailto
+  targets, loopback/private/link-local IPv4/IPv6, mapped IPv4, credentials and sensitive URL query
+  keys are blocked with readable inline reasons. Group create diagnostic details are redacted for
+  tokens, cookies, Authorization/Bearer values, passwords, API keys, credential URLs and peer grants;
+  the `group-room-safety` demo scene and `group_content_safety` protocol/state/headless tests cover
+  XSS vectors, blocked links, images, `MEDIA:`, directives, fences and redaction.
 - Operations → Logs has a Live tail toggle. While the Logs view is open in Settings, it re-reads the
   newest page every 3 seconds without collapsing expanded rows or flickering the list. It is off in
   demo mode and without a gateway connection, and it stops when the view or Settings is closed.

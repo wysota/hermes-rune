@@ -116,6 +116,9 @@ pub const GROUP_ROOM_BACKSTOP_DELAY: Duration = Duration::from_secs(15);
 pub const GROUP_ROOM_LOG_PAGE_LIMIT: i64 = 100;
 pub const GROUP_ROOM_READ_TIMEOUT_MESSAGE: &str =
     "The gateway may be waiting for the bot's computer. Refresh or retry.";
+/// Deterministic unsafe peer message used by the `group-room-safety` demo scene and headless
+/// content-safety checks. It is only ever displayed through the safe group renderer.
+pub const DEMO_GROUP_SAFETY_MESSAGE: &str = "Safety check from a peer <script>alert('xss')</script> <img src=x onerror=alert(1)>\n\nAsk @reviewer and @file:src/main.rs, open https://example.com/docs or [blocked local](/etc/passwd), [private](http://127.0.0.1/admin), [creds](https://user:pass@example.com/) and https://example.com/?token=abc with javascript:alert(1)\n\n![remote](https://example.com/image.png)\n\nInline ![inline](https://example.com/inline.png) stays blocked.\n\nMEDIA:/tmp/remote-secret.png\n\n::plugin{name=\"evil\" grant=\"peer-grant\"}\n\n```mermaid\ngraph TD\nA-->B\n```\n\n```svg\n<svg onload=alert(1)></svg>\n```\n\n```listing\nlisting source only\n```";
 pub const GROUP_ROOM_LOG_CURSOR_MESSAGE: &str = "Couldn't load more of this group chat's history.";
 pub const GROUP_ROOM_READ_ERROR_GENERIC: &str = "Could not read this group chat from the gateway.";
 pub const GROUP_ROOM_READ_UNREADABLE: &str =
@@ -25360,6 +25363,7 @@ impl State {
                 | "group-room-error"
                 | "group-room-loading"
                 | "group-room-pending"
+                | "group-room-safety"
         ) {
             state.title = "Group chat workspace demo".to_owned();
             state.groups_open = true;
@@ -25379,6 +25383,24 @@ impl State {
                 let mut feed = demo_group_room_feed(&binding);
                 if name == "group-room-error" {
                     feed.error = Some(GROUP_ROOM_READ_TIMEOUT_MESSAGE.to_owned());
+                }
+                if name == "group-room-safety" {
+                    let next_seq = feed.events.last().map(|event| event.seq).unwrap_or(0) + 1;
+                    feed.events.push(demo_group_event(json!({
+                        "seq": next_seq,
+                        "event_id": "safety-peer-message",
+                        "room_id": "demo-release",
+                        "kind": "message.member",
+                        "payload": {
+                            "text": DEMO_GROUP_SAFETY_MESSAGE,
+                            "thread_id": "thread-release"
+                        },
+                        "actor": {"kind": "member", "id": "remote", "display_name": "Remote <img src=x onerror=alert(3)>"},
+                        "created_at": unix_now() - 60.0
+                    })));
+                    if let Some(room) = feed.snapshot.as_mut().map(|snapshot| &mut snapshot.room) {
+                        room.latest_seq = Some(next_seq);
+                    }
                 }
                 if name == "group-room-pending" {
                     feed.events.retain(|event| event.kind != "room.continued");
@@ -27103,6 +27125,7 @@ fn group_create_refusal_message(
             .take(300)
             .collect();
         let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cleaned = crate::group_content::redact_group_text(&cleaned);
         if !cleaned.is_empty() {
             return format!("Could not create group chat: {cleaned}");
         }
@@ -40870,6 +40893,30 @@ mod tests {
         drop(rt);
         connection.join();
         server.await.expect("mock gateway");
+    }
+
+    #[test]
+    fn group_content_safety_redacts_create_error_details() {
+        let error = ProtocolError::rpc(
+            4001,
+            "bad",
+            Some(json!({
+                "reason": "invalid_params",
+                "detail": "bad roster grant=peer-grant-123 token=abc123 https://user:pass@example.com/path?access_token=url-token password=hunter2"
+            })),
+        );
+        let decoded = decode_group_error(&error);
+        let message = group_create_refusal_message(&error, &decoded);
+        assert!(message.contains("Could not create group chat"), "{message}");
+        for secret in [
+            "peer-grant-123",
+            "abc123",
+            "user:pass",
+            "url-token",
+            "hunter2",
+        ] {
+            assert!(!message.contains(secret), "leaked {secret}: {message}");
+        }
     }
 
     #[test]

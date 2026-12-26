@@ -11,6 +11,7 @@ mod agent_config;
 mod backup;
 mod changelog;
 mod diff;
+mod group_content;
 mod group_send;
 mod keybindings;
 mod markdown;
@@ -409,6 +410,9 @@ fn main() {
             }),
             ("group-room-pending", |s| {
                 *s = State::demo_scene("group-room-pending")
+            }),
+            ("group-room-safety", |s| {
+                *s = State::demo_scene("group-room-safety")
             }),
         ],
         on_key: Some(on_key),

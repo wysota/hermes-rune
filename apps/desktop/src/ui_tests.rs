@@ -9742,6 +9742,137 @@ fn group_room_controls_pending_cards_respect_method_gates_opaque_details_and_err
 }
 
 #[test]
+fn group_content_safety_headless_room_and_archived_preview() {
+    let mut rt = runtime_with_size(
+        State::demo_scene("group-room-safety"),
+        true,
+        (1240.0, 1600.0),
+    );
+    assert!(rt.find("group-event-13").is_some());
+    assert!(rt.find("group-event-13-text").is_some());
+    assert!(rt.take_url_requests().is_empty());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for expected in [
+        "<script>alert('xss')</script>",
+        "<img src=x onerror=alert(1)>",
+        "Remote <img src=x onerror=alert(3)>",
+        "javascript:alert(1)",
+        "MEDIA reference · not loaded in group chats",
+        "MEDIA:/tmp/remote-secret.png",
+        "Image · not loaded in group chats",
+        "![remote](https://example.com/image.png)",
+        "Inline",
+        "Link blocked: Images in group messages are not loaded.",
+        "Directive ::plugin · not executed in group chats",
+        "::plugin{name=\"evil\" grant=\"peer-grant\"}",
+        "mermaid · source only",
+        "svg · source only",
+        "listing · source only",
+        "Link blocked: Local file and app links stay inactive in group chats.",
+        "Link blocked: Private, loopback, link-local and mapped network addresses are blocked in group chats.",
+        "Link blocked: Links containing credentials are blocked in group chats.",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "missing `{expected}` in: {rendered}"
+        );
+    }
+    // Only the explicit public URL becomes a link; images/MEDIA/paths/directives stay inert.
+    let links: Vec<_> = rt
+        .elements()
+        .into_iter()
+        .filter(|element| element.role == "link" && element.path.contains("group-event-13"))
+        .collect();
+    assert_eq!(links.len(), 1, "unexpected links: {links:?}");
+    assert!(
+        links[0]
+            .help
+            .as_deref()
+            .is_some_and(|help| help == "https://example.com/docs")
+            || links[0]
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("https://example.com/docs")),
+        "unexpected public link: {:?}",
+        links[0]
+    );
+    assert!(rt.elements().iter().all(|element| {
+        element.help.as_deref() != Some("Open Mermaid diagram full size")
+            && !element
+                .label
+                .as_deref()
+                .is_some_and(|label| label.starts_with("Plugin directive"))
+    }));
+    rt.click_by_role("link", "https://example.com/docs");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.take_url_requests(), ["https://example.com/docs"]);
+
+    // The same safe renderer covers gateway-backed read-only archived history.
+    let mut archived = runtime_with_size(State::demo_scene("empty"), true, (1240.0, 1600.0));
+    click(&mut archived, "session-archive-toggle");
+    click(&mut archived, "archived-session-preview-0");
+    archived.update(|state, tx| {
+        if let Some(preview) = state.archived_preview.as_mut() {
+            preview.messages = vec![(
+                "assistant".to_owned(),
+                crate::state::DEMO_GROUP_SAFETY_MESSAGE.to_owned(),
+            )];
+        }
+        tx.instant();
+    });
+    archived.frame(1.0 / 60.0);
+    assert!(
+        archived
+            .find("archived-preview-message-0-content")
+            .is_some()
+    );
+    let archived_text = archived
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(archived_text.contains("<script>alert('xss')</script>"));
+    assert!(archived_text.contains("Image · not loaded in group chats"));
+    assert!(
+        archived_text
+            .contains("Link blocked: Local file and app links stay inactive in group chats.")
+    );
+    assert_eq!(
+        archived
+            .elements()
+            .into_iter()
+            .filter(|element| {
+                element.role == "link" && element.path.contains("archived-preview-message-0")
+            })
+            .count(),
+        1
+    );
+    archived.click_by_role("link", "https://example.com/docs");
+    archived.frame(1.0 / 60.0);
+    assert_eq!(archived.take_url_requests(), ["https://example.com/docs"]);
+
+    // Light theme renders the same safe content.
+    let mut light_state = State::demo_scene("group-room-safety");
+    light_state.appearance = Some(false);
+    let light = runtime(light_state, false);
+    assert!(light.find("group-event-13-text").is_some());
+    let light_text = light
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(light_text.contains("<script>alert('xss')</script>"));
+    assert!(light_text.contains("mermaid · source only"));
+}
+
+#[test]
 fn agent_sidebar_scrolls_active_section_into_view_with_bottom_room() {
     fn rect(rt: &Runtime<State>, key: &str) -> [f32; 4] {
         rt.elements()
