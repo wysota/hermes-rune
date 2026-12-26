@@ -28870,22 +28870,40 @@ impl State {
         });
     }
 
-    /// The user's answer on a consent card. Allow saves `on`, Don't allow saves `off`; then every
-    /// request waiting on that card is answered with what the saved setting now says.
+    /// The user's answer on a consent card. Allow saves `on`, Don't allow saves `off`.
     pub fn answer_device_consent(&mut self, agent_key: &str, allowed: bool) {
-        let Some(card) = self.device.take_consent(agent_key) else {
+        let Some(profile) = self
+            .device
+            .consents
+            .iter()
+            .find(|card| card.agent_key == agent_key)
+            .map(|card| card.profile.clone())
+        else {
             return;
         };
-        let mode = if allowed {
-            hermes_protocol::user_device::ConsentMode::On
+        self.set_agent_device_mode(&profile, allowed);
+    }
+
+    /// Saves an agent's "Remote execution" answer (on or off), from the card or the agent's Safety
+    /// page. Grants are dropped; an open card for the agent is settled with the new answer.
+    pub fn set_agent_device_mode(&mut self, profile: &str, on: bool) {
+        use hermes_protocol::user_device::ConsentMode;
+        let mode = if on {
+            ConsentMode::On
         } else {
-            hermes_protocol::user_device::ConsentMode::Off
+            ConsentMode::Off
         };
-        self.device.set_mode(&card.profile, mode);
+        self.device.set_mode(profile, mode);
         self.persist_preferences();
         self.declare_device();
-        for (id, session) in card.waiting {
-            let answer = self.device.authorize(&card.profile, &session, allowed);
+        let key = crate::device_execution::agent_key(profile);
+        let waiting = self
+            .device
+            .take_consent(&key)
+            .map(|card| card.waiting)
+            .unwrap_or_default();
+        for (id, session) in waiting {
+            let answer = self.device.authorize(profile, &session, on);
             self.send_device_answer(id, answer);
         }
     }
@@ -52775,6 +52793,27 @@ mod device_request_tests {
         state.handle_device_request(json!("e1"), "device.exec", &exec);
         assert_eq!(last_reply(&state)["error"]["code"], json!(4403));
         assert!(state.device.running.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn the_agent_switch_changes_the_answer_and_settles_an_open_card() {
+        let mut state = state_on("s1");
+        let params = request(&state, "s1", "default");
+        state.handle_device_request(json!("r1"), "device.authorize", &params);
+        assert_eq!(state.device.consents.len(), 1);
+
+        // Turning the switch on settles the open card with a grant, as Allow would.
+        state.set_agent_device_mode("default", true);
+        assert_eq!(state.device.mode_for("default"), ConsentMode::On);
+        assert!(state.device.consents.is_empty());
+        assert!(last_reply(&state)["grant"].as_str().is_some());
+
+        // Turning it off drops the grant and refuses the next request without a card.
+        state.set_agent_device_mode("default", false);
+        assert_eq!(state.device.mode_for("default"), ConsentMode::Off);
+        state.handle_device_request(json!("r2"), "device.authorize", &params);
+        assert_eq!(last_reply(&state)["reason"], json!("off"));
+        assert!(state.device.consents.is_empty());
     }
 
     #[test]

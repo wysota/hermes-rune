@@ -190,6 +190,23 @@ pub fn shell() -> Result<PathBuf, &'static str> {
     device_exec::resolve_shell()
 }
 
+/// The operating system's name as the settings page shows it.
+pub fn os_label() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "macOS",
+        "windows" => "Windows",
+        "linux" => "Linux",
+        _ => "This computer",
+    }
+}
+
+/// The shell `device.exec` runs, by name, or `None` when there is none.
+pub fn shell_label() -> Option<&'static str> {
+    shell()
+        .ok()
+        .map(|_| if cfg!(windows) { "Git Bash" } else { "bash" })
+}
+
 /// Runs a `device.exec` script to completion (blocking; call from a worker thread). The flag
 /// stays registered in `running` until this returns, so `device.cancel` can reach it.
 pub fn run_exec(

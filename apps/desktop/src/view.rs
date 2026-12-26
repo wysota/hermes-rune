@@ -12666,6 +12666,89 @@ fn approval_card(pending: &crate::state::PendingApproval, state: &State, p: &Pal
     card.child(choices)
 }
 
+/// Agent ▸ Safety ▸ This computer (HER-296): whether this agent may act on this computer, the
+/// original's "Remote execution" switch. Off withdraws the computer; On grants it. Not asked yet
+/// reads Off, and the agent's first reach asks.
+fn agent_device_block(state: &State, profile: &str, p: &Palette) -> El {
+    use hermes_protocol::user_device::ConsentMode;
+    let mode = state.device.mode_for(profile);
+    let on = mode == ConsentMode::On;
+    let os = crate::device_execution::os_label();
+    let status = match crate::device_execution::shell_label() {
+        Some(shell) => format!("{os} · {shell}"),
+        None => os.to_owned(),
+    };
+    let profile_owned = profile.to_owned();
+    let mut block = col()
+        .key("agent-device-block")
+        .w_full()
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(12.0)
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(2.0)
+                        .child(text("This computer").font(SMALL_STRONG).color(p.text))
+                        .child(
+                            text("Let this agent run commands, edit files and use apps on this computer, through the same command approvals as anywhere else.")
+                                .w_full()
+                                .wrap()
+                                .font(SMALL)
+                                .color(p.text_muted),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("agent-device-mode")
+                        .role("button")
+                        .label(format!("Remote execution: {}", if on { "on" } else { "off" }))
+                        .checked(on)
+                        .focusable(true)
+                        .press_on_return()
+                        .items_center()
+                        .h(28.0)
+                        .px(2.0)
+                        .radius(7.0)
+                        .fill(Color::TRANSPARENT)
+                        .hover_fill(p.hover)
+                        .press_fill(p.selected)
+                        .on_press(move |s: &mut State| s.set_agent_device_mode(&profile_owned, !on))
+                        .child(toggle_track(on, p)),
+                ),
+        )
+        .child(
+            text(status)
+                .key("agent-device-status")
+                .font(CODE_LABEL)
+                .color(p.text_faint),
+        );
+    if mode == ConsentMode::Unset {
+        block = block.child(
+            text("Not asked yet: Hermes asks the first time this agent reaches for this computer.")
+                .key("agent-device-not-asked")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        );
+    }
+    if crate::device_execution::shell_label().is_none() {
+        block = block.child(
+            text(hermes_protocol::device_exec::GIT_BASH_NEEDED)
+                .key("agent-device-warning")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.warning),
+        );
+    }
+    block
+}
+
 /// "Let <agent> on <machine> use this computer?" (HER-296): the card a remote agent's first use of
 /// this computer parks in its chat, once per agent. Allow saves On, Don't allow saves Off.
 fn device_consent_card(
@@ -16883,10 +16966,14 @@ fn agents_panel(state: &State, p: &Palette) -> El {
                     crate::state::AgentSection::Chat
                     | crate::state::AgentSection::Memory
                     | crate::state::AgentSection::Workspace
-                    | crate::state::AgentSection::Limits
-                    | crate::state::AgentSection::Safety => {
+                    | crate::state::AgentSection::Limits => {
                         agent_config_editor(state, state.agent_section, p)
                     }
+                    crate::state::AgentSection::Safety => col()
+                        .w_full()
+                        .gap(14.0)
+                        .child(agent_device_block(state, &profile.name, p))
+                        .child(agent_config_editor(state, state.agent_section, p)),
                     crate::state::AgentSection::Skills => agent_skills_editor(state, p),
                     crate::state::AgentSection::Toolsets => agent_toolsets_editor(state, p),
                     crate::state::AgentSection::McpServers => agent_mcp_editor(state, p),
