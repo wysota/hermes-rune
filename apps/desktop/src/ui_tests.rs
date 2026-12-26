@@ -12147,3 +12147,51 @@ fn html_file_preview_switches_between_source_and_static_rendering() {
     rt.frame(1.0 / 60.0);
     assert!(rt.find("html-preview-rendered").is_none());
 }
+
+#[test]
+fn rollback_diff_copies_the_full_text_and_shows_more_lines_in_batches() {
+    let mut raw = String::from(
+        "diff --git a/big.txt b/big.txt\n--- a/big.txt\n+++ b/big.txt\n@@ -0,0 +1,1000 @@\n",
+    );
+    for index in 1..=1000 {
+        raw.push_str(&format!("+line {index}\n"));
+    }
+    let mut state = State::demo_scene("rollback-diff");
+    state.rollback_diff = Some(hermes_protocol::RollbackDiffResult {
+        stat: "1 file changed".to_owned(),
+        diff: raw.clone(),
+        rendered: None,
+    });
+    let mut rt = runtime(state, true);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.frame(1.0 / 60.0);
+
+    assert!(
+        rt.find("rollback-diff-truncated").is_some(),
+        "the cut notice stays visible"
+    );
+    assert!(rt.find("rollback-diff-line-319").is_some());
+    assert!(
+        rt.find("rollback-diff-line-320").is_none(),
+        "first batch is 320 lines"
+    );
+
+    scroll_right_sidebar_to(&mut rt, "rollback-diff-show-more");
+    click(&mut rt, "rollback-diff-show-more");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.rollback_diff_lines, 640);
+    assert!(
+        rt.find("rollback-diff-line-639").is_some(),
+        "second batch is visible"
+    );
+    assert!(rt.find("rollback-diff-line-640").is_none());
+
+    scroll_right_sidebar_to(&mut rt, "rollback-diff-copy");
+    click(&mut rt, "rollback-diff-copy");
+    assert_eq!(
+        clipboard.text().as_deref().map(String::as_str),
+        Some(raw.as_str()),
+        "Copy diff copies the whole diff, not just the visible batch"
+    );
+}

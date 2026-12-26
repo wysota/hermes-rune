@@ -4,8 +4,10 @@
 //! unbounded widget tree on the UI thread. Raw diff text is never executed, interpreted as markup
 //! or persisted; it is only classified into header/hunk/added/removed/context rows.
 
-/// Maximum number of diff lines rendered at once. Larger diffs show a truncation notice.
+/// Lines shown before "Show more": the first batch. Larger diffs show a truncation notice.
 pub const DIFF_MAX_RENDER_LINES: usize = 320;
+/// Safety cap for "Show more" (HER-269): no diff shows more lines than this, so the UI tree stays bounded.
+pub const DIFF_HARD_MAX_LINES: usize = 1280;
 /// Maximum characters kept from one diff line; the rest is elided.
 pub const DIFF_MAX_LINE_CHARS: usize = 400;
 const DIFF_MAX_PATH_CHARS: usize = 200;
@@ -41,6 +43,8 @@ pub struct ParsedDiff {
     pub removed: usize,
     pub truncated_lines: bool,
     pub clipped_lines: usize,
+    /// The line budget this parse used; the truncation notice names it.
+    pub line_limit: usize,
 }
 
 impl ParsedDiff {
@@ -52,7 +56,14 @@ impl ParsedDiff {
     pub fn truncation_note(&self) -> Option<String> {
         let mut parts = Vec::new();
         if self.truncated_lines {
-            parts.push(format!("showing the first {} lines", DIFF_MAX_RENDER_LINES));
+            if self.line_limit >= DIFF_HARD_MAX_LINES {
+                parts.push(format!(
+                    "showing the first {} lines, the safety limit",
+                    self.line_limit
+                ));
+            } else {
+                parts.push(format!("showing the first {} lines", self.line_limit));
+            }
         }
         if self.clipped_lines > 0 {
             parts.push(format!(
@@ -160,10 +171,34 @@ fn push_file(files: &mut Vec<DiffFile>, current: &mut Option<DiffFile>) {
     }
 }
 
-/// Parse unified diff text into bounded display rows. Supports standard `diff --git` sections,
+/// Parse unified diff text into bounded display rows (first batch: [`DIFF_MAX_RENDER_LINES`]). Supports standard `diff --git` sections,
 /// bare `---`/`+++` patches, multiple files, binary/meta lines and malformed hunk counts.
-pub fn parse_unified_diff(raw: &str) -> ParsedDiff {
-    let mut parsed = ParsedDiff::default();
+/// Test helper: the first batch, as the viewer shows it before "Show more".
+#[cfg(test)]
+fn parse_unified_diff(raw: &str) -> ParsedDiff {
+    parse_unified_diff_limited(raw, DIFF_MAX_RENDER_LINES)
+}
+
+/// The line budget after one more "Show more": another batch, never above [`DIFF_HARD_MAX_LINES`].
+pub fn next_line_limit(current: usize) -> usize {
+    current
+        .saturating_add(DIFF_MAX_RENDER_LINES)
+        .min(DIFF_HARD_MAX_LINES)
+}
+
+/// True when "Show more" would reveal lines: the diff was cut and the safety cap is not reached yet.
+pub fn can_show_more_lines(parsed: &ParsedDiff) -> bool {
+    parsed.truncated_lines && parsed.line_limit < DIFF_HARD_MAX_LINES
+}
+
+/// Like [`parse_unified_diff`], but keeps at most `max_lines` input lines (clamped to
+/// [`DIFF_HARD_MAX_LINES`]), so the viewer can show more in batches (HER-269).
+pub fn parse_unified_diff_limited(raw: &str, max_lines: usize) -> ParsedDiff {
+    let max_lines = max_lines.clamp(1, DIFF_HARD_MAX_LINES);
+    let mut parsed = ParsedDiff {
+        line_limit: max_lines,
+        ..ParsedDiff::default()
+    };
     if raw.trim().is_empty() {
         return parsed;
     }
@@ -174,7 +209,7 @@ pub fn parse_unified_diff(raw: &str) -> ParsedDiff {
     let mut new_remaining = 0usize;
 
     for (index, line) in raw.lines().enumerate() {
-        if index >= DIFF_MAX_RENDER_LINES {
+        if index >= max_lines {
             parsed.truncated_lines = true;
             break;
         }
@@ -442,5 +477,59 @@ Binary files a/three.bin and b/three.bin differ
         assert_eq!(plain.files[0].path, "Diff");
         assert_eq!(plain.shown_lines, 2);
         assert_eq!(plain.files[0].lines[0].kind, DiffLineKind::Meta);
+    }
+}
+
+#[cfg(test)]
+mod line_budget_tests {
+    use super::*;
+
+    fn big_diff(added: usize) -> String {
+        let mut raw = format!(
+            "diff --git a/big.txt b/big.txt\n--- a/big.txt\n+++ b/big.txt\n@@ -0,0 +1,{added} @@\n"
+        );
+        for index in 1..=added {
+            raw.push_str(&format!("+line {index}\n"));
+        }
+        raw
+    }
+
+    #[test]
+    fn the_first_batch_shows_320_lines_and_names_the_budget() {
+        let parsed = parse_unified_diff_limited(&big_diff(1000), DIFF_MAX_RENDER_LINES);
+        assert_eq!(parsed.shown_lines, DIFF_MAX_RENDER_LINES);
+        assert!(parsed.truncated_lines);
+        assert_eq!(parsed.line_limit, DIFF_MAX_RENDER_LINES);
+        let note = parsed.truncation_note().expect("truncation note");
+        assert!(note.contains("first 320 lines"), "{note}");
+    }
+
+    #[test]
+    fn a_diff_within_the_budget_has_no_note_and_no_truncation() {
+        let parsed = parse_unified_diff_limited(&big_diff(10), DIFF_MAX_RENDER_LINES);
+        assert!(!parsed.truncated_lines);
+        assert!(parsed.truncation_note().is_none());
+    }
+
+    #[test]
+    fn show_more_batches_grow_the_budget_and_stop_at_the_safety_cap() {
+        assert_eq!(next_line_limit(DIFF_MAX_RENDER_LINES), 640);
+        assert_eq!(next_line_limit(960), DIFF_HARD_MAX_LINES);
+        assert_eq!(next_line_limit(DIFF_HARD_MAX_LINES), DIFF_HARD_MAX_LINES);
+
+        let parsed = parse_unified_diff_limited(&big_diff(5000), DIFF_HARD_MAX_LINES);
+        assert_eq!(
+            parsed.shown_lines, DIFF_HARD_MAX_LINES,
+            "never above the safety cap"
+        );
+        let note = parsed.truncation_note().expect("note stays");
+        assert!(note.contains("safety limit"), "{note}");
+    }
+
+    #[test]
+    fn a_limit_above_the_cap_is_clamped_not_honoured() {
+        let parsed = parse_unified_diff_limited(&big_diff(5000), 1_000_000);
+        assert_eq!(parsed.line_limit, DIFF_HARD_MAX_LINES);
+        assert_eq!(parsed.shown_lines, DIFF_HARD_MAX_LINES);
     }
 }

@@ -19,7 +19,7 @@ use rune_kit_core::{Kit, ScrollBar, ScrollBarStyle, Spinner, glyphs};
 
 use crate::agent_avatar::{self, AGENT_MASKS, AVATAR_GRID, AgentMask};
 use crate::agent_config::{self, FieldKind};
-use crate::diff::{DiffLineKind, ParsedDiff, parse_unified_diff};
+use crate::diff::{DiffLineKind, ParsedDiff, can_show_more_lines, parse_unified_diff_limited};
 use crate::group_content::{
     GroupLinkBlockReason, classify_group_link, group_handle_ranges, rich_group_fence,
 };
@@ -3772,8 +3772,16 @@ fn diff_files_view(key_prefix: &str, parsed: &ParsedDiff, p: &Palette) -> El {
     files
 }
 
-fn diff_panel(key_prefix: &str, title: &str, stat: &str, raw: &str, p: &Palette) -> El {
-    let parsed = parse_unified_diff(raw);
+fn diff_panel(
+    key_prefix: &str,
+    title: &str,
+    stat: &str,
+    raw: &str,
+    line_limit: usize,
+    show_more: bool,
+    p: &Palette,
+) -> El {
+    let parsed = parse_unified_diff_limited(raw, line_limit);
     let summary = format!(
         "{} file{} · +{} -{}",
         parsed.files.len(),
@@ -3826,6 +3834,29 @@ fn diff_panel(key_prefix: &str, title: &str, stat: &str, raw: &str, p: &Palette)
                 .color(p.text_muted),
         );
     }
+    let mut actions = row()
+        .key(format!("{key_prefix}-actions"))
+        .w_full()
+        .flex_wrap()
+        .items_center()
+        .gap(6.0)
+        .child(preview_copy_button(
+            &format!("{key_prefix}-copy"),
+            "Copy diff",
+            !raw.trim().is_empty(),
+            p,
+            Some(raw.to_owned()),
+        ));
+    if show_more && can_show_more_lines(&parsed) {
+        actions = actions.child(agent_action_button(
+            &format!("{key_prefix}-show-more"),
+            "Show more",
+            true,
+            p,
+            |s| s.show_more_rollback_diff(),
+        ));
+    }
+    panel = panel.child(actions);
     if parsed.is_empty() {
         panel.child(
             text("No textual diff lines.".to_owned())
@@ -4056,7 +4087,15 @@ fn right_sidebar_rollbacks_section(state: &State, p: &Palette) -> El {
                 }
                 _ => "Checkpoint diff".to_owned(),
             };
-            section = section.child(diff_panel("rollback-diff", &title, &diff.stat, raw, p));
+            section = section.child(diff_panel(
+                "rollback-diff",
+                &title,
+                &diff.stat,
+                raw,
+                state.rollback_diff_lines,
+                true,
+                p,
+            ));
         }
     }
     if let Some(diff) = state.rollback_session_diff.as_ref() {
@@ -4094,6 +4133,8 @@ fn right_sidebar_rollbacks_section(state: &State, p: &Palette) -> El {
                 "Session diff",
                 &diff.stat,
                 &diff.diff,
+                crate::diff::DIFF_MAX_RENDER_LINES,
+                false,
                 p,
             ));
         }

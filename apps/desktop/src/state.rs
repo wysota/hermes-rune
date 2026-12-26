@@ -1849,6 +1849,7 @@ struct ProfileWorkspace {
     rollback_refresh_after_resume: bool,
     rollback_diff: Option<RollbackDiffResult>,
     rollback_diff_hash: Option<String>,
+    rollback_diff_lines: usize,
     rollback_diff_loading: bool,
     rollback_session_diff: Option<RollbackSessionDiffResult>,
     rollback_session_diff_loading: bool,
@@ -3227,6 +3228,8 @@ pub struct State {
     pub rollback_diff: Option<RollbackDiffResult>,
     /// Checkpoint hash of the current/last checkpoint diff request.
     pub rollback_diff_hash: Option<String>,
+    /// Line budget of the checkpoint diff; "Show more" raises it, a new diff resets it (HER-269).
+    pub rollback_diff_lines: usize,
     pub rollback_diff_loading: bool,
     pub rollback_session_diff: Option<RollbackSessionDiffResult>,
     pub rollback_session_diff_loading: bool,
@@ -4329,6 +4332,7 @@ impl State {
             rollback_refresh_after_resume: false,
             rollback_diff: None,
             rollback_diff_hash: None,
+            rollback_diff_lines: crate::diff::DIFF_MAX_RENDER_LINES,
             rollback_diff_loading: false,
             rollback_session_diff: None,
             rollback_session_diff_loading: false,
@@ -4907,6 +4911,10 @@ impl State {
         std::mem::swap(
             &mut self.rollback_diff_hash,
             &mut workspace.rollback_diff_hash,
+        );
+        std::mem::swap(
+            &mut self.rollback_diff_lines,
+            &mut workspace.rollback_diff_lines,
         );
         std::mem::swap(
             &mut self.rollback_diff_loading,
@@ -25292,11 +25300,17 @@ impl State {
         });
     }
 
+    /// "Show more" in the checkpoint diff: one more batch of lines, capped at the safety limit (HER-269).
+    pub fn show_more_rollback_diff(&mut self) {
+        self.rollback_diff_lines = crate::diff::next_line_limit(self.rollback_diff_lines);
+    }
+
     /// Drop any visible/loading checkpoint or session diff and invalidate in-flight completions.
     fn clear_rollback_diff_views(&mut self) -> u64 {
         self.rollback_diff_seq = self.rollback_diff_seq.wrapping_add(1);
         self.rollback_diff = None;
         self.rollback_diff_hash = None;
+        self.rollback_diff_lines = crate::diff::DIFF_MAX_RENDER_LINES;
         self.rollback_diff_loading = false;
         self.rollback_session_diff = None;
         self.rollback_session_diff_loading = false;
@@ -25921,6 +25935,7 @@ impl State {
         self.rollback_error = None;
         if self.demo {
             self.rollback_diff_hash = Some(hash.clone());
+            self.rollback_diff_lines = crate::diff::DIFF_MAX_RENDER_LINES;
             self.rollback_diff = Some(demo_checkpoint_diff());
             self.note = Some(format!("Demo: diff for checkpoint {hash}."));
             return;
@@ -25932,6 +25947,7 @@ impl State {
         };
         let generation = self.connect_gen;
         self.rollback_diff_hash = Some(hash.clone());
+        self.rollback_diff_lines = crate::diff::DIFF_MAX_RENDER_LINES;
         self.rollback_diff_loading = true;
         let params = rollback_diff_params(&runtime, &hash);
         let _ = rune::task::spawn("hermes rollback.diff", move || {
@@ -49426,5 +49442,33 @@ mod html_preview_state_tests {
         state.set_html_view(903, HtmlPreviewView::Rendered);
         let preview = state.files.previews.iter().find(|p| p.id == 903).unwrap();
         assert!(matches!(preview.html_render, HtmlRender::Idle));
+    }
+}
+
+#[cfg(test)]
+mod rollback_diff_budget_tests {
+    use super::*;
+    use crate::diff::{DIFF_HARD_MAX_LINES, DIFF_MAX_RENDER_LINES};
+
+    #[test]
+    fn show_more_grows_the_budget_to_the_cap_and_a_cleared_diff_starts_over() {
+        let mut state = State::demo_scene("empty");
+        assert_eq!(state.rollback_diff_lines, DIFF_MAX_RENDER_LINES);
+
+        state.show_more_rollback_diff();
+        assert_eq!(state.rollback_diff_lines, 2 * DIFF_MAX_RENDER_LINES);
+        for _ in 0..10 {
+            state.show_more_rollback_diff();
+        }
+        assert_eq!(
+            state.rollback_diff_lines, DIFF_HARD_MAX_LINES,
+            "the cap holds"
+        );
+
+        state.clear_rollback_diff_views();
+        assert_eq!(
+            state.rollback_diff_lines, DIFF_MAX_RENDER_LINES,
+            "a new diff or a session change starts from the first batch"
+        );
     }
 }
