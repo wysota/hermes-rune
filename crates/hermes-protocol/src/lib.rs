@@ -146,8 +146,8 @@ pub use prompt_suggestion::{
     track_prompt_suggestion_event,
 };
 pub use registry::{
-    ConnectionInfo, ConnectionRegistry, ConnectionRoute, ConnectionStatus, RoutedNotice,
-    SupervisionPolicy,
+    ConnectionInfo, ConnectionRegistry, ConnectionRoute, ConnectionStatus, ConnectionStatusChange,
+    RoutedNotice, SupervisionPolicy,
 };
 pub use requests::{
     approval_respond_params, approval_respond_params_with_include, approval_server_answer,

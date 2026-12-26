@@ -131,6 +131,9 @@ GitHub and shown inside the app are extracted from the matching version section.
   hides it. Tool calls and images are not shown in the preview.
 ### Fixed
 
+- Background connection changes (drop, reconnect attempt, reconnect failure, recovery) reach the UI through a status
+  stream from the connection registry, so the profile list updates without a profile switch. A recovered background
+  profile also drops its stale "Connection lost" note.
 - The profile picker list is sized from its measured rows instead of a fixed height per profile, so rows
   with and without a model line are no longer cut off or padded. Longer lists stop at a cap and scroll.
 - Clarify questions render backtick spans as code, with no literal backticks, using the same helper as

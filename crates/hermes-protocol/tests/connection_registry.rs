@@ -1402,3 +1402,136 @@ fn retained_routes_expire_are_capped_and_clear_on_logout() {
     assert_eq!(registry.retained_route_count(), 0);
     assert!(registry.endpoint_for("e").is_none());
 }
+
+/// The supervisor publishes each status it sets on the status stream: the drop, the failed
+/// reconnect with its safe diagnostic, and the recovery with a new instance (HER-258).
+#[tokio::test(flavor = "multi_thread")]
+async fn supervisor_publishes_status_changes_on_the_status_stream() {
+    use hermes_protocol::{ConnectionStatus, Endpoint, SupervisionPolicy};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let recover = Arc::new(AtomicBool::new(false));
+    let recover_server = recover.clone();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        handshake(&mut ws, json!({"server_requests": []})).await;
+        drop(ws);
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            if !recover_server.load(Ordering::SeqCst) {
+                drop(stream);
+                continue;
+            }
+            let mut ws = accept_async(stream).await.unwrap();
+            handshake(&mut ws, json!({"server_requests": []})).await;
+            while read_json(&mut ws).await.is_some() {}
+            return;
+        }
+    });
+
+    let mut registry = ConnectionRegistry::new();
+    // Enable the stream before the connection exists so its first status is published too.
+    let statuses = registry.route_status_changes().expect("status stream");
+    assert!(
+        registry.route_status_changes().is_none(),
+        "the status stream is enabled once"
+    );
+    let info = registry
+        .connect(
+            "flaky",
+            "flaky-profile",
+            resolve_remote(&format!("ws://{addr}"), None).unwrap(),
+            ClientIdentity::default(),
+        )
+        .unwrap();
+    let mut headers = BTreeMap::new();
+    headers.insert("X-Secret".to_owned(), "status-secret-header".to_owned());
+    assert!(registry.set_route(
+        "flaky",
+        Endpoint::Remote {
+            url: format!("ws://{addr}"),
+            token: Some("status-secret-token".to_owned()),
+            headers,
+        },
+        None,
+    ));
+    assert!(registry.set_supervision(
+        "flaky",
+        SupervisionPolicy {
+            auto_reconnect: true,
+            max_attempts: 1,
+            base_delay_ms: 10,
+            max_delay_ms: 25,
+        }
+    ));
+
+    let mut seen = Vec::new();
+    let drain = |seen: &mut Vec<hermes_protocol::ConnectionStatusChange>| {
+        while let Ok(change) = statuses.try_recv() {
+            seen.push(change);
+        }
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        drain(&mut seen);
+        if seen
+            .iter()
+            .any(|change| change.status == ConnectionStatus::Error)
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "no Error status was published: {seen:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let first_closed = seen
+        .iter()
+        .position(|change| change.status == ConnectionStatus::Closed)
+        .expect("the drop is published before the failed reconnect");
+    let first_error = seen
+        .iter()
+        .position(|change| change.status == ConnectionStatus::Error)
+        .unwrap();
+    assert!(first_closed < first_error, "order: {seen:?}");
+    let error = seen[first_error].clone();
+    assert_eq!(error.key, "flaky");
+    assert_eq!(error.profile, "flaky-profile");
+    let diagnostic = error
+        .last_error
+        .as_deref()
+        .expect("Error carries a diagnostic");
+    for secret in ["status-secret-token", "status-secret-header"] {
+        assert!(!diagnostic.contains(secret), "status leaked {secret}");
+    }
+
+    recover.store(true, Ordering::SeqCst);
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let ready = loop {
+        drain(&mut seen);
+        if let Some(found) = seen.iter().skip(first_error).find(|change| {
+            change.status == ConnectionStatus::Ready && change.instance != info.instance
+        }) {
+            break found.clone();
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "recovery was not published: {seen:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(3)).await;
+    };
+    assert!(ready.last_error.is_none(), "recovery clears the diagnostic");
+    assert_eq!(
+        registry.info("flaky").unwrap().status,
+        ConnectionStatus::Ready
+    );
+
+    assert!(registry.remove("flaky"));
+    server.await.unwrap();
+}

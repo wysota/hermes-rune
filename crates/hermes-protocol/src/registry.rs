@@ -425,6 +425,55 @@ pub struct RoutedNotice {
     pub notice: Notice,
 }
 
+/// A connection entry's status after the registry changed it: a registration, a drop, a reconnect
+/// attempt, a reconnect failure or a recovery (HER-258). Carries no credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionStatusChange {
+    pub key: String,
+    pub profile: String,
+    pub instance: u64,
+    pub status: ConnectionStatus,
+    pub last_error: Option<String>,
+}
+
+type StatusSender = Arc<Mutex<Option<Sender<ConnectionStatusChange>>>>;
+
+fn publish_status(status_tx: &StatusSender, info: &ConnectionInfo) {
+    let sender = status_tx
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    if let Some(sender) = sender {
+        let _ = sender.send(ConnectionStatusChange {
+            key: info.key.clone(),
+            profile: info.profile.clone(),
+            instance: info.instance,
+            status: info.status,
+            last_error: info.last_error.clone(),
+        });
+    }
+}
+
+/// Applies a status change under the entry lock and publishes the resulting state after the lock
+/// is released. Publishing only happens when `change` reports a real change.
+fn change_status(
+    live: &Arc<Mutex<LiveConnection>>,
+    status_tx: &StatusSender,
+    change: impl FnOnce(&mut LiveConnection) -> bool,
+) {
+    let published = {
+        let mut live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if change(&mut live) {
+            Some(live.info.clone())
+        } else {
+            None
+        }
+    };
+    if let Some(info) = published {
+        publish_status(status_tx, &info);
+    }
+}
+
 /// Multiple independent gateway connections addressed by key (normally the active profile).
 ///
 /// Each entry owns a distinct socket thread and supervisor. Requests and server-request replies
@@ -444,6 +493,8 @@ struct RetainedRoute {
 
 pub struct ConnectionRegistry {
     entries: HashMap<String, RegistryEntry>,
+    /// Shared sink for status changes; set by [`Self::route_status_changes`].
+    status_tx: StatusSender,
     /// Routes kept across a socket drop/reconnect (for example a `RemoteSession` reference and
     /// local HTTP metadata) keyed by profile. Entries expire after `retained_ttl`, are bounded by
     /// `max_retained_routes` (oldest first), and are dropped on logout/clear.
@@ -466,6 +517,7 @@ impl ConnectionRegistry {
     pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            status_tx: Arc::new(Mutex::new(None)),
             retained_routes: HashMap::new(),
             retained_ttl: DEFAULT_RETAINED_ROUTE_TTL,
             max_retained_routes: DEFAULT_MAX_RETAINED_ROUTES,
@@ -897,8 +949,14 @@ impl ConnectionRegistry {
                 .clone(),
             notices,
         ) {
-            let handle =
-                spawn_notice_forwarder(live.clone(), identity.clone(), instance, notices, sender)?;
+            let handle = spawn_notice_forwarder(
+                live.clone(),
+                identity.clone(),
+                instance,
+                notices,
+                sender,
+                self.status_tx.clone(),
+            )?;
             live.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .forwarder = Some(handle);
@@ -906,6 +964,7 @@ impl ConnectionRegistry {
         let supervisor = Some(spawn_supervisor(
             live.clone(),
             self.notice_tx.clone(),
+            self.status_tx.clone(),
             self.next_instance.clone(),
             policy,
             seed,
@@ -916,8 +975,25 @@ impl ConnectionRegistry {
         if let Some(mut old) = self.entries.remove(&key) {
             old.shutdown();
         }
+        publish_status(&self.status_tx, &info);
         self.entries.insert(key, RegistryEntry { live, supervisor });
         Ok(info)
+    }
+
+    /// Enable the connection status stream and return its receiver (HER-258). Every status change of
+    /// every entry, registered before or after this call, is sent on it. Returns `None` when the
+    /// stream was already enabled.
+    pub fn route_status_changes(&mut self) -> Option<Receiver<ConnectionStatusChange>> {
+        let mut guard = self
+            .status_tx
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if guard.is_some() {
+            return None;
+        }
+        let (sender, receiver) = channel();
+        *guard = Some(sender);
+        Some(receiver)
     }
 
     /// Enable the shared routed notice stream and return its receiver. All existing connections
@@ -936,6 +1012,7 @@ impl ConnectionRegistry {
         let (sender, receiver) = channel();
         *guard = Some(sender.clone());
         drop(guard);
+        let status_tx = self.status_tx.clone();
         for entry in self.entries.values_mut() {
             let mut live = entry.lock();
             if live.forwarder.is_some() {
@@ -954,6 +1031,7 @@ impl ConnectionRegistry {
                     instance,
                     notices,
                     sender.clone(),
+                    status_tx.clone(),
                 ) {
                     Ok(handle) => live.forwarder = Some(handle),
                     Err(_) => {
@@ -1131,17 +1209,23 @@ fn spawn_notice_forwarder(
     instance: u64,
     notices: Receiver<Notice>,
     sender: Sender<RoutedNotice>,
+    status_tx: StatusSender,
 ) -> Result<JoinHandle<()>, ProtocolError> {
     std::thread::Builder::new()
         .name("hermes-notice-route".to_owned())
         .spawn(move || {
             for notice in notices {
                 if matches!(notice, Notice::Closed { .. }) {
-                    let mut live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if live.info.instance == instance && live.info.status == ConnectionStatus::Ready
-                    {
-                        live.info.status = ConnectionStatus::Closed;
-                    }
+                    change_status(&live, &status_tx, |entry| {
+                        if entry.info.instance == instance
+                            && entry.info.status == ConnectionStatus::Ready
+                        {
+                            entry.info.status = ConnectionStatus::Closed;
+                            true
+                        } else {
+                            false
+                        }
+                    });
                 }
                 let identity = identity
                     .read()
@@ -1168,6 +1252,7 @@ fn spawn_notice_forwarder(
 fn spawn_supervisor(
     live: Arc<Mutex<LiveConnection>>,
     notice_tx: Arc<Mutex<Option<Sender<RoutedNotice>>>>,
+    status_tx: StatusSender,
     next_instance: Arc<AtomicU64>,
     policy: Arc<Mutex<SupervisionPolicy>>,
     seed: u64,
@@ -1182,6 +1267,7 @@ fn spawn_supervisor(
             supervisor_loop(
                 live,
                 notice_tx,
+                status_tx,
                 next_instance,
                 policy,
                 seed,
@@ -1193,9 +1279,11 @@ fn spawn_supervisor(
     SupervisorHandle { stop, wake, join }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn supervisor_loop(
     live: Arc<Mutex<LiveConnection>>,
     notice_tx: Arc<Mutex<Option<Sender<RoutedNotice>>>>,
+    status_tx: StatusSender,
     next_instance: Arc<AtomicU64>,
     policy: Arc<Mutex<SupervisionPolicy>>,
     seed: u64,
@@ -1218,12 +1306,14 @@ fn supervisor_loop(
             wait_generation(&wake, &stop, Duration::from_millis(25));
         }
         // Record the drop independently of the forwarder (which may not be attached).
-        {
-            let mut live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if live.client.is_closed() {
-                live.info.status = ConnectionStatus::Closed;
+        change_status(&live, &status_tx, |entry| {
+            if entry.client.is_closed() && entry.info.status != ConnectionStatus::Closed {
+                entry.info.status = ConnectionStatus::Closed;
+                true
+            } else {
+                false
             }
-        }
+        });
         let mut attempts = 0u32;
         loop {
             if stop.load(Ordering::Acquire) {
@@ -1233,27 +1323,32 @@ fn supervisor_loop(
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             if !current_policy.auto_reconnect {
-                {
-                    let mut live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if live.client.is_closed() {
-                        live.info.status = ConnectionStatus::Closed;
+                change_status(&live, &status_tx, |entry| {
+                    if entry.client.is_closed() && entry.info.status != ConnectionStatus::Closed {
+                        entry.info.status = ConnectionStatus::Closed;
+                        true
+                    } else {
+                        false
                     }
-                }
+                });
                 wait_generation(&wake, &stop, Duration::from_millis(150));
                 continue;
             }
             let max_attempts = current_policy.max_attempts.max(1);
             if attempts >= max_attempts {
-                {
-                    let mut live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                    if live.client.is_closed() {
-                        live.info.status = ConnectionStatus::Error;
-                        if live.info.last_error.is_none() {
-                            live.info.last_error =
-                                Some(format!("reconnect failed after {max_attempts} attempts"));
-                        }
+                change_status(&live, &status_tx, |entry| {
+                    if !entry.client.is_closed() {
+                        return false;
                     }
-                }
+                    let changed = entry.info.status != ConnectionStatus::Error
+                        || entry.info.last_error.is_none();
+                    entry.info.status = ConnectionStatus::Error;
+                    if entry.info.last_error.is_none() {
+                        entry.info.last_error =
+                            Some(format!("reconnect failed after {max_attempts} attempts"));
+                    }
+                    changed
+                });
                 // Stay alive in Error, preserving the diagnostic, then start a fresh retry cycle
                 // after the capped backoff (a policy change wakes the wait sooner). Remove/stop
                 // still joins this thread immediately.
@@ -1283,10 +1378,14 @@ fn supervisor_loop(
                 continue;
             }
             attempts = next_attempt;
-            {
-                let mut live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-                live.info.status = ConnectionStatus::Connecting;
-            }
+            change_status(&live, &status_tx, |entry| {
+                if entry.info.status == ConnectionStatus::Connecting {
+                    false
+                } else {
+                    entry.info.status = ConnectionStatus::Connecting;
+                    true
+                }
+            });
             let (endpoint, profile, client_identity, key) = {
                 let live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
                 (
@@ -1299,7 +1398,7 @@ fn supervisor_loop(
             let target = match resolve_target(&endpoint) {
                 Ok(target) => target,
                 Err(error) => {
-                    record_reconnect_failure(&live, safe_error(&error));
+                    record_reconnect_failure(&live, &status_tx, safe_error(&error));
                     continue;
                 }
             };
@@ -1356,9 +1455,14 @@ fn supervisor_loop(
                         };
                         if let (Some(sender), Some(notices)) = (sender, notices) {
                             let owner = live_arc_for_forwarder.clone();
-                            if let Ok(handle) =
-                                spawn_notice_forwarder(owner, identity, instance, notices, sender)
-                            {
+                            if let Ok(handle) = spawn_notice_forwarder(
+                                owner,
+                                identity,
+                                instance,
+                                notices,
+                                sender,
+                                status_tx.clone(),
+                            ) {
                                 live.forwarder = Some(handle);
                             }
                         }
@@ -1368,11 +1472,13 @@ fn supervisor_loop(
                     if let Some(forwarder) = old.1 {
                         let _ = forwarder.join();
                     }
+                    // The entry is Ready now; publish the installed state.
+                    change_status(&live, &status_tx, |_| true);
                     break;
                 }
                 Err(error) => {
                     let message = safe_error(&error);
-                    record_reconnect_failure(&live, message);
+                    record_reconnect_failure(&live, &status_tx, message);
                     // if cancelled during dial, stop after this failed attempt
                     if stop.load(Ordering::Acquire) {
                         return;
@@ -1383,10 +1489,16 @@ fn supervisor_loop(
     }
 }
 
-fn record_reconnect_failure(live: &Arc<Mutex<LiveConnection>>, message: String) {
-    let mut live = live.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    live.info.status = ConnectionStatus::Error;
-    live.info.last_error = Some(message);
+fn record_reconnect_failure(
+    live: &Arc<Mutex<LiveConnection>>,
+    status_tx: &StatusSender,
+    message: String,
+) {
+    change_status(live, status_tx, |entry| {
+        entry.info.status = ConnectionStatus::Error;
+        entry.info.last_error = Some(message);
+        true
+    });
 }
 
 fn wait_generation(wake: &Arc<(Mutex<u64>, Condvar)>, stop: &Arc<AtomicBool>, timeout: Duration) {

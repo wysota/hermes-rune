@@ -940,6 +940,17 @@ fn sanitize_palette_recent(raw: BTreeMap<String, Vec<String>>) -> BTreeMap<Strin
     out
 }
 
+/// Brings the saved workspace of the changed profile in line with the status change (HER-258). A
+/// profile without a saved workspace is left alone.
+fn apply_status_to_background_workspace(
+    workspaces: &mut HashMap<String, ProfileWorkspace>,
+    change: &hermes_protocol::ConnectionStatusChange,
+) {
+    if let Some(workspace) = workspaces.get_mut(&change.profile) {
+        reconcile_workspace_connection(workspace, Some((change.instance, change.status)));
+    }
+}
+
 /// Brings a saved background workspace in line with the registry. The supervisor can reconnect a
 /// background entry without sending a notice, so the saved instance and the "Connection lost" note
 /// would otherwise stay stale until the next notice. Returns true when the saved instance changed.
@@ -2904,6 +2915,9 @@ pub struct State {
     profile_workspaces: HashMap<String, ProfileWorkspace>,
     /// Registry-routed notice stream shared by every profile connection.
     routed_notices: Option<std::sync::mpsc::Receiver<RoutedNotice>>,
+    /// Connection status changes published by the registry's supervisors (HER-258).
+    connection_status_changes:
+        Option<std::sync::mpsc::Receiver<hermes_protocol::ConnectionStatusChange>>,
     connection_instance: Option<u64>,
     /// True while applying a background profile's notice to its saved workspace: media/RPC
     /// side effects are deferred until that profile becomes active.
@@ -4053,6 +4067,7 @@ impl State {
     pub fn new(endpoint: Endpoint, handle: Option<AppHandle<State>>) -> Self {
         let mut connections = ConnectionRegistry::new();
         let routed_notices = connections.route_notices();
+        let connection_status_changes = connections.route_status_changes();
         let mut state = Self {
             endpoint,
             demo: false,
@@ -4454,6 +4469,7 @@ impl State {
             client: None,
             connections,
             routed_notices,
+            connection_status_changes,
             connection_instance: None,
             suppress_side_effects: false,
             connection_key: None,
@@ -4474,6 +4490,7 @@ impl State {
             session_action_seq: 0,
         };
         state.start_routed_notice_bridge();
+        state.start_connection_status_bridge();
         state
     }
 
@@ -4904,6 +4921,40 @@ impl State {
             &mut workspace.right_sidebar_active,
         );
         std::mem::swap(&mut self.files, &mut workspace.files);
+    }
+
+    /// Forwards registry status changes to the UI thread, so the profile list shows a background
+    /// profile's new state without a profile switch (HER-258).
+    fn start_connection_status_bridge(&mut self) {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let Some(receiver) = self.connection_status_changes.take() else {
+            return;
+        };
+        let _ = rune::task::serve("hermes connection status", receiver, move |change| {
+            handle.update(move |s, tx| {
+                if s.dispatch_connection_status(change) {
+                    tx.instant();
+                }
+            });
+            ControlFlow::Continue(())
+        });
+    }
+
+    /// Applies one status change. A background profile's saved workspace takes the new instance and
+    /// drops a stale "Connection lost" note once the entry is Ready again. Changes from a socket that
+    /// is no longer registered are ignored. Returns true when the UI should redraw.
+    pub(crate) fn dispatch_connection_status(
+        &mut self,
+        change: hermes_protocol::ConnectionStatusChange,
+    ) -> bool {
+        let current = self.connections.info(&change.key).map(|info| info.instance);
+        if current != Some(change.instance) {
+            return false;
+        }
+        apply_status_to_background_workspace(&mut self.profile_workspaces, &change);
+        true
     }
 
     fn start_routed_notice_bridge(&mut self) {
@@ -44660,5 +44711,63 @@ mod archived_preview_pages_tests {
         state.load_older_archived_preview();
         let shown = state.archived_preview.unwrap();
         assert!(!shown.loading_older && shown.older_error.is_none());
+    }
+}
+
+#[cfg(test)]
+mod connection_status_stream_tests {
+    use super::*;
+    use hermes_protocol::{ConnectionStatus, ConnectionStatusChange};
+
+    fn change(profile: &str, instance: u64, status: ConnectionStatus) -> ConnectionStatusChange {
+        ConnectionStatusChange {
+            key: format!("{profile}-key"),
+            profile: profile.to_owned(),
+            instance,
+            status,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn a_ready_status_clears_a_stale_lost_note_on_the_background_workspace() {
+        let mut workspaces = HashMap::new();
+        workspaces.insert(
+            "research".to_owned(),
+            ProfileWorkspace {
+                connection_instance: Some(1),
+                note: Some("Connection lost: gateway restarted".to_owned()),
+                ..ProfileWorkspace::default()
+            },
+        );
+        apply_status_to_background_workspace(
+            &mut workspaces,
+            &change("research", 2, ConnectionStatus::Ready),
+        );
+        let saved = &workspaces["research"];
+        assert_eq!(saved.connection_instance, Some(2));
+        assert!(
+            saved.note.is_none(),
+            "the recovered entry drops the lost note"
+        );
+    }
+
+    #[test]
+    fn a_profile_without_a_saved_workspace_gets_no_entry_and_no_panic() {
+        let mut workspaces: HashMap<String, ProfileWorkspace> = HashMap::new();
+        apply_status_to_background_workspace(
+            &mut workspaces,
+            &change("programmer", 3, ConnectionStatus::Connecting),
+        );
+        assert!(workspaces.is_empty());
+    }
+
+    #[test]
+    fn a_status_change_for_an_unregistered_socket_is_ignored() {
+        let mut state = State::demo_scene("empty");
+        assert!(
+            !state.dispatch_connection_status(change("research", 7, ConnectionStatus::Error)),
+            "no registry entry means the change is stale"
+        );
     }
 }
