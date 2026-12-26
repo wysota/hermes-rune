@@ -33,6 +33,13 @@ pub const GROUPS_DISCARD: &str = "groups.discard";
 pub const GROUPS_APPROVE: &str = "groups.approve";
 pub const GROUPS_ATTACHMENT_UPLOAD: &str = "groups.attachment.upload";
 pub const GROUPS_ATTACHMENT_DOWNLOAD: &str = "groups.attachment.download";
+
+/// Client-side limits matching the gateway's hosted room attachment rules.
+pub const GROUP_ATTACHMENT_MAX_BYTES: usize = 15_000_000;
+pub const GROUP_ATTACHMENTS_PER_MESSAGE_MAX: usize = 8;
+pub const GROUP_MESSAGE_ATTACHMENTS_MAX_BYTES: usize = 25_000_000;
+pub const GROUP_ATTACHMENT_NAME_MAX_CHARS: usize = 255;
+pub const GROUP_ATTACHMENT_MIME_MAX_CHARS: usize = 127;
 pub const GROUPS_PEER_REGISTER: &str = "groups.peer.register";
 pub const GROUPS_PEER_INVITE: &str = "groups.peer.invite";
 pub const GROUPS_PEER_REVOKE: &str = "groups.peer.revoke";
@@ -2275,6 +2282,418 @@ pub struct GroupAttachmentBytes {
 
 pub type GroupAttachmentUploadResult = GroupAttachment;
 pub type GroupAttachmentDownloadResult = GroupAttachmentBytes;
+
+/// The only manifest fields a room message sends or a client keeps from an upload answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GroupAttachmentManifest {
+    pub attachment_id: String,
+    pub kind: String,
+    pub name: String,
+    pub mime: String,
+    pub size: i64,
+}
+
+/// Download bytes with their verified manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupAttachmentData {
+    pub manifest: GroupAttachmentManifest,
+    pub bytes: Vec<u8>,
+}
+
+fn valid_attachment_name_char(ch: char) -> bool {
+    !ch.is_control() && ch != '/' && ch != '\\'
+}
+
+/// Strict upload/name validation matching the gateway's bounded basename rule.
+pub fn validate_group_attachment_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() {
+        return Err("Attachment name is empty.".to_owned());
+    }
+    if name.chars().count() > GROUP_ATTACHMENT_NAME_MAX_CHARS {
+        return Err(format!(
+            "Attachment name must be {GROUP_ATTACHMENT_NAME_MAX_CHARS} characters or fewer."
+        ));
+    }
+    if name == "." || name == ".." {
+        return Err("Attachment name must be a file name, not a path.".to_owned());
+    }
+    if !name.chars().all(valid_attachment_name_char) {
+        return Err(
+            "Attachment name must be a single file name without paths or control characters."
+                .to_owned(),
+        );
+    }
+    Ok(name.to_owned())
+}
+
+/// Sanitize an untrusted download name into a safe basename for the Save dialog.
+pub fn safe_group_attachment_download_name(raw: &str) -> String {
+    let leaf = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let mut cleaned: String = leaf
+        .chars()
+        .map(|ch| if ch.is_control() { '_' } else { ch })
+        .collect();
+    cleaned = cleaned.trim().trim_end_matches('.').trim().to_owned();
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "_");
+    }
+    cleaned = cleaned.trim_matches(['.', ' ']).to_owned();
+    if cleaned.is_empty() {
+        cleaned = "attachment".to_owned();
+    }
+    cleaned
+        .chars()
+        .take(GROUP_ATTACHMENT_NAME_MAX_CHARS)
+        .collect()
+}
+
+/// Normalize and validate one `type/subtype` MIME value (lowercase, bounded tokens).
+pub fn normalize_group_attachment_mime(raw: &str) -> Result<String, String> {
+    let mime = raw.trim().to_ascii_lowercase();
+    if mime.is_empty() {
+        return Err("Attachment MIME type is missing.".to_owned());
+    }
+    if mime.len() > GROUP_ATTACHMENT_MIME_MAX_CHARS {
+        return Err("Attachment MIME type is too long.".to_owned());
+    }
+    let valid_token = |part: &str| {
+        !part.is_empty()
+            && part.chars().all(|ch| {
+                ch.is_ascii_alphanumeric()
+                    || matches!(ch, '!' | '#' | '$' | '&' | '^' | '_' | '.' | '+' | '-')
+            })
+    };
+    let Some((kind, subtype)) = mime.split_once('/') else {
+        return Err("Attachment MIME type is invalid.".to_owned());
+    };
+    if !valid_token(kind) || !valid_token(subtype) {
+        return Err("Attachment MIME type is invalid.".to_owned());
+    }
+    Ok(mime)
+}
+
+/// Attachment kind derived from a normalized MIME type.
+pub fn group_attachment_kind_for_mime(mime: &str) -> &'static str {
+    if mime.starts_with("image/") {
+        "image"
+    } else if mime == "application/pdf" {
+        "pdf"
+    } else {
+        "file"
+    }
+}
+
+/// Sniff known file signatures; generic bytes never get a guessed executable type.
+pub fn sniff_group_attachment_mime(data: &[u8]) -> &'static str {
+    if data.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if data.starts_with(b"\xff\xd8\xff") {
+        "image/jpeg"
+    } else if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if data.starts_with(b"BM") {
+        "image/bmp"
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        "image/webp"
+    } else if data.starts_with(b"%PDF-") {
+        "application/pdf"
+    } else if data.starts_with(b"PK\x03\x04") {
+        "application/zip"
+    } else if data.starts_with(b"\x1f\x8b") {
+        "application/gzip"
+    } else if !data.contains(&0) && std::str::from_utf8(data).is_ok() {
+        "text/plain"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Infer a conservative MIME type from a filename extension, falling back to `application/octet-stream`.
+pub fn group_attachment_mime_for_name(name: &str) -> String {
+    let ext = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase())
+        .unwrap_or_default();
+    match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        "txt" => "text/plain",
+        _ => "application/octet-stream",
+    }
+    .to_owned()
+}
+
+/// Validate one upload payload against the gateway's kind/MIME/size/magic-byte rules.
+pub fn validate_group_attachment_bytes(kind: &str, mime: &str, data: &[u8]) -> Result<(), String> {
+    let mime = normalize_group_attachment_mime(mime)?;
+    if !matches!(kind, "image" | "pdf" | "file") {
+        return Err("Attachment kind must be image, pdf, or file.".to_owned());
+    }
+    if data.is_empty() {
+        return Err("Attachment is empty.".to_owned());
+    }
+    if data.len() > GROUP_ATTACHMENT_MAX_BYTES {
+        return Err("Attachment exceeds the 15 MB per-file limit.".to_owned());
+    }
+    let sniffed = sniff_group_attachment_mime(data);
+    match kind {
+        "image" => {
+            if !mime.starts_with("image/") {
+                return Err("Image attachments require an image MIME type.".to_owned());
+            }
+            if sniffed != mime {
+                return Err("Image bytes do not match the declared MIME type.".to_owned());
+            }
+        }
+        "pdf" => {
+            if mime != "application/pdf" || sniffed != "application/pdf" {
+                return Err("PDF bytes do not match application/pdf.".to_owned());
+            }
+        }
+        _ => {
+            if mime.starts_with("image/") || mime == "application/pdf" {
+                return Err(
+                    "Image and PDF MIME types require their matching attachment kind.".to_owned(),
+                );
+            }
+            if mime.starts_with("text/") && (mime != "text/plain" || sniffed != "text/plain") {
+                return Err(
+                    "Only valid UTF-8 text/plain is supported for text attachments.".to_owned(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validate a manifest as it must appear in `groups.send` (exact five fields already represented).
+pub fn validate_group_attachment_manifest(
+    manifest: &GroupAttachmentManifest,
+) -> Result<(), String> {
+    let id = manifest.attachment_id.trim();
+    if id.is_empty() || id.len() > 128 {
+        return Err("Attachment id is invalid.".to_owned());
+    }
+    let mut chars = id.chars();
+    if !chars.next().is_some_and(|ch| ch.is_ascii_alphanumeric())
+        || !chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | ':' | '-'))
+    {
+        return Err("Attachment id is invalid.".to_owned());
+    }
+    if !matches!(manifest.kind.as_str(), "image" | "pdf" | "file") {
+        return Err("Attachment kind must be image, pdf, or file.".to_owned());
+    }
+    let name = validate_group_attachment_name(&manifest.name)?;
+    let mime = normalize_group_attachment_mime(&manifest.mime)?;
+    if manifest.kind == "image" && !mime.starts_with("image/") {
+        return Err("Image attachments require an image MIME type.".to_owned());
+    }
+    if manifest.kind == "pdf" && mime != "application/pdf" {
+        return Err("PDF attachments require application/pdf.".to_owned());
+    }
+    if mime.starts_with("image/") && manifest.kind != "image" {
+        return Err("Image MIME types require the image kind.".to_owned());
+    }
+    if mime == "application/pdf" && manifest.kind != "pdf" {
+        return Err("application/pdf requires the pdf kind.".to_owned());
+    }
+    if mime.starts_with("text/") && mime != "text/plain" {
+        return Err("Only text/plain is supported for text attachments.".to_owned());
+    }
+    if manifest.size <= 0 || manifest.size as usize > GROUP_ATTACHMENT_MAX_BYTES {
+        return Err("Attachment size is outside the 15 MB per-file limit.".to_owned());
+    }
+    let _ = name;
+    Ok(())
+}
+
+/// Validate a message's manifest list: at most 8 unique ids, at most 25 MB total.
+pub fn validate_group_attachment_manifests(
+    manifests: &[GroupAttachmentManifest],
+) -> Result<(), String> {
+    if manifests.len() > GROUP_ATTACHMENTS_PER_MESSAGE_MAX {
+        return Err(format!(
+            "A message can include at most {GROUP_ATTACHMENTS_PER_MESSAGE_MAX} attachments."
+        ));
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut total: usize = 0;
+    for manifest in manifests {
+        validate_group_attachment_manifest(manifest)?;
+        let id = manifest.attachment_id.trim().to_ascii_lowercase();
+        if !ids.insert(id) {
+            return Err("Attachment ids must be unique within one message.".to_owned());
+        }
+        total = total.saturating_add(manifest.size.max(0) as usize);
+    }
+    if total > GROUP_MESSAGE_ATTACHMENTS_MAX_BYTES {
+        return Err("Attachments exceed the 25 MB per-message total size limit.".to_owned());
+    }
+    Ok(())
+}
+
+/// Parse one manifest object, ignoring extra storage metadata unless `strict_keys` is set.
+pub fn parse_group_attachment_manifest(
+    value: &Value,
+    strict_keys: bool,
+) -> Result<GroupAttachmentManifest, String> {
+    let Some(object) = value.as_object() else {
+        return Err("Attachment response is not an object.".to_owned());
+    };
+    if strict_keys {
+        let keys: std::collections::BTreeSet<&str> = object.keys().map(String::as_str).collect();
+        let expected: std::collections::BTreeSet<&str> =
+            ["attachment_id", "kind", "name", "mime", "size"]
+                .into_iter()
+                .collect();
+        if keys != expected {
+            return Err(
+                "Attachment manifest must contain only attachment_id, kind, name, mime and size."
+                    .to_owned(),
+            );
+        }
+    }
+    let field = |key: &str| {
+        object
+            .get(key)
+            .ok_or_else(|| format!("Attachment response is missing {key}."))
+    };
+    let string = |key: &str| {
+        field(key)?
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| format!("Attachment {key} must be a string."))
+    };
+    let size = field("size")?
+        .as_i64()
+        .ok_or_else(|| "Attachment size must be an integer.".to_owned())?;
+    let manifest = GroupAttachmentManifest {
+        attachment_id: string("attachment_id")?,
+        kind: string("kind")?,
+        name: string("name")?,
+        mime: string("mime")?,
+        size,
+    };
+    validate_group_attachment_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+/// Parse the upload receipt to its safe five-field manifest, dropping storage metadata/paths.
+pub fn parse_group_attachment_upload_response(
+    value: &Value,
+) -> Result<GroupAttachmentManifest, String> {
+    let candidate = value.get("attachment").unwrap_or(value);
+    parse_group_attachment_manifest(candidate, false)
+}
+
+fn decode_group_base64_strict(raw: &str) -> Result<Vec<u8>, String> {
+    if raw.is_empty() {
+        return Err("Attachment data is empty.".to_owned());
+    }
+    if raw.trim_start().to_ascii_lowercase().starts_with("data:") {
+        return Err("Data URLs are not accepted for room attachments.".to_owned());
+    }
+    let maximum_encoded = GROUP_ATTACHMENT_MAX_BYTES.div_ceil(3) * 4;
+    if raw.len() > maximum_encoded + 4 {
+        return Err("Attachment exceeds the 15 MB per-file limit.".to_owned());
+    }
+    let bytes = raw.as_bytes();
+    if !bytes.len().is_multiple_of(4) {
+        return Err("Attachment data is not valid base64.".to_owned());
+    }
+    let mut out = Vec::with_capacity(bytes.len() / 4 * 3);
+    let decode = |ch: u8| -> Option<u8> {
+        match ch {
+            b'A'..=b'Z' => Some(ch - b'A'),
+            b'a'..=b'z' => Some(ch - b'a' + 26),
+            b'0'..=b'9' => Some(ch - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    for (index, chunk) in bytes.chunks(4).enumerate() {
+        let last = index + 1 == bytes.len() / 4;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        if (pad2 && !pad3) || ((pad2 || pad3) && !last) {
+            return Err("Attachment data is not valid base64.".to_owned());
+        }
+        let a =
+            decode(chunk[0]).ok_or_else(|| "Attachment data is not valid base64.".to_owned())?;
+        let b =
+            decode(chunk[1]).ok_or_else(|| "Attachment data is not valid base64.".to_owned())?;
+        let c = if pad2 {
+            0
+        } else {
+            decode(chunk[2]).ok_or_else(|| "Attachment data is not valid base64.".to_owned())?
+        };
+        let d = if pad3 {
+            0
+        } else {
+            decode(chunk[3]).ok_or_else(|| "Attachment data is not valid base64.".to_owned())?
+        };
+        if pad2 && b & 0x0f != 0 || pad3 && !pad2 && c & 0x03 != 0 {
+            return Err("Attachment data is not valid base64.".to_owned());
+        }
+        out.push((a << 2) | (b >> 4));
+        if !pad2 {
+            out.push((b << 4) | (c >> 2));
+        }
+        if !pad3 {
+            out.push((c << 6) | d);
+        }
+    }
+    if out.is_empty() || out.len() > GROUP_ATTACHMENT_MAX_BYTES {
+        return Err("Attachment exceeds the 15 MB per-file limit.".to_owned());
+    }
+    Ok(out)
+}
+
+pub fn encode_group_attachment_base64(bytes: &[u8]) -> String {
+    crate::auth::encode_base64(bytes)
+}
+
+/// Parse a download receipt, strictly decoding bounded base64 and verifying size/magic consistency.
+pub fn parse_group_attachment_download_response(
+    value: &Value,
+) -> Result<GroupAttachmentData, String> {
+    let candidate = value.get("attachment").unwrap_or(value);
+    // Download names may arrive from another machine; sanitize to a safe basename before validation.
+    let mut sanitized = candidate.clone();
+    if let Some(object) = sanitized.as_object_mut()
+        && let Some(raw) = object
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    {
+        object.insert(
+            "name".to_owned(),
+            Value::String(safe_group_attachment_download_name(&raw)),
+        );
+    }
+    let manifest = parse_group_attachment_manifest(&sanitized, false)?;
+    let encoded = candidate
+        .get("data_base64")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "Attachment download is missing data_base64.".to_owned())?;
+    let bytes = decode_group_base64_strict(encoded)?;
+    if bytes.len() as i64 != manifest.size {
+        return Err("Attachment bytes did not match the declared size.".to_owned());
+    }
+    validate_group_attachment_bytes(&manifest.kind, &manifest.mime, &bytes)?;
+    Ok(GroupAttachmentData { manifest, bytes })
+}
+
+/// Strict inbound base64 decoder used for upload test/precheck payloads.
+pub fn decode_group_attachment_base64(raw: &str) -> Result<Vec<u8>, String> {
+    decode_group_base64_strict(raw)
+}
 
 // ── Errors ───────────────────────────────────────────────────────────────────────────────────
 
@@ -4812,5 +5231,196 @@ stack..."
         assert_eq!(state.room.revision, 4);
         assert_eq!(state.room.members.len(), 2);
         assert_eq!(state.context.unwrap().routing, GroupRouting::Lead);
+    }
+
+    #[test]
+    fn groups_attachments() {
+        let png = decode_group_attachment_base64("iVBORw0KGgo=").unwrap();
+        assert_eq!(sniff_group_attachment_mime(&png), "image/png");
+        assert_eq!(group_attachment_kind_for_mime("image/png"), "image");
+        assert_eq!(group_attachment_kind_for_mime("application/pdf"), "pdf");
+        assert_eq!(group_attachment_kind_for_mime("text/plain"), "file");
+        assert_eq!(group_attachment_mime_for_name("photo.PNG"), "image/png");
+        assert_eq!(group_attachment_mime_for_name("doc.pdf"), "application/pdf");
+        assert_eq!(
+            group_attachment_mime_for_name("archive.bin"),
+            "application/octet-stream"
+        );
+
+        let jpeg = [0xff, 0xd8, 0xff, 0xe0];
+        let pdf = b"%PDF-1.4\n";
+        let text = b"hello";
+        assert!(validate_group_attachment_bytes("image", "image/png", &png).is_ok());
+        assert!(validate_group_attachment_bytes("image", "image/jpeg", &jpeg).is_ok());
+        assert!(validate_group_attachment_bytes("pdf", "application/pdf", pdf).is_ok());
+        assert!(validate_group_attachment_bytes("file", "text/plain", text).is_ok());
+        assert!(
+            validate_group_attachment_bytes("file", "application/octet-stream", &[0, 1, 2, 3])
+                .is_ok()
+        );
+        assert!(validate_group_attachment_bytes("image", "image/jpeg", &png).is_err());
+        assert!(validate_group_attachment_bytes("pdf", "application/pdf", &png).is_err());
+        assert!(validate_group_attachment_bytes("file", "image/png", &png).is_err());
+        assert!(validate_group_attachment_bytes("file", "text/html", b"<b>x</b>").is_err());
+        assert!(
+            validate_group_attachment_bytes("file", "application/octet-stream", b"plain text")
+                .is_ok()
+        );
+        assert!(validate_group_attachment_bytes("file", "text/plain", &[0xff]).is_err());
+        assert!(validate_group_attachment_bytes("image", "image/png", &[]).is_err());
+        assert!(
+            validate_group_attachment_bytes(
+                "image",
+                "image/png",
+                &vec![0u8; GROUP_ATTACHMENT_MAX_BYTES + 1]
+            )
+            .is_err()
+        );
+
+        assert_eq!(
+            validate_group_attachment_name("  shot.png  ").unwrap(),
+            "shot.png"
+        );
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b.png",
+            "a\\b.png",
+            "bad\nname",
+            "x".repeat(256).as_str(),
+        ] {
+            assert!(
+                validate_group_attachment_name(bad).is_err(),
+                "accepted {bad:?}"
+            );
+        }
+        assert_eq!(
+            safe_group_attachment_download_name("../../secret/evil\x01.txt"),
+            "evil_.txt"
+        );
+        assert_eq!(safe_group_attachment_download_name(".."), "attachment");
+        assert_eq!(
+            safe_group_attachment_download_name("C:\\temp\\a..b.pdf"),
+            "a_b.pdf"
+        );
+        assert!(normalize_group_attachment_mime(" IMAGE/PNG ").unwrap() == "image/png");
+        assert!(normalize_group_attachment_mime("bad").is_err());
+        assert!(normalize_group_attachment_mime("image/").is_err());
+
+        let manifest = GroupAttachmentManifest {
+            attachment_id: "att_0123456789abcdef0123456789abcdef".to_owned(),
+            kind: "image".to_owned(),
+            name: "shot.png".to_owned(),
+            mime: "image/png".to_owned(),
+            size: 8,
+        };
+        assert!(validate_group_attachment_manifest(&manifest).is_ok());
+        let serialized = serde_json::to_value(&manifest).unwrap();
+        let keys: std::collections::BTreeSet<&str> = serialized
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            keys,
+            ["attachment_id", "kind", "mime", "name", "size"]
+                .into_iter()
+                .collect()
+        );
+        let mut bad_manifest = manifest.clone();
+        bad_manifest.kind = "pdf".to_owned();
+        assert!(validate_group_attachment_manifest(&bad_manifest).is_err());
+        bad_manifest = manifest.clone();
+        bad_manifest.size = 0;
+        assert!(validate_group_attachment_manifest(&bad_manifest).is_err());
+        bad_manifest = manifest.clone();
+        bad_manifest.name = "../shot.png".to_owned();
+        assert!(validate_group_attachment_manifest(&bad_manifest).is_err());
+        let mut many = Vec::new();
+        for index in 0..=GROUP_ATTACHMENTS_PER_MESSAGE_MAX {
+            let mut entry = manifest.clone();
+            entry.attachment_id = format!("att-{index}");
+            many.push(entry);
+        }
+        assert!(validate_group_attachment_manifests(&many).is_err());
+        let mut duplicate = manifest.clone();
+        duplicate.name = "copy.png".to_owned();
+        assert!(validate_group_attachment_manifests(&[manifest.clone(), duplicate]).is_err());
+        let mut huge = manifest.clone();
+        huge.size = (GROUP_ATTACHMENT_MAX_BYTES - 1) as i64;
+        let mut huge2 = huge.clone();
+        huge2.attachment_id = "att-2".to_owned();
+        huge2.name = "two.bin".to_owned();
+        huge2.kind = "file".to_owned();
+        huge2.mime = "application/octet-stream".to_owned();
+        huge.kind = "file".to_owned();
+        huge.mime = "application/octet-stream".to_owned();
+        huge.name = "one.bin".to_owned();
+        assert!(validate_group_attachment_manifests(&[huge, huge2]).is_err());
+
+        // Upload receipts drop storage metadata/paths and keep only the five manifest fields.
+        let upload = parse_group_attachment_upload_response(&json!({
+            "attachment_id": manifest.attachment_id,
+            "kind": "image", "name": "shot.png", "mime": "image/png", "size": 8,
+            "sha256": "a".repeat(64), "state": "committed", "object_key": "/private/store/key",
+            "storage_path": "/srv/private/blob", "created_at": 1.0, "idempotent": true
+        }))
+        .unwrap();
+        assert_eq!(upload, manifest);
+        let upload_with_extra_in_strict = parse_group_attachment_manifest(
+            &json!({
+                "attachment_id": manifest.attachment_id,
+                "kind": "image", "name": "shot.png", "mime": "image/png", "size": 8,
+                "state": "committed"
+            }),
+            true,
+        );
+        assert!(upload_with_extra_in_strict.is_err());
+
+        let download = parse_group_attachment_download_response(&json!({
+            "attachment_id": manifest.attachment_id,
+            "kind": "image", "name": "shot.png", "mime": "image/png", "size": 8,
+            "sha256": "a".repeat(64), "state": "committed", "object_key": "/private/key",
+            "data_base64": "iVBORw0KGgo="
+        }))
+        .unwrap();
+        assert_eq!(download.manifest, manifest);
+        assert_eq!(download.bytes, png);
+        let mut wrong_size = json!({
+            "attachment_id": manifest.attachment_id,
+            "kind": "image", "name": "shot.png", "mime": "image/png", "size": 9,
+            "data_base64": "iVBORw0KGgo="
+        });
+        assert!(parse_group_attachment_download_response(&wrong_size).is_err());
+        wrong_size["size"] = json!(8);
+        wrong_size["mime"] = json!("image/jpeg");
+        assert!(parse_group_attachment_download_response(&wrong_size).is_err());
+        wrong_size["mime"] = json!("image/png");
+        wrong_size["data_base64"] = json!("data:image/png;base64,iVBORw0KGgo=");
+        assert!(parse_group_attachment_download_response(&wrong_size).is_err());
+        wrong_size["data_base64"] = json!("iVBORw0KGgo");
+        assert!(parse_group_attachment_download_response(&wrong_size).is_err());
+        wrong_size["data_base64"] = json!("iVBORw0K Ggo=");
+        assert!(parse_group_attachment_download_response(&wrong_size).is_err());
+
+        let upload_params = groups_attachment_upload_params(
+            "default",
+            "room-1",
+            "upload-1",
+            "image",
+            "shot.png",
+            "image/png",
+            "iVBORw0KGgo=",
+        );
+        assert_contract(GROUPS_ATTACHMENT_UPLOAD, &upload_params);
+        assert_eq!(upload_params["upload_id"], "upload-1");
+        assert_eq!(upload_params["data_base64"], "iVBORw0KGgo=");
+        let download_params =
+            groups_attachment_download_params("default", "room-1", "event-1", "att-1");
+        assert_contract(GROUPS_ATTACHMENT_DOWNLOAD, &download_params);
+        assert_eq!(download_params["event_id"], "event-1");
+        assert_eq!(download_params["attachment_id"], "att-1");
     }
 }

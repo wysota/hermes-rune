@@ -42,37 +42,38 @@ use hermes_protocol::{
     CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse, ConfigSetReceipt,
     ConnectionRegistry, ConnectionRoute, ContextBreakdownResult, DEFAULT_LOGIN_TIMEOUT,
     DetachedHold, EMPTY_PROMPT_SUGGESTION, Endpoint, Entry, FileAttachResult, GROUPS_APPROVE,
-    GROUPS_CAPABILITIES, GROUPS_CONTEXT, GROUPS_CONTINUE, GROUPS_CREATE, GROUPS_DISBAND,
-    GROUPS_DISCARD, GROUPS_LIST, GROUPS_LOG, GROUPS_MEMBERS_UPDATE, GROUPS_RENAME, GROUPS_RETRY,
-    GROUPS_SEND, GROUPS_STATE, GROUPS_STOP, GatewayClient, GatewayEvent, GroupApprovalChoice,
-    GroupApproveResult, GroupCapabilitiesAssessment, GroupContext, GroupContinueResult,
-    GroupDisbandResult, GroupDiscardResult, GroupDriverStatus, GroupError, GroupExecutionMode,
-    GroupListPage, GroupLogEvent, GroupLogPage, GroupMemberActivity, GroupMemberStatus,
-    GroupMethods, GroupPendingAction, GroupPendingActionControls, GroupRefusalReason,
-    GroupRetryResult, GroupRoom, GroupRoomCycle, GroupRoomHandoff, GroupRoomMember,
-    GroupRoomMemberInput, GroupRoomResult, GroupRouting, GroupState, GroupStopResult,
-    GroupTombstone, GroupUnavailableReason, GroupsChangedRouter, LocalGroupMemberSeed,
-    LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt, ModelOptionsResult,
-    ModelProvider, Notice, OpenRequestEntry, OperationAction, OperationalModule,
-    PROMPT_SUGGESTION_FRAME_TYPES, PaginatedSessions, ProfileModelPin, ProfileRow,
-    ProfilesConfigureResult, ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult,
-    ProfilesListResult, ProfilesSetAssetResult, PromptHistoryAddResult, PromptHistoryListResult,
-    PromptReceiptResult, PromptRecheckDetachedHoldResult, PromptSubmitResult,
-    PromptSuggestionComposerContext, PromptSuggestionTrack, ProtocolError, RemoteAuthInfo,
-    RollbackCheckpoint, RollbackDiffResult, RollbackListResult, RollbackRestoreResult,
-    RollbackSessionDiffResult, RoutedNotice, ServerRequestCard, SessionAccountUsage,
-    SessionActiveItem, SessionActiveListResult, SessionCompressResult, SessionControlReadResult,
-    SessionControlResult, SessionControlSnapshot, SessionCorrectionResult, SessionCreateResult,
-    SessionEventsSinceResult, SessionExportResult, SessionInfoLite, SessionInfoResult,
-    SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow, SessionSearchHit,
-    SessionSearchResult, SessionStats, SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry,
-    SlashExecResult, SubagentInterruptResult, SubagentListResult, SubagentSteerResult,
-    SubagentTailResult, SupervisionPolicy, Timeline, ToolsetEntry, TranscriptMessage,
-    assess_group_capabilities, base64_data_url, build_local_group_roster,
-    classify_group_capabilities_protocol_error, decode_data_url, decode_group_error,
-    dismiss_prompt_suggestion, encode_base64, encode_path_segment, flatten_project_sessions,
-    group_approval_choices, group_approval_request_id, group_error_mentions_outdated_peer,
-    group_log_page_after, group_log_should_reset, group_member_outcomes, group_member_status,
+    GROUPS_ATTACHMENT_DOWNLOAD, GROUPS_ATTACHMENT_UPLOAD, GROUPS_CAPABILITIES, GROUPS_CONTEXT,
+    GROUPS_CONTINUE, GROUPS_CREATE, GROUPS_DISBAND, GROUPS_DISCARD, GROUPS_LIST, GROUPS_LOG,
+    GROUPS_MEMBERS_UPDATE, GROUPS_RENAME, GROUPS_RETRY, GROUPS_SEND, GROUPS_STATE, GROUPS_STOP,
+    GatewayClient, GatewayEvent, GroupApprovalChoice, GroupApproveResult, GroupAttachmentManifest,
+    GroupCapabilitiesAssessment, GroupContext, GroupContinueResult, GroupDisbandResult,
+    GroupDiscardResult, GroupDriverStatus, GroupError, GroupExecutionMode, GroupListPage,
+    GroupLogEvent, GroupLogPage, GroupMemberActivity, GroupMemberStatus, GroupMethods,
+    GroupPendingAction, GroupPendingActionControls, GroupRefusalReason, GroupRetryResult,
+    GroupRoom, GroupRoomCycle, GroupRoomHandoff, GroupRoomMember, GroupRoomMemberInput,
+    GroupRoomResult, GroupRouting, GroupState, GroupStopResult, GroupTombstone,
+    GroupUnavailableReason, GroupsChangedRouter, LocalGroupMemberSeed, LoopbackError,
+    McpServerEntry, ModelCapabilities, ModelMutationReceipt, ModelOptionsResult, ModelProvider,
+    Notice, OpenRequestEntry, OperationAction, OperationalModule, PROMPT_SUGGESTION_FRAME_TYPES,
+    PaginatedSessions, ProfileModelPin, ProfileRow, ProfilesConfigureResult, ProfilesCreateResult,
+    ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
+    PromptHistoryAddResult, PromptHistoryListResult, PromptReceiptResult,
+    PromptRecheckDetachedHoldResult, PromptSubmitResult, PromptSuggestionComposerContext,
+    PromptSuggestionTrack, ProtocolError, RemoteAuthInfo, RollbackCheckpoint, RollbackDiffResult,
+    RollbackListResult, RollbackRestoreResult, RollbackSessionDiffResult, RoutedNotice,
+    ServerRequestCard, SessionAccountUsage, SessionActiveItem, SessionActiveListResult,
+    SessionCompressResult, SessionControlReadResult, SessionControlResult, SessionControlSnapshot,
+    SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult, SessionExportResult,
+    SessionInfoLite, SessionInfoResult, SessionListResult, SessionMessagesResult,
+    SessionResumeResult, SessionRow, SessionSearchHit, SessionSearchResult, SessionStats,
+    SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry, SlashExecResult,
+    SubagentInterruptResult, SubagentListResult, SubagentSteerResult, SubagentTailResult,
+    SupervisionPolicy, Timeline, ToolsetEntry, TranscriptMessage, assess_group_capabilities,
+    base64_data_url, build_local_group_roster, classify_group_capabilities_protocol_error,
+    decode_data_url, decode_group_error, dismiss_prompt_suggestion, encode_base64,
+    encode_path_segment, flatten_project_sessions, group_approval_choices,
+    group_approval_request_id, group_error_mentions_outdated_peer, group_log_page_after,
+    group_log_should_reset, group_member_outcomes, group_member_status,
     group_pending_action_controls, group_room_cycle, group_room_handoffs,
     group_send_error_proves_nothing_published, group_send_result_confirms, group_stop_confirmed,
     groups_approve_params, groups_capabilities_params, groups_context_params,
@@ -3085,12 +3086,42 @@ pub struct GroupRoomReply {
     pub thread_id: Option<String>,
 }
 
-/// This window's own draft/thread while another window's unresolved send intent goes first.
+/// One selected file in a group room composer with its stable upload id and safe manifest.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupComposerAttachment {
+    pub local_id: u64,
+    pub upload_id: String,
+    pub kind: String,
+    pub name: String,
+    pub mime: String,
+    pub size: i64,
+    pub uploading: bool,
+    pub manifest: Option<GroupAttachmentManifest>,
+    pub error: Option<String>,
+    pub(crate) bytes: Option<Arc<[u8]>>,
+}
+
+/// This window's own draft/thread/attachments while another window's unresolved send intent goes first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupRoomHeldWords {
     pub text: String,
     pub thread_id: Option<String>,
     pub reply: Option<GroupRoomReply>,
+    pub attachments: Vec<GroupAttachmentManifest>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GroupAttachmentDownloadPurpose {
+    Preview,
+    Save(PathBuf),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GroupAttachmentDownloadJob {
+    binding: GroupRoomBinding,
+    event_id: String,
+    attachment_id: String,
+    purpose: GroupAttachmentDownloadPurpose,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3785,6 +3816,24 @@ pub struct State {
     group_send_held: Option<GroupRoomHeldWords>,
     group_send_seq: u64,
     group_send_cleanup: Option<(GroupRoomBinding, GroupSendIntent)>,
+    /// Group room composer attachments: per-item upload id/status and safe manifest only.
+    #[allow(clippy::box_collection)]
+    pub group_composer_attachments: Box<Vec<GroupComposerAttachment>>,
+    group_attachment_next_local_id: u64,
+    group_upload_seq: u64,
+    group_upload_active: Option<u64>,
+    pub group_attachment_error: Option<String>,
+    #[allow(clippy::box_collection)]
+    group_attachment_preview_requested: Box<HashSet<String>>,
+    #[allow(clippy::box_collection)]
+    group_download_queue: Box<VecDeque<GroupAttachmentDownloadJob>>,
+    group_download_active: Option<(u64, Box<GroupAttachmentDownloadJob>)>,
+    group_download_seq: u64,
+    pub group_download_busy: bool,
+    pub group_download_error: Option<String>,
+    pub group_download_notice: Option<String>,
+    #[allow(clippy::box_collection)]
+    group_demo_attachment_bytes: Box<HashMap<String, Arc<[u8]>>>,
     group_stop_action: Option<GroupStopAction>,
     group_stop_seq: u64,
     pub group_continue_busy: bool,
@@ -4843,6 +4892,19 @@ impl State {
             group_send_held: None,
             group_send_seq: 0,
             group_send_cleanup: None,
+            group_composer_attachments: Box::new(Vec::new()),
+            group_attachment_next_local_id: 0,
+            group_upload_seq: 0,
+            group_upload_active: None,
+            group_attachment_error: None,
+            group_attachment_preview_requested: Box::new(HashSet::new()),
+            group_download_queue: Box::new(VecDeque::new()),
+            group_download_active: None,
+            group_download_seq: 0,
+            group_download_busy: false,
+            group_download_error: None,
+            group_download_notice: None,
+            group_demo_attachment_bytes: Box::new(HashMap::new()),
             group_stop_action: None,
             group_stop_seq: 0,
             group_continue_busy: false,
@@ -5526,6 +5588,7 @@ impl State {
         self.reset_screenshot_state();
         self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
         self.cancel_group_room_feed_reads();
+        self.reset_group_attachment_state();
         self.profile = name.to_owned();
         self.clear_prompt_history_cache();
         self.profile_picker_open = false;
@@ -12611,6 +12674,7 @@ impl State {
                     .is_some_and(|binding| binding.matches_route(route))
                 {
                     self.refresh_group_room_feed();
+                    self.sync_group_attachment_previews();
                 }
             }
         } else {
@@ -12669,6 +12733,7 @@ impl State {
 
     fn invalidate_active_group_capabilities(&mut self) {
         self.reset_group_management_dialogs();
+        self.reset_group_attachment_state();
         let connection_id = self.active_group_connection_id();
         let profile = self.profile.clone();
         self.group_capabilities
@@ -12800,6 +12865,7 @@ impl State {
             self.group_send_held = None;
             self.reset_group_room_actions();
             self.reset_group_management_dialogs();
+            self.reset_group_attachment_state();
         }
         self.group_room_feeds
             .entry(binding.clone())
@@ -12816,6 +12882,7 @@ impl State {
         self.close_completions();
         self.load_group_send_journal();
         self.refresh_group_room_feed();
+        self.sync_group_attachment_previews();
     }
 
     /// Entry point for the sidebar's "New group chat" row: opens a fresh creation dialog/intent.
@@ -13422,6 +13489,7 @@ impl State {
         if self.selected_group_room.as_ref() == Some(binding) {
             self.selected_group_room = None;
             self.reset_group_room_actions();
+            self.reset_group_attachment_state();
         }
         true
     }
@@ -15445,6 +15513,7 @@ impl State {
             changed = true;
         }
         self.sync_group_stop_with_feed();
+        self.sync_group_attachment_previews();
         let queued = std::mem::take(&mut self.group_room_read_queued);
         if queued && self.group_room_feed_visible() {
             self.refresh_group_room_feed();
@@ -15512,6 +15581,784 @@ impl State {
         self.group_send_held = None;
     }
 
+    fn reset_group_attachment_state(&mut self) {
+        self.group_upload_seq = self.group_upload_seq.wrapping_add(1);
+        self.group_download_seq = self.group_download_seq.wrapping_add(1);
+        self.group_upload_active = None;
+        self.group_composer_attachments.clear();
+        self.group_attachment_error = None;
+        for id in self.group_attachment_preview_requested.drain() {
+            self.media.remove(&format!("group-attachment:{id}"));
+        }
+        self.group_download_queue.clear();
+        self.group_download_active = None;
+        self.group_download_busy = false;
+        self.group_download_error = None;
+        self.group_download_notice = None;
+        self.group_demo_attachment_bytes.clear();
+    }
+
+    fn group_room_route_current(&self) -> bool {
+        if self.demo {
+            return self.selected_group_room.is_some();
+        }
+        self.selected_group_room.as_ref().is_some_and(|binding| {
+            self.active_group_capabilities_route()
+                .is_some_and(|route| binding.matches_route(&route))
+        })
+    }
+
+    pub fn can_attach_group_files(&self) -> bool {
+        self.selected_group_room.is_some()
+            && self.group_offers_method(GROUPS_ATTACHMENT_UPLOAD)
+            && self.group_room_route_current()
+            && !self.group_send_busy
+            && self.group_room_membership_history_only_notice().is_none()
+    }
+
+    pub fn can_download_group_attachments(&self) -> bool {
+        self.selected_group_room.is_some()
+            && self.group_offers_method(GROUPS_ATTACHMENT_DOWNLOAD)
+            && self.group_room_route_current()
+    }
+
+    pub fn group_attachments_uploading(&self) -> bool {
+        self.group_upload_active.is_some()
+            || self
+                .group_composer_attachments
+                .iter()
+                .any(|attachment| attachment.uploading)
+    }
+
+    /// The validated manifest list for this composer, or why Send must wait.
+    pub fn group_composer_attachment_manifests(
+        &self,
+    ) -> Result<Vec<GroupAttachmentManifest>, String> {
+        let mut manifests = Vec::with_capacity(self.group_composer_attachments.len());
+        for attachment in self.group_composer_attachments.iter() {
+            if let Some(error) = &attachment.error {
+                let _ = error;
+                return Err("Remove or retry the failed attachment before sending.".to_owned());
+            }
+            let Some(manifest) = &attachment.manifest else {
+                return Err("Wait for all attachments to finish uploading.".to_owned());
+            };
+            manifests.push(manifest.clone());
+        }
+        hermes_protocol::validate_group_attachment_manifests(&manifests)?;
+        Ok(manifests)
+    }
+
+    fn set_group_attachment_error(&mut self, message: impl Into<String>) {
+        self.group_attachment_error = Some(message.into());
+    }
+
+    /// Read chosen/dropped/pasted paths off the UI thread, then validate and upload them in order.
+    pub fn add_group_attachment_paths(&mut self, paths: &[PathBuf]) {
+        if paths.is_empty() {
+            return;
+        }
+        if !self.group_offers_method(GROUPS_ATTACHMENT_UPLOAD) {
+            self.set_group_attachment_error(
+                "This gateway does not support attaching files to group chats.",
+            );
+            return;
+        }
+        if !self.group_room_route_current() || self.selected_group_room.is_none() {
+            self.set_group_attachment_error("Open a connected group room to attach files.");
+            return;
+        }
+        let seq = self.group_upload_seq;
+        for path in paths {
+            let raw_name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_owned();
+            let name = match hermes_protocol::validate_group_attachment_name(&raw_name) {
+                Ok(name) => name,
+                Err(error) => {
+                    self.set_group_attachment_error(error);
+                    continue;
+                }
+            };
+            let Some(handle) = self.handle.clone() else {
+                match std::fs::read(path) {
+                    Ok(bytes) => self.add_group_attachment_bytes(name, None, bytes),
+                    Err(_) => self.set_group_attachment_error(format!("Could not read {name}.")),
+                }
+                continue;
+            };
+            let path = path.clone();
+            let spawned = rune::task::spawn("hermes group attachment read", move || {
+                let result = std::fs::read(&path);
+                handle.update(move |s, tx| {
+                    if s.group_upload_seq != seq {
+                        return;
+                    }
+                    match result {
+                        Ok(bytes) => s.add_group_attachment_bytes(name.clone(), None, bytes),
+                        Err(_) => s.set_group_attachment_error(format!("Could not read {name}.")),
+                    }
+                    tx.instant();
+                });
+            });
+            if spawned.is_err() {
+                self.set_group_attachment_error("Could not read the selected attachment.");
+            }
+        }
+    }
+
+    pub fn add_group_pasted_image(&mut self, bytes: Vec<u8>) {
+        let next = self.group_attachment_next_local_id + 1;
+        let name = format!("pasted-image-{next}.png");
+        self.add_group_attachment_bytes(name, Some("image/png".to_owned()), bytes);
+    }
+
+    /// Add one in-memory file to the room composer and start/queue its idempotent upload.
+    pub fn add_group_attachment_bytes(
+        &mut self,
+        name: String,
+        mime: Option<String>,
+        bytes: Vec<u8>,
+    ) {
+        if !self.group_offers_method(GROUPS_ATTACHMENT_UPLOAD) {
+            self.set_group_attachment_error(
+                "This gateway does not support attaching files to group chats.",
+            );
+            return;
+        }
+        if !self.group_room_route_current() || self.selected_group_room.is_none() {
+            self.set_group_attachment_error("Open a connected group room to attach files.");
+            return;
+        }
+        self.group_attachment_error = None;
+        let name = match hermes_protocol::validate_group_attachment_name(&name) {
+            Ok(name) => name,
+            Err(error) => {
+                self.set_group_attachment_error(error);
+                return;
+            }
+        };
+        if self.group_composer_attachments.len()
+            >= hermes_protocol::GROUP_ATTACHMENTS_PER_MESSAGE_MAX
+        {
+            self.set_group_attachment_error(format!(
+                "A message can include at most {} attachments.",
+                hermes_protocol::GROUP_ATTACHMENTS_PER_MESSAGE_MAX
+            ));
+            return;
+        }
+        if bytes.is_empty() {
+            self.set_group_attachment_error("Attachment is empty.");
+            return;
+        }
+        if bytes.len() > hermes_protocol::GROUP_ATTACHMENT_MAX_BYTES {
+            self.set_group_attachment_error("Attachment exceeds the 15 MB per-file limit.");
+            return;
+        }
+        let total: usize = self
+            .group_composer_attachments
+            .iter()
+            .map(|attachment| attachment.size.max(0) as usize)
+            .sum();
+        if total.saturating_add(bytes.len()) > hermes_protocol::GROUP_MESSAGE_ATTACHMENTS_MAX_BYTES
+        {
+            self.set_group_attachment_error(
+                "Attachments exceed the 25 MB per-message total size limit.",
+            );
+            return;
+        }
+        let normalized_mime = match mime {
+            Some(mime) => hermes_protocol::normalize_group_attachment_mime(&mime),
+            None => {
+                let by_name = hermes_protocol::group_attachment_mime_for_name(&name);
+                if by_name == "application/octet-stream" {
+                    Ok(hermes_protocol::sniff_group_attachment_mime(&bytes).to_owned())
+                } else {
+                    Ok(by_name)
+                }
+            }
+        };
+        let mime = match normalized_mime {
+            Ok(mime) => mime,
+            Err(error) => {
+                self.set_group_attachment_error(error);
+                return;
+            }
+        };
+        let kind = hermes_protocol::group_attachment_kind_for_mime(&mime).to_owned();
+        if let Err(error) = hermes_protocol::validate_group_attachment_bytes(&kind, &mime, &bytes) {
+            self.set_group_attachment_error(error);
+            return;
+        }
+        self.group_attachment_next_local_id = self.group_attachment_next_local_id.wrapping_add(1);
+        let local_id = self.group_attachment_next_local_id;
+        let size = bytes.len() as i64;
+        self.group_composer_attachments
+            .push(GroupComposerAttachment {
+                local_id,
+                upload_id: fresh_id("group-upload"),
+                kind,
+                name,
+                mime,
+                size,
+                uploading: false,
+                manifest: None,
+                error: None,
+                bytes: Some(Arc::from(bytes)),
+            });
+        self.start_next_group_attachment_upload();
+    }
+
+    pub fn remove_group_composer_attachment(&mut self, local_id: u64) {
+        let Some(index) = self
+            .group_composer_attachments
+            .iter()
+            .position(|attachment| attachment.local_id == local_id)
+        else {
+            return;
+        };
+        if self.group_composer_attachments[index].uploading {
+            return;
+        }
+        self.group_composer_attachments.remove(index);
+        self.group_attachment_error = None;
+    }
+
+    pub fn retry_group_composer_attachment(&mut self, local_id: u64) {
+        let Some(attachment) = self
+            .group_composer_attachments
+            .iter_mut()
+            .find(|attachment| attachment.local_id == local_id)
+        else {
+            return;
+        };
+        if attachment.uploading || attachment.manifest.is_some() {
+            return;
+        }
+        attachment.error = None;
+        self.group_attachment_error = None;
+        self.start_next_group_attachment_upload();
+    }
+
+    fn start_next_group_attachment_upload(&mut self) {
+        if self.group_upload_active.is_some() {
+            return;
+        }
+        let Some(index) = self
+            .group_composer_attachments
+            .iter()
+            .position(|attachment| {
+                attachment.manifest.is_none()
+                    && attachment.error.is_none()
+                    && !attachment.uploading
+                    && attachment.bytes.is_some()
+            })
+        else {
+            return;
+        };
+        let Some(binding) = self.selected_group_room.clone() else {
+            return;
+        };
+        if !self.group_offers_method(GROUPS_ATTACHMENT_UPLOAD) || !self.group_room_route_current() {
+            self.group_composer_attachments[index].error =
+                Some("This gateway does not support group attachments.".to_owned());
+            return;
+        }
+        if self.demo {
+            let (bytes, upload_id, kind, name, mime, size) = {
+                let item = &self.group_composer_attachments[index];
+                (
+                    item.bytes.clone().unwrap_or_default(),
+                    item.upload_id.clone(),
+                    item.kind.clone(),
+                    item.name.clone(),
+                    item.mime.clone(),
+                    item.size,
+                )
+            };
+            let attachment_id = format!(
+                "att_{}",
+                crate::group_send::group_send_event_id().replace('-', "")
+            );
+            let manifest = GroupAttachmentManifest {
+                attachment_id: attachment_id.clone(),
+                kind,
+                name,
+                mime,
+                size,
+            };
+            self.group_demo_attachment_bytes
+                .insert(attachment_id, bytes);
+            let _ = upload_id;
+            let item = &mut self.group_composer_attachments[index];
+            item.name = manifest.name.clone();
+            item.kind = manifest.kind.clone();
+            item.mime = manifest.mime.clone();
+            item.manifest = Some(manifest);
+            item.bytes = None;
+            item.uploading = false;
+            item.error = None;
+            self.start_next_group_attachment_upload();
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            let item = &mut self.group_composer_attachments[index];
+            item.error = Some("Not connected to a gateway.".to_owned());
+            item.uploading = false;
+            self.group_attachment_error = item.error.clone();
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            let item = &mut self.group_composer_attachments[index];
+            item.error = Some("Could not start the attachment upload.".to_owned());
+            item.uploading = false;
+            self.group_attachment_error = item.error.clone();
+            return;
+        };
+        let (bytes, upload_id, kind, name, mime, local_id) = {
+            let item = &mut self.group_composer_attachments[index];
+            item.uploading = true;
+            item.error = None;
+            (
+                item.bytes.clone().unwrap_or_default(),
+                item.upload_id.clone(),
+                item.kind.clone(),
+                item.name.clone(),
+                item.mime.clone(),
+                item.local_id,
+            )
+        };
+        self.group_upload_active = Some(local_id);
+        let seq = self.group_upload_seq;
+        let spawned = rune::task::spawn("hermes groups.attachment.upload", move || {
+            let encoded = hermes_protocol::encode_group_attachment_base64(&bytes);
+            let params = hermes_protocol::groups_attachment_upload_params(
+                &binding.profile,
+                &binding.room_id,
+                &upload_id,
+                &kind,
+                &name,
+                &mime,
+                &encoded,
+            );
+            let result = client.request(GROUPS_ATTACHMENT_UPLOAD, params);
+            handle.update(move |s, tx| {
+                if s.apply_group_attachment_upload_result(seq, &binding, local_id, result) {
+                    tx.instant();
+                }
+            });
+        });
+        if spawned.is_err() {
+            self.group_upload_active = None;
+            let item = &mut self.group_composer_attachments[index];
+            item.uploading = false;
+            item.error = Some("Could not start the attachment upload.".to_owned());
+            self.group_attachment_error = item.error.clone();
+        }
+    }
+
+    pub(crate) fn apply_group_attachment_upload_result(
+        &mut self,
+        seq: u64,
+        binding: &GroupRoomBinding,
+        local_id: u64,
+        result: Result<Value, ProtocolError>,
+    ) -> bool {
+        if self.group_upload_seq != seq || self.selected_group_room.as_ref() != Some(binding) {
+            return false;
+        }
+        if self.group_upload_active == Some(local_id) {
+            self.group_upload_active = None;
+        }
+        let Some(index) = self
+            .group_composer_attachments
+            .iter()
+            .position(|attachment| attachment.local_id == local_id)
+        else {
+            self.start_next_group_attachment_upload();
+            return true;
+        };
+        match result {
+            Ok(value) => match hermes_protocol::parse_group_attachment_upload_response(&value) {
+                Ok(manifest) => {
+                    let size = self.group_composer_attachments[index].size;
+                    if manifest.size != size {
+                        let message =
+                            "The gateway returned mismatched attachment metadata.".to_owned();
+                        let item = &mut self.group_composer_attachments[index];
+                        item.uploading = false;
+                        item.error = Some(message.clone());
+                        self.group_attachment_error = Some(message);
+                    } else {
+                        let item = &mut self.group_composer_attachments[index];
+                        item.name = manifest.name.clone();
+                        item.kind = manifest.kind.clone();
+                        item.mime = manifest.mime.clone();
+                        item.size = manifest.size;
+                        item.manifest = Some(manifest);
+                        item.bytes = None;
+                        item.uploading = false;
+                        item.error = None;
+                    }
+                }
+                Err(message) => {
+                    let message =
+                        format!("The gateway returned an invalid attachment receipt: {message}");
+                    let item = &mut self.group_composer_attachments[index];
+                    item.uploading = false;
+                    item.error = Some(message.clone());
+                    self.group_attachment_error = Some(message);
+                }
+            },
+            Err(error) => {
+                let message = group_attachment_upload_error_message(&error);
+                let item = &mut self.group_composer_attachments[index];
+                item.uploading = false;
+                item.error = Some(message.clone());
+                self.group_attachment_error = Some(message);
+            }
+        }
+        if self
+            .group_composer_attachments
+            .iter()
+            .all(|attachment| attachment.error.is_none() && attachment.manifest.is_some())
+        {
+            self.group_attachment_error = None;
+        }
+        self.start_next_group_attachment_upload();
+        true
+    }
+
+    pub fn group_attachment_preview_key(attachment_id: &str) -> String {
+        format!("group-attachment:{attachment_id}")
+    }
+
+    /// Enqueue inline previews for image attachments in this room's saved history only while
+    /// download is advertised. Other rooms/events and `MEDIA:` text never load anything.
+    pub fn sync_group_attachment_previews(&mut self) {
+        if !self.can_download_group_attachments() {
+            return;
+        }
+        let Some(binding) = self.selected_group_room.clone() else {
+            return;
+        };
+        let Some(feed) = self.active_group_room_feed() else {
+            return;
+        };
+        let events = feed.events.clone();
+        let mut new_ids = Vec::new();
+        for event in events {
+            if event.room_id != binding.room_id || event.event_id.trim().is_empty() {
+                continue;
+            }
+            let Some(attachments) = event.payload.get("attachments").and_then(Value::as_array)
+            else {
+                continue;
+            };
+            for value in attachments {
+                let Ok(manifest) = hermes_protocol::parse_group_attachment_manifest(value, false)
+                else {
+                    continue;
+                };
+                if manifest.kind != "image" {
+                    continue;
+                }
+                let id = manifest.attachment_id;
+                if self.group_attachment_preview_requested.contains(&id) {
+                    continue;
+                }
+                let key = Self::group_attachment_preview_key(&id);
+                if self.media_entry(&key).is_some() {
+                    self.group_attachment_preview_requested.insert(id);
+                    continue;
+                }
+                if self.demo {
+                    self.media.preload_fixture(&key, demo_group_image_bytes());
+                } else {
+                    new_ids.push((event.event_id.clone(), id.clone()));
+                }
+                self.group_attachment_preview_requested.insert(id);
+            }
+        }
+        for (event_id, attachment_id) in new_ids {
+            self.group_download_queue
+                .push_back(GroupAttachmentDownloadJob {
+                    binding: binding.clone(),
+                    event_id,
+                    attachment_id,
+                    purpose: GroupAttachmentDownloadPurpose::Preview,
+                });
+        }
+        self.start_next_group_attachment_download();
+    }
+
+    fn group_event_has_attachment(&self, event_id: &str, attachment_id: &str) -> bool {
+        let Some(binding) = self.selected_group_room.as_ref() else {
+            return false;
+        };
+        let Some(feed) = self.active_group_room_feed() else {
+            return false;
+        };
+        let Some(event) = feed
+            .events
+            .iter()
+            .find(|event| event.event_id == event_id && event.room_id == binding.room_id)
+        else {
+            return false;
+        };
+        event
+            .payload
+            .get("attachments")
+            .and_then(Value::as_array)
+            .is_some_and(|items| {
+                items.iter().any(|value| {
+                    hermes_protocol::parse_group_attachment_manifest(value, false)
+                        .is_ok_and(|manifest| manifest.attachment_id == attachment_id)
+                })
+            })
+    }
+
+    pub fn start_group_attachment_download(
+        &mut self,
+        event_id: &str,
+        attachment_id: &str,
+        path: PathBuf,
+    ) {
+        if !self.group_offers_method(GROUPS_ATTACHMENT_DOWNLOAD) {
+            self.group_download_error =
+                Some("This gateway does not support downloading group attachments.".to_owned());
+            return;
+        }
+        if !self.group_room_route_current() {
+            self.group_download_error = Some("Open a connected group room to download.".to_owned());
+            return;
+        }
+        let Some(binding) = self.selected_group_room.clone() else {
+            return;
+        };
+        if !self.group_event_has_attachment(event_id, attachment_id) {
+            self.group_download_error =
+                Some("That attachment is not part of this room's history.".to_owned());
+            return;
+        }
+        self.group_download_error = None;
+        self.group_download_notice = None;
+        self.group_download_queue
+            .push_back(GroupAttachmentDownloadJob {
+                binding,
+                event_id: event_id.to_owned(),
+                attachment_id: attachment_id.to_owned(),
+                purpose: GroupAttachmentDownloadPurpose::Save(path),
+            });
+        self.start_next_group_attachment_download();
+    }
+
+    fn start_next_group_attachment_download(&mut self) {
+        if self.group_download_active.is_some() {
+            return;
+        }
+        loop {
+            let Some(job) = self.group_download_queue.pop_front() else {
+                self.group_download_busy = false;
+                return;
+            };
+            if !self.group_offers_method(GROUPS_ATTACHMENT_DOWNLOAD)
+                || self.selected_group_room.as_ref() != Some(&job.binding)
+                || !self.group_room_route_current()
+            {
+                if matches!(job.purpose, GroupAttachmentDownloadPurpose::Save(_)) {
+                    self.group_download_error =
+                        Some("Open a connected group room to download.".to_owned());
+                }
+                continue;
+            }
+            if self.demo {
+                let bytes = match &job.purpose {
+                    GroupAttachmentDownloadPurpose::Preview
+                        if job.attachment_id.starts_with("att_demo_") =>
+                    {
+                        Some(Arc::from(demo_group_image_bytes()))
+                    }
+                    _ => self
+                        .group_demo_attachment_bytes
+                        .get(&job.attachment_id)
+                        .cloned(),
+                };
+                let Some(bytes) = bytes else {
+                    if matches!(job.purpose, GroupAttachmentDownloadPurpose::Save(_)) {
+                        self.group_download_error =
+                            Some("That attachment is not available in this demo room.".to_owned());
+                    }
+                    continue;
+                };
+                let kind = if matches!(job.purpose, GroupAttachmentDownloadPurpose::Preview)
+                    || job.attachment_id.starts_with("att_demo_")
+                {
+                    "image"
+                } else {
+                    "file"
+                };
+                let _ = self.finish_group_attachment_download_success(job, kind, &bytes);
+                continue;
+            }
+            let Some(client) = self.client.clone() else {
+                self.group_download_error = Some("Not connected to a gateway.".to_owned());
+                continue;
+            };
+            let Some(handle) = self.handle.clone() else {
+                self.group_download_error =
+                    Some("Could not start the attachment download.".to_owned());
+                continue;
+            };
+            self.group_download_seq = self.group_download_seq.wrapping_add(1);
+            let seq = self.group_download_seq;
+            self.group_download_active = Some((seq, Box::new(job.clone())));
+            self.group_download_busy = true;
+            let params = hermes_protocol::groups_attachment_download_params(
+                &job.binding.profile,
+                &job.binding.room_id,
+                &job.event_id,
+                &job.attachment_id,
+            );
+            let spawned = rune::task::spawn("hermes groups.attachment.download", move || {
+                let result = client.request(GROUPS_ATTACHMENT_DOWNLOAD, params);
+                handle.update(move |s, tx| {
+                    if s.apply_group_attachment_download_result(seq, job, result) {
+                        tx.instant();
+                    }
+                });
+            });
+            if spawned.is_err() {
+                if let Some((_, job)) = self.group_download_active.take()
+                    && matches!(job.purpose, GroupAttachmentDownloadPurpose::Save(_))
+                {
+                    self.group_download_error =
+                        Some("Could not start the attachment download.".to_owned());
+                }
+                self.group_download_busy = false;
+            }
+            return;
+        }
+    }
+
+    fn finish_group_attachment_download_success(
+        &mut self,
+        job: GroupAttachmentDownloadJob,
+        kind: &str,
+        bytes: &[u8],
+    ) -> bool {
+        match job.purpose {
+            GroupAttachmentDownloadPurpose::Preview => {
+                if kind != "image" {
+                    self.group_attachment_preview_requested
+                        .remove(&job.attachment_id);
+                    return true;
+                }
+                if hermes_protocol::validate_group_attachment_bytes(kind, "image/png", bytes)
+                    .is_err()
+                    && hermes_protocol::validate_group_attachment_bytes(kind, "image/jpeg", bytes)
+                        .is_err()
+                    && hermes_protocol::validate_group_attachment_bytes(kind, "image/gif", bytes)
+                        .is_err()
+                    && hermes_protocol::validate_group_attachment_bytes(kind, "image/webp", bytes)
+                        .is_err()
+                    && hermes_protocol::validate_group_attachment_bytes(kind, "image/bmp", bytes)
+                        .is_err()
+                {
+                    self.group_attachment_preview_requested
+                        .remove(&job.attachment_id);
+                    return true;
+                }
+                let key = Self::group_attachment_preview_key(&job.attachment_id);
+                self.media.insert_ready(&key, bytes.to_vec());
+                true
+            }
+            GroupAttachmentDownloadPurpose::Save(path) => {
+                match std::fs::write(&path, bytes) {
+                    Ok(()) => {
+                        self.group_download_error = None;
+                        self.group_download_notice = Some("Attachment saved.".to_owned());
+                    }
+                    Err(_) => {
+                        self.group_download_error =
+                            Some("Could not save the attachment.".to_owned());
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    fn apply_group_attachment_download_result(
+        &mut self,
+        seq: u64,
+        job: GroupAttachmentDownloadJob,
+        result: Result<Value, ProtocolError>,
+    ) -> bool {
+        if self.group_download_seq != seq || self.selected_group_room.as_ref() != Some(&job.binding)
+        {
+            return false;
+        }
+        if self
+            .group_download_active
+            .as_ref()
+            .is_none_or(|(active_seq, _)| *active_seq != seq)
+        {
+            return false;
+        }
+        self.group_download_active = None;
+        self.group_download_busy = false;
+        match result {
+            Ok(value) => match hermes_protocol::parse_group_attachment_download_response(&value) {
+                Ok(data) if data.manifest.attachment_id == job.attachment_id => {
+                    self.finish_group_attachment_download_success(
+                        job,
+                        &data.manifest.kind,
+                        &data.bytes,
+                    );
+                }
+                Ok(_) => {
+                    self.group_attachment_preview_requested
+                        .remove(&job.attachment_id);
+                    if matches!(job.purpose, GroupAttachmentDownloadPurpose::Save(_)) {
+                        self.group_download_error =
+                            Some("The gateway returned a different attachment.".to_owned());
+                    }
+                }
+                Err(message) => {
+                    self.group_attachment_preview_requested
+                        .remove(&job.attachment_id);
+                    if matches!(job.purpose, GroupAttachmentDownloadPurpose::Save(_)) {
+                        self.group_download_error = Some(format!(
+                            "The gateway returned an invalid attachment: {message}"
+                        ));
+                    }
+                }
+            },
+            Err(error) => {
+                self.group_attachment_preview_requested
+                    .remove(&job.attachment_id);
+                if matches!(job.purpose, GroupAttachmentDownloadPurpose::Save(_)) {
+                    self.group_download_error =
+                        Some(group_attachment_download_error_message(&error));
+                }
+            }
+        }
+        self.start_next_group_attachment_download();
+        true
+    }
+
+    /// Route window file drops to the group composer when the full-window Group chats page is open.
+    pub fn handle_dropped_files(&mut self, paths: &[PathBuf]) {
+        if self.groups_open && self.selected_group_room.is_some() {
+            self.add_group_attachment_paths(paths);
+        } else {
+            self.add_attachment_paths(paths);
+        }
+    }
+
     pub fn close_group_room_workspace(&mut self) {
         self.selected_group_room = None;
         self.group_reply = None;
@@ -15520,6 +16367,7 @@ impl State {
         self.reset_group_send_state();
         self.reset_group_room_actions();
         self.reset_group_management_dialogs();
+        self.reset_group_attachment_state();
         self.cancel_group_room_feed_reads();
     }
 
@@ -15531,6 +16379,7 @@ impl State {
         }
         let Some(binding) = self.selected_group_room.clone() else {
             self.reset_group_send_state();
+            self.reset_group_attachment_state();
             return;
         };
         self.group_send_intent = None;
@@ -15556,11 +16405,40 @@ impl State {
         }
     }
 
-    fn adopt_group_send_intent(&mut self, intent: GroupSendIntent) {
-        if let Some(text) = intent.text() {
-            self.group_composer_draft.replace_text(text);
+    fn set_group_composer_attachments_from_manifests(
+        &mut self,
+        manifests: Vec<GroupAttachmentManifest>,
+    ) {
+        self.group_composer_attachments.clear();
+        for manifest in manifests {
+            self.group_attachment_next_local_id =
+                self.group_attachment_next_local_id.wrapping_add(1);
+            let local_id = self.group_attachment_next_local_id;
+            self.group_composer_attachments
+                .push(GroupComposerAttachment {
+                    local_id,
+                    upload_id: manifest.attachment_id.clone(),
+                    kind: manifest.kind.clone(),
+                    name: manifest.name.clone(),
+                    mime: manifest.mime.clone(),
+                    size: manifest.size,
+                    uploading: false,
+                    manifest: Some(manifest),
+                    error: None,
+                    bytes: None,
+                });
         }
+        self.group_attachment_error = None;
+    }
+
+    fn restore_composer_from_group_intent(&mut self, intent: &GroupSendIntent) {
+        self.group_composer_draft = TextEdit::new(intent.payload_text().unwrap_or(""));
         self.group_send_thread_id = intent.thread_id().map(str::to_owned);
+        self.set_group_composer_attachments_from_manifests(intent.attachments());
+    }
+
+    fn adopt_group_send_intent(&mut self, intent: GroupSendIntent) {
+        self.restore_composer_from_group_intent(&intent);
         if intent.handed_back {
             self.group_send_notice = Some("Saved draft restored for editing.".to_owned());
         }
@@ -15592,7 +16470,15 @@ impl State {
         {
             return false;
         }
-        !self.group_composer_draft.text.trim().is_empty()
+        let has_text = !self.group_composer_draft.text.trim().is_empty();
+        let has_attachments = !self.group_composer_attachments.is_empty();
+        if !has_text && !has_attachments {
+            return false;
+        }
+        if has_attachments && self.group_composer_attachment_manifests().is_err() {
+            return false;
+        }
+        true
     }
 
     pub fn group_send_retry_visible(&self) -> bool {
@@ -15612,6 +16498,10 @@ impl State {
             "text".to_owned(),
             Value::String(self.group_composer_draft.text.clone()),
         );
+        let manifests = self
+            .group_composer_attachment_manifests()
+            .unwrap_or_default();
+        payload.insert("attachments".to_owned(), json!(manifests));
         if let Some(thread) = self
             .group_room_composer_thread_id()
             .filter(|t| !t.trim().is_empty())
@@ -15625,6 +16515,7 @@ impl State {
         self.group_composer_draft.replace_text(held.text);
         self.group_reply = held.reply;
         self.group_send_thread_id = held.thread_id;
+        self.set_group_composer_attachments_from_manifests(held.attachments);
     }
 
     fn clear_group_composer_after_send(&mut self) {
@@ -15634,6 +16525,8 @@ impl State {
             self.group_composer_draft = TextEdit::new("");
             self.group_reply = None;
             self.group_send_thread_id = None;
+            self.group_composer_attachments.clear();
+            self.group_attachment_error = None;
         }
     }
 
@@ -15731,11 +16624,15 @@ impl State {
                     .is_some_and(|intent| intent.params.event_id == existing.params.event_id);
                 if !ours {
                     let text = self.group_composer_draft.text.clone();
-                    if !text.trim().is_empty() {
+                    let attachments = self
+                        .group_composer_attachment_manifests()
+                        .unwrap_or_default();
+                    if !text.trim().is_empty() || !attachments.is_empty() {
                         let held = GroupRoomHeldWords {
                             text,
                             thread_id: self.group_room_composer_thread_id(),
                             reply: self.group_reply.clone(),
+                            attachments,
                         };
                         self.group_send_held = Some(held);
                     }
@@ -15904,9 +16801,8 @@ impl State {
                     if intent.handed_back {
                         if let Some(held) = self.group_send_held.take() {
                             self.restore_held_group_words(held);
-                        } else if let Some(text) = intent.text() {
-                            self.group_composer_draft.replace_text(text);
-                            self.group_send_thread_id = intent.thread_id().map(str::to_owned);
+                        } else {
+                            self.restore_composer_from_group_intent(&intent);
                         }
                         self.group_send_intent = Some(intent);
                         self.set_group_send_error(
@@ -15939,7 +16835,12 @@ impl State {
     }
 
     fn demo_send_group_message(&mut self, binding: GroupRoomBinding) {
-        if self.group_send_busy || self.group_composer_draft.text.trim().is_empty() {
+        let manifests = self
+            .group_composer_attachment_manifests()
+            .unwrap_or_default();
+        if self.group_send_busy
+            || (self.group_composer_draft.text.trim().is_empty() && manifests.is_empty())
+        {
             return;
         }
         let eventually = self;
@@ -15955,7 +16856,11 @@ impl State {
                 "event_id": event_id,
                 "room_id": binding.room_id,
                 "kind": "message.user",
-                "payload": {"text": text, "thread_id": thread},
+                "payload": {
+                    "text": text,
+                    "thread_id": thread,
+                    "attachments": manifests
+                },
                 "actor": {"kind": "user", "id": "desktop"},
                 "created_at": unix_now()
             }))
@@ -15968,10 +16873,13 @@ impl State {
         eventually.group_composer_draft = TextEdit::new("");
         eventually.group_reply = None;
         eventually.group_send_thread_id = None;
+        eventually.group_composer_attachments.clear();
+        eventually.group_attachment_error = None;
         eventually.group_send_intent = None;
         eventually.group_send_busy = false;
         eventually.group_send_notice = Some("Message sent.".to_owned());
         eventually.group_send_error = None;
+        eventually.sync_group_attachment_previews();
     }
 
     fn reset_group_room_actions(&mut self) {
@@ -29035,6 +29943,15 @@ impl State {
             state.group_room_feeds.insert(binding.clone(), feed);
             state.selected_group_room = Some(binding);
             state.group_send_journal_loaded = true;
+            state.group_demo_attachment_bytes.insert(
+                "att_demo_shot".to_owned(),
+                Arc::from(demo_group_image_bytes()),
+            );
+            state.group_demo_attachment_bytes.insert(
+                "att_demo_notes".to_owned(),
+                Arc::from(DEMO_GROUP_ATTACHMENT_NOTES),
+            );
+            state.sync_group_attachment_previews();
             if name == "group-room-settings" {
                 state.title = "Room settings demo".to_owned();
                 state.open_group_settings_dialog();
@@ -30985,6 +31902,86 @@ fn group_disband_error_message(error: &ProtocolError) -> String {
     }
 }
 
+fn group_attachment_upload_error_message(error: &ProtocolError) -> String {
+    let base = match decode_group_error(error) {
+        GroupError::MethodUnavailable => {
+            "This gateway does not support attaching files to group chats.".to_owned()
+        }
+        GroupError::Refused { reason, .. } => match reason {
+            Some(GroupRefusalReason::PermissionDenied) => {
+                "The gateway denied permission to attach files to this group chat.".to_owned()
+            }
+            Some(GroupRefusalReason::InvalidParams) => {
+                "The gateway rejected this attachment; check its type, name and size.".to_owned()
+            }
+            Some(GroupRefusalReason::RuntimeCoordinationRequired) => {
+                "The group runtime is not ready to upload files; reconnect and try again."
+                    .to_owned()
+            }
+            Some(GroupRefusalReason::SessionBusy) => {
+                "The group chat is busy; try uploading the file again in a moment.".to_owned()
+            }
+            Some(GroupRefusalReason::ProfileMismatch) => {
+                "This group belongs to a different profile. Switch profiles and try again."
+                    .to_owned()
+            }
+            Some(GroupRefusalReason::RoomMembershipBusy) => {
+                "Room membership changed; retry the attachment upload.".to_owned()
+            }
+            _ => "The gateway refused the attachment upload. Retry uses the same upload id."
+                .to_owned(),
+        },
+        GroupError::Transport(_) => {
+            "Could not confirm whether the attachment was uploaded. Retry uses the same upload id."
+                .to_owned()
+        }
+        GroupError::Other => {
+            "The gateway refused the attachment upload. Retry uses the same upload id.".to_owned()
+        }
+    };
+    match group_error_safe_detail(error) {
+        Some(detail) => format!("{base} ({detail})"),
+        None => base,
+    }
+}
+
+fn group_attachment_download_error_message(error: &ProtocolError) -> String {
+    let base = match decode_group_error(error) {
+        GroupError::MethodUnavailable => {
+            "This gateway does not support downloading group attachments.".to_owned()
+        }
+        GroupError::Refused { reason, .. } => match reason {
+            Some(GroupRefusalReason::PermissionDenied) => {
+                "The gateway denied permission to download this attachment.".to_owned()
+            }
+            Some(GroupRefusalReason::InvalidParams) => {
+                "The gateway rejected this attachment download request.".to_owned()
+            }
+            Some(GroupRefusalReason::RuntimeCoordinationRequired) => {
+                "The group runtime is not ready to download attachments; reconnect and try again."
+                    .to_owned()
+            }
+            Some(GroupRefusalReason::ProfileMismatch) => {
+                "This group belongs to a different profile. Switch profiles and try again."
+                    .to_owned()
+            }
+            _ => "The gateway refused the attachment download. Try again.".to_owned(),
+        },
+        GroupError::Transport(_) => {
+            "Could not confirm the attachment download. Try again.".to_owned()
+        }
+        GroupError::Other => "The gateway refused the attachment download. Try again.".to_owned(),
+    };
+    match group_error_safe_detail(error) {
+        Some(detail) => format!("{base} ({detail})"),
+        None => base,
+    }
+}
+
+fn demo_group_image_bytes() -> &'static [u8] {
+    include_bytes!("../../../fixtures/demo-cat.png")
+}
+
 fn parse_group_disband_tombstone(
     expected_room_id: &str,
     value: &Value,
@@ -31416,8 +32413,12 @@ fn demo_group_event(value: Value) -> GroupLogEvent {
     serde_json::from_value(value).expect("demo group log event")
 }
 
+const DEMO_GROUP_ATTACHMENT_NOTES: &[u8] = b"Release checklist\n";
+
 fn demo_group_room_feed(binding: &GroupRoomBinding) -> GroupRoomFeed {
     let now = unix_now();
+    let shot_size = demo_group_image_bytes().len() as i64;
+    let notes_size = DEMO_GROUP_ATTACHMENT_NOTES.len() as i64;
     let mut room = demo_group_rooms()
         .into_iter()
         .find(|room| room.room_id == binding.room_id)
@@ -31432,7 +32433,26 @@ fn demo_group_room_feed(binding: &GroupRoomBinding) -> GroupRoomFeed {
         demo_group_event(json!({
             "seq": 1, "event_id": "discuss-release", "room_id": "demo-release",
             "kind": "message.user",
-            "payload": {"text": "Please review the release notes before we ship.", "thread_id": "thread-release"},
+            "payload": {
+                "text": "Please review the release notes before we ship.",
+                "thread_id": "thread-release",
+                "attachments": [
+                    {
+                        "attachment_id": "att_demo_shot",
+                        "kind": "image",
+                        "name": "review-shot.png",
+                        "mime": "image/png",
+                        "size": shot_size
+                    },
+                    {
+                        "attachment_id": "att_demo_notes",
+                        "kind": "file",
+                        "name": "release-notes.txt",
+                        "mime": "text/plain",
+                        "size": notes_size
+                    }
+                ]
+            },
             "actor": {"kind": "user", "id": "desktop", "display_name": "", "profile": "", "connection_id": ""},
             "created_at": now - 240.0
         })),
@@ -46397,7 +47417,7 @@ mod tests {
         }
     }
 
-    fn group_room_send_temp_journal(
+    pub(super) fn group_room_send_temp_journal(
         label: &str,
     ) -> (std::path::PathBuf, crate::group_send::GroupSendJournal) {
         let path = std::env::temp_dir().join(format!(
@@ -48304,6 +49324,8 @@ mod external_link_tests {
                 "groups.retry",
                 "groups.discard",
                 "groups.approve",
+                "groups.attachment.upload",
+                "groups.attachment.download",
             ]
         });
         let seatable = seatable.unwrap_or_else(|| vec!["team", "ops", "other"]);
@@ -49730,6 +50752,796 @@ mod external_link_tests {
         drop(handle);
         drop(conn);
         server.await.expect("mock gateway task");
+    }
+    #[test]
+    fn group_room_attachments_validation_limits_and_error_messages() {
+        // Pure state validation and clear refusal mappings (no network).
+        let mut state = State::demo_scene("group-room-empty");
+        state.add_group_attachment_bytes("shot.png".to_owned(), None, vec![0xff, 0xd8, 0xff]);
+        assert!(
+            state
+                .group_attachment_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Image bytes do not match")
+        );
+        state.add_group_attachment_bytes(
+            "notes.txt".to_owned(),
+            Some("text/html".to_owned()),
+            b"<b>x</b>".to_vec(),
+        );
+        assert!(
+            state
+                .group_attachment_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("text/plain")
+        );
+        state.add_group_attachment_bytes("../notes.txt".to_owned(), None, b"hello".to_vec());
+        assert!(
+            state
+                .group_attachment_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("without paths")
+        );
+        state.add_group_attachment_bytes("notes.txt".to_owned(), None, b"hello".to_vec());
+        assert_eq!(state.group_composer_attachments.len(), 1);
+        assert!(state.group_composer_attachments[0].manifest.is_some());
+        state.remove_group_composer_attachment(state.group_composer_attachments[0].local_id);
+        assert!(state.group_composer_attachments.is_empty());
+
+        // Valid uploads stay; the ninth is refused clearly and removing frees a slot.
+        state.group_attachment_error = None;
+        for index in 0..8 {
+            state.add_group_attachment_bytes(
+                format!("note-{index}.txt"),
+                None,
+                format!("hello {index}").into_bytes(),
+            );
+        }
+        assert_eq!(state.group_composer_attachments.len(), 8);
+        assert!(state.group_composer_attachment_manifests().is_ok());
+        state.add_group_attachment_bytes("extra.txt".to_owned(), None, b"extra".to_vec());
+        assert!(
+            state
+                .group_attachment_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("at most 8")
+        );
+        assert_eq!(state.group_composer_attachments.len(), 8);
+        let first = state.group_composer_attachments[0].local_id;
+        state.remove_group_composer_attachment(first);
+        assert_eq!(state.group_composer_attachments.len(), 7);
+        assert!(state.group_composer_attachment_manifests().is_ok());
+
+        // A copy/state restored from manifests carries no local bytes.
+        let manifests = state.group_composer_attachment_manifests().unwrap();
+        state.set_group_composer_attachments_from_manifests(manifests.clone());
+        assert_eq!(state.group_composer_attachments.len(), 7);
+        assert!(
+            state
+                .group_composer_attachments
+                .iter()
+                .all(|item| item.bytes.is_none() && item.manifest.is_some())
+        );
+
+        // Missing methods report clear upload/download messages and block actions.
+        let route = state.active_group_capabilities_route().unwrap();
+        state.group_capabilities.insert(
+            route.clone(),
+            GroupCapabilitiesStatus::Ready(assess_group_capabilities(&json!({
+                "protocol_version": 2, "driver": true,
+                "methods": ["groups.capabilities", "groups.list", "groups.state", "groups.log", "groups.send"]
+            }))),
+        );
+        assert!(!state.can_attach_group_files());
+        state.add_group_attachment_bytes("blocked.txt".to_owned(), None, b"x".to_vec());
+        assert!(
+            state
+                .group_attachment_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("does not support attaching")
+        );
+        assert!(
+            group_attachment_upload_error_message(&ProtocolError::Rpc {
+                code: -32601,
+                message: "Method not found".to_owned(),
+                data: None,
+            })
+            .contains("does not support attaching")
+        );
+        assert!(
+            group_attachment_download_error_message(&ProtocolError::Rpc {
+                code: -32601,
+                message: "Method not found".to_owned(),
+                data: None,
+            })
+            .contains("does not support downloading")
+        );
+        assert!(
+            group_attachment_upload_error_message(&group_manage_rpc_error(
+                "permission_denied",
+                Some("token=secret-upload"),
+            ))
+            .contains("denied permission")
+        );
+        assert!(
+            group_attachment_upload_error_message(&group_manage_rpc_error(
+                "permission_denied",
+                Some("token=secret-upload"),
+            ))
+            .contains("redacted")
+                || !group_attachment_upload_error_message(&group_manage_rpc_error(
+                    "permission_denied",
+                    Some("token=secret-upload"),
+                ))
+                .contains("secret-upload")
+        );
+        assert!(
+            group_attachment_upload_error_message(&group_manage_rpc_error(
+                "invalid_params",
+                Some("attachment exceeds the per-file size limit"),
+            ))
+            .contains("per-file")
+        );
+        assert!(
+            group_attachment_upload_error_message(&group_manage_rpc_error(
+                "runtime_coordination_required",
+                None,
+            ))
+            .contains("runtime is not ready")
+        );
+        assert!(
+            group_attachment_download_error_message(&group_manage_rpc_error(
+                "permission_denied",
+                Some("token=secret-download"),
+            ))
+            .contains("denied permission")
+        );
+        assert!(
+            !group_attachment_download_error_message(&group_manage_rpc_error(
+                "permission_denied",
+                Some("token=secret-download"),
+            ))
+            .contains("secret-download")
+        );
+        assert!(
+            group_attachment_download_error_message(&group_manage_rpc_error(
+                "invalid_params",
+                None,
+            ))
+            .contains("rejected this attachment download")
+        );
+        assert!(
+            group_attachment_download_error_message(&group_manage_rpc_error(
+                "runtime_coordination_required",
+                None,
+            ))
+            .contains("runtime is not ready")
+        );
+        assert!(
+            group_attachment_download_error_message(&ProtocolError::Timeout)
+                .contains("Could not confirm")
+        );
+        let _ = route;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn group_room_attachments_mock_gateway_upload_retry_queue_and_manifest_send() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        async fn next_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        ) -> Value {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                    .await
+                    .expect("mock gateway timed out")
+                    .expect("mock socket ended")
+                    .expect("socket error");
+                if let Message::Text(text) = message {
+                    return serde_json::from_str(text.as_str()).unwrap();
+                }
+            }
+        }
+        async fn send_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            value: Value,
+        ) {
+            ws.send(Message::Text(value.to_string().into()))
+                .await
+                .unwrap();
+        }
+        async fn handshake(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
+            send_json(ws, json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}})).await;
+            let caps = next_json(ws).await;
+            assert_eq!(caps["method"], "client.capabilities");
+            send_json(
+                ws,
+                json!({"jsonrpc":"2.0","id":caps["id"],"result":{"server_requests":[]}}),
+            )
+            .await;
+        }
+        async fn next_primary(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            primary: &str,
+            room: &Value,
+        ) -> Value {
+            loop {
+                let request = next_json(ws).await;
+                let method = request["method"].as_str().unwrap();
+                match method {
+                    "groups.state" => {
+                        send_json(ws, json!({
+                            "jsonrpc":"2.0","id":request["id"],
+                            "result":{"room":room,"driver_status":{"routing_modes":["everyone","lead","auto"]},"change_events":true}
+                        })).await;
+                    }
+                    "groups.log" => {
+                        send_json(ws, json!({"jsonrpc":"2.0","id":request["id"],"result":{"events":[],"has_more":false}})).await;
+                    }
+                    "groups.list" => {
+                        send_json(
+                            ws,
+                            json!({"jsonrpc":"2.0","id":request["id"],"result":{"rooms":[room]}}),
+                        )
+                        .await;
+                    }
+                    other if other == primary => return request,
+                    other => panic!("unexpected mock request {other}: {request}"),
+                }
+            }
+        }
+        fn wait_for(
+            rt: &mut rune::Runtime<State>,
+            what: &str,
+            mut done: impl FnMut(&State) -> bool,
+        ) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            loop {
+                rt.frame(1.0 / 60.0);
+                if done(&rt.state) {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {what}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        fn act(
+            rt: &mut rune::Runtime<State>,
+            handle: &rune::AppHandle<State>,
+            update: impl FnOnce(&mut State) + Send + 'static,
+        ) {
+            handle.update(|state, tx| {
+                update(state);
+                tx.instant();
+            });
+            rt.frame(1.0 / 60.0);
+        }
+
+        let png = demo_group_image_bytes().to_vec();
+        let png_for_server = png.clone();
+        let png_len = png.len();
+        let room = json!({
+            "room_id":"room-1","name":"Team room","members":[
+                {"member_id":"team","profile":"team","handle":"team","display_name":"Team","target":{"kind":"local","profile":"team"}},
+                {"member_id":"ops","profile":"ops","handle":"ops","display_name":"Ops","target":{"kind":"local","profile":"ops"}}
+            ],
+            "authority_gateway_id":"install:test","authority_epoch":1,"revision":3,"updated_at":100.0,"latest_seq":2
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            handshake(&mut ws).await;
+            // First upload (notes) fails with a coded refusal; queued image upload follows.
+            let first = next_primary(&mut ws, "groups.attachment.upload", &room).await;
+            assert_eq!(first["params"]["profile"], "team");
+            assert_eq!(first["params"]["room_id"], "room-1");
+            assert_eq!(first["params"]["kind"], "file");
+            assert_eq!(first["params"]["name"], "notes.txt");
+            assert_eq!(first["params"]["mime"], "text/plain");
+            assert_eq!(first["params"]["data_base64"], "aGVsbG8=");
+            let first_id = first["params"]["upload_id"].as_str().unwrap().to_owned();
+            send_json(&mut ws, json!({
+                "jsonrpc":"2.0","id":first["id"],
+                "error":{"code":4001,"message":"invalid_params",
+                    "data":{"reason":"invalid_params","detail":"upload limit reached token=secret-upload"}}
+            })).await;
+            let second = next_primary(&mut ws, "groups.attachment.upload", &room).await;
+            assert_eq!(second["params"]["kind"], "image");
+            assert_eq!(second["params"]["name"], "shot.png");
+            assert_eq!(second["params"]["mime"], "image/png");
+            assert_eq!(
+                second["params"]["data_base64"],
+                hermes_protocol::encode_group_attachment_base64(&png_for_server)
+            );
+            let second_id = second["params"]["upload_id"].as_str().unwrap().to_owned();
+            assert_ne!(first_id, second_id);
+            send_json(&mut ws, json!({
+                "jsonrpc":"2.0","id":second["id"],
+                "result":{
+                    "attachment_id":"att_shot","kind":"image","name":"shot.png",
+                    "mime":"image/png","size":png_len,
+                    "sha256":"a".repeat(64),"state":"committed","object_key":"/private/object/shot",
+                    "storage_path":"/srv/private/shot.png","created_at":1.0,"idempotent":true
+                }
+            })).await;
+            // Retry of notes reuses the identical upload_id and payload.
+            let retry = next_primary(&mut ws, "groups.attachment.upload", &room).await;
+            assert_eq!(
+                retry["params"], first["params"],
+                "retry must reuse upload_id and bytes"
+            );
+            send_json(&mut ws, json!({
+                "jsonrpc":"2.0","id":retry["id"],
+                "result":{
+                    "attachment_id":"att_notes","kind":"file","name":"notes.txt",
+                    "mime":"text/plain","size":5,
+                    "sha256":"b".repeat(64),"state":"committed","storage_path":"/srv/private/notes.txt",
+                    "created_at":1.0,"idempotent":false
+                }
+            })).await;
+            // Attachment-only send uses the exact five-field manifests and no storage metadata.
+            let send = next_primary(&mut ws, "groups.send", &room).await;
+            assert_eq!(send["params"]["room_id"], "room-1");
+            assert_eq!(send["params"]["payload"]["text"], "");
+            let manifests = send["params"]["payload"]["attachments"].as_array().unwrap();
+            assert_eq!(manifests.len(), 2);
+            for manifest in manifests {
+                let keys: std::collections::BTreeSet<&str> = manifest
+                    .as_object()
+                    .unwrap()
+                    .keys()
+                    .map(String::as_str)
+                    .collect();
+                assert_eq!(
+                    keys,
+                    ["attachment_id", "kind", "mime", "name", "size"]
+                        .into_iter()
+                        .collect()
+                );
+                assert!(
+                    manifest["attachment_id"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("att_")
+                );
+            }
+            assert_eq!(manifests[0]["name"], "notes.txt");
+            assert_eq!(manifests[0]["size"], 5);
+            assert_eq!(manifests[1]["name"], "shot.png");
+            assert_eq!(manifests[1]["size"], png_len);
+            let params_text = serde_json::to_string(&send["params"]).unwrap();
+            for forbidden in [
+                "sha256",
+                "storage_path",
+                "object_key",
+                "secret-upload",
+                "/srv/private",
+                "/private/object",
+            ] {
+                assert!(
+                    !params_text.contains(forbidden),
+                    "leaked {forbidden}: {params_text}"
+                );
+            }
+            let event_id = send["params"]["event_id"].as_str().unwrap().to_owned();
+            send_json(&mut ws, json!({
+                "jsonrpc":"2.0","id":send["id"],
+                "result":{
+                    "event":{"seq":1,"event_id":event_id,"room_id":"room-1","kind":"message.user","payload":send["params"]["payload"],"actor":{"kind":"user","id":"desktop"},"created_at":1.0},
+                    "client_event_id":event_id,"accepted":true,"driver_started":true
+                }
+            })).await;
+            // Answer the post-send refresh briefly.
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(400);
+            while tokio::time::Instant::now() < deadline {
+                let Ok(Some(Ok(Message::Text(text)))) =
+                    tokio::time::timeout(Duration::from_millis(100), ws.next()).await
+                else {
+                    break;
+                };
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                match method {
+                    "groups.state" => send_json(&mut ws, json!({"jsonrpc":"2.0","id":req["id"],"result":{"room":room,"driver_status":{"routing_modes":["everyone","lead","auto"]},"change_events":true}})).await,
+                    "groups.log" => send_json(&mut ws, json!({"jsonrpc":"2.0","id":req["id"],"result":{"events":[],"has_more":false}})).await,
+                    "groups.list" => send_json(&mut ws, json!({"jsonrpc":"2.0","id":req["id"],"result":{"rooms":[room]}})).await,
+                    _ => {}
+                }
+            }
+        });
+        async fn connect_mock(addr: std::net::SocketAddr) -> hermes_protocol::Connection {
+            tokio::task::spawn_blocking(move || {
+                let target =
+                    hermes_protocol::resolve_remote(&format!("ws://{addr}"), None).unwrap();
+                GatewayClient::connect(target, ClientIdentity::default()).unwrap()
+            })
+            .await
+            .unwrap()
+        }
+        let team = group_room_test_member("team", "team", "team", "Team", false);
+        let ops = group_room_test_member("ops", "ops", "ops", "Ops", false);
+        let conn = connect_mock(addr).await;
+        let mut state = group_manage_rpc_state(
+            vec![team, ops],
+            None,
+            None,
+            Some(vec!["everyone"]),
+            None,
+            Some(vec!["team", "ops"]),
+        );
+        let (path, journal) = super::tests::group_room_send_temp_journal("attachments-upload");
+        state.group_send_journal = journal;
+        state.client = Some(conn.client.clone());
+        state.load_group_send_journal();
+        let (mut rt, handle) = super::tests::state_headless_runtime(state);
+        rt.frame(0.0);
+        act(&mut rt, &handle, move |s| {
+            s.add_group_attachment_bytes("notes.txt".to_owned(), None, b"hello".to_vec());
+            // Added while the first upload is in flight: it must queue, not vanish.
+            s.add_group_attachment_bytes("shot.png".to_owned(), None, png.clone());
+        });
+        wait_for(&mut rt, "one uploaded and one failed", |s| {
+            s.group_composer_attachments.len() == 2
+                && s.group_composer_attachments.iter().any(|a| {
+                    a.manifest.is_some() && a.manifest.as_ref().unwrap().attachment_id == "att_shot"
+                })
+                && s.group_composer_attachments
+                    .iter()
+                    .any(|a| a.error.is_some())
+        });
+        assert!(
+            !rt.state.can_send_group_message(),
+            "failed attachment blocks Send"
+        );
+        let failed = rt
+            .state
+            .group_composer_attachments
+            .iter()
+            .find(|a| a.error.is_some())
+            .unwrap()
+            .clone();
+        assert_eq!(failed.name, "notes.txt");
+        let error = failed.error.clone().unwrap_or_default();
+        assert!(error.contains("upload limit reached"), "{error}");
+        assert!(!error.contains("secret-upload"), "{error}");
+        let uploaded = rt
+            .state
+            .group_composer_attachments
+            .iter()
+            .find(|a| a.manifest.is_some())
+            .unwrap()
+            .clone();
+        assert_eq!(uploaded.name, "shot.png");
+        assert_eq!(uploaded.mime, "image/png");
+        assert_eq!(
+            uploaded.manifest.as_ref().unwrap().attachment_id,
+            "att_shot"
+        );
+        act(&mut rt, &handle, move |s| {
+            s.retry_group_composer_attachment(failed.local_id);
+        });
+        wait_for(&mut rt, "retry saved", |s| {
+            s.group_composer_attachments.len() == 2
+                && s.group_composer_attachments
+                    .iter()
+                    .all(|a| a.manifest.is_some() && a.error.is_none())
+                && s.group_attachment_error.is_none()
+        });
+        assert!(rt.state.group_attachment_error.is_none());
+        assert!(
+            rt.state.can_send_group_message(),
+            "attachments ready allow empty text"
+        );
+        act(&mut rt, &handle, State::send_group_message);
+        wait_for(&mut rt, "attachment-only send", |s| {
+            s.group_composer_attachments.is_empty()
+                && s.group_send_notice.as_deref() == Some("Message sent.")
+        });
+        assert!(rt.state.group_send_intent.is_none());
+        drop(rt);
+        drop(handle);
+        drop(conn);
+        server.await.expect("mock gateway task");
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn group_room_attachments_mock_gateway_download_preview_save_errors_and_cancel() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        async fn next_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        ) -> Value {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                    .await
+                    .expect("mock timeout")
+                    .expect("socket ended")
+                    .expect("socket error");
+                if let Message::Text(text) = message {
+                    return serde_json::from_str(text.as_str()).unwrap();
+                }
+            }
+        }
+        async fn send_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            value: Value,
+        ) {
+            ws.send(Message::Text(value.to_string().into()))
+                .await
+                .unwrap();
+        }
+        async fn handshake(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
+            send_json(ws, json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}})).await;
+            let caps = next_json(ws).await;
+            assert_eq!(caps["method"], "client.capabilities");
+            send_json(
+                ws,
+                json!({"jsonrpc":"2.0","id":caps["id"],"result":{"server_requests":[]}}),
+            )
+            .await;
+        }
+        async fn next_primary(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            primary: &str,
+        ) -> Value {
+            let request = next_json(ws).await;
+            assert_eq!(
+                request["method"].as_str(),
+                Some(primary),
+                "unexpected mock request: {request}"
+            );
+            request
+        }
+        fn wait_for(
+            rt: &mut rune::Runtime<State>,
+            what: &str,
+            mut done: impl FnMut(&State) -> bool,
+        ) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            loop {
+                rt.frame(1.0 / 60.0);
+                if done(&rt.state) {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {what}: busy={} err={:?} notice={:?} queue={}",
+                    rt.state.group_download_busy,
+                    rt.state.group_download_error,
+                    rt.state.group_download_notice,
+                    rt.state.group_download_queue.len()
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        fn act(
+            rt: &mut rune::Runtime<State>,
+            handle: &rune::AppHandle<State>,
+            update: impl FnOnce(&mut State) + Send + 'static,
+        ) {
+            handle.update(|state, tx| {
+                update(state);
+                tx.instant();
+            });
+            rt.frame(1.0 / 60.0);
+        }
+        let png = demo_group_image_bytes().to_vec();
+        let png_len = png.len();
+        let png_encoded = hermes_protocol::encode_group_attachment_base64(&png);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            handshake(&mut ws).await;
+            // 1. Inline preview downloads only the image from an event in this room.
+            let preview = next_primary(&mut ws, "groups.attachment.download").await;
+            assert_eq!(preview["params"]["profile"], "team");
+            assert_eq!(preview["params"]["room_id"], "room-1");
+            assert_eq!(preview["params"]["event_id"], "evt-1");
+            assert_eq!(preview["params"]["attachment_id"], "att_one");
+            send_json(&mut ws, json!({
+                "jsonrpc":"2.0","id":preview["id"],
+                "result":{
+                    "attachment_id":"att_one","kind":"image","name":"shot.png","mime":"image/png",
+                    "size":png_len,"sha256":"a".repeat(64),"state":"committed",
+                    "storage_path":"/srv/private/shot.png","event_id":"evt-1","data_base64":png_encoded
+                }
+            })).await;
+            // 2. Explicit download saves bytes with a safe file name.
+            let saved = next_primary(&mut ws, "groups.attachment.download").await;
+            assert_eq!(saved["params"]["event_id"], "evt-1");
+            assert_eq!(saved["params"]["attachment_id"], "att_two");
+            send_json(&mut ws, json!({
+                "jsonrpc":"2.0","id":saved["id"],
+                "result":{
+                    "attachment_id":"att_two","kind":"file","name":"../../unsafe\\notes\\report.txt",
+                    "mime":"text/plain","size":5,"sha256":"b".repeat(64),"state":"committed",
+                    "object_key":"/private/key","event_id":"evt-1","data_base64":"aGVsbG8="
+                }
+            })).await;
+            // 3. Permission refusal maps safely.
+            let refused = next_primary(&mut ws, "groups.attachment.download").await;
+            assert_eq!(refused["params"]["attachment_id"], "att_two");
+            send_json(
+                &mut ws,
+                json!({
+                    "jsonrpc":"2.0","id":refused["id"],
+                    "error":{"code":4001,"message":"permission_denied",
+                        "data":{"reason":"permission_denied","detail":"token=secret-download"}}
+                }),
+            )
+            .await;
+            // 4. Delayed response for a download cancelled by leaving the room.
+            let cancelled = next_primary(&mut ws, "groups.attachment.download").await;
+            assert_eq!(cancelled["params"]["attachment_id"], "att_two");
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            send_json(&mut ws, json!({
+                "jsonrpc":"2.0","id":cancelled["id"],
+                "result":{
+                    "attachment_id":"att_two","kind":"file","name":"notes.txt","mime":"text/plain",
+                    "size":5,"data_base64":"aGVsbG8="
+                }
+            })).await;
+        });
+        async fn connect_mock(addr: std::net::SocketAddr) -> hermes_protocol::Connection {
+            tokio::task::spawn_blocking(move || {
+                let target =
+                    hermes_protocol::resolve_remote(&format!("ws://{addr}"), None).unwrap();
+                GatewayClient::connect(target, ClientIdentity::default()).unwrap()
+            })
+            .await
+            .unwrap()
+        }
+        let team = group_room_test_member("team", "team", "team", "Team", false);
+        let ops = group_room_test_member("ops", "ops", "ops", "Ops", false);
+        let conn = connect_mock(addr).await;
+        let mut state = group_manage_rpc_state(
+            vec![team, ops],
+            None,
+            None,
+            Some(vec!["everyone"]),
+            None,
+            Some(vec!["team", "ops"]),
+        );
+        state.client = Some(conn.client.clone());
+        let binding = state.selected_group_room.clone().unwrap();
+        if let Some(feed) = state.group_room_feeds.get_mut(&binding) {
+            let event_one: GroupLogEvent = serde_json::from_value(json!({
+                "seq":1,"event_id":"evt-1","room_id":"room-1","kind":"message.user",
+                "payload":{
+                    "text":"Files",
+                    "attachments":[
+                        {"attachment_id":"att_one","kind":"image","name":"shot.png","mime":"image/png","size":png_len},
+                        {"attachment_id":"att_two","kind":"file","name":"notes.txt","mime":"text/plain","size":5}
+                    ]
+                },
+                "actor":{"kind":"user","id":"desktop"},"created_at":1.0
+            })).unwrap();
+            let event_other: GroupLogEvent = serde_json::from_value(json!({
+                "seq":2,"event_id":"evt-other","room_id":"other-room","kind":"message.member",
+                "payload":{
+                    "text":"Other room",
+                    "attachments":[{"attachment_id":"att_other","kind":"image","name":"other.png","mime":"image/png","size":png_len}]
+                },
+                "actor":{"kind":"member","id":"ops"},"created_at":2.0
+            })).unwrap();
+            feed.events = vec![event_one, event_other];
+            if let Some(room) = feed.snapshot.as_mut().map(|snapshot| &mut snapshot.room) {
+                room.latest_seq = Some(2);
+            }
+        }
+        let (mut rt, handle) = super::tests::state_headless_runtime(state);
+        rt.frame(0.0);
+        let stamp = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let wrong_dir = std::env::temp_dir().join(format!(
+            "hermes-rune-att-wrong-{}-{stamp}",
+            std::process::id()
+        ));
+        act(&mut rt, &handle, {
+            let wrong_dir = wrong_dir.clone();
+            move |s| {
+                // Events from another room never preview/download.
+                s.start_group_attachment_download(
+                    "evt-other",
+                    "att_other",
+                    wrong_dir.join("other.png"),
+                );
+            }
+        });
+        assert!(
+            rt.state
+                .group_download_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("not part of this room")
+        );
+        assert!(!wrong_dir.join("other.png").exists());
+        act(&mut rt, &handle, State::sync_group_attachment_previews);
+        wait_for(&mut rt, "inline preview", |s| {
+            s.media_entry("group-attachment:att_one").is_some()
+        });
+        assert!(
+            !rt.state
+                .group_attachment_preview_requested
+                .contains("att_other")
+        );
+        let save_path = std::env::temp_dir().join(format!(
+            "hermes-rune-att-save-{}-{stamp}.txt",
+            std::process::id()
+        ));
+        act(&mut rt, &handle, {
+            let save_path = save_path.clone();
+            move |s| s.start_group_attachment_download("evt-1", "att_two", save_path)
+        });
+        wait_for(&mut rt, "saved file", |s| {
+            s.group_download_notice.as_deref() == Some("Attachment saved.")
+        });
+        assert_eq!(std::fs::read(&save_path).unwrap(), b"hello");
+        assert!(
+            !rt.state
+                .group_download_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("secret")
+        );
+        let refused_path = std::env::temp_dir().join(format!(
+            "hermes-rune-att-refused-{}-{stamp}.txt",
+            std::process::id()
+        ));
+        act(&mut rt, &handle, {
+            let refused_path = refused_path.clone();
+            move |s| s.start_group_attachment_download("evt-1", "att_two", refused_path)
+        });
+        wait_for(&mut rt, "download refusal", |s| {
+            s.group_download_error.is_some()
+        });
+        let error = rt.state.group_download_error.clone().unwrap_or_default();
+        assert!(error.contains("denied permission"), "{error}");
+        assert!(!error.contains("secret-download"), "{error}");
+        let cancelled_path = std::env::temp_dir().join(format!(
+            "hermes-rune-att-cancel-{}-{stamp}.txt",
+            std::process::id()
+        ));
+        let cancel_path_for_closure = cancelled_path.clone();
+        act(&mut rt, &handle, move |s| {
+            s.start_group_attachment_download("evt-1", "att_two", cancel_path_for_closure);
+        });
+        wait_for(&mut rt, "download in flight", |s| s.group_download_busy);
+        act(&mut rt, &handle, |s| s.close_group_room_workspace());
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        rt.frame(1.0 / 60.0);
+        assert!(
+            !cancelled_path.exists(),
+            "late cancelled download must not write"
+        );
+        assert!(rt.state.group_download_error.is_none());
+        assert!(rt.state.group_download_notice.is_none());
+        drop(rt);
+        drop(handle);
+        drop(conn);
+        server.await.expect("mock gateway task");
+        let _ = std::fs::remove_file(save_path);
     }
 }
 

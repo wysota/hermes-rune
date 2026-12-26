@@ -852,6 +852,108 @@ fn group_room_older_gateway_after_membership_edit_shows_history_only_notice() {
 }
 
 #[test]
+fn group_room_attachments_composer_history_preview_and_download_in_demo() {
+    let mut rt = runtime(State::demo_scene("group-room"), true);
+    for key in [
+        "group-composer-attach",
+        "group-composer-note",
+        "group-event-1-attachments",
+        "group-event-1-attachment-att_demo_shot",
+        "group-event-1-attachment-att_demo_notes",
+        "group-event-1-preview-att_demo_shot",
+        "group-event-1-download-att_demo_shot",
+        "group-event-1-download-att_demo_notes",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    assert!(element_text(&rt, "group-composer-note").contains("15 MB"));
+
+    // Adding an attachment shows a chip; attachment-only Send is enabled and delivers the manifest.
+    rt.update(|state, tx| {
+        state.add_group_attachment_bytes("notes.txt".to_owned(), None, b"hello".to_vec());
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("group-composer-attachments").is_some());
+    assert!(rt.find("group-attachment-1").is_some());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("notes.txt"), "{rendered}");
+    assert!(!element_disabled(&rt, "group-composer-send"));
+    click(&mut rt, "group-composer-send");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.group_composer_attachments.is_empty());
+    let feed = rt.state.active_group_room_feed().unwrap();
+    let sent = feed.events.last().unwrap();
+    assert_eq!(sent.payload["attachments"][0]["name"], "notes.txt");
+    assert_eq!(sent.payload["attachments"][0]["kind"], "file");
+    assert_eq!(sent.payload["attachments"][0]["mime"], "text/plain");
+
+    // Add/remove chip behavior works on a fresh ready attachment.
+    rt.update(|state, tx| {
+        state.add_group_attachment_bytes("remove.txt".to_owned(), None, b"bye".to_vec());
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("group-attachment-2").is_some());
+    click(&mut rt, "group-attachment-remove-2");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("group-attachment-2").is_none());
+    assert!(element_disabled(&rt, "group-composer-send"));
+
+    // History download uses the safe Save dialog and writes bytes only after confirmation.
+    click(&mut rt, "group-event-1-download-att_demo_notes");
+    rt.frame(1.0 / 60.0);
+    let path = std::env::temp_dir().join(format!(
+        "hermes-rune-group-attachment-{}-{}.txt",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    rt.resolve_file_dialog(Some(path.clone()))
+        .expect("save dialog");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(std::fs::read(&path).unwrap(), b"Release checklist\n");
+    assert!(element_text(&rt, "group-download-notice").contains("Attachment saved"));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn group_room_attachments_hide_upload_and_download_without_advertised_methods() {
+    let mut state = State::demo_scene("group-room");
+    state.seed_group_capabilities_status_for_test(crate::state::GroupCapabilitiesStatus::Ready(
+        hermes_protocol::assess_group_capabilities(&serde_json::json!({
+            "protocol_version": 2,
+            "driver": true,
+            "persistent_process": true,
+            "authority_gateway_id": "install:demo",
+            "features": ["room_identity", "monotonic_log", "replayable_disband"],
+            "methods": [
+                "groups.capabilities", "groups.list", "groups.state", "groups.log",
+                "groups.create", "groups.rename", "groups.members.update", "groups.context",
+                "groups.disband", "groups.send", "groups.stop", "groups.continue",
+                "groups.retry", "groups.discard", "groups.approve"
+            ],
+            "max_log_limit": 500,
+            "seatable_profiles": ["default", "research"]
+        })),
+    ));
+    let rt = runtime(state, true);
+    assert!(rt.find("group-composer-attach").is_none());
+    assert!(rt.find("group-event-1-attachment-att_demo_notes").is_some());
+    assert!(rt.find("group-event-1-attachment-att_demo_shot").is_some());
+    assert!(rt.find("group-event-1-download-att_demo_notes").is_none());
+    assert!(rt.find("group-event-1-download-att_demo_shot").is_none());
+    assert!(rt.find("group-event-1-preview-att_demo_shot").is_none());
+}
+
+#[test]
 fn group_room_rename_and_disband_dialogs_update_or_keep_the_room() {
     let mut rt = runtime(State::demo_scene("group-room-empty"), true);
     assert_eq!(element_text(&rt, "group-room-title"), "Research sync");
@@ -10635,7 +10737,7 @@ fn group_room_view_workspace_renders_header_members_transcript_threads_and_compo
         "Discussion continued",
         "Hermes gave this to Reviewer, Scribe",
         "Hermes · Turn deferred: The bot did not answer",
-        "Attachments arrive in a later task.",
+        "Up to 8 files · 15 MB each · 25 MB total",
     ] {
         assert!(
             rendered.contains(expected),

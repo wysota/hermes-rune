@@ -11,6 +11,24 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Group room attachments: composers advertise **Attach files** (`groups.attachment.upload`)
+  and accept picked, dropped and pasted files, queueing additions during an in-flight batch
+  without dropping them. Chips show kind/name/size/status with remove and retry for a failed
+  item; uploads validate names/MIME/kind/magic bytes/15 MB per file/8 files/25 MB per message,
+  send strict base64 without `data:` prefixes, reuse one idempotent `upload_id` on retry, keep
+  already-uploaded chips when a batch fails, and retain only the five-field manifest
+  (`attachment_id`, `kind`, `name`, `mime`, `size`) from upload responses while discarding
+  storage metadata/paths. Send is blocked until every selected attachment has a confirmed
+  manifest, allows attachment-only messages, and carries the exact manifest array in
+  `groups.send` and the prepared-send journal. History renders `payload.attachments` as chips
+  and offers inline image previews and **Save** only for attachments in events from the open
+  room while `groups.attachment.download` is advertised; downloads use a sanitized basename in
+  the Save dialog, never open files automatically, ignore stale/cancelled replies after room,
+  profile or connection changes, and map `permission_denied`/`invalid_params`/
+  `runtime_coordination_required`/missing-method/transport refusals to safe messages. Protocol
+  validation/base64/magic/name/limit helpers and `groups_attachments` tests, state mock-gateway
+  upload-retry/send/download-preview-cancel tests, headless composer/history/download-dialog
+  tests and demo `group-room` attachment chips/preview cover the flow.
 - Settings → Operations → Starmap has a dedicated panel from `starmap.get`: a summary, categories with counts, node and memory-card rows, and a read-only detail pane. Lists are capped with an explicit truncation note; empty, stale-selection, loading and error states are explicit, and raw JSON is no longer shown for this module.
 - Settings → Operations → Inbox has a dedicated panel: a list of delivered runs with the sender, unread and running status, time and session, plus a read-only plain-text preview of the selected item. Empty, stale-item, loading and error states are explicit, and raw JSON is no longer shown for this module.
 - A gateway WebSocket close with code 4403, 4404 or 4500 shows a readable reason ("the gateway refused this connection" and so on) with the code kept in brackets, instead of the raw close text.

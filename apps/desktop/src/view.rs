@@ -116,7 +116,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
         })
         .on_drop_files(|s: &mut State, files, tx: &mut rune::Tx| {
             s.drop_hover = false;
-            s.add_attachment_paths(files);
+            s.handle_dropped_files(files);
             tx.instant();
         });
     let available_width = (window_w - left - right).max(0.0);
@@ -15229,6 +15229,28 @@ fn group_room_workspace(state: &State, p: &Palette) -> El {
                 .color(p.text_muted),
         );
     }
+    if let Some(error) = state.group_download_error.as_ref() {
+        top = top.child(
+            text(error.clone())
+                .key("group-download-error")
+                .role("alert")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.danger),
+        );
+    }
+    if let Some(notice) = state.group_download_notice.as_ref() {
+        top = top.child(
+            text(notice.clone())
+                .key("group-download-notice")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        );
+    }
     if state.group_offers_method(hermes_protocol::GROUPS_MEMBERS_UPDATE)
         && let Some(reason) = state.group_members_blocked_reason()
     {
@@ -15547,6 +15569,30 @@ fn group_room_workspace(state: &State, p: &Palette) -> El {
             ));
         composer = composer.child(chip);
     }
+    if !state.group_composer_attachments.is_empty() {
+        let mut strip = row()
+            .key("group-composer-attachments")
+            .w_full()
+            .flex_wrap()
+            .gap(6.0)
+            .px(2.0)
+            .pt(2.0);
+        for attachment in state.group_composer_attachments.iter() {
+            strip = strip.child(group_composer_attachment_chip(attachment, state, p));
+        }
+        composer = composer.child(strip);
+    }
+    if let Some(error) = state.group_attachment_error.as_ref() {
+        composer = composer.child(
+            text(error.clone())
+                .key("group-attachment-error")
+                .role("alert")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.danger),
+        );
+    }
     let field = text_input(
         &state.group_composer_draft,
         TextStyle::new(14.0, 400.0).lh(21.5),
@@ -15563,6 +15609,26 @@ fn group_room_workspace(state: &State, p: &Palette) -> El {
     .px(8.0)
     .py(7.0)
     .disabled(state.group_send_busy)
+    .on_input_paste(
+        |s: &mut State, content: &rune::ClipboardContent, tx: &mut rune::Tx| {
+            if !s.group_offers_method(hermes_protocol::GROUPS_ATTACHMENT_UPLOAD) {
+                return false;
+            }
+            let mut handled = false;
+            if let Some(image) = content.image() {
+                s.add_group_pasted_image(image.png().to_vec());
+                handled = true;
+            }
+            if !content.files().is_empty() {
+                s.add_group_attachment_paths(content.files());
+                handled = true;
+            }
+            if handled {
+                tx.instant();
+            }
+            handled
+        },
+    )
     .on_edit(|s: &mut State| &mut s.group_composer_draft);
     let send = button(
         "group-composer-send",
@@ -15572,7 +15638,55 @@ fn group_room_workspace(state: &State, p: &Palette) -> El {
         state.can_send_group_message(),
         |s| s.send_group_message(),
     );
-    let mut input_row = row().w_full().items_end().gap(8.0).child(field);
+    let mut input_row = row().w_full().items_end().gap(8.0);
+    if state.group_offers_method(hermes_protocol::GROUPS_ATTACHMENT_UPLOAD) {
+        let enabled = state.can_attach_group_files();
+        let mut attach = row()
+            .key("group-composer-attach")
+            .role("button")
+            .label("Attach files")
+            .focusable(enabled)
+            .press_on_return()
+            .size(38.0, 38.0)
+            .center()
+            .radius(9.0)
+            .fill(p.panel_alt)
+            .border(1.0, p.border_soft)
+            .child(
+                text("+".to_owned())
+                    .font(TextStyle::new(20.0, 500.0).lh(24.0))
+                    .color(if enabled { p.text } else { p.text_faint }),
+            );
+        if enabled {
+            attach = attach.hover_fill(p.hover).press_fill(p.selected).on_press(
+                |_: &mut State, tx: &mut rune::Tx| {
+                    let options = FileDialogOptions {
+                        title: "Attach files to group chat".into(),
+                        ..Default::default()
+                    };
+                    tx.open_files(
+                        options,
+                        |s: &mut State, result, tx: &mut rune::Tx| match result {
+                            Ok(Some(paths)) => {
+                                s.add_group_attachment_paths(&paths);
+                                tx.instant();
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                s.group_attachment_error =
+                                    Some(format!("File dialog unavailable: {error}"));
+                                tx.instant();
+                            }
+                        },
+                    );
+                },
+            );
+        } else {
+            attach = attach.disabled(true);
+        }
+        input_row = input_row.child(attach);
+    }
+    input_row = input_row.child(field);
     if state.group_send_retry_visible() {
         input_row = input_row.child(button(
             "group-send-retry",
@@ -15681,7 +15795,7 @@ fn group_room_workspace(state: &State, p: &Palette) -> El {
         );
     }
     footer = footer.child(el().grow(1.0)).child(
-        text("Attachments arrive in a later task.".to_owned())
+        text("Up to 8 files · 15 MB each · 25 MB total".to_owned())
             .key("group-composer-note")
             .font(SMALL)
             .color(p.text_faint),
@@ -15709,6 +15823,259 @@ fn group_room_workspace(state: &State, p: &Palette) -> El {
                 .child(transcript)
                 .child(composer),
         )
+}
+
+fn group_composer_attachment_chip(
+    attachment: &crate::state::GroupComposerAttachment,
+    state: &State,
+    p: &Palette,
+) -> El {
+    let uploading = attachment.uploading;
+    let failed = attachment.error.is_some();
+    let detail = if uploading {
+        "Uploading…".to_owned()
+    } else if let Some(error) = attachment.error.as_ref() {
+        clip(error, 42)
+    } else if attachment.manifest.is_some() {
+        format_bytes(attachment.size.max(0) as usize)
+    } else {
+        "Queued".to_owned()
+    };
+    let icon = match attachment.kind.as_str() {
+        "image" => "IMG",
+        "pdf" => "PDF",
+        _ => "FILE",
+    };
+    let id = attachment.local_id;
+    let mut chip = row()
+        .key(format!("group-attachment-{id}"))
+        .role("group")
+        .label(format!("Attachment {}", attachment.name))
+        .items_center()
+        .gap(6.0)
+        .h(40.0)
+        .pl(6.0)
+        .pr(4.0)
+        .radius(10.0)
+        .fill(p.panel_alt)
+        .border(1.0, if failed { p.danger } else { p.border_soft })
+        .child(
+            row()
+                .size(26.0, 26.0)
+                .center()
+                .radius(7.0)
+                .fill(p.panel)
+                .border(1.0, p.border_soft)
+                .child(
+                    text(icon.to_owned())
+                        .font(TextStyle::new(8.5, 700.0).lh(11.0))
+                        .color(p.text_muted),
+                ),
+        )
+        .child(
+            col()
+                .max_w(190.0)
+                .gap(0.0)
+                .child(
+                    text(clip(&attachment.name, 30))
+                        .font(SMALL_STRONG)
+                        .color(p.text)
+                        .truncate(),
+                )
+                .child(
+                    text(detail)
+                        .font(SMALL)
+                        .color(if failed { p.danger } else { p.text_faint })
+                        .truncate(),
+                ),
+        );
+    if failed && attachment.manifest.is_none() {
+        let mut retry = mini_action_button(&format!("group-attachment-retry-{id}"), "Retry", p);
+        if !state.group_attachments_uploading() {
+            retry = retry.on_press(move |s: &mut State| {
+                s.retry_group_composer_attachment(id);
+            });
+        } else {
+            retry = retry.disabled(true);
+        }
+        chip = chip.child(retry);
+    }
+    if !uploading {
+        chip = chip.child(
+            row()
+                .key(format!("group-attachment-remove-{id}"))
+                .role("button")
+                .label(format!("Remove {}", attachment.name))
+                .focusable(true)
+                .press_on_return()
+                .size(22.0, 22.0)
+                .center()
+                .radius(5.0)
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .on_press(move |s: &mut State| s.remove_group_composer_attachment(id))
+                .child(text("×".to_owned()).font(SMALL_STRONG).color(p.text_muted)),
+        );
+    }
+    chip
+}
+
+fn group_room_event_attachments(state: &State, event: &GroupLogEvent, p: &Palette) -> Option<El> {
+    let binding = state.selected_group_room.as_ref()?;
+    let attachments = event
+        .payload
+        .get("attachments")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|value| {
+                    hermes_protocol::parse_group_attachment_manifest(value, false).ok()
+                })
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    if attachments.is_empty() {
+        return None;
+    }
+    let downloads_offered = state.group_offers_method(hermes_protocol::GROUPS_ATTACHMENT_DOWNLOAD);
+    let current_room = event.room_id == binding.room_id;
+    let event_id = event.event_id.trim().to_owned();
+    let download_allowed = downloads_offered && current_room && !event_id.is_empty();
+    let seq = event.seq;
+    let mut col_el = col()
+        .key(format!("group-event-{seq}-attachments"))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0);
+    if download_allowed {
+        for attachment in attachments.iter().filter(|item| item.kind == "image") {
+            let preview_key = State::group_attachment_preview_key(&attachment.attachment_id);
+            if let Some(entry) = state.media_entry(&preview_key)
+                && let crate::media::MediaStatus::Ready(image) = &entry.status
+            {
+                let dims = image
+                    .intrinsic_size()
+                    .or_else(|| image.size().map(|[w, h]| [w as f32, h as f32]));
+                if let Some([width, height]) = dims.filter(|[w, h]| *w > 0.0 && *h > 0.0) {
+                    let max_w = 240.0;
+                    let max_h = 180.0;
+                    let scale = (max_w / width).min(max_h / height).min(1.0);
+                    let display_w = (width * scale).max(1.0);
+                    let display_h = (height * scale).max(1.0);
+                    col_el = col_el.child(
+                        el().key(format!(
+                            "group-event-{seq}-preview-{}",
+                            attachment.attachment_id
+                        ))
+                        .w(display_w)
+                        .h(display_h)
+                        .radius(9.0)
+                        .clip_rounded(9.0)
+                        .pixels_fit(image.pixels(), SurfaceFit::Fit)
+                        .role("img")
+                        .label(format!("Preview {}", attachment.name)),
+                    );
+                }
+            }
+        }
+    }
+    let mut strip = row()
+        .key(format!("group-event-{seq}-attachment-chips"))
+        .w_full()
+        .flex_wrap()
+        .items_center()
+        .gap(5.0);
+    for attachment in attachments {
+        let icon = match attachment.kind.as_str() {
+            "image" => "IMG",
+            "pdf" => "PDF",
+            _ => "FILE",
+        };
+        let mut chip = row()
+            .key(format!(
+                "group-event-{seq}-attachment-{}",
+                attachment.attachment_id
+            ))
+            .role("group")
+            .label(format!("Attachment {}", attachment.name))
+            .items_center()
+            .gap(4.0)
+            .h(26.0)
+            .pl(6.0)
+            .pr(3.0)
+            .radius(8.0)
+            .fill(p.panel_alt)
+            .border(1.0, p.border_soft)
+            .child(
+                text(icon.to_owned())
+                    .font(TextStyle::new(8.0, 700.0).lh(10.0))
+                    .color(p.text_faint),
+            )
+            .child(
+                text(format!(
+                    "{} · {}",
+                    clip(&attachment.name, 28),
+                    format_bytes(attachment.size.max(0) as usize)
+                ))
+                .font(SMALL)
+                .color(p.text_muted),
+            );
+        if download_allowed {
+            let download_event = event_id.clone();
+            let download_id = attachment.attachment_id.clone();
+            let suggested = hermes_protocol::safe_group_attachment_download_name(&attachment.name);
+            chip = chip.child(
+                row()
+                    .key(format!(
+                        "group-event-{seq}-download-{}",
+                        attachment.attachment_id
+                    ))
+                    .role("button")
+                    .label(format!("Download {}", attachment.name))
+                    .focusable(true)
+                    .press_on_return()
+                    .h(20.0)
+                    .px(6.0)
+                    .center()
+                    .radius(5.0)
+                    .hover_fill(p.hover)
+                    .press_fill(p.selected)
+                    .on_press(move |_: &mut State, tx: &mut rune::Tx| {
+                        let options = FileDialogOptions {
+                            title: "Save attachment".into(),
+                            file_name: Some(suggested.clone()),
+                            confirm_label: Some("Save".into()),
+                            ..Default::default()
+                        };
+                        let event_id = download_event.clone();
+                        let attachment_id = download_id.clone();
+                        tx.save_file(options, move |s: &mut State, result, tx: &mut rune::Tx| {
+                            match result {
+                                Ok(Some(path)) => {
+                                    s.start_group_attachment_download(
+                                        &event_id,
+                                        &attachment_id,
+                                        path,
+                                    );
+                                    tx.instant();
+                                }
+                                Ok(None) => {}
+                                Err(error) => {
+                                    s.group_download_error =
+                                        Some(format!("Save dialog unavailable: {error}"));
+                                    tx.instant();
+                                }
+                            }
+                        });
+                    })
+                    .child(text("Save".to_owned()).font(SMALL_STRONG).color(p.text)),
+            );
+        }
+        strip = strip.child(chip);
+    }
+    col_el = col_el.child(strip);
+    Some(col_el)
 }
 
 fn group_room_event_row(
@@ -16085,6 +16452,9 @@ fn group_room_event_row(
                 .color(p.text_faint),
         );
     }
+    if let Some(attachments) = group_room_event_attachments(state, event, p) {
+        body = body.child(attachments);
+    }
     let mut row_el = row()
         .key(parent_key)
         .w_full()
@@ -16110,7 +16480,6 @@ fn group_room_event_row(
                 .child(text(initial).font(SMALL_STRONG).color(p.text_muted)),
         );
     }
-    let _ = state;
     Some(row_el.child(body))
 }
 

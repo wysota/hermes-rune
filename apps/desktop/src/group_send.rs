@@ -75,6 +75,7 @@ impl GroupSendIntent {
         self.attempts.unwrap_or(1)
     }
 
+    #[allow(dead_code)]
     pub fn text(&self) -> Option<&str> {
         self.params
             .payload
@@ -89,6 +90,26 @@ impl GroupSendIntent {
             .get("thread_id")
             .and_then(Value::as_str)
             .filter(|thread| !thread.is_empty())
+    }
+
+    pub fn payload_text(&self) -> Option<&str> {
+        self.params.payload.get("text").and_then(Value::as_str)
+    }
+
+    pub fn attachments(&self) -> Vec<hermes_protocol::GroupAttachmentManifest> {
+        self.params
+            .payload
+            .get("attachments")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|value| {
+                        hermes_protocol::parse_group_attachment_manifest(value, true).ok()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 }
 
@@ -178,7 +199,28 @@ impl GroupSendJournal {
         };
         let entry_key = Self::journal_key(&entry_binding)
             .map_err(|_| GroupSendJournalError(GROUP_SEND_JOURNAL_UNREADABLE))?;
-        let payload_ok = intent.params.payload.is_object();
+        let payload_ok = intent.params.payload.is_object()
+            && intent
+                .params
+                .payload
+                .get("text")
+                .is_none_or(Value::is_string)
+            && match intent.params.payload.get("attachments") {
+                None => true,
+                Some(Value::Array(items)) => {
+                    let mut manifests = Vec::with_capacity(items.len());
+                    for item in items {
+                        match hermes_protocol::parse_group_attachment_manifest(item, true) {
+                            Ok(manifest) => manifests.push(manifest),
+                            Err(_) => {
+                                return Err(GroupSendJournalError(GROUP_SEND_JOURNAL_UNREADABLE));
+                            }
+                        }
+                    }
+                    hermes_protocol::validate_group_attachment_manifests(&manifests).is_ok()
+                }
+                Some(_) => false,
+            };
         let event_ok = !intent.params.event_id.trim().is_empty();
         let attempts_ok = intent
             .attempts
