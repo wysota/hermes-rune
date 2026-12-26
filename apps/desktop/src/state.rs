@@ -2330,6 +2330,121 @@ pub fn required_feature_statuses(
         .collect()
 }
 
+/// One graph node in the Operations → Starmap panel: a learned skill or a memory chunk (HER-196).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationsStarmapNode {
+    pub id: String,
+    pub label: String,
+    /// `skill` or `memory` as the gateway names it; empty when not reported.
+    pub kind: String,
+    pub category: String,
+    pub use_count: Option<u64>,
+    pub state: String,
+    pub created_by: Option<String>,
+    pub pinned: bool,
+}
+
+/// One freeform memory card. Its body is plain text, shown only when the card is selected.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationsStarmapMemory {
+    pub source: String,
+    pub title: String,
+    pub body: String,
+}
+
+/// The starmap, capped for the UI (HER-196). Links whose endpoints were cut are dropped.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OperationsStarmap {
+    pub nodes: Vec<OperationsStarmapNode>,
+    /// `(source id, target id)` pairs between shown nodes.
+    pub links: Vec<(String, String)>,
+    pub clusters: Vec<(String, u64)>,
+    pub memory: Vec<OperationsStarmapMemory>,
+    /// Total nodes the gateway sent, before the cap.
+    pub nodes_total: usize,
+    pub links_total: usize,
+    pub memory_total: usize,
+}
+
+const STARMAP_NODE_LIMIT: usize = 300;
+const STARMAP_LINK_LIMIT: usize = 600;
+const STARMAP_MEMORY_LIMIT: usize = 100;
+const STARMAP_BODY_CHARS: usize = 1200;
+
+/// Parse `starmap.get` tolerantly. Only named fields are read, so tokens and keys never reach the
+/// panel. Nodes without an id are skipped; links to missing nodes are dropped.
+pub fn parse_operations_starmap(data: &Value) -> OperationsStarmap {
+    let array = |key: &str| {
+        data.get(key)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let raw_nodes = array("nodes");
+    let raw_links = array("edges");
+    let raw_memory = array("memory");
+    let mut nodes = Vec::new();
+    for item in raw_nodes.iter().take(STARMAP_NODE_LIMIT) {
+        let Some(id) = messaging_text(item, &["id", "name"]) else {
+            continue;
+        };
+        nodes.push(OperationsStarmapNode {
+            label: messaging_text(item, &["label", "name", "title"]).unwrap_or_else(|| id.clone()),
+            id,
+            kind: messaging_text(item, &["kind", "type"]).unwrap_or_default(),
+            category: messaging_text(item, &["category"]).unwrap_or_default(),
+            use_count: messaging_count(item, &["useCount", "use_count", "uses"]),
+            state: messaging_text(item, &["state", "status"]).unwrap_or_default(),
+            created_by: messaging_text(item, &["createdBy", "created_by"]),
+            pinned: item.get("pinned").and_then(Value::as_bool).unwrap_or(false),
+        });
+    }
+    let known: HashSet<&str> = nodes.iter().map(|node| node.id.as_str()).collect();
+    let mut links = Vec::new();
+    for item in &raw_links {
+        if links.len() >= STARMAP_LINK_LIMIT {
+            break;
+        }
+        let source = messaging_text(item, &["source"]);
+        let target = messaging_text(item, &["target"]);
+        if let (Some(source), Some(target)) = (source, target)
+            && known.contains(source.as_str())
+            && known.contains(target.as_str())
+        {
+            links.push((source, target));
+        }
+    }
+    let clusters = array("clusters")
+        .iter()
+        .filter_map(|item| {
+            let category = messaging_text(item, &["category"])?;
+            Some((category, messaging_count(item, &["count"]).unwrap_or(0)))
+        })
+        .collect();
+    let memory = raw_memory
+        .iter()
+        .take(STARMAP_MEMORY_LIMIT)
+        .map(|item| OperationsStarmapMemory {
+            source: messaging_text(item, &["source"]).unwrap_or_default(),
+            title: messaging_text(item, &["title"]).unwrap_or_else(|| "Memory".to_owned()),
+            body: item
+                .get("body")
+                .and_then(log_scalar_text)
+                .map(|body| clip(&body, STARMAP_BODY_CHARS))
+                .unwrap_or_default(),
+        })
+        .collect();
+    OperationsStarmap {
+        nodes,
+        links,
+        clusters,
+        memory,
+        nodes_total: raw_nodes.len(),
+        links_total: raw_links.len(),
+        memory_total: raw_memory.len(),
+    }
+}
+
 /// One row in the Operations → Inbox panel (HER-195): a scheduled run filed for the user.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OperationsInboxItem {
@@ -3568,6 +3683,8 @@ pub struct State {
     pub operations_logs_expanded: HashSet<usize>,
     /// Session id of the Inbox item whose preview is open (HER-195). Cleared when the module changes.
     pub operations_inbox_selected: Option<String>,
+    /// Starmap selection key, `node:<id>` or `memory:<index>` (HER-196). Cleared when the module changes.
+    pub operations_starmap_selected: Option<String>,
     pub operations_logs_show_all: bool,
     demo_agent_souls: HashMap<String, String>,
     pub avatar_photos: crate::media::MediaStore,
@@ -4651,6 +4768,7 @@ impl State {
             operations_logs_query: TextEdit::new(""),
             operations_logs_expanded: HashSet::new(),
             operations_inbox_selected: None,
+            operations_starmap_selected: None,
             operations_logs_show_all: false,
             demo_agent_souls: HashMap::new(),
             avatar_photos: crate::media::MediaStore::default(),
@@ -5868,6 +5986,7 @@ impl State {
     pub fn select_operations_module(&mut self, module: OperationalModule) {
         self.operations_module = module;
         self.operations_inbox_selected = None;
+        self.operations_starmap_selected = None;
         self.operations_action_error = None;
         self.operations_action_note = None;
         self.operations_action_result = None;
@@ -6030,6 +6149,31 @@ impl State {
                             "prompt_preview": "Write weekly summary",
                             "refresh_token": "demo-secret-cron-refresh"
                         }
+                    ]
+                }),
+                OperationalModule::Starmap => json!({
+                    "module": module.id(),
+                    "demo": true,
+                    "nodes": [
+                        {"id": "skill-approvals", "label": "Approval bridge", "kind": "skill",
+                         "category": "workflow", "useCount": 12, "state": "active", "createdBy": "agent",
+                         "pinned": true, "api_key": "demo-secret-starmap-key"},
+                        {"id": "skill-retries", "label": "Retry policy", "kind": "skill",
+                         "category": "workflow", "useCount": 3, "state": "active", "pinned": false},
+                        {"id": "memory-chunk-1", "label": "Deploy notes", "kind": "memory",
+                         "category": "memory", "useCount": 0, "state": "stale", "pinned": false,
+                         "token": "demo-secret-starmap-token"}
+                    ],
+                    "edges": [
+                        {"source": "skill-approvals", "target": "skill-retries"},
+                        {"source": "skill-retries", "target": "memory-chunk-1"}
+                    ],
+                    "clusters": [
+                        {"category": "workflow", "count": 2},
+                        {"category": "memory", "count": 1}
+                    ],
+                    "memory": [
+                        {"source": "memory", "title": "Team preference", "body": "Prefers short summaries."}
                     ]
                 }),
                 OperationalModule::Inbox => json!({
@@ -6330,6 +6474,19 @@ impl State {
             .as_ref()
             .map(parse_operations_inbox)
             .unwrap_or_default()
+    }
+
+    /// Starmap rows for the Operations → Starmap panel (HER-196).
+    pub fn operations_starmap(&self) -> OperationsStarmap {
+        self.operations_data
+            .as_ref()
+            .map(parse_operations_starmap)
+            .unwrap_or_default()
+    }
+
+    /// Open one starmap node or memory card. Only the key is kept; nothing is executed.
+    pub fn select_operations_starmap_item(&mut self, key: &str) {
+        self.operations_starmap_selected = Some(key.to_owned());
     }
 
     /// Open one Inbox item's read-only preview. Only the session id is kept.
@@ -49979,5 +50136,86 @@ mod operations_inbox_tests {
         );
         state.select_operations_module(OperationalModule::Cron);
         assert_eq!(state.operations_inbox_selected, None);
+    }
+}
+
+#[cfg(test)]
+mod operations_starmap_tests {
+    use super::*;
+
+    #[test]
+    fn starmap_parse_reads_named_fields_and_drops_links_to_missing_nodes() {
+        let map = parse_operations_starmap(&json!({
+            "nodes": [
+                {"id": "a", "label": "Approval bridge", "kind": "skill", "category": "workflow",
+                 "useCount": 4, "state": "active", "createdBy": "agent", "pinned": true,
+                 "api_key": "starmap-secret-key"},
+                {"label": "no id"},
+                {"id": "b", "kind": "memory", "token": "starmap-secret-token"}
+            ],
+            "edges": [{"source": "a", "target": "b"}, {"source": "a", "target": "gone"}],
+            "clusters": [{"category": "workflow", "count": 1}, {"count": 3}],
+            "memory": [{"source": "profile", "title": "Preference", "body": "Short summaries."}]
+        }));
+        assert_eq!(map.nodes.len(), 2, "node without an id is skipped");
+        assert_eq!(map.nodes[0].use_count, Some(4));
+        assert!(map.nodes[0].pinned);
+        assert_eq!(
+            map.nodes[1].label, "b",
+            "a missing label falls back to the id"
+        );
+        assert_eq!(
+            map.links,
+            vec![("a".to_owned(), "b".to_owned())],
+            "dangling link dropped"
+        );
+        assert_eq!(
+            map.links_total, 2,
+            "the total still counts what the gateway sent"
+        );
+        assert_eq!(map.clusters, vec![("workflow".to_owned(), 1)]);
+        assert_eq!(map.memory[0].body, "Short summaries.");
+        let shown = format!("{map:?}");
+        assert!(
+            !shown.contains("starmap-secret"),
+            "secret fields are never read"
+        );
+    }
+
+    #[test]
+    fn starmap_parse_caps_nodes_links_and_bodies_and_reports_totals() {
+        let nodes: Vec<Value> = (0..(STARMAP_NODE_LIMIT + 20))
+            .map(|i| json!({"id": format!("n{i}")}))
+            .collect();
+        let edges: Vec<Value> =
+            vec![json!({"source": "n0", "target": "n1"}); STARMAP_LINK_LIMIT + 5];
+        let long = "y".repeat(STARMAP_BODY_CHARS * 2);
+        let map = parse_operations_starmap(&json!({
+            "nodes": nodes,
+            "edges": edges,
+            "memory": [{"title": "Long", "body": long}]
+        }));
+        assert_eq!(map.nodes.len(), STARMAP_NODE_LIMIT);
+        assert_eq!(map.nodes_total, STARMAP_NODE_LIMIT + 20);
+        assert_eq!(map.links.len(), STARMAP_LINK_LIMIT);
+        assert_eq!(map.links_total, STARMAP_LINK_LIMIT + 5);
+        assert!(map.memory[0].body.chars().count() <= STARMAP_BODY_CHARS + 1);
+        assert_eq!(
+            parse_operations_starmap(&json!(null)),
+            OperationsStarmap::default()
+        );
+    }
+
+    #[test]
+    fn starmap_selection_is_cleared_when_the_module_changes() {
+        let mut state = State::demo_scene("empty");
+        state.select_operations_module(OperationalModule::Starmap);
+        state.select_operations_starmap_item("node:skill-approvals");
+        assert_eq!(
+            state.operations_starmap_selected.as_deref(),
+            Some("node:skill-approvals")
+        );
+        state.select_operations_module(OperationalModule::Logs);
+        assert_eq!(state.operations_starmap_selected, None);
     }
 }

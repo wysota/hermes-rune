@@ -19152,6 +19152,280 @@ fn log_level_color(level: &str, p: &Palette) -> Color {
 
 /// Webhook endpoints as rows: name, direction, enabled state, event count and last delivery.
 /// Secret fields never reach this panel, and the raw JSON below stays as the fallback.
+/// Operations → Starmap (HER-196): learned skills and memory chunks as a categorized list, with
+/// their links and memory cards. Selecting a row shows its fields; nothing is executed.
+fn operations_starmap_panel(state: &State, p: &Palette) -> El {
+    let map = state.operations_starmap();
+    let skills = map
+        .nodes
+        .iter()
+        .filter(|node| node.kind != "memory")
+        .count();
+    let mut panel = col()
+        .key("starmap-panel")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .px(12.0)
+        .py(10.0)
+        .radius(10.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .child(
+            text(format!(
+                "Starmap · {skills} skill(s) · {} memory chunk(s) · {} link(s) · {} memory card(s)",
+                map.nodes.len() - skills,
+                map.links.len(),
+                map.memory.len()
+            ))
+            .key("starmap-summary")
+            .font(SMALL_STRONG)
+            .color(p.text),
+        );
+    if map.nodes.len() < map.nodes_total
+        || map.links.len() < map.links_total
+        || map.memory.len() < map.memory_total
+    {
+        panel = panel.child(
+            text(format!(
+                "Showing {} of {} nodes, {} of {} links and {} of {} memory cards.",
+                map.nodes.len(),
+                map.nodes_total,
+                map.links.len(),
+                map.links_total,
+                map.memory.len(),
+                map.memory_total
+            ))
+            .key("starmap-truncated")
+            .w_full()
+            .wrap()
+            .font(SMALL)
+            .color(p.warning),
+        );
+    }
+    if map.nodes.is_empty() && map.memory.is_empty() {
+        return panel.child(
+            text("The starmap is empty.")
+                .key("starmap-empty")
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+    }
+    if !map.clusters.is_empty() {
+        panel = panel.child(text("Categories").font(SMALL_STRONG).color(p.text_muted));
+        for (index, (category, count)) in map.clusters.iter().enumerate() {
+            panel = panel.child(
+                text(format!("{category}: {count}"))
+                    .key(format!("starmap-cluster-{index}"))
+                    .font(SMALL)
+                    .color(p.text),
+            );
+        }
+    }
+    for (index, node) in map.nodes.iter().enumerate() {
+        let key = format!("node:{}", node.id);
+        let selected = state.operations_starmap_selected.as_deref() == Some(key.as_str());
+        let mut meta = Vec::new();
+        if !node.kind.is_empty() {
+            meta.push(node.kind.clone());
+        }
+        if !node.category.is_empty() {
+            meta.push(node.category.clone());
+        }
+        if let Some(uses) = node.use_count {
+            meta.push(format!("{uses} use(s)"));
+        }
+        if !node.state.is_empty() {
+            meta.push(node.state.clone());
+        }
+        if node.pinned {
+            meta.push("pinned".to_owned());
+        }
+        let meta = meta.join(" · ");
+        let target = key.clone();
+        panel = panel.child(
+            row()
+                .key(format!("starmap-node-{index}"))
+                .role("button")
+                .label(format!("{}, {meta}", node.label))
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .gap(8.0)
+                .px(8.0)
+                .py(5.0)
+                .radius(6.0)
+                .fill(if selected {
+                    p.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(p.hover)
+                .on_press(move |s: &mut State| s.select_operations_starmap_item(&target))
+                .child(
+                    text(node.label.clone())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(SMALL_STRONG)
+                        .color(p.text),
+                )
+                .child(text(meta).font(SMALL).color(p.text_faint)),
+        );
+    }
+    for (index, card) in map.memory.iter().enumerate() {
+        let key = format!("memory:{index}");
+        let selected = state.operations_starmap_selected.as_deref() == Some(key.as_str());
+        let source = if card.source.is_empty() {
+            "memory".to_owned()
+        } else {
+            card.source.clone()
+        };
+        panel = panel.child(
+            row()
+                .key(format!("starmap-memory-{index}"))
+                .role("button")
+                .label(format!("{}, {source}", card.title))
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .gap(8.0)
+                .px(8.0)
+                .py(5.0)
+                .radius(6.0)
+                .fill(if selected {
+                    p.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(p.hover)
+                .on_press(move |s: &mut State| s.select_operations_starmap_item(&key))
+                .child(
+                    text(card.title.clone())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(SMALL_STRONG)
+                        .color(p.text),
+                )
+                .child(text(source).font(SMALL).color(p.text_faint)),
+        );
+    }
+    if let Some(selected) = state.operations_starmap_selected.as_deref() {
+        if let Some(id) = selected.strip_prefix("node:") {
+            match map.nodes.iter().find(|node| node.id == id) {
+                Some(node) => {
+                    let mut lines = vec![
+                        format!(
+                            "Kind: {}",
+                            if node.kind.is_empty() {
+                                "not reported"
+                            } else {
+                                &node.kind
+                            }
+                        ),
+                        format!(
+                            "Category: {}",
+                            if node.category.is_empty() {
+                                "not reported"
+                            } else {
+                                &node.category
+                            }
+                        ),
+                        format!(
+                            "State: {}",
+                            if node.state.is_empty() {
+                                "not reported"
+                            } else {
+                                &node.state
+                            }
+                        ),
+                        format!(
+                            "Uses: {}",
+                            node.use_count
+                                .map_or("not reported".to_owned(), |uses| uses.to_string())
+                        ),
+                        format!("Pinned: {}", if node.pinned { "yes" } else { "no" }),
+                    ];
+                    if let Some(by) = &node.created_by {
+                        lines.push(format!("Created by: {by}"));
+                    }
+                    let linked: Vec<&str> = map
+                        .links
+                        .iter()
+                        .filter_map(|(source, target)| {
+                            if source == &node.id {
+                                Some(target.as_str())
+                            } else if target == &node.id {
+                                Some(source.as_str())
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    lines.push(if linked.is_empty() {
+                        "Linked to: nothing".to_owned()
+                    } else {
+                        format!("Linked to: {}", linked.join(", "))
+                    });
+                    panel = panel.child(
+                        text(lines.join("\n"))
+                            .key("starmap-detail")
+                            .w_full()
+                            .wrap()
+                            .selectable(true)
+                            .selection_color(p.selection)
+                            .font(SMALL)
+                            .color(p.text_muted),
+                    );
+                }
+                None => {
+                    panel = panel.child(stale_starmap_note(p));
+                }
+            }
+        } else if let Some(index) = selected
+            .strip_prefix("memory:")
+            .and_then(|i| i.parse::<usize>().ok())
+        {
+            match map.memory.get(index) {
+                Some(card) => {
+                    panel = panel.child(
+                        text(card.body.clone())
+                            .key("starmap-body")
+                            .w_full()
+                            .wrap()
+                            .selectable(true)
+                            .selection_color(p.selection)
+                            .font(BODY)
+                            .color(p.text),
+                    );
+                }
+                None => {
+                    panel = panel.child(stale_starmap_note(p));
+                }
+            }
+        } else {
+            panel = panel.child(stale_starmap_note(p));
+        }
+    }
+    panel
+}
+
+fn stale_starmap_note(p: &Palette) -> El {
+    text("This item is no longer in the starmap. Refresh or pick another one.")
+        .key("starmap-stale")
+        .w_full()
+        .wrap()
+        .font(SMALL)
+        .color(p.warning)
+}
+
 /// Operations → Inbox (HER-195): a structured list of delivered runs with a read-only preview.
 /// Rows show the sender (job name), status, time and unread state; the preview is plain text.
 fn operations_inbox_panel(state: &State, p: &Palette) -> El {
@@ -22010,10 +22284,17 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 if state.operations_module == hermes_protocol::OperationalModule::Inbox {
                     body = body.child(operations_inbox_panel(state, p));
                 }
+                if state.operations_module == hermes_protocol::OperationalModule::Starmap {
+                    body = body.child(operations_starmap_panel(state, p));
+                }
                 // The Inbox panel replaces the raw JSON; other modules keep it below their panel.
                 let rendered =
                     serde_json::to_string_pretty(data).unwrap_or_else(|_| data.to_string());
-                if state.operations_module != hermes_protocol::OperationalModule::Inbox {
+                if !matches!(
+                    state.operations_module,
+                    hermes_protocol::OperationalModule::Inbox
+                        | hermes_protocol::OperationalModule::Starmap
+                ) {
                     let empty = data.is_null()
                         || data.as_array().is_some_and(|items| items.is_empty())
                         || data.as_object().is_some_and(|map| map.is_empty());

@@ -12460,3 +12460,99 @@ fn operations_inbox_demo_fixture_is_redacted_and_renders_without_a_gateway() {
         "secrets from the fixture never reach the screen"
     );
 }
+
+fn starmap_state(data: serde_json::Value) -> State {
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.set_settings_section(crate::state::SettingsSection::Operations);
+    state.select_operations_module(hermes_protocol::OperationalModule::Starmap);
+    state.operations_data = Some(data);
+    state
+}
+
+#[test]
+fn operations_starmap_panel_renders_nodes_memory_detail_and_explicit_states() {
+    let data = serde_json::json!({
+        "nodes": [
+            {"id": "a", "label": "Approval bridge", "kind": "skill", "category": "workflow",
+             "useCount": 4, "state": "active", "pinned": true},
+            {"id": "b", "label": "Retry policy", "kind": "skill", "category": "workflow"}
+        ],
+        "edges": [{"source": "a", "target": "b"}],
+        "clusters": [{"category": "workflow", "count": 2}],
+        "memory": [{"source": "profile", "title": "Preference", "body": "Short <b>summaries</b>."}]
+    });
+    let mut rt = runtime(starmap_state(data.clone()), true);
+    assert!(rt.find("starmap-panel").is_some());
+    assert!(rt.find("starmap-summary").is_some());
+    assert!(rt.find("starmap-cluster-0").is_some());
+    assert!(rt.find("starmap-node-0").is_some());
+    assert!(rt.find("starmap-memory-0").is_some());
+    assert!(
+        rt.find("operations-content").is_none(),
+        "no raw JSON for the starmap"
+    );
+    assert!(rt.find("starmap-truncated").is_none());
+
+    scroll_right_sidebar_to(&mut rt, "starmap-node-0");
+    click(&mut rt, "starmap-node-0");
+    rt.frame(1.0 / 60.0);
+    let detail = element_text(&rt, "starmap-detail");
+    assert!(detail.contains("Uses: 4"), "{detail}");
+    assert!(
+        detail.contains("Linked to: Retry") || detail.contains("Linked to: b"),
+        "{detail}"
+    );
+
+    scroll_right_sidebar_to(&mut rt, "starmap-memory-0");
+    click(&mut rt, "starmap-memory-0");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        element_text(&rt, "starmap-body"),
+        "Short <b>summaries</b>.",
+        "memory body is plain text"
+    );
+
+    // A selection that no longer exists shows the stale note.
+    let mut state = starmap_state(data);
+    state.operations_starmap_selected = Some("node:gone".to_owned());
+    let rt = runtime(state, true);
+    assert!(rt.find("starmap-stale").is_some());
+
+    // Empty map, truncation note, loading and error states.
+    let rt = runtime(
+        starmap_state(serde_json::json!({"nodes": [], "edges": []})),
+        true,
+    );
+    assert!(rt.find("starmap-empty").is_some());
+
+    let mut state = starmap_state(serde_json::json!({"nodes": [{"id": "x"}], "edges": []}));
+    state.operations_loading = true;
+    let rt = runtime(state, true);
+    assert!(rt.find("operations-loading").is_some());
+    assert!(rt.find("starmap-panel").is_none());
+
+    let mut state = starmap_state(serde_json::json!({"nodes": [{"id": "x"}], "edges": []}));
+    state.operations_error = Some("gateway busy".to_owned());
+    let rt = runtime(state, true);
+    assert!(rt.find("operations-error").is_some());
+    assert!(rt.find("starmap-panel").is_none());
+}
+
+#[test]
+fn operations_starmap_demo_fixture_is_redacted_and_renders_without_a_gateway() {
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.set_settings_section(crate::state::SettingsSection::Operations);
+    state.select_operations_module(hermes_protocol::OperationalModule::Starmap);
+    let rt = runtime(state, true);
+    assert!(rt.find("starmap-panel").is_some());
+    assert!(rt.find("starmap-node-2").is_some());
+    let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        shown
+            .iter()
+            .all(|text| !text.contains("demo-secret-starmap")),
+        "fixture secrets never reach the screen"
+    );
+}
