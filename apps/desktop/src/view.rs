@@ -256,6 +256,18 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if state.group_create_dialog_open {
         root = root.child(group_create_dialog(state, &p));
     }
+    if state.group_members_dialog.is_some() {
+        root = root.child(group_members_dialog(state, &p));
+    }
+    if state.group_settings_dialog.is_some() {
+        root = root.child(group_settings_dialog(state, &p));
+    }
+    if state.group_rename_dialog.is_some() {
+        root = root.child(group_rename_dialog(state, &p));
+    }
+    if state.group_disband_dialog.is_some() {
+        root = root.child(group_disband_dialog(state, &p));
+    }
     if state.screenshot_area_selecting {
         root = root.child(screenshot_area_overlay(state, &p));
     }
@@ -690,6 +702,823 @@ fn group_create_dialog(state: &State, p: &Palette) -> El {
                 .a11y_hidden(),
         )
         .child(content)
+}
+
+fn group_dialog_modal(
+    key: &str,
+    label: &str,
+    backdrop_key: &str,
+    focus_return: &str,
+    close: fn(&mut State),
+    _p: &Palette,
+    content: El,
+) -> El {
+    let scrim = Color {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+        a: 0.45,
+    };
+    col()
+        .key(key)
+        .role("dialog")
+        .label(label)
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .items_center()
+        .pt(60.0)
+        .focusable(true)
+        .no_focus_ring()
+        .modal(true, close)
+        .on_escape(move |s: &mut State, _tx: &mut rune::Tx| close(s))
+        .focus_return(focus_return)
+        .child(
+            el().key(backdrop_key)
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .fill(scrim)
+                .on_background_press(move |s: &mut State, _tx: &mut rune::Tx| close(s))
+                .a11y_hidden(),
+        )
+        .child(content)
+}
+
+fn group_room_choice_button(
+    key: &str,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+    p: &Palette,
+    on_press: impl Fn(&mut State) + 'static,
+) -> El {
+    let mut button = row()
+        .key(key)
+        .role("button")
+        .label(label)
+        .checked(selected)
+        .focusable(enabled)
+        .press_on_return()
+        .h(28.0)
+        .px(9.0)
+        .center()
+        .radius(7.0)
+        .fill(if selected { p.accent_soft } else { p.panel_alt })
+        .border(1.0, if selected { p.accent } else { p.border_soft })
+        .child(text(label).font(SMALL_STRONG).color(if !enabled {
+            p.text_faint
+        } else if selected {
+            p.accent
+        } else {
+            p.text_muted
+        }));
+    if enabled {
+        button = button
+            .hover_fill(p.hover)
+            .press_fill(p.selected)
+            .on_press(move |s: &mut State| on_press(s));
+    } else {
+        button = button.disabled(true);
+    }
+    button
+}
+
+fn group_room_dialog_header(title: &str, subtitle: &str, title_key: &str, p: &Palette) -> El {
+    col()
+        .w_full()
+        .gap(2.0)
+        .child(text(title).key(title_key).font(H2).color(p.text))
+        .child(
+            text(subtitle.to_owned())
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        )
+}
+
+fn group_members_dialog(state: &State, p: &Palette) -> El {
+    let Some(dialog) = state.group_members_dialog.as_ref() else {
+        return el();
+    };
+    let busy = dialog.busy;
+    let entries = state.group_members_picker();
+    let room_name = state
+        .selected_group_room_room()
+        .map(|room| room.name)
+        .unwrap_or_else(|| dialog.binding.room_id.clone());
+    let peer_count = dialog
+        .base_members
+        .iter()
+        .filter(|member| {
+            member
+                .target
+                .as_ref()
+                .and_then(|target| target.get("kind"))
+                .and_then(Value::as_str)
+                == Some("peer")
+        })
+        .count();
+    let total = state.group_members_selected().len() + peer_count;
+    let validation_error = state.group_members_validation().err();
+    let can_submit = state.can_submit_group_members();
+    let mut content = col()
+        .key("group-members-dialog")
+        .role("dialog")
+        .label("Manage group members")
+        .w(560.0)
+        .max_w(560.0)
+        .max_h(680.0)
+        .gap(9.0)
+        .padding(16.0)
+        .radius(14.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .child(group_room_dialog_header(
+            "Manage members",
+            &format!("Room: {room_name}"),
+            "group-members-title",
+            p,
+        ))
+        .child(
+            text_input(&dialog.search, TextStyle::new(12.5, 400.0).lh(18.0))
+                .key("group-members-search")
+                .label("Search bots")
+                .placeholder("Search bots…", p.text_faint)
+                .single_line()
+                .disabled(busy)
+                .color(if busy { p.text_faint } else { p.text })
+                .selection_color(p.selection)
+                .w_full()
+                .h(34.0)
+                .px(10.0)
+                .py(7.0)
+                .radius(9.0)
+                .fill(p.panel_alt)
+                .border(1.0, p.border_soft)
+                .focus_border(p.accent)
+                .on_edit(|s: &mut State| {
+                    &mut s
+                        .group_members_dialog
+                        .as_mut()
+                        .expect("members dialog")
+                        .search
+                })
+                .on_input_change(|s: &mut State, tx: &mut rune::Tx| {
+                    s.group_members_input_changed();
+                    tx.instant();
+                }),
+        )
+        .child(
+            text(format!(
+                "{total} / 6 selected · local seats can change; peer seats stay locked"
+            ))
+            .key("group-members-count")
+            .font(SMALL_STRONG)
+            .color(if (2..=6).contains(&total) {
+                p.success
+            } else {
+                p.text_muted
+            }),
+        );
+    let mut picker = col()
+        .key("group-members-list")
+        .w_full()
+        .gap(3.0)
+        .max_h(260.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .scroll_bar_styled(avatar_scroll_bar(p));
+    if entries.is_empty() {
+        picker = picker.child(
+            text("No bots match this search.".to_owned())
+                .key("group-members-empty")
+                .w_full()
+                .wrap()
+                .px(8.0)
+                .py(10.0)
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+    } else {
+        for entry in entries {
+            let selected = entry.selected;
+            let enabled = entry.local && !entry.locked && !entry.conflict && !busy;
+            let key = if entry.local {
+                format!("group-members-option-{}", entry.profile)
+            } else {
+                format!("group-members-peer-{}", entry.member_id)
+            };
+            let status_text = if !entry.local {
+                "Remote bot — locked on its home gateway".to_owned()
+            } else if entry.conflict {
+                entry
+                    .conflict_reason
+                    .clone()
+                    .unwrap_or_else(|| "Name conflict with an existing member".to_owned())
+            } else if selected {
+                "Selected".to_owned()
+            } else {
+                "Available".to_owned()
+            };
+            let mut option = row()
+                .key(key)
+                .role("checkbox")
+                .label(format!("{} (@{})", entry.display_name, entry.handle))
+                .checked(selected)
+                .focusable(enabled)
+                .press_on_return()
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .gap(8.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(8.0)
+                .fill(if selected {
+                    p.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .border(
+                    1.0,
+                    if selected {
+                        p.border
+                    } else {
+                        Color::TRANSPARENT
+                    },
+                )
+                .child(
+                    el().size(22.0, 22.0)
+                        .radius(6.0)
+                        .fill(if selected { p.accent } else { p.panel_alt })
+                        .border(
+                            1.0,
+                            if entry.conflict || !entry.local {
+                                p.border_soft
+                            } else if selected {
+                                p.accent
+                            } else {
+                                p.border_soft
+                            },
+                        )
+                        .center()
+                        .child(
+                            text(if selected {
+                                "✓".to_owned()
+                            } else {
+                                String::new()
+                            })
+                            .font(SMALL_STRONG)
+                            .color(p.accent_text),
+                        ),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(entry.display_name.clone())
+                                .w_full()
+                                .truncate()
+                                .font(if selected { SMALL_STRONG } else { BODY })
+                                .color(if entry.conflict || !entry.local || busy {
+                                    p.text_faint
+                                } else {
+                                    p.text
+                                }),
+                        )
+                        .child(
+                            text(format!("@{} · {status_text}", entry.handle))
+                                .w_full()
+                                .truncate()
+                                .font(SMALL)
+                                .color(if entry.conflict {
+                                    p.warning
+                                } else {
+                                    p.text_faint
+                                }),
+                        ),
+                );
+            if enabled {
+                let profile = entry.profile.clone();
+                option = option
+                    .hover_fill(p.hover)
+                    .press_fill(p.selected)
+                    .on_press(move |s: &mut State| s.toggle_group_members_profile(&profile));
+            } else {
+                option = option.disabled(true);
+            }
+            picker = picker.child(option);
+        }
+    }
+    content = content.child(picker);
+    if let Some(error) = dialog.error.as_ref().or(validation_error.as_ref()) {
+        content = content.child(
+            text(error.clone())
+                .key("group-members-error")
+                .role("alert")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.danger),
+        );
+    }
+    if let Some(notice) = dialog.notice.as_ref() {
+        content = content.child(
+            text(notice.clone())
+                .key("group-members-notice")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.warning),
+        );
+    }
+    if busy {
+        content = content.child(
+            text(dialog.busy_text.clone())
+                .key("group-members-busy")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        );
+    }
+    content = content.child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(el().grow(1.0))
+            .child(agent_action_button(
+                "group-members-cancel",
+                "Cancel",
+                !busy,
+                p,
+                |s| s.close_group_members_dialog(),
+            ))
+            .child(agent_action_button(
+                "group-members-save",
+                if busy { "Saving…" } else { "Save members" },
+                can_submit,
+                p,
+                |s| s.submit_group_members(),
+            )),
+    );
+    group_dialog_modal(
+        "group-members-overlay",
+        "Manage group members",
+        "group-members-backdrop",
+        "group-room-action-members",
+        State::close_group_members_dialog,
+        p,
+        content,
+    )
+}
+
+fn group_settings_dialog(state: &State, p: &Palette) -> El {
+    let Some(dialog) = state.group_settings_dialog.as_ref() else {
+        return el();
+    };
+    let busy = dialog.busy;
+    let notes_bytes = state.group_settings_notes_bytes();
+    let notes_over = notes_bytes > crate::state::GROUP_ROOM_NOTES_MAX_BYTES;
+    let validation_error = state.group_settings_validation().err();
+    let can_submit = state.can_submit_group_settings();
+    let room_name = state
+        .selected_group_room_room()
+        .map(|room| room.name)
+        .unwrap_or_else(|| dialog.binding.room_id.clone());
+    let mut content = col()
+        .key("group-settings-dialog")
+        .role("dialog")
+        .label("Room settings")
+        .w(560.0)
+        .max_w(560.0)
+        .max_h(700.0)
+        .gap(9.0)
+        .padding(16.0)
+        .radius(14.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .child(group_room_dialog_header(
+            "Room settings",
+            &format!("Room: {room_name}"),
+            "group-settings-title",
+            p,
+        ))
+        .child(
+            col()
+                .w_full()
+                .gap(3.0)
+                .child(text("Purpose").font(SMALL_STRONG).color(p.text_muted))
+                .child(
+                    text_input(&dialog.purpose, TextStyle::new(13.0, 400.0).lh(18.0))
+                        .key("group-settings-purpose")
+                        .label("Room purpose")
+                        .placeholder("Room purpose (max 500 characters)", p.text_faint)
+                        .single_line()
+                        .max_len(crate::state::GROUP_ROOM_PURPOSE_MAX_CHARS)
+                        .disabled(busy)
+                        .color(if busy { p.text_faint } else { p.text })
+                        .selection_color(p.selection)
+                        .w_full()
+                        .h(36.0)
+                        .px(10.0)
+                        .py(7.0)
+                        .radius(9.0)
+                        .fill(p.panel_alt)
+                        .border(1.0, p.border_soft)
+                        .focus_border(p.accent)
+                        .on_edit(|s: &mut State| {
+                            &mut s
+                                .group_settings_dialog
+                                .as_mut()
+                                .expect("settings dialog")
+                                .purpose
+                        })
+                        .on_input_change(|s: &mut State, tx: &mut rune::Tx| {
+                            s.group_settings_input_changed();
+                            tx.instant();
+                        }),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(3.0)
+                .child(text("Shared notes").font(SMALL_STRONG).color(p.text_muted))
+                .child(
+                    text_input(&dialog.notes, TextStyle::new(13.0, 400.0).lh(18.0))
+                        .key("group-settings-notes")
+                        .label("Shared notes")
+                        .placeholder("Shared notes for the bots", p.text_faint)
+                        .disabled(busy)
+                        .color(if busy { p.text_faint } else { p.text })
+                        .selection_color(p.selection)
+                        .w_full()
+                        .min_h(86.0)
+                        .max_h(160.0)
+                        .px(10.0)
+                        .py(7.0)
+                        .radius(9.0)
+                        .fill(p.panel_alt)
+                        .border(1.0, p.border_soft)
+                        .focus_border(p.accent)
+                        .on_edit(|s: &mut State| {
+                            &mut s
+                                .group_settings_dialog
+                                .as_mut()
+                                .expect("settings dialog")
+                                .notes
+                        })
+                        .on_input_change(|s: &mut State, tx: &mut rune::Tx| {
+                            s.group_settings_input_changed();
+                            tx.instant();
+                        }),
+                )
+                .child(
+                    text(format!(
+                        "{notes_bytes} / {}",
+                        crate::state::GROUP_ROOM_NOTES_MAX_BYTES
+                    ))
+                    .key("group-settings-notes-bytes")
+                    .font(CODE_LABEL)
+                    .color(if notes_over { p.danger } else { p.text_faint }),
+                ),
+        );
+    let modes = state.group_settings_routing_modes();
+    if !modes.is_empty() {
+        let mut routing_row = row()
+            .key("group-settings-routing")
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap(6.0);
+        for mode in modes {
+            let Some(wire) = mode.as_wire() else {
+                continue;
+            };
+            let label = match mode {
+                hermes_protocol::GroupRouting::Everyone => "Everyone",
+                hermes_protocol::GroupRouting::Lead => "Lead",
+                hermes_protocol::GroupRouting::Auto => "Auto",
+                hermes_protocol::GroupRouting::Unknown => continue,
+            };
+            let selected = state.group_settings_routing() == Some(mode);
+            let key = format!("group-settings-routing-{wire}");
+            routing_row = routing_row.child(group_room_choice_button(
+                &key,
+                label,
+                selected,
+                !busy,
+                p,
+                move |s| s.set_group_settings_routing(mode),
+            ));
+        }
+        content = content.child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text("Who answers first")
+                        .font(SMALL_STRONG)
+                        .color(p.text_muted),
+                )
+                .child(routing_row),
+        );
+        let members = state.group_room_current_members();
+        if !members.is_empty() {
+            let lead_id = state
+                .group_settings_lead_member_id()
+                .unwrap_or("")
+                .to_owned();
+            let mut lead_row = row()
+                .key("group-settings-lead")
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap(6.0);
+            for member in &members {
+                let id = member.member_id.clone();
+                let label = group_room_member_name(member);
+                let key = format!("group-settings-lead-{}", member.member_id);
+                let selected = lead_id == member.member_id;
+                lead_row = lead_row.child(group_room_choice_button(
+                    &key,
+                    &label,
+                    selected,
+                    !busy,
+                    p,
+                    move |s| s.set_group_settings_lead(&id),
+                ));
+            }
+            content = content.child(
+                col()
+                    .w_full()
+                    .gap(4.0)
+                    .child(text("Room lead").font(SMALL_STRONG).color(p.text_muted))
+                    .child(lead_row),
+            );
+        }
+    }
+    content = content.child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .child(text("Delivery target").font(SMALL).color(p.text_muted))
+            .child(
+                text(state.group_settings_delivery_target().unwrap_or_default())
+                    .key("group-settings-target")
+                    .font(CODE)
+                    .color(p.text),
+            ),
+    );
+    if let Some(error) = dialog.error.as_ref().or(validation_error.as_ref()) {
+        content = content.child(
+            text(error.clone())
+                .key("group-settings-error")
+                .role("alert")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.danger),
+        );
+    }
+    if busy {
+        content = content.child(
+            text(dialog.busy_text.clone())
+                .key("group-settings-busy")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        );
+    }
+    content = content.child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(el().grow(1.0))
+            .child(agent_action_button(
+                "group-settings-cancel",
+                "Cancel",
+                !busy,
+                p,
+                |s| s.close_group_settings_dialog(),
+            ))
+            .child(agent_action_button(
+                "group-settings-save",
+                if busy { "Saving…" } else { "Save settings" },
+                can_submit,
+                p,
+                |s| s.submit_group_settings(),
+            )),
+    );
+    group_dialog_modal(
+        "group-settings-overlay",
+        "Room settings",
+        "group-settings-backdrop",
+        "group-room-action-settings",
+        State::close_group_settings_dialog,
+        p,
+        content,
+    )
+}
+
+fn group_rename_dialog(state: &State, p: &Palette) -> El {
+    let Some(dialog) = state.group_rename_dialog.as_ref() else {
+        return el();
+    };
+    let busy = dialog.busy;
+    let validation_error = state.group_rename_validation().err();
+    let can_submit = state.can_submit_group_rename();
+    let room_id = dialog.binding.room_id.clone();
+    let mut content = col()
+        .key("group-rename-dialog")
+        .role("dialog")
+        .label("Rename group chat")
+        .w(460.0)
+        .max_w(460.0)
+        .gap(9.0)
+        .padding(16.0)
+        .radius(14.0)
+        .fill(p.panel)
+        .border(1.0, p.border)
+        .child(group_room_dialog_header(
+            "Rename group chat",
+            &format!("Room id: {room_id}"),
+            "group-rename-title",
+            p,
+        ))
+        .child(
+            text_input(&dialog.name, TextStyle::new(13.0, 400.0).lh(18.0))
+                .key("group-rename-name")
+                .label("Group name")
+                .placeholder("Group name", p.text_faint)
+                .single_line()
+                .max_len(crate::state::GROUP_ROOM_NAME_MAX_CHARS)
+                .disabled(busy)
+                .color(if busy { p.text_faint } else { p.text })
+                .selection_color(p.selection)
+                .w_full()
+                .h(36.0)
+                .px(10.0)
+                .py(7.0)
+                .radius(9.0)
+                .fill(p.panel_alt)
+                .border(1.0, p.border_soft)
+                .focus_border(p.accent)
+                .on_edit(|s: &mut State| {
+                    &mut s.group_rename_dialog.as_mut().expect("rename dialog").name
+                })
+                .on_input_change(|s: &mut State, tx: &mut rune::Tx| {
+                    s.group_rename_input_changed();
+                    tx.instant();
+                }),
+        );
+    if let Some(error) = dialog.error.as_ref().or(validation_error.as_ref()) {
+        content = content.child(
+            text(error.clone())
+                .key("group-rename-error")
+                .role("alert")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.danger),
+        );
+    }
+    content = content.child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(el().grow(1.0))
+            .child(agent_action_button(
+                "group-rename-cancel",
+                "Cancel",
+                !busy,
+                p,
+                |s| s.close_group_rename_dialog(),
+            ))
+            .child(agent_action_button(
+                "group-rename-save",
+                if busy { "Saving…" } else { "Save name" },
+                can_submit,
+                p,
+                |s| s.submit_group_rename(),
+            )),
+    );
+    group_dialog_modal(
+        "group-rename-overlay",
+        "Rename group chat",
+        "group-rename-backdrop",
+        "group-room-action-rename",
+        State::close_group_rename_dialog,
+        p,
+        content,
+    )
+}
+
+fn group_disband_dialog(state: &State, p: &Palette) -> El {
+    let Some(dialog) = state.group_disband_dialog.as_ref() else {
+        return el();
+    };
+    let busy = dialog.busy;
+    let room_name = state
+        .selected_group_room_room()
+        .map(|room| room.name)
+        .unwrap_or_else(|| dialog.binding.room_id.clone());
+    let mut content = col()
+        .key("group-disband-dialog")
+        .role("dialog")
+        .label("Disband group chat")
+        .w(480.0)
+        .max_w(480.0)
+        .gap(9.0)
+        .padding(16.0)
+        .radius(14.0)
+        .fill(p.panel)
+        .border(1.0, p.danger)
+        .child(group_room_dialog_header(
+            "Disband group chat",
+            &format!("Room: {room_name}"),
+            "group-disband-title",
+            p,
+        ))
+        .child(
+            text("Disbanding permanently ends this group chat. It only closes after the gateway returns a matching disbanded tombstone; otherwise the room and its owner record stay available for another attempt."
+                .to_owned())
+                .key("group-disband-warning")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        );
+    if let Some(error) = dialog.error.as_ref() {
+        content = content.child(
+            text(error.clone())
+                .key("group-disband-error")
+                .role("alert")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.danger),
+        );
+    }
+    if busy {
+        content = content.child(
+            text("Disbanding group chat…".to_owned())
+                .key("group-disband-busy")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.warning),
+        );
+    }
+    content = content.child(
+        row()
+            .w_full()
+            .items_center()
+            .gap(8.0)
+            .child(el().grow(1.0))
+            .child(agent_action_button(
+                "group-disband-cancel",
+                "Cancel",
+                !busy,
+                p,
+                |s| s.close_group_disband_dialog(),
+            ))
+            .child(agent_action_button(
+                "group-disband-confirm",
+                if busy {
+                    "Disbanding…"
+                } else {
+                    "Disband group chat"
+                },
+                !busy,
+                p,
+                |s| s.confirm_group_disband(),
+            )),
+    );
+    group_dialog_modal(
+        "group-disband-overlay",
+        "Disband group chat",
+        "group-disband-backdrop",
+        "group-room-action-disband",
+        State::close_group_disband_dialog,
+        p,
+        content,
+    )
 }
 
 fn command_palette_overlay(state: &State, p: &Palette) -> El {
@@ -13423,7 +14252,7 @@ fn groups_panel(state: &State, p: &Palette) -> El {
             |s| s.refresh_group_capabilities(),
         ));
     }
-    col()
+    let mut panel = col()
         .key("groups-panel")
         .w_full()
         .h_full()
@@ -13441,8 +14270,20 @@ fn groups_panel(state: &State, p: &Palette) -> El {
                 .truncate()
                 .font(SMALL)
                 .color(p.text_faint),
-        )
-        .child(body)
+        );
+    if let Some(notice) = state.group_room_notice.as_ref() {
+        panel = panel.child(
+            text(notice.clone())
+                .key("groups-panel-notice")
+                .role("status")
+                .max_w(760.0)
+                .w_full()
+                .wrap()
+                .font(SMALL_STRONG)
+                .color(p.success),
+        );
+    }
+    panel.child(body)
 }
 
 fn group_room_inline_button(
@@ -14021,36 +14862,44 @@ fn group_room_workspace(state: &State, p: &Palette) -> El {
         header_actions = header_actions.child(agent_action_button(
             "group-room-action-rename",
             "Rename",
-            true,
+            state.can_open_group_rename_dialog(),
             p,
-            |_| {},
+            |s| {
+                s.open_group_rename_dialog();
+            },
         ));
     }
     if state.group_offers_method(hermes_protocol::GROUPS_MEMBERS_UPDATE) {
         header_actions = header_actions.child(agent_action_button(
             "group-room-action-members",
             "Members",
-            true,
+            state.can_open_group_members_dialog(),
             p,
-            |_| {},
+            |s| {
+                s.open_group_members_dialog();
+            },
         ));
     }
     if state.group_offers_method(hermes_protocol::GROUPS_CONTEXT) {
         header_actions = header_actions.child(agent_action_button(
             "group-room-action-settings",
             "Settings",
-            true,
+            state.can_open_group_settings_dialog(),
             p,
-            |_| {},
+            |s| {
+                s.open_group_settings_dialog();
+            },
         ));
     }
     if state.group_offers_method(hermes_protocol::GROUPS_DISBAND) {
         header_actions = header_actions.child(agent_action_button(
             "group-room-action-disband",
             "Dissolve",
-            true,
+            state.can_open_group_disband_dialog(),
             p,
-            |_| {},
+            |s| {
+                s.open_group_disband_dialog();
+            },
         ));
     }
 
@@ -14146,6 +14995,17 @@ fn group_room_workspace(state: &State, p: &Palette) -> El {
                 .color(p.warning),
         );
     }
+    if let Some(notice) = state.group_room_membership_history_only_notice() {
+        top = top.child(
+            text(notice.to_owned())
+                .key("group-room-membership-history-only")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.warning),
+        );
+    }
     if state.group_room_disbanded() {
         top = top.child(
             text("This group chat was disbanded.".to_owned())
@@ -14155,6 +15015,30 @@ fn group_room_workspace(state: &State, p: &Palette) -> El {
                 .wrap()
                 .font(SMALL_STRONG)
                 .color(p.warning),
+        );
+    }
+    if let Some(notice) = state.group_room_notice.as_ref() {
+        top = top.child(
+            text(notice.clone())
+                .key("group-room-notice")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        );
+    }
+    if state.group_offers_method(hermes_protocol::GROUPS_MEMBERS_UPDATE)
+        && let Some(reason) = state.group_members_blocked_reason()
+    {
+        top = top.child(
+            text(reason)
+                .key("group-room-members-blocked")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
         );
     }
     if let Some(cycle) = cycle.as_ref() {

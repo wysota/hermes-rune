@@ -11,6 +11,30 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Gateway group chat management: header **Rename**, **Members**, **Settings** and **Dissolve**
+  actions appear only when the gateway advertises their methods and operate on the bound room
+  without losing transcript, attachments or member identities. **Members**
+  (`groups.members.update`) is blocked during active/retryable work, locks remote peer seats,
+  offers seatable local bots with search and explicit conflict/reserved/size/lead-before-remove
+  validation, sends a stable `event_id` with `expected_revision`, keeps safe redacted
+  `room_membership_busy`/`data.detail` errors and drafts in the dialog for retry, and refreshes
+  the room/list after `room.members_changed` (`members` + `previous_members`) while preserving
+  historical attribution. **Settings** (`groups.context`) validates purpose (500 chars) and
+  shared notes (trimmed UTF-8 byte counter capped at 4096 B), offers routing only from
+  `driver_status.routing_modes`, chooses the lead from current members, omits unchanged optional
+  routing/lead fields, shows the `room:<room_id>@<profile>` delivery target, and keeps rejected
+  drafts with a stable retry `event_id`. **Rename** (`groups.rename`) trims/validates names up to
+  200 chars, reuses its event id on retry, refreshes the header/list and owner preference, and
+  shows errors beside the field. **Dissolve** (`groups.disband`) asks for confirmation, retains
+  one `cancel_id`, closes the workspace/drops the binding and owner record only after a matching
+  finite tombstone, and maps every typed refusal (`peer_unreachable`,
+  `room_stop_pending`, `member_home_unknown` with `hosted_rooms.profiles`,
+  `room_disbanding_retry`, `peer_revoke_unsupported`, `runtime_coordination_required`, plus
+  fallbacks) without claiming work stopped except for the two peer-revocation cases. A gateway
+  that no longer advertises membership editing for a room with a recorded membership change
+  shows a history-only notice and disables Send. Protocol builders/DTOs/refusal decoding, state
+  validation/error tests, a mock-gateway retry/response test, headless dialog tests and the
+  `group-room-settings` demo scene cover the feature.
 - Composer next-message suggestion UI: an offered `prompt.suggestion` replaces the empty composer's placeholder with the suggestion as dimmed plain text (trimmed, capped/wrapped with ellipsis for very long text) and a clickable `Tab` role=button badge (`composer-prompt-suggestion-hint`, focus-preserving on press, accepting like Tab) beside the field so it never collides with the footer keyboard hint or clips in narrow windows. Plain `Tab`/`Right` accept as one undo step without sending and keep focus (second Tab moves focus normally); `Esc` dismisses only the shown suggestion until the next one; `Enter` on an empty composer stays a no-op; typing any character (including whitespace) or clearing, attachments, busy/blockers, editing/queue-edit, loading, open completion popups and disabling Composer autopredict hide it immediately; the suggestion hides whenever a non-empty draft enables the history ghost (never both). Light/dark, narrow-window, modifier/IME, undo, click and `autopredict-suggestion` demo scene headless tests cover the flow.
 - Next-message suggestion state tracking: each profile workspace keeps bounded (64) isolated
   `PromptSuggestionTrack`s keyed by runtime session id, fed in wire order only by

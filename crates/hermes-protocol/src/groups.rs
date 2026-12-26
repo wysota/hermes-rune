@@ -4600,4 +4600,217 @@ stack..."
         );
         assert!(!group_error_mentions_outdated_peer(&plain_peer_error));
     }
+
+    #[test]
+    fn groups_members_settings_disband() {
+        // Membership updates are fenced on the room revision and carry exact member descriptors.
+        let members = sample_members();
+        let update = groups_members_update_params(" default ", "room-1", "members:1", 7, &members);
+        assert_contract(GROUPS_MEMBERS_UPDATE, &update);
+        assert_eq!(update["profile"], "default");
+        assert_eq!(update["room_id"], "room-1");
+        assert_eq!(update["event_id"], "members:1");
+        assert_eq!(update["expected_revision"], 7);
+        assert_eq!(update["members"].as_array().unwrap().len(), 2);
+        assert_eq!(update["members"][0]["member_id"], "hermes");
+        assert_eq!(update["members"][0]["display_name"], "Hermes");
+        assert_eq!(
+            update["members"][0]["target"],
+            json!({"kind": "local", "profile": "default"})
+        );
+        assert!(update["members"][1].get("display_name").is_none());
+        assert_eq!(update["members"][1]["target"]["kind"], "peer");
+        // The same selection and revision produces an identical retry body.
+        assert_eq!(
+            update,
+            groups_members_update_params("default", "room-1", "members:1", 7, &members)
+        );
+
+        // Room settings always send purpose/notes and omit unchanged routing/lead fields.
+        let context = groups_context_params(
+            "default",
+            "room-1",
+            "context:1",
+            "Ship it",
+            "shared notes",
+            Some(GroupRouting::Lead),
+            Some("hermes"),
+        );
+        assert_contract(GROUPS_CONTEXT, &context);
+        assert_eq!(context["purpose"], "Ship it");
+        assert_eq!(context["notes"], "shared notes");
+        assert_eq!(context["routing"], "lead");
+        assert_eq!(context["lead_member_id"], "hermes");
+        let unchanged = groups_context_params("default", "room-1", "context:2", "", "", None, None);
+        assert_contract(GROUPS_CONTEXT, &unchanged);
+        assert_eq!(unchanged["purpose"], "");
+        assert_eq!(unchanged["notes"], "");
+        assert!(unchanged.get("routing").is_none());
+        assert!(unchanged.get("lead_member_id").is_none());
+        for routing in [
+            GroupRouting::Everyone,
+            GroupRouting::Lead,
+            GroupRouting::Auto,
+        ] {
+            let params = groups_context_params(
+                "default",
+                "room-1",
+                "context:3",
+                "",
+                "",
+                Some(routing),
+                None,
+            );
+            assert_contract(GROUPS_CONTEXT, &params);
+            assert_eq!(params["routing"], routing.as_wire().unwrap());
+        }
+        let unknown_routing = groups_context_params(
+            "default",
+            "room-1",
+            "context:4",
+            "",
+            "",
+            Some(GroupRouting::Unknown),
+            None,
+        );
+        assert_contract(GROUPS_CONTEXT, &unknown_routing);
+        assert!(unknown_routing.get("routing").is_none());
+
+        // Rename and disband keep their canonical field sets and optional cancel_id.
+        let rename = groups_rename_params("default", "room-1", "rename:1", "Renamed");
+        assert_contract(GROUPS_RENAME, &rename);
+        assert_eq!(rename["name"], "Renamed");
+        let disband = groups_disband_params("default", "room-1", None);
+        assert_contract(GROUPS_DISBAND, &disband);
+        assert!(disband.get("cancel_id").is_none());
+        let disband_cancel = groups_disband_params("default", "room-1", Some("cancel-1"));
+        assert_contract(GROUPS_DISBAND, &disband_cancel);
+        assert_eq!(disband_cancel["cancel_id"], "cancel-1");
+
+        // Local roster validation keeps 2..=6 unique, non-reserved profiles.
+        let seed = |profile: &str| LocalGroupMemberSeed {
+            profile: profile.to_owned(),
+            handle: profile.to_owned(),
+            display_name: None,
+        };
+        assert_eq!(
+            build_local_group_roster(&[seed("a")]),
+            Err(GroupRosterError::TooFew)
+        );
+        assert_eq!(
+            build_local_group_roster(&(0..7).map(|i| seed(&format!("p{i}"))).collect::<Vec<_>>()),
+            Err(GroupRosterError::TooMany)
+        );
+        assert_eq!(
+            build_local_group_roster(&[seed("a"), seed("b"), seed("a")]),
+            Err(GroupRosterError::DuplicateMemberId("a".to_owned()))
+        );
+        let reserved = LocalGroupMemberSeed {
+            profile: "default".to_owned(),
+            handle: "@all".to_owned(),
+            display_name: None,
+        };
+        assert_eq!(
+            build_local_group_roster(&[reserved, seed("b")]),
+            Err(GroupRosterError::ReservedHandle("@all".to_owned()))
+        );
+        let roster = build_local_group_roster(&[
+            LocalGroupMemberSeed {
+                profile: "team".to_owned(),
+                handle: "".to_owned(),
+                display_name: Some(" Team ".to_owned()),
+            },
+            seed("ops"),
+        ])
+        .unwrap();
+        assert_eq!(roster[0].handle, "team");
+        assert_eq!(roster[0].display_name.as_deref(), Some("Team"));
+        assert_eq!(
+            roster[0].target,
+            Some(json!({"kind": "local", "profile": "team"}))
+        );
+
+        // Typed refusal reasons and tombstone DTO decode without keeping arbitrary payload text.
+        for (wire, expected) in [
+            (
+                "room_membership_busy",
+                GroupRefusalReason::RoomMembershipBusy,
+            ),
+            ("peer_unreachable", GroupRefusalReason::PeerUnreachable),
+            ("member_home_unknown", GroupRefusalReason::MemberHomeUnknown),
+            ("room_stop_pending", GroupRefusalReason::RoomStopPending),
+            (
+                "room_disbanding_retry",
+                GroupRefusalReason::RoomDisbandingRetry,
+            ),
+            (
+                "peer_revoke_unsupported",
+                GroupRefusalReason::PeerRevokeUnsupported,
+            ),
+            (
+                "runtime_coordination_required",
+                GroupRefusalReason::RuntimeCoordinationRequired,
+            ),
+        ] {
+            let error = ProtocolError::Rpc {
+                code: 4001,
+                message: "secret raw message".to_owned(),
+                data: Some(json!({"reason": wire, "detail": "token=secret-detail"})),
+            };
+            assert_eq!(
+                decode_group_error(&error),
+                GroupError::Refused {
+                    code: 4001,
+                    reason: Some(expected),
+                    admitted_nothing: false,
+                }
+            );
+            assert!(!decode_group_error(&error).to_string().contains("secret"));
+        }
+        let unknown = ProtocolError::Rpc {
+            code: 4001,
+            message: "future".to_owned(),
+            data: Some(json!({"reason": "future_reason"})),
+        };
+        assert_eq!(
+            decode_group_error(&unknown),
+            GroupError::Refused {
+                code: 4001,
+                reason: Some(GroupRefusalReason::Unknown),
+                admitted_nothing: false,
+            }
+        );
+        let missing_method = decode_group_error(&ProtocolError::Rpc {
+            code: -32601,
+            message: "Method not found".to_owned(),
+            data: None,
+        });
+        assert_eq!(missing_method, GroupError::MethodUnavailable);
+        let result: GroupDisbandResult = serde_json::from_value(json!({
+            "tombstone": {"room_id": "room-1", "disbanded_at": 42.5, "idempotent": true}
+        }))
+        .unwrap();
+        assert_eq!(result.tombstone.room_id, "room-1");
+        assert_eq!(result.tombstone.disbanded_at, 42.5);
+        assert!(result.tombstone.idempotent);
+        let state: GroupState = serde_json::from_value(json!({
+            "room": {
+                "room_id": "room-1",
+                "name": "Renamed",
+                "members": [
+                    {"member_id": "hermes", "profile": "default", "handle": "hermes", "display_name": "Hermes"},
+                    {"member_id": "peer", "profile": "ops", "handle": "peer", "target": {"kind": "peer", "peer_id": "p"}}
+                ],
+                "authority_gateway_id": "install:test",
+                "authority_epoch": 1,
+                "revision": 4,
+                "updated_at": 100.0
+            },
+            "context": {"purpose": "P", "notes": "N", "routing": "lead", "lead_member_id": "hermes"}
+        }))
+        .unwrap();
+        assert_eq!(state.room.revision, 4);
+        assert_eq!(state.room.members.len(), 2);
+        assert_eq!(state.context.unwrap().routing, GroupRouting::Lead);
+    }
 }

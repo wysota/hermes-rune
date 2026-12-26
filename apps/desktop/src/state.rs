@@ -42,45 +42,48 @@ use hermes_protocol::{
     CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse, ConfigSetReceipt,
     ConnectionRegistry, ConnectionRoute, ContextBreakdownResult, DEFAULT_LOGIN_TIMEOUT,
     DetachedHold, EMPTY_PROMPT_SUGGESTION, Endpoint, Entry, FileAttachResult, GROUPS_APPROVE,
-    GROUPS_CAPABILITIES, GROUPS_CONTINUE, GROUPS_CREATE, GROUPS_DISCARD, GROUPS_LIST, GROUPS_LOG,
-    GROUPS_RETRY, GROUPS_SEND, GROUPS_STATE, GROUPS_STOP, GatewayClient, GatewayEvent,
-    GroupApprovalChoice, GroupApproveResult, GroupCapabilitiesAssessment, GroupContinueResult,
-    GroupDiscardResult, GroupDriverStatus, GroupError, GroupExecutionMode, GroupListPage,
-    GroupLogEvent, GroupLogPage, GroupMemberActivity, GroupMemberStatus, GroupMethods,
-    GroupPendingAction, GroupPendingActionControls, GroupRefusalReason, GroupRetryResult,
-    GroupRoom, GroupRoomCycle, GroupRoomHandoff, GroupRoomMemberInput, GroupRoomResult, GroupState,
-    GroupStopResult, GroupTombstone, GroupUnavailableReason, GroupsChangedRouter,
-    LocalGroupMemberSeed, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
-    ModelOptionsResult, ModelProvider, Notice, OpenRequestEntry, OperationAction,
-    OperationalModule, PROMPT_SUGGESTION_FRAME_TYPES, PaginatedSessions, ProfileModelPin,
-    ProfileRow, ProfilesConfigureResult, ProfilesCreateResult, ProfilesDescribeResult,
-    ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult, PromptHistoryAddResult,
-    PromptHistoryListResult, PromptReceiptResult, PromptRecheckDetachedHoldResult,
-    PromptSubmitResult, PromptSuggestionComposerContext, PromptSuggestionTrack, ProtocolError,
-    RemoteAuthInfo, RollbackCheckpoint, RollbackDiffResult, RollbackListResult,
-    RollbackRestoreResult, RollbackSessionDiffResult, RoutedNotice, ServerRequestCard,
-    SessionAccountUsage, SessionActiveItem, SessionActiveListResult, SessionCompressResult,
-    SessionControlReadResult, SessionControlResult, SessionControlSnapshot,
-    SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult, SessionExportResult,
-    SessionInfoLite, SessionInfoResult, SessionListResult, SessionMessagesResult,
-    SessionResumeResult, SessionRow, SessionSearchHit, SessionSearchResult, SessionStats,
-    SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry, SlashExecResult,
-    SubagentInterruptResult, SubagentListResult, SubagentSteerResult, SubagentTailResult,
-    SupervisionPolicy, Timeline, ToolsetEntry, TranscriptMessage, assess_group_capabilities,
-    base64_data_url, build_local_group_roster, classify_group_capabilities_protocol_error,
-    decode_data_url, decode_group_error, dismiss_prompt_suggestion, encode_base64,
-    encode_path_segment, flatten_project_sessions, group_approval_choices,
-    group_approval_request_id, group_error_mentions_outdated_peer, group_log_page_after,
-    group_log_should_reset, group_member_outcomes, group_member_status,
+    GROUPS_CAPABILITIES, GROUPS_CONTEXT, GROUPS_CONTINUE, GROUPS_CREATE, GROUPS_DISBAND,
+    GROUPS_DISCARD, GROUPS_LIST, GROUPS_LOG, GROUPS_MEMBERS_UPDATE, GROUPS_RENAME, GROUPS_RETRY,
+    GROUPS_SEND, GROUPS_STATE, GROUPS_STOP, GatewayClient, GatewayEvent, GroupApprovalChoice,
+    GroupApproveResult, GroupCapabilitiesAssessment, GroupContext, GroupContinueResult,
+    GroupDisbandResult, GroupDiscardResult, GroupDriverStatus, GroupError, GroupExecutionMode,
+    GroupListPage, GroupLogEvent, GroupLogPage, GroupMemberActivity, GroupMemberStatus,
+    GroupMethods, GroupPendingAction, GroupPendingActionControls, GroupRefusalReason,
+    GroupRetryResult, GroupRoom, GroupRoomCycle, GroupRoomHandoff, GroupRoomMember,
+    GroupRoomMemberInput, GroupRoomResult, GroupRouting, GroupState, GroupStopResult,
+    GroupTombstone, GroupUnavailableReason, GroupsChangedRouter, LocalGroupMemberSeed,
+    LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt, ModelOptionsResult,
+    ModelProvider, Notice, OpenRequestEntry, OperationAction, OperationalModule,
+    PROMPT_SUGGESTION_FRAME_TYPES, PaginatedSessions, ProfileModelPin, ProfileRow,
+    ProfilesConfigureResult, ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult,
+    ProfilesListResult, ProfilesSetAssetResult, PromptHistoryAddResult, PromptHistoryListResult,
+    PromptReceiptResult, PromptRecheckDetachedHoldResult, PromptSubmitResult,
+    PromptSuggestionComposerContext, PromptSuggestionTrack, ProtocolError, RemoteAuthInfo,
+    RollbackCheckpoint, RollbackDiffResult, RollbackListResult, RollbackRestoreResult,
+    RollbackSessionDiffResult, RoutedNotice, ServerRequestCard, SessionAccountUsage,
+    SessionActiveItem, SessionActiveListResult, SessionCompressResult, SessionControlReadResult,
+    SessionControlResult, SessionControlSnapshot, SessionCorrectionResult, SessionCreateResult,
+    SessionEventsSinceResult, SessionExportResult, SessionInfoLite, SessionInfoResult,
+    SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow, SessionSearchHit,
+    SessionSearchResult, SessionStats, SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry,
+    SlashExecResult, SubagentInterruptResult, SubagentListResult, SubagentSteerResult,
+    SubagentTailResult, SupervisionPolicy, Timeline, ToolsetEntry, TranscriptMessage,
+    assess_group_capabilities, base64_data_url, build_local_group_roster,
+    classify_group_capabilities_protocol_error, decode_data_url, decode_group_error,
+    dismiss_prompt_suggestion, encode_base64, encode_path_segment, flatten_project_sessions,
+    group_approval_choices, group_approval_request_id, group_error_mentions_outdated_peer,
+    group_log_page_after, group_log_should_reset, group_member_outcomes, group_member_status,
     group_pending_action_controls, group_room_cycle, group_room_handoffs,
     group_send_error_proves_nothing_published, group_send_result_confirms, group_stop_confirmed,
-    groups_approve_params, groups_capabilities_params, groups_continue_discussion,
-    groups_continue_params, groups_create_params, groups_discard_params, groups_list_params,
-    groups_log_params, groups_retry_params, groups_send_params, groups_state_params,
-    groups_stop_params, import_hermes_session_with_headers, is_supported_server_request,
-    normalize_remote_headers, oauth_session_from_tokens_with_headers, offered_prompt_suggestion,
-    probe_remote_auth_with_headers, read_gateway_media_for, request_operation, resolve_target,
-    sign_in_remote_with_provider_with_headers, start_native_login, track_prompt_suggestion,
+    groups_approve_params, groups_capabilities_params, groups_context_params,
+    groups_continue_discussion, groups_continue_params, groups_create_params,
+    groups_disband_params, groups_discard_params, groups_list_params, groups_log_params,
+    groups_members_update_params, groups_rename_params, groups_retry_params, groups_send_params,
+    groups_state_params, groups_stop_params, import_hermes_session_with_headers,
+    is_supported_server_request, normalize_remote_headers, oauth_session_from_tokens_with_headers,
+    offered_prompt_suggestion, probe_remote_auth_with_headers, read_gateway_media_for,
+    request_operation, resolve_target, sign_in_remote_with_provider_with_headers,
+    start_native_login, track_prompt_suggestion,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -2877,6 +2880,82 @@ impl GroupCreatePlanSignature {
     }
 }
 
+/// Shared room context limits (characters for purpose/name; UTF-8 bytes after trimming for notes).
+pub const GROUP_ROOM_NAME_MAX_CHARS: usize = 200;
+pub const GROUP_ROOM_PURPOSE_MAX_CHARS: usize = 500;
+pub const GROUP_ROOM_NOTES_MAX_BYTES: usize = 4096;
+
+/// One row offered by the room member editor: current local/peer seats plus seatable bots.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMembersPickerEntry {
+    pub member_id: String,
+    pub profile: String,
+    pub handle: String,
+    pub display_name: String,
+    /// True for local seats editable on this connection; false for locked peer seats.
+    pub local: bool,
+    pub selected: bool,
+    /// Locked seats cannot be toggled (peer seats or name conflicts).
+    pub locked: bool,
+    pub conflict: bool,
+    pub conflict_reason: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupMembersDialog {
+    pub binding: GroupRoomBinding,
+    pub base_members: Vec<GroupRoomMember>,
+    pub base_revision: i64,
+    pub lead_member_id: String,
+    pub selected_profiles: Vec<String>,
+    pub search: TextEdit,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub busy: bool,
+    pub busy_text: String,
+    intent: Option<(String, String)>,
+    seq: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupSettingsDialog {
+    pub binding: GroupRoomBinding,
+    pub purpose: TextEdit,
+    pub notes: TextEdit,
+    pub routing_modes: Vec<GroupRouting>,
+    pub routing: GroupRouting,
+    routing_dirty: bool,
+    pub lead_member_id: String,
+    lead_dirty: bool,
+    initial_routing: GroupRouting,
+    initial_lead_member_id: String,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub busy: bool,
+    pub busy_text: String,
+    intent: Option<(String, String)>,
+    seq: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupRenameDialog {
+    pub binding: GroupRoomBinding,
+    pub name: TextEdit,
+    pub error: Option<String>,
+    pub busy: bool,
+    intent: Option<(String, String)>,
+    seq: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct GroupDisbandDialog {
+    pub binding: GroupRoomBinding,
+    pub cancel_id: String,
+    pub error: Option<String>,
+    pub busy: bool,
+    seq: u64,
+}
+
 pub const MAX_SESSION_ARTIFACTS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3418,6 +3497,13 @@ pub struct State {
     pub group_pending_error: Option<String>,
     pub group_pending_notice: Option<String>,
     group_pending_seq: u64,
+    group_manage_seq: u64,
+    /// Room management dialogs (members, settings, rename, disband) and their notices.
+    pub group_members_dialog: Option<Box<GroupMembersDialog>>,
+    pub group_settings_dialog: Option<Box<GroupSettingsDialog>>,
+    pub group_rename_dialog: Option<Box<GroupRenameDialog>>,
+    pub group_disband_dialog: Option<Box<GroupDisbandDialog>>,
+    pub group_room_notice: Option<String>,
     /// Source path and matched-motion id of the image open in the full-window preview overlay.
     pub image_viewer: Option<ImageViewer>,
     pub diagram_viewer: Option<DiagramViewer>,
@@ -4464,6 +4550,12 @@ impl State {
             group_pending_error: None,
             group_pending_notice: None,
             group_pending_seq: 0,
+            group_manage_seq: 0,
+            group_members_dialog: None,
+            group_settings_dialog: None,
+            group_rename_dialog: None,
+            group_disband_dialog: None,
+            group_room_notice: None,
             image_viewer: None,
             diagram_viewer: None,
             last_event_seq: None,
@@ -12043,7 +12135,17 @@ impl State {
         });
     }
 
+    fn reset_group_management_dialogs(&mut self) {
+        self.group_manage_seq = self.group_manage_seq.wrapping_add(1);
+        self.group_members_dialog = None;
+        self.group_settings_dialog = None;
+        self.group_rename_dialog = None;
+        self.group_disband_dialog = None;
+        self.group_room_notice = None;
+    }
+
     fn invalidate_active_group_capabilities(&mut self) {
+        self.reset_group_management_dialogs();
         let connection_id = self.active_group_connection_id();
         let profile = self.profile.clone();
         self.group_capabilities
@@ -12174,6 +12276,7 @@ impl State {
             self.group_send_thread_id = None;
             self.group_send_held = None;
             self.reset_group_room_actions();
+            self.reset_group_management_dialogs();
         }
         self.group_room_feeds
             .entry(binding.clone())
@@ -12800,6 +12903,1608 @@ impl State {
         true
     }
 
+    fn selected_group_room_room_current(&self) -> Option<GroupRoom> {
+        let binding = self.selected_group_room.as_ref()?;
+        if let Some(feed) = self.group_room_feeds.get(binding)
+            && let Some(room) = feed.room()
+        {
+            return Some(room.clone());
+        }
+        self.selected_group_room_room()
+    }
+
+    fn selected_group_room_context_current(&self) -> Option<GroupContext> {
+        let binding = self.selected_group_room.as_ref()?;
+        self.group_room_feeds
+            .get(binding)
+            .and_then(|feed| feed.snapshot.as_ref())
+            .and_then(|snapshot| snapshot.context.clone())
+    }
+
+    /// Why member editing is unavailable right now (method, revision or active work).
+    fn group_room_active_work_reason(&self) -> Option<String> {
+        let feed = self.active_group_room_feed()?;
+        let driver = feed.driver_status();
+        let driver_busy = driver.is_some_and(|driver| {
+            driver.working
+                || driver.blocked
+                || !driver.member_activity.is_empty()
+                || !driver.pending_actions.is_empty()
+                || [
+                    "running",
+                    "queued",
+                    "pending",
+                    "stopping",
+                    "indeterminate",
+                    "retrying",
+                    "deferred",
+                ]
+                .iter()
+                .any(|key| driver.counts.get(*key).copied().unwrap_or(0) > 0)
+        });
+        let local_busy = self.group_send_busy
+            || self.group_continue_busy
+            || self.group_pending_busy.is_some()
+            || self.group_stop_blocks_send()
+            || self.group_room_stop_requested()
+            || self
+                .group_send_intent
+                .as_ref()
+                .is_some_and(|intent| !intent.handed_back);
+        (driver_busy || local_busy)
+            .then(|| "Finish or stop active group work before editing members.".to_owned())
+    }
+
+    pub fn group_members_blocked_reason(&self) -> Option<String> {
+        let _binding = self.selected_group_room.as_ref()?;
+        if !self.group_offers_method(GROUPS_MEMBERS_UPDATE) {
+            return Some("This gateway does not support editing group members.".to_owned());
+        }
+        let Some(room) = self.selected_group_room_room_current() else {
+            return Some("The room is not loaded yet.".to_owned());
+        };
+        if room.revision <= 0 {
+            return Some("Refresh the room before editing members.".to_owned());
+        }
+        if room.disbanded_at.is_some_and(f64::is_finite) || self.group_room_disbanded() {
+            return Some("This group chat was disbanded.".to_owned());
+        }
+        self.group_room_active_work_reason()
+    }
+
+    pub fn can_open_group_members_dialog(&self) -> bool {
+        self.selected_group_room.is_some() && self.group_members_blocked_reason().is_none()
+    }
+
+    pub fn open_group_members_dialog(&mut self) -> bool {
+        if self.selected_group_room.is_none() {
+            return false;
+        }
+        if let Some(reason) = self.group_members_blocked_reason() {
+            self.group_room_notice = Some(reason);
+            return false;
+        }
+        let Some(binding) = self.selected_group_room.clone() else {
+            return false;
+        };
+        let Some(room) = self.selected_group_room_room_current() else {
+            return false;
+        };
+        let lead_member_id = self
+            .selected_group_room_context_current()
+            .map(|context| context.lead_member_id)
+            .unwrap_or_default();
+        let mut selected_profiles = Vec::new();
+        for member in &room.members {
+            if group_member_is_peer(member) {
+                continue;
+            }
+            let profile = member.profile.trim().to_owned();
+            if profile.is_empty() || selected_profiles.contains(&profile) {
+                continue;
+            }
+            selected_profiles.push(profile);
+        }
+        self.group_manage_seq = self.group_manage_seq.wrapping_add(1);
+        let seq = self.group_manage_seq;
+        self.group_room_notice = None;
+        self.group_members_dialog = Some(Box::new(GroupMembersDialog {
+            binding,
+            base_members: room.members,
+            base_revision: room.revision,
+            lead_member_id,
+            selected_profiles,
+            search: TextEdit::new(""),
+            error: None,
+            notice: None,
+            busy: false,
+            busy_text: String::new(),
+            intent: None,
+            seq,
+        }));
+        true
+    }
+
+    pub fn close_group_members_dialog(&mut self) {
+        if self
+            .group_members_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.busy)
+        {
+            return;
+        }
+        if self.group_members_dialog.take().is_some() {
+            self.group_manage_seq = self.group_manage_seq.wrapping_add(1);
+        }
+    }
+
+    pub fn group_members_selected(&self) -> &[String] {
+        self.group_members_dialog
+            .as_ref()
+            .map(|dialog| dialog.selected_profiles.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn group_members_input_changed(&mut self) {
+        if let Some(dialog) = self.group_members_dialog.as_mut()
+            && !dialog.busy
+        {
+            dialog.error = None;
+            dialog.notice = None;
+        }
+    }
+
+    /// Rows offered by the member editor: current local seats, locked peer seats and seatable
+    /// bots on this connection. `search` filters label, profile and handle.
+    pub fn group_members_picker(&self) -> Vec<GroupMembersPickerEntry> {
+        let Some(dialog) = self.group_members_dialog.as_ref() else {
+            return Vec::new();
+        };
+        let query = dialog.search.text.trim().to_lowercase();
+        let matches = |label: &str, profile: &str, handle: &str| {
+            query.is_empty()
+                || label.to_lowercase().contains(&query)
+                || profile.to_lowercase().contains(&query)
+                || format!("@{}", handle.to_lowercase()).contains(&query)
+        };
+        let mut entries = Vec::new();
+        let mut seen_local_profiles = Vec::new();
+        // Locked peer seats first.
+        for member in &dialog.base_members {
+            if !group_member_is_peer(member) {
+                continue;
+            }
+            let label = group_member_display_label(member, None);
+            if !matches(&label, &member.profile, &member.handle) {
+                continue;
+            }
+            entries.push(GroupMembersPickerEntry {
+                member_id: member.member_id.clone(),
+                profile: member.profile.clone(),
+                handle: member.handle.clone(),
+                display_name: label,
+                local: false,
+                selected: true,
+                locked: true,
+                conflict: false,
+                conflict_reason: Some(
+                    "Bots on other gateways cannot be changed from this connection.".to_owned(),
+                ),
+            });
+        }
+        // Current local seats keep their exact saved descriptors even if the profile list changed.
+        for member in &dialog.base_members {
+            if group_member_is_peer(member) {
+                continue;
+            }
+            let profile = member.profile.trim().to_owned();
+            if profile.is_empty() || seen_local_profiles.contains(&profile) {
+                continue;
+            }
+            seen_local_profiles.push(profile.clone());
+            let row = self.profiles.iter().find(|row| row.name == profile);
+            let label = group_member_display_label(member, row);
+            if !matches(&label, &profile, &member.handle) {
+                continue;
+            }
+            entries.push(GroupMembersPickerEntry {
+                member_id: member.member_id.clone(),
+                profile: profile.clone(),
+                handle: member.handle.clone(),
+                display_name: label,
+                local: true,
+                selected: dialog.selected_profiles.iter().any(|item| item == &profile),
+                locked: false,
+                conflict: false,
+                conflict_reason: None,
+            });
+        }
+        // Seatable bots on this connection can join as new local seats.
+        for row in self.group_create_profiles() {
+            let profile = row.name.clone();
+            if seen_local_profiles.iter().any(|seen| seen == &profile) {
+                continue;
+            }
+            let label = profile_label_for(row);
+            if !matches(&label, &profile, &profile) {
+                continue;
+            }
+            let conflict = {
+                let reserved = matches!(
+                    profile
+                        .trim_start_matches('@')
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "all" | "everyone"
+                );
+                reserved
+                    || dialog.base_members.iter().any(|member| {
+                        member.member_id.eq_ignore_ascii_case(&profile)
+                            || member.handle.eq_ignore_ascii_case(&profile)
+                            || member.profile.eq_ignore_ascii_case(&profile)
+                    })
+            };
+            let reason = conflict.then(|| {
+                if matches!(
+                    profile
+                        .trim_start_matches('@')
+                        .to_ascii_lowercase()
+                        .as_str(),
+                    "all" | "everyone"
+                ) {
+                    format!("The handle `{profile}` is reserved; choose another bot name.")
+                } else {
+                    format!("The name `{profile}` conflicts with an existing room member.")
+                }
+            });
+            entries.push(GroupMembersPickerEntry {
+                member_id: profile.clone(),
+                profile: profile.clone(),
+                handle: profile.clone(),
+                display_name: label,
+                local: true,
+                selected: dialog.selected_profiles.iter().any(|item| item == &profile),
+                locked: conflict,
+                conflict,
+                conflict_reason: reason,
+            });
+        }
+        entries
+    }
+
+    pub fn toggle_group_members_profile(&mut self, profile: &str) {
+        let Some(entry) = self
+            .group_members_picker()
+            .into_iter()
+            .find(|entry| entry.profile == profile && entry.local)
+        else {
+            return;
+        };
+        let Some(dialog) = self.group_members_dialog.as_mut() else {
+            return;
+        };
+        if dialog.busy {
+            return;
+        }
+        if entry.conflict {
+            dialog.error = entry
+                .conflict_reason
+                .or_else(|| Some("That bot name cannot be seated in this room.".to_owned()));
+            dialog.notice = None;
+            return;
+        }
+        if dialog.selected_profiles.iter().any(|item| item == profile) {
+            if let Some(member) = dialog
+                .base_members
+                .iter()
+                .find(|member| !group_member_is_peer(member) && member.profile == profile)
+                && !dialog.lead_member_id.trim().is_empty()
+                && member.member_id == dialog.lead_member_id
+            {
+                dialog.error = Some(
+                    "Change the room lead in Settings before removing the current lead.".to_owned(),
+                );
+                dialog.notice = None;
+                return;
+            }
+            dialog.selected_profiles.retain(|item| item != profile);
+        } else {
+            let total = dialog.selected_profiles.len()
+                + dialog
+                    .base_members
+                    .iter()
+                    .filter(|member| group_member_is_peer(member))
+                    .count();
+            if total >= 6 {
+                dialog.error = Some("A group chat can have at most 6 bots.".to_owned());
+                dialog.notice = None;
+                return;
+            }
+            dialog.selected_profiles.push(profile.to_owned());
+        }
+        dialog.error = None;
+        dialog.notice = None;
+    }
+
+    /// Validate and build the next `groups.members.update` roster/revision pair.
+    pub fn group_members_validation(&self) -> Result<(Vec<GroupRoomMemberInput>, i64), String> {
+        let Some(dialog) = self.group_members_dialog.as_ref() else {
+            return Err("No group member changes are open.".to_owned());
+        };
+        if let Some(reason) = self.group_members_blocked_reason() {
+            return Err(reason);
+        }
+        if self.selected_group_room.as_ref() != Some(&dialog.binding) {
+            return Err("The open room changed. Reopen member editing.".to_owned());
+        }
+        let seatable: Vec<String> = self
+            .group_create_profiles()
+            .into_iter()
+            .map(|row| row.name.clone())
+            .collect();
+        let base_local_profiles: Vec<String> = dialog
+            .base_members
+            .iter()
+            .filter(|member| !group_member_is_peer(member))
+            .map(|member| member.profile.trim().to_owned())
+            .filter(|profile| !profile.is_empty())
+            .collect();
+        let mut members = Vec::new();
+        for member in &dialog.base_members {
+            let kept_local = dialog
+                .selected_profiles
+                .iter()
+                .any(|profile| profile == member.profile.trim());
+            if group_member_is_peer(member) || kept_local {
+                members.push(group_member_to_input(member));
+            }
+        }
+        for profile in &dialog.selected_profiles {
+            let profile = profile.trim();
+            if profile.is_empty() {
+                return Err("A selected bot has no profile name.".to_owned());
+            }
+            if base_local_profiles.iter().any(|item| item == profile) {
+                continue;
+            }
+            if !seatable.iter().any(|name| name == profile) {
+                return Err(format!(
+                    "Profile `{profile}` cannot be seated on this gateway. Choose another bot or update Hermes."
+                ));
+            }
+            let label = self
+                .profiles
+                .iter()
+                .find(|row| row.name == profile)
+                .map(profile_label_for)
+                .unwrap_or_else(|| profile.to_owned());
+            members.push(GroupRoomMemberInput {
+                member_id: profile.to_owned(),
+                profile: profile.to_owned(),
+                handle: profile.to_owned(),
+                display_name: Some(label),
+                target: Some(json!({"kind": "local", "profile": profile})),
+            });
+        }
+        validate_group_roster_inputs(&members)?;
+        if !dialog.lead_member_id.trim().is_empty()
+            && let Some(lead) = dialog.base_members.iter().find(|member| {
+                !group_member_is_peer(member) && member.member_id == dialog.lead_member_id
+            })
+            && !members
+                .iter()
+                .any(|member| member.member_id == lead.member_id)
+        {
+            return Err(
+                "Change the room lead in Settings before removing the current lead.".to_owned(),
+            );
+        }
+        let unchanged = members.len() == dialog.base_members.len()
+            && members
+                .iter()
+                .zip(&dialog.base_members)
+                .all(|(input, base)| {
+                    input.member_id == base.member_id
+                        && input.profile == base.profile
+                        && input.handle == base.handle
+                        && input.display_name.as_deref().unwrap_or("") == base.display_name
+                        && input.target == base.target
+                });
+        if unchanged {
+            return Err("Select or remove a bot before saving members.".to_owned());
+        }
+        Ok((members, dialog.base_revision))
+    }
+
+    pub fn can_submit_group_members(&self) -> bool {
+        self.group_members_dialog
+            .as_ref()
+            .is_some_and(|dialog| !dialog.busy)
+            && self.group_members_validation().is_ok()
+    }
+
+    pub fn submit_group_members(&mut self) {
+        let Some(dialog) = self.group_members_dialog.as_ref() else {
+            return;
+        };
+        if dialog.busy {
+            return;
+        }
+        let binding = dialog.binding.clone();
+        let previous_members = dialog.base_members.clone();
+        if let Some(dialog) = self.group_members_dialog.as_mut() {
+            dialog.error = None;
+            dialog.notice = None;
+        }
+        let (members, expected_revision) = match self.group_members_validation() {
+            Ok(valid) => valid,
+            Err(error) => {
+                if let Some(dialog) = self.group_members_dialog.as_mut() {
+                    dialog.error = Some(error);
+                }
+                return;
+            }
+        };
+        let Some(route) = self.active_group_capabilities_route() else {
+            self.set_group_members_error("Open a connected group room to edit members.");
+            return;
+        };
+        if !binding.matches_route(&route) {
+            self.set_group_members_error("The connection or profile changed. Reopen the room.");
+            return;
+        }
+        if self.group_room_active_work_reason().is_some() {
+            self.set_group_members_error(
+                "Finish or stop active group work before editing members.",
+            );
+            return;
+        }
+        let key = format!(
+            "{}|{}|{}|{}",
+            binding.connection_id,
+            binding.profile,
+            expected_revision,
+            group_members_signature(&members)
+        );
+        let event_id = {
+            let dialog = self
+                .group_members_dialog
+                .as_mut()
+                .expect("checked dialog above");
+            if dialog.intent.as_ref().is_some_and(|(old, _)| old == &key) {
+                dialog
+                    .intent
+                    .as_ref()
+                    .map(|(_, id)| id.clone())
+                    .unwrap_or_default()
+            } else {
+                let id = fresh_id("group-members");
+                dialog.intent = Some((key, id.clone()));
+                id
+            }
+        };
+        let new_members: Vec<GroupRoomMember> =
+            members.iter().map(group_member_input_to_member).collect();
+        self.group_manage_seq = self.group_manage_seq.wrapping_add(1);
+        let seq = self.group_manage_seq;
+        if let Some(dialog) = self.group_members_dialog.as_mut() {
+            dialog.seq = seq;
+            dialog.busy = true;
+            dialog.busy_text = "Saving members…".to_owned();
+        }
+        if self.demo {
+            self.finish_group_members_success(
+                &binding,
+                &previous_members,
+                &new_members,
+                None,
+                None,
+                true,
+            );
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.fail_group_members_without_task("Could not reach the gateway to save members.");
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            self.fail_group_members_without_task("Could not start saving members.");
+            return;
+        };
+        let params = groups_members_update_params(
+            &binding.profile,
+            &binding.room_id,
+            &event_id,
+            expected_revision,
+            &members,
+        );
+        let spawned = rune::task::spawn("hermes groups.members.update", move || {
+            let result = client.request(GROUPS_MEMBERS_UPDATE, params);
+            handle.update(move |s, tx| {
+                if s.handle_group_members_update_result(
+                    seq,
+                    &binding,
+                    &previous_members,
+                    &new_members,
+                    result,
+                ) {
+                    tx.instant();
+                }
+            });
+        });
+        if spawned.is_err() {
+            self.fail_group_members_without_task("Could not start saving members.");
+        }
+    }
+
+    fn set_group_members_error(&mut self, message: &str) {
+        if let Some(dialog) = self.group_members_dialog.as_mut() {
+            dialog.busy = false;
+            dialog.busy_text.clear();
+            dialog.error = Some(message.to_owned());
+            dialog.notice = None;
+        }
+    }
+
+    fn fail_group_members_without_task(&mut self, message: &str) {
+        if let Some(dialog) = self.group_members_dialog.as_mut()
+            && dialog.busy
+        {
+            dialog.busy = false;
+            dialog.busy_text.clear();
+            dialog.error = Some(message.to_owned());
+        }
+    }
+
+    fn handle_group_members_update_result(
+        &mut self,
+        seq: u64,
+        binding: &GroupRoomBinding,
+        previous_members: &[GroupRoomMember],
+        new_members: &[GroupRoomMember],
+        result: Result<Value, ProtocolError>,
+    ) -> bool {
+        let matches = self
+            .group_members_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.seq == seq && &dialog.binding == binding && dialog.busy);
+        if !matches {
+            return false;
+        }
+        if let Some(dialog) = self.group_members_dialog.as_mut() {
+            dialog.busy = false;
+            dialog.busy_text.clear();
+        }
+        match result {
+            Ok(value) => {
+                let response_room = group_room_from_response_value(&value, &binding.room_id);
+                let response_event = group_event_from_response_value(&value, &binding.room_id);
+                self.finish_group_members_success(
+                    binding,
+                    previous_members,
+                    new_members,
+                    response_room,
+                    response_event,
+                    false,
+                );
+            }
+            Err(error) => {
+                if let Some(dialog) = self.group_members_dialog.as_mut() {
+                    dialog.error = Some(group_members_error_message(&error));
+                    dialog.notice = None;
+                }
+            }
+        }
+        true
+    }
+
+    fn finish_group_members_success(
+        &mut self,
+        binding: &GroupRoomBinding,
+        _previous_members: &[GroupRoomMember],
+        new_members: &[GroupRoomMember],
+        response_room: Option<GroupRoom>,
+        response_event: Option<GroupLogEvent>,
+        demo_event: bool,
+    ) {
+        self.group_members_dialog = None;
+        self.group_manage_seq = self.group_manage_seq.wrapping_add(1);
+        let mut updated_room = response_room;
+        let mut feed_event = response_event;
+        let demo = demo_event;
+        if let Some(feed) = self.group_room_feeds.get_mut(binding) {
+            if let Some(event) = feed_event.take() {
+                push_group_event(feed, event);
+            }
+            if let Some(room) = updated_room.take() {
+                if let Some(snapshot) = feed.snapshot.as_mut() {
+                    snapshot.room = room.clone();
+                } else {
+                    feed.snapshot = Some(GroupState {
+                        room: room.clone(),
+                        ..GroupState::default()
+                    });
+                }
+                updated_room = Some(room);
+            } else {
+                let mutated = if let Some(snapshot) = feed.snapshot.as_mut() {
+                    let previous_members = snapshot.room.members.clone();
+                    snapshot.room.members = new_members.to_vec();
+                    snapshot.room.revision = snapshot.room.revision.max(1).saturating_add(1);
+                    snapshot.room.updated_at = unix_now();
+                    Some((previous_members, snapshot.room.clone()))
+                } else {
+                    None
+                };
+                if let Some((previous_members, mut room)) = mutated {
+                    if demo {
+                        let seq = feed.events.last().map(|event| event.seq).unwrap_or(0) + 1;
+                        let event: GroupLogEvent = serde_json::from_value(json!({
+                            "seq": seq,
+                            "event_id": fresh_id("members-changed"),
+                            "room_id": binding.room_id,
+                            "kind": "room.members_changed",
+                            "payload": {
+                                "members": new_members,
+                                "previous_members": previous_members
+                            },
+                            "actor": {"kind": "user", "id": "desktop"},
+                            "created_at": unix_now()
+                        }))
+                        .unwrap_or_default();
+                        push_group_event(feed, event);
+                        room.latest_seq = Some(seq);
+                    }
+                    updated_room = Some(room);
+                }
+            }
+        }
+        if let Some(room) = updated_room {
+            self.replace_group_room_in_lists(binding, &room);
+        }
+        self.group_room_notice = Some("Room members updated.".to_owned());
+        self.refresh_group_room_feed_after_change();
+        self.refresh_group_rooms();
+    }
+
+    fn replace_group_room_in_lists(&mut self, binding: &GroupRoomBinding, room: &GroupRoom) {
+        for (route, list) in self.group_rooms.iter_mut() {
+            if !binding.matches_route(route) {
+                continue;
+            }
+            if let Some(existing) = list
+                .rooms
+                .iter_mut()
+                .find(|existing| existing.room_id == room.room_id)
+            {
+                *existing = room.clone();
+            }
+        }
+    }
+
+    pub fn group_settings_blocked_reason(&self) -> Option<String> {
+        let _binding = self.selected_group_room.as_ref()?;
+        if !self.group_offers_method(GROUPS_CONTEXT) {
+            return Some("This gateway does not support group room settings.".to_owned());
+        }
+        if self.selected_group_room_room_current().is_none() {
+            return Some("The room is not loaded yet.".to_owned());
+        }
+        None
+    }
+
+    pub fn can_open_group_settings_dialog(&self) -> bool {
+        self.selected_group_room.is_some() && self.group_settings_blocked_reason().is_none()
+    }
+
+    pub fn open_group_settings_dialog(&mut self) -> bool {
+        if self.selected_group_room.is_none() {
+            return false;
+        }
+        if let Some(reason) = self.group_settings_blocked_reason() {
+            self.group_room_notice = Some(reason);
+            return false;
+        }
+        let Some(binding) = self.selected_group_room.clone() else {
+            return false;
+        };
+        let context = self
+            .selected_group_room_context_current()
+            .unwrap_or_default();
+        let routing_modes: Vec<GroupRouting> = self
+            .active_group_room_feed()
+            .and_then(|feed| feed.driver_status().cloned())
+            .and_then(|driver| driver.routing_modes)
+            .map(|modes| {
+                ["everyone", "lead", "auto"]
+                    .iter()
+                    .filter(|mode| modes.iter().any(|available| available == *mode))
+                    .map(|mode| GroupRouting::from_wire(mode))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let initial_routing = context.routing;
+        let initial_lead_member_id = context.lead_member_id;
+        self.group_manage_seq = self.group_manage_seq.wrapping_add(1);
+        let seq = self.group_manage_seq;
+        self.group_room_notice = None;
+        self.group_settings_dialog = Some(Box::new(GroupSettingsDialog {
+            binding,
+            purpose: TextEdit::new(&context.purpose),
+            notes: TextEdit::new(&context.notes),
+            routing_modes,
+            routing: initial_routing,
+            routing_dirty: false,
+            lead_member_id: initial_lead_member_id.clone(),
+            lead_dirty: false,
+            initial_routing,
+            initial_lead_member_id,
+            error: None,
+            notice: None,
+            busy: false,
+            busy_text: String::new(),
+            intent: None,
+            seq,
+        }));
+        true
+    }
+
+    pub fn close_group_settings_dialog(&mut self) {
+        if self
+            .group_settings_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.busy)
+        {
+            return;
+        }
+        if self.group_settings_dialog.take().is_some() {
+            self.group_manage_seq = self.group_manage_seq.wrapping_add(1);
+        }
+    }
+
+    pub fn group_settings_notes_bytes(&self) -> usize {
+        self.group_settings_dialog
+            .as_ref()
+            .map(|dialog| group_room_notes_bytes(&dialog.notes.text))
+            .unwrap_or(0)
+    }
+
+    pub fn group_settings_routing_modes(&self) -> Vec<GroupRouting> {
+        self.group_settings_dialog
+            .as_ref()
+            .map(|dialog| dialog.routing_modes.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn group_settings_routing(&self) -> Option<GroupRouting> {
+        self.group_settings_dialog
+            .as_ref()
+            .map(|dialog| dialog.routing)
+    }
+
+    pub fn group_settings_lead_member_id(&self) -> Option<&str> {
+        self.group_settings_dialog
+            .as_ref()
+            .map(|dialog| dialog.lead_member_id.as_str())
+    }
+
+    pub fn group_settings_delivery_target(&self) -> Option<String> {
+        self.group_settings_dialog
+            .as_ref()
+            .map(|dialog| group_room_delivery_target(&dialog.binding))
+    }
+
+    pub fn group_settings_input_changed(&mut self) {
+        if let Some(dialog) = self.group_settings_dialog.as_mut()
+            && !dialog.busy
+        {
+            dialog.error = None;
+            dialog.notice = None;
+        }
+    }
+
+    pub fn set_group_settings_routing(&mut self, routing: GroupRouting) {
+        let Some(dialog) = self.group_settings_dialog.as_mut() else {
+            return;
+        };
+        if dialog.busy || !dialog.routing_modes.contains(&routing) {
+            return;
+        }
+        dialog.routing = routing;
+        dialog.routing_dirty = routing != dialog.initial_routing;
+        dialog.error = None;
+        dialog.notice = None;
+    }
+
+    pub fn set_group_settings_lead(&mut self, member_id: &str) {
+        let current_members = self.group_room_current_members();
+        let Some(dialog) = self.group_settings_dialog.as_mut() else {
+            return;
+        };
+        if dialog.busy
+            || dialog.routing_modes.is_empty()
+            || !current_members
+                .iter()
+                .any(|member| member.member_id == member_id)
+        {
+            return;
+        }
+        dialog.lead_member_id = member_id.to_owned();
+        dialog.lead_dirty = member_id != dialog.initial_lead_member_id;
+        dialog.error = None;
+        dialog.notice = None;
+    }
+
+    pub fn group_settings_validation(
+        &self,
+    ) -> Result<(String, String, Option<GroupRouting>, Option<String>), String> {
+        let Some(dialog) = self.group_settings_dialog.as_ref() else {
+            return Err("No room settings are open.".to_owned());
+        };
+        if let Some(reason) = self.group_settings_blocked_reason() {
+            return Err(reason);
+        }
+        if self.selected_group_room.as_ref() != Some(&dialog.binding) {
+            return Err("The open room changed. Reopen room settings.".to_owned());
+        }
+        let purpose = dialog.purpose.text.trim().to_owned();
+        if purpose.chars().count() > GROUP_ROOM_PURPOSE_MAX_CHARS {
+            return Err(format!(
+                "Room purpose must be {GROUP_ROOM_PURPOSE_MAX_CHARS} characters or fewer."
+            ));
+        }
+        let notes = dialog.notes.text.trim().to_owned();
+        if notes.len() > GROUP_ROOM_NOTES_MAX_BYTES {
+            return Err(format!(
+                "Shared notes must be {GROUP_ROOM_NOTES_MAX_BYTES} bytes or fewer."
+            ));
+        }
+        let routing = dialog
+            .routing_dirty
+            .then_some(dialog.routing)
+            .filter(|routing| dialog.routing_modes.contains(routing));
+        let lead = if dialog.lead_dirty {
+            let id = dialog.lead_member_id.trim();
+            if id.is_empty()
+                || !self
+                    .group_room_current_members()
+                    .iter()
+                    .any(|member| member.member_id == id)
+            {
+                return Err("Choose a room lead from the current members.".to_owned());
+            }
+            Some(id.to_owned())
+        } else {
+            None
+        };
+        Ok((purpose, notes, routing, lead))
+    }
+
+    pub fn can_submit_group_settings(&self) -> bool {
+        self.group_settings_dialog
+            .as_ref()
+            .is_some_and(|dialog| !dialog.busy)
+            && self.group_settings_validation().is_ok()
+    }
+
+    pub fn submit_group_settings(&mut self) {
+        let Some(dialog) = self.group_settings_dialog.as_ref() else {
+            return;
+        };
+        if dialog.busy {
+            return;
+        }
+        let binding = dialog.binding.clone();
+        let initial_routing = dialog.initial_routing;
+        let initial_lead = dialog.initial_lead_member_id.clone();
+        if let Some(dialog) = self.group_settings_dialog.as_mut() {
+            dialog.error = None;
+            dialog.notice = None;
+        }
+        let (purpose, notes, routing, lead) = match self.group_settings_validation() {
+            Ok(valid) => valid,
+            Err(error) => {
+                if let Some(dialog) = self.group_settings_dialog.as_mut() {
+                    dialog.error = Some(error);
+                }
+                return;
+            }
+        };
+        let Some(route) = self.active_group_capabilities_route() else {
+            self.set_group_settings_error("Open a connected group room to edit settings.");
+            return;
+        };
+        if !binding.matches_route(&route) {
+            self.set_group_settings_error("The connection or profile changed. Reopen the room.");
+            return;
+        }
+        let key = format!(
+            "{}|{}|{}|{}|{}|{:?}|{:?}",
+            binding.connection_id, binding.profile, binding.room_id, purpose, notes, routing, lead
+        );
+        let event_id = {
+            let dialog = self
+                .group_settings_dialog
+                .as_mut()
+                .expect("checked dialog above");
+            if dialog.intent.as_ref().is_some_and(|(old, _)| old == &key) {
+                dialog
+                    .intent
+                    .as_ref()
+                    .map(|(_, id)| id.clone())
+                    .unwrap_or_default()
+            } else {
+                let id = fresh_id("group-context");
+                dialog.intent = Some((key, id.clone()));
+                id
+            }
+        };
+        let submitted = GroupContext {
+            purpose: purpose.clone(),
+            notes: notes.clone(),
+            routing: routing.unwrap_or(initial_routing),
+            lead_member_id: lead.clone().unwrap_or(initial_lead),
+        };
+        self.group_manage_seq = self.group_manage_seq.wrapping_add(1);
+        let seq = self.group_manage_seq;
+        if let Some(dialog) = self.group_settings_dialog.as_mut() {
+            dialog.seq = seq;
+            dialog.busy = true;
+            dialog.busy_text = "Saving room settings…".to_owned();
+        }
+        if self.demo {
+            self.finish_group_settings_success(&binding, submitted, None, true);
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.fail_group_settings_without_task(
+                "Could not reach the gateway to save room settings.",
+            );
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            self.fail_group_settings_without_task("Could not start saving room settings.");
+            return;
+        };
+        let params = groups_context_params(
+            &binding.profile,
+            &binding.room_id,
+            &event_id,
+            &purpose,
+            &notes,
+            routing,
+            lead.as_deref(),
+        );
+        let spawned = rune::task::spawn("hermes groups.context", move || {
+            let result = client.request(GROUPS_CONTEXT, params);
+            handle.update(move |s, tx| {
+                if s.handle_group_settings_result(seq, &binding, submitted, result) {
+                    tx.instant();
+                }
+            });
+        });
+        if spawned.is_err() {
+            self.fail_group_settings_without_task("Could not start saving room settings.");
+        }
+    }
+
+    fn set_group_settings_error(&mut self, message: &str) {
+        if let Some(dialog) = self.group_settings_dialog.as_mut() {
+            dialog.busy = false;
+            dialog.busy_text.clear();
+            dialog.error = Some(message.to_owned());
+            dialog.notice = None;
+        }
+    }
+
+    fn fail_group_settings_without_task(&mut self, message: &str) {
+        if let Some(dialog) = self.group_settings_dialog.as_mut()
+            && dialog.busy
+        {
+            dialog.busy = false;
+            dialog.busy_text.clear();
+            dialog.error = Some(message.to_owned());
+        }
+    }
+
+    fn handle_group_settings_result(
+        &mut self,
+        seq: u64,
+        binding: &GroupRoomBinding,
+        submitted: GroupContext,
+        result: Result<Value, ProtocolError>,
+    ) -> bool {
+        let matches = self
+            .group_settings_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.seq == seq && &dialog.binding == binding && dialog.busy);
+        if !matches {
+            return false;
+        }
+        if let Some(dialog) = self.group_settings_dialog.as_mut() {
+            dialog.busy = false;
+            dialog.busy_text.clear();
+        }
+        match result {
+            Ok(value) => {
+                let response_context = group_context_from_response_value(&value);
+                let response_event = group_event_from_response_value(&value, &binding.room_id);
+                self.finish_group_settings_success(
+                    binding,
+                    response_context.unwrap_or(submitted),
+                    response_event,
+                    false,
+                );
+            }
+            Err(error) => {
+                if let Some(dialog) = self.group_settings_dialog.as_mut() {
+                    dialog.error = Some(group_settings_error_message(&error));
+                    dialog.notice = None;
+                }
+            }
+        }
+        true
+    }
+
+    fn finish_group_settings_success(
+        &mut self,
+        binding: &GroupRoomBinding,
+        context: GroupContext,
+        response_event: Option<GroupLogEvent>,
+        demo_event: bool,
+    ) {
+        self.group_settings_dialog = None;
+        self.group_manage_seq = self.group_manage_seq.wrapping_add(1);
+        let mut feature_event = response_event;
+        if let Some(feed) = self.group_room_feeds.get_mut(binding) {
+            if let Some(event) = feature_event.take() {
+                push_group_event(feed, event);
+            }
+            let mutated = if let Some(snapshot) = feed.snapshot.as_mut() {
+                snapshot.context = Some(context.clone());
+                snapshot.room.updated_at = unix_now();
+                snapshot.room.revision = snapshot.room.revision.saturating_add(1);
+                Some(snapshot.room.clone())
+            } else {
+                None
+            };
+            if let Some(mut room) = mutated {
+                if demo_event {
+                    let seq = feed.events.last().map(|event| event.seq).unwrap_or(0) + 1;
+                    let event: GroupLogEvent = serde_json::from_value(json!({
+                        "seq": seq,
+                        "event_id": fresh_id("context-changed"),
+                        "room_id": binding.room_id,
+                        "kind": "room.context_changed",
+                        "payload": {
+                            "purpose": context.purpose,
+                            "notes": context.notes,
+                            "routing": context.routing,
+                            "lead_member_id": context.lead_member_id
+                        },
+                        "actor": {"kind": "user", "id": "desktop"},
+                        "created_at": unix_now()
+                    }))
+                    .unwrap_or_default();
+                    push_group_event(feed, event);
+                    room.latest_seq = Some(seq);
+                }
+                self.replace_group_room_in_lists(binding, &room);
+            }
+        }
+        self.group_room_notice = Some("Room settings saved.".to_owned());
+        self.refresh_group_room_feed_after_change();
+        self.refresh_group_rooms();
+    }
+
+    pub fn group_rename_blocked_reason(&self) -> Option<String> {
+        let _binding = self.selected_group_room.as_ref()?;
+        if !self.group_offers_method(GROUPS_RENAME) {
+            return Some("This gateway does not support renaming group chats.".to_owned());
+        }
+        if self.selected_group_room_room_current().is_none() {
+            return Some("The room is not loaded yet.".to_owned());
+        }
+        None
+    }
+
+    pub fn can_open_group_rename_dialog(&self) -> bool {
+        self.selected_group_room.is_some() && self.group_rename_blocked_reason().is_none()
+    }
+
+    pub fn open_group_rename_dialog(&mut self) -> bool {
+        if self.selected_group_room.is_none() {
+            return false;
+        }
+        if let Some(reason) = self.group_rename_blocked_reason() {
+            self.group_room_notice = Some(reason);
+            return false;
+        }
+        let Some(binding) = self.selected_group_room.clone() else {
+            return false;
+        };
+        let name = self
+            .selected_group_room_room_current()
+            .map(|room| room.name)
+            .unwrap_or_default();
+        self.group_manage_seq = self.group_manage_seq.wrapping_add(1);
+        let seq = self.group_manage_seq;
+        self.group_room_notice = None;
+        self.group_rename_dialog = Some(Box::new(GroupRenameDialog {
+            binding,
+            name: TextEdit::new(&name),
+            error: None,
+            busy: false,
+            intent: None,
+            seq,
+        }));
+        true
+    }
+
+    pub fn close_group_rename_dialog(&mut self) {
+        if self
+            .group_rename_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.busy)
+        {
+            return;
+        }
+        if self.group_rename_dialog.take().is_some() {
+            self.group_manage_seq = self.group_manage_seq.wrapping_add(1);
+        }
+    }
+
+    pub fn group_rename_input_changed(&mut self) {
+        if let Some(dialog) = self.group_rename_dialog.as_mut()
+            && !dialog.busy
+        {
+            dialog.error = None;
+        }
+    }
+
+    pub fn group_rename_validation(&self) -> Result<String, String> {
+        let Some(dialog) = self.group_rename_dialog.as_ref() else {
+            return Err("No room rename is open.".to_owned());
+        };
+        if let Some(reason) = self.group_rename_blocked_reason() {
+            return Err(reason);
+        }
+        if self.selected_group_room.as_ref() != Some(&dialog.binding) {
+            return Err("The open room changed. Reopen rename.".to_owned());
+        }
+        let name = dialog.name.text.trim();
+        if name.is_empty() {
+            return Err("Enter a group name.".to_owned());
+        }
+        if name.chars().count() > GROUP_ROOM_NAME_MAX_CHARS {
+            return Err(format!(
+                "Group name must be {GROUP_ROOM_NAME_MAX_CHARS} characters or fewer."
+            ));
+        }
+        Ok(name.to_owned())
+    }
+
+    pub fn can_submit_group_rename(&self) -> bool {
+        self.group_rename_dialog
+            .as_ref()
+            .is_some_and(|dialog| !dialog.busy)
+            && self.group_rename_validation().is_ok()
+    }
+
+    pub fn submit_group_rename(&mut self) {
+        let Some(dialog) = self.group_rename_dialog.as_ref() else {
+            return;
+        };
+        if dialog.busy {
+            return;
+        }
+        let binding = dialog.binding.clone();
+        if let Some(dialog) = self.group_rename_dialog.as_mut() {
+            dialog.error = None;
+        }
+        let name = match self.group_rename_validation() {
+            Ok(name) => name,
+            Err(error) => {
+                if let Some(dialog) = self.group_rename_dialog.as_mut() {
+                    dialog.error = Some(error);
+                }
+                return;
+            }
+        };
+        let Some(route) = self.active_group_capabilities_route() else {
+            self.set_group_rename_error("Open a connected group room to rename it.");
+            return;
+        };
+        if !binding.matches_route(&route) {
+            self.set_group_rename_error("The connection or profile changed. Reopen the room.");
+            return;
+        }
+        let key = format!(
+            "{}|{}|{}|{}",
+            binding.connection_id, binding.profile, binding.room_id, name
+        );
+        let event_id = {
+            let dialog = self
+                .group_rename_dialog
+                .as_mut()
+                .expect("checked dialog above");
+            if dialog.intent.as_ref().is_some_and(|(old, _)| old == &key) {
+                dialog
+                    .intent
+                    .as_ref()
+                    .map(|(_, id)| id.clone())
+                    .unwrap_or_default()
+            } else {
+                let id = fresh_id("group-rename");
+                dialog.intent = Some((key, id.clone()));
+                id
+            }
+        };
+        self.group_manage_seq = self.group_manage_seq.wrapping_add(1);
+        let seq = self.group_manage_seq;
+        if let Some(dialog) = self.group_rename_dialog.as_mut() {
+            dialog.seq = seq;
+            dialog.busy = true;
+        }
+        if self.demo {
+            self.finish_group_rename_success(&binding, &name, None, None, true);
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.fail_group_rename_without_task("Could not reach the gateway to rename the room.");
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            self.fail_group_rename_without_task("Could not start renaming the room.");
+            return;
+        };
+        let params = groups_rename_params(&binding.profile, &binding.room_id, &event_id, &name);
+        let spawned = rune::task::spawn("hermes groups.rename", move || {
+            let result = client.request(GROUPS_RENAME, params);
+            handle.update(move |s, tx| {
+                if s.handle_group_rename_result(seq, &binding, name.clone(), result) {
+                    tx.instant();
+                }
+            });
+        });
+        if spawned.is_err() {
+            self.fail_group_rename_without_task("Could not start renaming the room.");
+        }
+    }
+
+    fn set_group_rename_error(&mut self, message: &str) {
+        if let Some(dialog) = self.group_rename_dialog.as_mut() {
+            dialog.busy = false;
+            dialog.error = Some(message.to_owned());
+        }
+    }
+
+    fn fail_group_rename_without_task(&mut self, message: &str) {
+        if let Some(dialog) = self.group_rename_dialog.as_mut()
+            && dialog.busy
+        {
+            dialog.busy = false;
+            dialog.error = Some(message.to_owned());
+        }
+    }
+
+    fn handle_group_rename_result(
+        &mut self,
+        seq: u64,
+        binding: &GroupRoomBinding,
+        name: String,
+        result: Result<Value, ProtocolError>,
+    ) -> bool {
+        let matches = self
+            .group_rename_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.seq == seq && &dialog.binding == binding && dialog.busy);
+        if !matches {
+            return false;
+        }
+        if let Some(dialog) = self.group_rename_dialog.as_mut() {
+            dialog.busy = false;
+        }
+        match result {
+            Ok(value) => {
+                let response_room = group_room_from_response_value(&value, &binding.room_id);
+                let response_event = group_event_from_response_value(&value, &binding.room_id);
+                self.finish_group_rename_success(
+                    binding,
+                    &name,
+                    response_room,
+                    response_event,
+                    false,
+                );
+            }
+            Err(error) => {
+                if let Some(dialog) = self.group_rename_dialog.as_mut() {
+                    dialog.error = Some(group_rename_error_message(&error));
+                }
+            }
+        }
+        true
+    }
+
+    fn finish_group_rename_success(
+        &mut self,
+        binding: &GroupRoomBinding,
+        name: &str,
+        response_room: Option<GroupRoom>,
+        response_event: Option<GroupLogEvent>,
+        demo_event: bool,
+    ) {
+        self.group_rename_dialog = None;
+        self.group_manage_seq = self.group_manage_seq.wrapping_add(1);
+        let mut updated_room = response_room;
+        let mut feed_event = response_event;
+        if let Some(feed) = self.group_room_feeds.get_mut(binding) {
+            if let Some(event) = feed_event.take() {
+                push_group_event(feed, event);
+            }
+            if let Some(room) = updated_room.take() {
+                if let Some(snapshot) = feed.snapshot.as_mut() {
+                    snapshot.room = room.clone();
+                } else {
+                    feed.snapshot = Some(GroupState {
+                        room: room.clone(),
+                        ..GroupState::default()
+                    });
+                }
+                updated_room = Some(room);
+            } else {
+                let mutated = if let Some(snapshot) = feed.snapshot.as_mut() {
+                    snapshot.room.name = name.to_owned();
+                    snapshot.room.updated_at = unix_now();
+                    snapshot.room.revision = snapshot.room.revision.saturating_add(1);
+                    Some(snapshot.room.clone())
+                } else {
+                    None
+                };
+                if let Some(mut room) = mutated {
+                    if demo_event {
+                        let seq = feed.events.last().map(|event| event.seq).unwrap_or(0) + 1;
+                        let event: GroupLogEvent = serde_json::from_value(json!({
+                            "seq": seq,
+                            "event_id": fresh_id("renamed"),
+                            "room_id": binding.room_id,
+                            "kind": "room.renamed",
+                            "payload": {"name": name},
+                            "actor": {"kind": "user", "id": "desktop"},
+                            "created_at": unix_now()
+                        }))
+                        .unwrap_or_default();
+                        push_group_event(feed, event);
+                        room.latest_seq = Some(seq);
+                    }
+                    updated_room = Some(room);
+                }
+            }
+        }
+        if let Some(room) = updated_room {
+            self.replace_group_room_in_lists(binding, &room);
+        }
+        let mut changed_owners = false;
+        for owner in &mut self.group_room_owners {
+            if owner.connection_id == binding.connection_id
+                && owner.profile == binding.profile
+                && owner.room_id == binding.room_id
+                && owner.name != name
+            {
+                owner.name = name.to_owned();
+                changed_owners = true;
+            }
+        }
+        if changed_owners {
+            self.persist_preferences();
+        }
+        self.group_room_notice = Some("Group chat renamed.".to_owned());
+        self.refresh_group_room_feed_after_change();
+        self.refresh_group_rooms();
+    }
+
+    pub fn group_disband_blocked_reason(&self) -> Option<String> {
+        let _binding = self.selected_group_room.as_ref()?;
+        if !self.group_offers_method(GROUPS_DISBAND) {
+            return Some("This gateway does not support disbanding group chats.".to_owned());
+        }
+        if self.selected_group_room_room_current().is_none() {
+            return Some("The room is not loaded yet.".to_owned());
+        }
+        None
+    }
+
+    pub fn can_open_group_disband_dialog(&self) -> bool {
+        self.selected_group_room.is_some() && self.group_disband_blocked_reason().is_none()
+    }
+
+    pub fn open_group_disband_dialog(&mut self) -> bool {
+        if self.selected_group_room.is_none() {
+            return false;
+        }
+        if let Some(reason) = self.group_disband_blocked_reason() {
+            self.group_room_notice = Some(reason);
+            return false;
+        }
+        let Some(binding) = self.selected_group_room.clone() else {
+            return false;
+        };
+        self.group_manage_seq = self.group_manage_seq.wrapping_add(1);
+        let seq = self.group_manage_seq;
+        self.group_room_notice = None;
+        self.group_disband_dialog = Some(Box::new(GroupDisbandDialog {
+            binding,
+            cancel_id: fresh_id("group-disband"),
+            error: None,
+            busy: false,
+            seq,
+        }));
+        true
+    }
+
+    pub fn close_group_disband_dialog(&mut self) {
+        if self
+            .group_disband_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.busy)
+        {
+            return;
+        }
+        if self.group_disband_dialog.take().is_some() {
+            self.group_manage_seq = self.group_manage_seq.wrapping_add(1);
+        }
+    }
+
+    pub fn confirm_group_disband(&mut self) {
+        let Some(dialog) = self.group_disband_dialog.as_ref() else {
+            return;
+        };
+        if dialog.busy {
+            return;
+        }
+        let binding = dialog.binding.clone();
+        let cancel_id = dialog.cancel_id.clone();
+        if let Some(dialog) = self.group_disband_dialog.as_mut() {
+            dialog.error = None;
+        }
+        if let Some(reason) = self.group_disband_blocked_reason() {
+            if let Some(dialog) = self.group_disband_dialog.as_mut() {
+                dialog.error = Some(reason);
+            }
+            return;
+        }
+        let Some(route) = self.active_group_capabilities_route() else {
+            if let Some(dialog) = self.group_disband_dialog.as_mut() {
+                dialog.error = Some("Open a connected group room to disband it.".to_owned());
+            }
+            return;
+        };
+        if !binding.matches_route(&route) {
+            if let Some(dialog) = self.group_disband_dialog.as_mut() {
+                dialog.error =
+                    Some("The connection or profile changed. Reopen the room.".to_owned());
+            }
+            return;
+        }
+        self.group_manage_seq = self.group_manage_seq.wrapping_add(1);
+        let seq = self.group_manage_seq;
+        if let Some(dialog) = self.group_disband_dialog.as_mut() {
+            dialog.seq = seq;
+            dialog.busy = true;
+        }
+        if self.demo {
+            let tombstone = GroupTombstone {
+                room_id: binding.room_id.clone(),
+                disbanded_at: unix_now(),
+                idempotent: false,
+                history_expired: None,
+                event: None,
+            };
+            self.finish_group_disband_success(&binding, &tombstone);
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.fail_group_disband_without_task(
+                "Could not reach the gateway to disband the group chat.",
+            );
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            self.fail_group_disband_without_task("Could not start disbanding the group chat.");
+            return;
+        };
+        let params = groups_disband_params(&binding.profile, &binding.room_id, Some(&cancel_id));
+        let spawned = rune::task::spawn("hermes groups.disband", move || {
+            let result = client.request(GROUPS_DISBAND, params);
+            handle.update(move |s, tx| {
+                if s.handle_group_disband_result(seq, &binding, result) {
+                    tx.instant();
+                }
+            });
+        });
+        if spawned.is_err() {
+            self.fail_group_disband_without_task("Could not start disbanding the group chat.");
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn submit_group_disband(&mut self) {
+        self.confirm_group_disband();
+    }
+
+    fn fail_group_disband_without_task(&mut self, message: &str) {
+        if let Some(dialog) = self.group_disband_dialog.as_mut()
+            && dialog.busy
+        {
+            dialog.busy = false;
+            dialog.error = Some(message.to_owned());
+        }
+    }
+
+    fn handle_group_disband_result(
+        &mut self,
+        seq: u64,
+        binding: &GroupRoomBinding,
+        result: Result<Value, ProtocolError>,
+    ) -> bool {
+        let matches = self
+            .group_disband_dialog
+            .as_ref()
+            .is_some_and(|dialog| dialog.seq == seq && &dialog.binding == binding && dialog.busy);
+        if !matches {
+            return false;
+        }
+        if let Some(dialog) = self.group_disband_dialog.as_mut() {
+            dialog.busy = false;
+        }
+        match result {
+            Ok(value) => match parse_group_disband_tombstone(&binding.room_id, &value) {
+                Ok(tombstone) => self.finish_group_disband_success(binding, &tombstone),
+                Err(error) => {
+                    if let Some(dialog) = self.group_disband_dialog.as_mut() {
+                        dialog.error = Some(error);
+                    }
+                }
+            },
+            Err(error) => {
+                if let Some(dialog) = self.group_disband_dialog.as_mut() {
+                    dialog.error = Some(group_disband_error_message(&error));
+                }
+            }
+        }
+        true
+    }
+
+    fn finish_group_disband_success(
+        &mut self,
+        binding: &GroupRoomBinding,
+        tombstone: &GroupTombstone,
+    ) {
+        if !self.confirm_group_room_disbanded(binding, tombstone) {
+            if let Some(dialog) = self.group_disband_dialog.as_mut() {
+                dialog.busy = false;
+                dialog.error = Some(
+                    "The gateway returned a disband confirmation for a different room. The group chat stays open."
+                        .to_owned(),
+                );
+            }
+            return;
+        }
+        self.group_disband_dialog = None;
+        self.group_manage_seq = self.group_manage_seq.wrapping_add(1);
+        let previous = self.group_room_owners.len();
+        self.group_room_owners.retain(|owner| {
+            !(owner.connection_id == binding.connection_id
+                && owner.profile == binding.profile
+                && owner.room_id == binding.room_id)
+        });
+        if self.group_room_owners.len() != previous {
+            self.persist_preferences();
+        }
+        self.group_room_notice = Some("The group chat was disbanded.".to_owned());
+        self.refresh_group_rooms();
+    }
+
     /// Refresh the full `groups.list` page chain for the active route. On failure the last good
     /// rooms remain visible alongside a safe error message. Late replies from another
     /// profile/socket/request are ignored.
@@ -13291,6 +14996,7 @@ impl State {
         self.group_send_cleanup = None;
         self.reset_group_send_state();
         self.reset_group_room_actions();
+        self.reset_group_management_dialogs();
         self.cancel_group_room_feed_reads();
     }
 
@@ -13344,6 +15050,7 @@ impl State {
             || self.group_send_journal_error.is_some()
             || !self.group_send_journal_loaded
             || !self.group_offers_method(GROUPS_SEND)
+            || self.group_room_membership_history_only_notice().is_some()
         {
             return false;
         }
@@ -14950,6 +16657,25 @@ impl State {
             .and_then(|feed| feed.room().cloned())
             .and_then(|room| room.disbanded_at)
             .is_some_and(f64::is_finite)
+    }
+
+    /// A room edited through `groups.members.update` needs a gateway that understands membership
+    /// history to run more turns. On an older gateway that only lists the older methods, the room
+    /// can still show saved history, but new turns cannot be driven; surface that clearly.
+    pub fn group_room_membership_history_only_notice(&self) -> Option<&'static str> {
+        if !matches!(self.group_methods(), GroupMethods::Listed(_))
+            || self.group_offers_method(GROUPS_MEMBERS_UPDATE)
+        {
+            return None;
+        }
+        let feed = self.active_group_room_feed()?;
+        feed.snapshot.as_ref()?;
+        feed.events
+            .iter()
+            .any(|event| event.kind == "room.members_changed")
+            .then_some(
+                "This group chat was edited on a newer gateway. This gateway can show its saved history, but cannot run more turns with that roster; update or reconnect the gateway that hosts it.",
+            )
     }
 
     pub fn attachments_ready(&self) -> bool {
@@ -26680,6 +28406,7 @@ impl State {
                 | "group-room-loading"
                 | "group-room-pending"
                 | "group-room-safety"
+                | "group-room-settings"
         ) {
             state.title = "Group chat workspace demo".to_owned();
             state.groups_open = true;
@@ -26755,6 +28482,10 @@ impl State {
             state.group_room_feeds.insert(binding.clone(), feed);
             state.selected_group_room = Some(binding);
             state.group_send_journal_loaded = true;
+            if name == "group-room-settings" {
+                state.title = "Room settings demo".to_owned();
+                state.open_group_settings_dialog();
+            }
         }
         if name == "groups-create" {
             state.title = "New group chat demo".to_owned();
@@ -28381,6 +30112,403 @@ fn artifact_is_binary(source: &str) -> bool {
     )
 }
 
+fn group_member_is_peer(member: &GroupRoomMember) -> bool {
+    member
+        .target
+        .as_ref()
+        .and_then(|target| target.get("kind"))
+        .and_then(Value::as_str)
+        == Some("peer")
+}
+
+fn group_member_display_label(member: &GroupRoomMember, row: Option<&ProfileRow>) -> String {
+    if !member.display_name.trim().is_empty() {
+        member.display_name.clone()
+    } else if let Some(row) = row {
+        profile_label_for(row)
+    } else if !member.handle.trim().is_empty() {
+        member.handle.clone()
+    } else if !member.profile.trim().is_empty() {
+        member.profile.clone()
+    } else {
+        member.member_id.clone()
+    }
+}
+
+fn group_member_to_input(member: &GroupRoomMember) -> GroupRoomMemberInput {
+    GroupRoomMemberInput {
+        member_id: member.member_id.clone(),
+        profile: member.profile.clone(),
+        handle: member.handle.clone(),
+        display_name: (!member.display_name.trim().is_empty()).then(|| member.display_name.clone()),
+        target: member.target.clone(),
+    }
+}
+
+fn group_member_input_to_member(input: &GroupRoomMemberInput) -> GroupRoomMember {
+    GroupRoomMember {
+        member_id: input.member_id.clone(),
+        profile: input.profile.clone(),
+        handle: input.handle.clone(),
+        display_name: input.display_name.clone().unwrap_or_default(),
+        target: input.target.clone(),
+    }
+}
+
+fn validate_group_roster_inputs(members: &[GroupRoomMemberInput]) -> Result<(), String> {
+    if members.len() < 2 {
+        return Err("Select at least 2 bots for a group chat.".to_owned());
+    }
+    if members.len() > 6 {
+        return Err("Select at most 6 bots for a group chat.".to_owned());
+    }
+    let mut ids = HashSet::new();
+    let mut handles = HashSet::new();
+    let mut profiles = HashSet::new();
+    for member in members {
+        let member_id = member.member_id.trim();
+        let profile = member.profile.trim();
+        let handle = member.handle.trim();
+        if member_id.is_empty() || profile.is_empty() || handle.is_empty() {
+            return Err("Each member needs a member id, profile and handle.".to_owned());
+        }
+        if matches!(
+            handle.trim_start_matches('@').to_ascii_lowercase().as_str(),
+            "all" | "everyone"
+        ) {
+            return Err(format!(
+                "The handle `{handle}` is reserved; choose another bot name."
+            ));
+        }
+        if !ids.insert(member_id.to_ascii_lowercase()) {
+            return Err(format!(
+                "The member id `{member_id}` is duplicated; choose different bots."
+            ));
+        }
+        if !handles.insert(handle.to_ascii_lowercase()) {
+            return Err(format!(
+                "The handle `{handle}` is duplicated; choose different bots."
+            ));
+        }
+        if !profiles.insert(profile.to_ascii_lowercase()) {
+            return Err(format!(
+                "The profile `{profile}` is selected more than once."
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn group_members_signature(members: &[GroupRoomMemberInput]) -> String {
+    members
+        .iter()
+        .map(|member| {
+            format!(
+                "{}:{}:{}:{}:{}",
+                member.member_id,
+                member.profile,
+                member.handle,
+                member.display_name.as_deref().unwrap_or(""),
+                member
+                    .target
+                    .as_ref()
+                    .map(Value::to_string)
+                    .unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("|")
+}
+
+fn group_room_notes_bytes(notes: &str) -> usize {
+    notes.trim().len()
+}
+
+fn group_room_delivery_target(binding: &GroupRoomBinding) -> String {
+    format!("room:{}@{}", binding.room_id, binding.profile)
+}
+
+fn group_error_safe_detail(error: &ProtocolError) -> Option<String> {
+    let detail = match error {
+        ProtocolError::Rpc { data, .. } => data
+            .as_ref()
+            .and_then(|data| data.get("detail"))
+            .and_then(Value::as_str)?,
+        _ => return None,
+    };
+    let cleaned: String = detail
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(300)
+        .collect();
+    let cleaned = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cleaned = crate::group_content::redact_group_text(&cleaned);
+    (!cleaned.trim().is_empty()).then_some(cleaned)
+}
+
+fn group_members_error_message(error: &ProtocolError) -> String {
+    let base = match decode_group_error(error) {
+        GroupError::MethodUnavailable => {
+            "This gateway does not support editing group members.".to_owned()
+        }
+        GroupError::Refused { reason, .. } => match reason {
+            Some(GroupRefusalReason::RuntimeCoordinationRequired) => {
+                "The group runtime is not ready to edit members; reconnect and try again."
+                    .to_owned()
+            }
+            Some(GroupRefusalReason::RoomMembershipBusy) => {
+                "Room membership changed; review the roster and try again.".to_owned()
+            }
+            Some(GroupRefusalReason::SessionBusy) => {
+                "A group chat turn is busy; try again in a moment.".to_owned()
+            }
+            Some(GroupRefusalReason::PermissionDenied) => {
+                "The gateway denied permission to edit group members.".to_owned()
+            }
+            Some(GroupRefusalReason::ProfileMismatch) => {
+                "This group belongs to a different profile. Switch profiles and try again."
+                    .to_owned()
+            }
+            Some(GroupRefusalReason::InvalidParams) => {
+                "The gateway rejected the member update.".to_owned()
+            }
+            _ => "The gateway refused to update group members. Refresh the room and try again."
+                .to_owned(),
+        },
+        GroupError::Transport(_) => {
+            "Could not confirm whether the member update was saved. Refresh the room before retrying."
+                .to_owned()
+        }
+        GroupError::Other => {
+            "The gateway refused to update group members. Refresh the room and try again."
+                .to_owned()
+        }
+    };
+    match group_error_safe_detail(error) {
+        Some(detail) => format!("{base} ({detail})"),
+        None => base,
+    }
+}
+
+fn group_settings_error_message(error: &ProtocolError) -> String {
+    let base = match decode_group_error(error) {
+        GroupError::MethodUnavailable => {
+            "This gateway does not support group room settings.".to_owned()
+        }
+        GroupError::Refused { reason, .. } => match reason {
+            Some(GroupRefusalReason::InvalidParams) => {
+                "The gateway rejected the room settings.".to_owned()
+            }
+            Some(GroupRefusalReason::RuntimeCoordinationRequired) => {
+                "The group runtime is not ready; reconnect and try again.".to_owned()
+            }
+            Some(GroupRefusalReason::RoomMembershipBusy) => {
+                "Room membership changed; review the settings and try again.".to_owned()
+            }
+            Some(GroupRefusalReason::PermissionDenied) => {
+                "The gateway denied permission to change room settings.".to_owned()
+            }
+            Some(GroupRefusalReason::ProfileMismatch) => {
+                "This group belongs to a different profile. Switch profiles and try again."
+                    .to_owned()
+            }
+            Some(GroupRefusalReason::SessionBusy) => {
+                "The room is busy; try again in a moment.".to_owned()
+            }
+            _ => {
+                "The gateway refused to save room settings. The draft is kept for retry.".to_owned()
+            }
+        },
+        GroupError::Transport(_) => {
+            "Could not confirm whether room settings were saved. The draft is kept for retry."
+                .to_owned()
+        }
+        GroupError::Other => {
+            "The gateway refused to save room settings. The draft is kept for retry.".to_owned()
+        }
+    };
+    match group_error_safe_detail(error) {
+        Some(detail) => format!("{base} ({detail})"),
+        None => base,
+    }
+}
+
+fn group_rename_error_message(error: &ProtocolError) -> String {
+    let base = match decode_group_error(error) {
+        GroupError::MethodUnavailable => {
+            "This gateway does not support renaming group chats.".to_owned()
+        }
+        GroupError::Refused { reason, .. } => match reason {
+            Some(GroupRefusalReason::InvalidParams) => {
+                "The gateway rejected the group name.".to_owned()
+            }
+            Some(GroupRefusalReason::RoomMembershipBusy) => {
+                "Room membership changed; try renaming again.".to_owned()
+            }
+            Some(GroupRefusalReason::RuntimeCoordinationRequired) => {
+                "The group runtime is not ready; reconnect and try again.".to_owned()
+            }
+            Some(GroupRefusalReason::PermissionDenied) => {
+                "The gateway denied permission to rename the group chat.".to_owned()
+            }
+            Some(GroupRefusalReason::ProfileMismatch) => {
+                "This group belongs to a different profile. Switch profiles and try again."
+                    .to_owned()
+            }
+            _ => "The gateway refused to rename the group chat. The name is kept for retry."
+                .to_owned(),
+        },
+        GroupError::Transport(_) => {
+            "Could not confirm whether the group name changed. Retry safely with the same name."
+                .to_owned()
+        }
+        GroupError::Other => {
+            "The gateway refused to rename the group chat. The name is kept for retry.".to_owned()
+        }
+    };
+    match group_error_safe_detail(error) {
+        Some(detail) => format!("{base} ({detail})"),
+        None => base,
+    }
+}
+
+fn group_disband_error_message(error: &ProtocolError) -> String {
+    match decode_group_error(error) {
+        GroupError::MethodUnavailable => {
+            "This gateway does not support disbanding group chats.".to_owned()
+        }
+        GroupError::Refused { reason, .. } => match reason {
+            Some(GroupRefusalReason::PeerUnreachable) => {
+                "The peer could not be reached to revoke access. Work was stopped; reconnect that computer and retry Disband."
+                    .to_owned()
+            }
+            Some(GroupRefusalReason::PeerRevokeUnsupported) => {
+                "This gateway cannot revoke peer access. Work was stopped, but access remains; update Hermes on that computer and retry Disband."
+                    .to_owned()
+            }
+            Some(GroupRefusalReason::RoomStopPending) => {
+                "The bots have not all confirmed they stopped. Retry Disband once they have, or use Retry or Discard on a waiting turn first."
+                    .to_owned()
+            }
+            Some(GroupRefusalReason::MemberHomeUnknown) => {
+                "A member's home gateway is unknown. Restore the missing bot profile in hosted_rooms.profiles on the computer running the group chat, then retry Disband."
+                    .to_owned()
+            }
+            Some(GroupRefusalReason::RoomDisbandingRetry) => {
+                "The group chat is still disbanding. Retry Disband shortly.".to_owned()
+            }
+            Some(GroupRefusalReason::RuntimeCoordinationRequired) => {
+                "The group runtime is not ready to disband. Reconnect and try again.".to_owned()
+            }
+            Some(GroupRefusalReason::PermissionDenied) => {
+                "The gateway denied permission to disband the group chat. The room stays open."
+                    .to_owned()
+            }
+            Some(GroupRefusalReason::ProfileMismatch) => {
+                "This group belongs to a different profile. Switch profiles and try again."
+                    .to_owned()
+            }
+            Some(GroupRefusalReason::SessionBusy) => {
+                "A group chat turn is busy. Stop or discard it, then retry Disband.".to_owned()
+            }
+            Some(GroupRefusalReason::RoomMembershipBusy) => {
+                "Room membership is changing. Refresh the room, then retry Disband.".to_owned()
+            }
+            Some(GroupRefusalReason::InvalidParams)
+            | Some(GroupRefusalReason::Unknown)
+            | None => {
+                "The gateway refused to disband the group chat. The room and owner record stay available for another attempt."
+                    .to_owned()
+            }
+        },
+        GroupError::Transport(_) => {
+            "Could not confirm whether the group chat was disbanded. A bot's computer may be asleep or offline; the room stays open, so retry once it is back."
+                .to_owned()
+        }
+        GroupError::Other => {
+            "The gateway refused to disband the group chat. The room and owner record stay available for another attempt."
+                .to_owned()
+        }
+    }
+}
+
+fn parse_group_disband_tombstone(
+    expected_room_id: &str,
+    value: &Value,
+) -> Result<GroupTombstone, String> {
+    let tombstone = value.get("tombstone").unwrap_or(value);
+    let Some(object) = tombstone.as_object() else {
+        return Err(
+            "The gateway did not confirm that the group chat was disbanded. The room stays open; retry safely."
+                .to_owned(),
+        );
+    };
+    let room_id = object.get("room_id").and_then(Value::as_str).unwrap_or("");
+    if room_id != expected_room_id {
+        return Err(
+            "The gateway returned a disband confirmation for a different room. The group chat stays open."
+                .to_owned(),
+        );
+    }
+    let Some(disbanded_at) = object
+        .get("disbanded_at")
+        .and_then(Value::as_f64)
+        .filter(|value| value.is_finite())
+    else {
+        return Err(
+            "The gateway did not confirm that the group chat was disbanded. The room stays open; retry safely."
+                .to_owned(),
+        );
+    };
+    let mut parsed: GroupDisbandResult = serde_json::from_value(value.clone()).unwrap_or_default();
+    parsed.tombstone.room_id = room_id.to_owned();
+    parsed.tombstone.disbanded_at = disbanded_at;
+    Ok(parsed.tombstone)
+}
+
+fn group_room_from_response_value(value: &Value, room_id: &str) -> Option<GroupRoom> {
+    let candidate = value.get("room").unwrap_or(value);
+    serde_json::from_value::<GroupRoom>(candidate.clone())
+        .ok()
+        .filter(|room| room.room_id == room_id)
+}
+
+fn group_event_from_response_value(value: &Value, room_id: &str) -> Option<GroupLogEvent> {
+    let candidate = value.get("event")?;
+    serde_json::from_value::<GroupLogEvent>(candidate.clone())
+        .ok()
+        .filter(|event| event.room_id == room_id && !event.kind.trim().is_empty())
+}
+
+fn group_context_from_response_value(value: &Value) -> Option<GroupContext> {
+    let candidate = value.get("context")?;
+    serde_json::from_value::<GroupContext>(candidate.clone()).ok()
+}
+
+fn push_group_event(feed: &mut GroupRoomFeed, event: GroupLogEvent) {
+    if !event.event_id.trim().is_empty()
+        && feed
+            .events
+            .iter()
+            .any(|existing| existing.event_id == event.event_id)
+    {
+        return;
+    }
+    if let Some(last) = feed.events.last()
+        && event.seq > 0
+        && event.seq <= last.seq
+    {
+        return;
+    }
+    let seq = event.seq;
+    feed.events.push(event);
+    if let Some(room) = feed.snapshot.as_mut().map(|snapshot| &mut snapshot.room)
+        && seq > 0
+    {
+        room.latest_seq = Some(seq);
+    }
+}
+
 fn group_create_intent_key(
     route: &GroupCapabilitiesRoute,
     name: &str,
@@ -28691,21 +30819,21 @@ fn fetch_group_rooms(client: &GatewayClient, profile: &str) -> Result<Vec<GroupR
 
 pub fn demo_group_rooms() -> Vec<GroupRoom> {
     let now = unix_now();
-    let member = |id: &str, name: &str| hermes_protocol::GroupRoomMember {
+    let member = |id: &str, profile: &str, name: &str| hermes_protocol::GroupRoomMember {
         member_id: id.to_owned(),
-        profile: "default".to_owned(),
+        profile: profile.to_owned(),
         handle: id.to_owned(),
         display_name: name.to_owned(),
-        target: Some(json!({"kind": "local", "profile": "default"})),
+        target: Some(json!({"kind": "local", "profile": profile})),
     };
     vec![
         GroupRoom {
             room_id: "demo-release".to_owned(),
             name: "Release room".to_owned(),
             members: vec![
-                member("hermes", "Hermes"),
-                member("reviewer", "Reviewer"),
-                member("scribe", "Scribe"),
+                member("hermes", "research", "Hermes"),
+                member("reviewer", "default", "Reviewer"),
+                member("scribe", "programmer", "Scribe"),
             ],
             authority_gateway_id: "install:demo".to_owned(),
             authority_epoch: 1,
@@ -28717,7 +30845,10 @@ pub fn demo_group_rooms() -> Vec<GroupRoom> {
         GroupRoom {
             room_id: "demo-research".to_owned(),
             name: "Research sync".to_owned(),
-            members: vec![member("hermes", "Hermes"), member("scout", "Scout")],
+            members: vec![
+                member("hermes", "default", "Hermes"),
+                member("scout", "research", "Scout"),
+            ],
             authority_gateway_id: "install:demo".to_owned(),
             authority_epoch: 1,
             revision: 1,
@@ -28799,7 +30930,7 @@ fn demo_group_room_feed(binding: &GroupRoomBinding) -> GroupRoomFeed {
             "payload": {
                 "previous_members": [
                     {"member_id": "legacy", "profile": "default", "handle": "legacy", "display_name": "Legacy Helper"},
-                    {"member_id": "hermes", "profile": "default", "handle": "hermes", "display_name": "Hermes"},
+                    {"member_id": "hermes", "profile": "research", "handle": "hermes", "display_name": "Hermes"},
                     {"member_id": "reviewer", "profile": "default", "handle": "reviewer", "display_name": "Reviewer"}
                 ],
                 "members": room.members.clone()
@@ -37527,7 +39658,7 @@ mod tests {
             "gamma".to_owned(),
             workspace_with_media("rt-gamma", "/tmp/gamma-deferred.png"),
         );
-        let (mut rt, handle) = state_headless_runtime(state);
+        let (mut rt, handle) = super::tests::state_headless_runtime(state);
         rt.frame(0.0);
         // Switch beta -> gamma in one update so the debounce cancellation is deterministic even
         // when parallel test load delays the UI thread past the 40 ms debounce window.
@@ -39371,7 +41502,9 @@ mod tests {
         server.join().expect("mock server");
     }
 
-    fn state_headless_runtime(mut state: State) -> (rune::Runtime<State>, rune::AppHandle<State>) {
+    pub(super) fn state_headless_runtime(
+        mut state: State,
+    ) -> (rune::Runtime<State>, rune::AppHandle<State>) {
         let spec = rune::AppSpec::<State>::new(
             "Hermes Rune State Test",
             (1240.0, 800.0),
@@ -45546,5 +47679,1503 @@ mod external_link_tests {
         assert!(state.dismiss_confirmations());
         assert!(state.pending_external_link.is_none());
         assert_eq!(state.take_external_link(), None);
+    }
+
+    fn group_room_test_member(
+        id: &str,
+        profile: &str,
+        handle: &str,
+        label: &str,
+        peer: bool,
+    ) -> GroupRoomMember {
+        GroupRoomMember {
+            member_id: id.to_owned(),
+            profile: profile.to_owned(),
+            handle: handle.to_owned(),
+            display_name: label.to_owned(),
+            target: Some(if peer {
+                json!({"kind": "peer", "peer_id": "other", "profile": profile})
+            } else {
+                json!({"kind": "local", "profile": profile})
+            }),
+        }
+    }
+
+    fn group_manage_rpc_state(
+        members: Vec<GroupRoomMember>,
+        context: Option<GroupContext>,
+        driver: Option<GroupDriverStatus>,
+        routing_modes: Option<Vec<&str>>,
+        methods: Option<Vec<&str>>,
+        seatable: Option<Vec<&str>>,
+    ) -> State {
+        let mut state = State::new(Endpoint::default(), None);
+        state.demo = false;
+        state.phase = Phase::Ready;
+        state.profile = "team".to_owned();
+        state.connection_key = Some("conn-team".to_owned());
+        state.connection_instance = Some(7);
+        state.connect_gen = 3;
+        state.groups_open = true;
+        state.profiles = vec![
+            ProfileRow {
+                name: "team".to_owned(),
+                display_name: "Team".to_owned(),
+                ..ProfileRow::default()
+            },
+            ProfileRow {
+                name: "ops".to_owned(),
+                display_name: "Ops".to_owned(),
+                ..ProfileRow::default()
+            },
+            ProfileRow {
+                name: "other".to_owned(),
+                display_name: "Other".to_owned(),
+                ..ProfileRow::default()
+            },
+        ];
+        let route = state.active_group_capabilities_route().unwrap();
+        let methods = methods.unwrap_or_else(|| {
+            vec![
+                "groups.capabilities",
+                "groups.list",
+                "groups.state",
+                "groups.log",
+                "groups.rename",
+                "groups.members.update",
+                "groups.context",
+                "groups.disband",
+                "groups.send",
+                "groups.stop",
+                "groups.continue",
+                "groups.retry",
+                "groups.discard",
+                "groups.approve",
+            ]
+        });
+        let seatable = seatable.unwrap_or_else(|| vec!["team", "ops", "other"]);
+        let mut capabilities = json!({
+            "protocol_version": 2,
+            "driver": true,
+            "persistent_process": true,
+            "authority_gateway_id": "install:test",
+            "methods": methods,
+            "max_log_limit": 500,
+        });
+        if !seatable.is_empty() {
+            capabilities["seatable_profiles"] = json!(seatable);
+        }
+        state.group_capabilities.insert(
+            route.clone(),
+            GroupCapabilitiesStatus::Ready(assess_group_capabilities(&capabilities)),
+        );
+        let binding = GroupRoomBinding::from_route(&route, "room-1");
+        let room = GroupRoom {
+            room_id: "room-1".to_owned(),
+            name: "Team room".to_owned(),
+            members,
+            authority_gateway_id: "install:test".to_owned(),
+            authority_epoch: 1,
+            revision: 3,
+            updated_at: 100.0,
+            disbanded_at: None,
+            latest_seq: Some(2),
+        };
+        state.group_rooms.insert(
+            route,
+            GroupRoomListState {
+                rooms: vec![room.clone()],
+                loading: false,
+                loaded: true,
+                error: None,
+            },
+        );
+        let mut driver = driver.unwrap_or_default();
+        if driver.routing_modes.is_none() {
+            driver.routing_modes =
+                routing_modes.map(|modes| modes.into_iter().map(str::to_owned).collect::<Vec<_>>());
+        }
+        state.group_room_feeds.insert(
+            binding.clone(),
+            GroupRoomFeed {
+                binding: binding.clone(),
+                snapshot: Some(GroupState {
+                    room,
+                    context,
+                    driver_status: Some(driver),
+                    change_events: Some(true),
+                }),
+                epoch: Some(1),
+                events: Vec::new(),
+                loaded: true,
+                loading: false,
+                error: None,
+                change_events: true,
+            },
+        );
+        state.selected_group_room = Some(binding);
+        state
+    }
+
+    fn group_manage_rpc_error(reason: &str, detail: Option<&str>) -> ProtocolError {
+        ProtocolError::Rpc {
+            code: 4001,
+            message: "refused".to_owned(),
+            data: Some(json!({
+                "reason": reason,
+                "detail": detail.unwrap_or(""),
+            })),
+        }
+    }
+
+    fn override_demo_group_capabilities(state: &mut State, seatable: &[&str]) {
+        let route = state.active_group_capabilities_route().unwrap();
+        state.group_capabilities.insert(
+            route,
+            GroupCapabilitiesStatus::Ready(assess_group_capabilities(&json!({
+                "protocol_version": 2,
+                "driver": true,
+                "persistent_process": true,
+                "authority_gateway_id": "install:demo",
+                "features": ["room_identity", "monotonic_log", "replayable_disband"],
+                "methods": [
+                    "groups.capabilities", "groups.list", "groups.state", "groups.log",
+                    "groups.create", "groups.rename", "groups.members.update", "groups.context",
+                    "groups.disband", "groups.send", "groups.stop", "groups.continue",
+                    "groups.retry", "groups.discard", "groups.approve",
+                    "groups.attachment.upload", "groups.attachment.download",
+                    "groups.peer.register", "groups.peer.invite", "groups.peer.revoke"
+                ],
+                "max_log_limit": 500,
+                "seatable_profiles": seatable
+            }))),
+        );
+    }
+
+    #[test]
+    fn group_members_editing_validates_occupancy_lead_roster_and_retries() {
+        let mut state = State::demo_scene("group-room-empty");
+        override_demo_group_capabilities(&mut state, &["default", "research", "programmer"]);
+        assert_eq!(
+            state
+                .selected_group_room_room_current()
+                .unwrap()
+                .members
+                .iter()
+                .map(|member| member.profile.as_str())
+                .collect::<Vec<_>>(),
+            ["default", "research"]
+        );
+        assert!(state.can_open_group_members_dialog());
+        assert!(state.open_group_members_dialog());
+        let picker = state.group_members_picker();
+        assert!(picker.iter().any(|entry| entry.profile == "default"
+            && entry.local
+            && entry.selected
+            && !entry.locked));
+        assert!(picker.iter().any(|entry| entry.profile == "programmer"
+            && entry.local
+            && !entry.selected
+            && !entry.conflict));
+
+        // The current lead cannot be removed from the member editor.
+        state.group_members_dialog.as_mut().unwrap().lead_member_id = "hermes".to_owned();
+        state.toggle_group_members_profile("default");
+        let dialog = state.group_members_dialog.as_ref().unwrap();
+        assert!(dialog.selected_profiles.contains(&"default".to_owned()));
+        assert!(
+            dialog
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("lead in Settings")
+        );
+
+        // Removing down to one member is rejected; the dialog stays open with the error.
+        state
+            .group_members_dialog
+            .as_mut()
+            .unwrap()
+            .lead_member_id
+            .clear();
+        state.toggle_group_members_profile("research");
+        assert_eq!(state.group_members_selected(), ["default".to_owned()]);
+        assert!(
+            state
+                .group_members_validation()
+                .unwrap_err()
+                .contains("at least 2")
+        );
+        assert!(!state.can_submit_group_members());
+        state.submit_group_members();
+        assert!(
+            state
+                .group_members_dialog
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("at least 2")
+        );
+        assert!(state.group_members_dialog.is_some());
+
+        // Adding another seatable local bot yields a valid edit that preserves saved descriptors.
+        state.toggle_group_members_profile("programmer");
+        assert_eq!(
+            state.group_members_selected(),
+            ["default".to_owned(), "programmer".to_owned()]
+        );
+        let (members, revision) = state.group_members_validation().unwrap();
+        assert_eq!(revision, 1);
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].member_id, "hermes");
+        assert_eq!(members[0].profile, "default");
+        assert_eq!(members[0].handle, "hermes");
+        assert_eq!(members[0].display_name.as_deref(), Some("Hermes"));
+        assert_eq!(members[0].target.as_ref().unwrap()["kind"], "local");
+        assert_eq!(members[1].member_id, "programmer");
+        assert_eq!(members[1].profile, "programmer");
+        assert_eq!(members[1].handle, "programmer");
+        assert!(state.can_submit_group_members());
+
+        state.submit_group_members();
+        assert!(state.group_members_dialog.is_none());
+        assert_eq!(
+            state.group_room_notice.as_deref(),
+            Some("Room members updated.")
+        );
+        let room = state.selected_group_room_room_current().unwrap();
+        assert_eq!(room.revision, 2);
+        assert_eq!(
+            room.members
+                .iter()
+                .map(|member| member.member_id.as_str())
+                .collect::<Vec<_>>(),
+            ["hermes", "programmer"]
+        );
+        let feed = state.active_group_room_feed().unwrap();
+        let event = feed.events.last().expect("members changed event");
+        assert_eq!(event.kind, "room.members_changed");
+        assert_eq!(event.payload["members"].as_array().unwrap().len(), 2);
+        let previous: Vec<String> = event.payload["previous_members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|member| member["member_id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(previous, ["hermes", "scout"]);
+        // A removed member keeps historical attribution through previous_members.
+        let historical = state.group_room_roster();
+        assert!(historical.iter().any(|member| member.member_id == "scout"));
+        assert!(historical.iter().any(|member| member.member_id == "hermes"));
+        assert!(
+            historical
+                .iter()
+                .any(|member| member.member_id == "programmer")
+        );
+
+        // Active/retryable work blocks editing; clearing it re-enables the dialog at the new revision.
+        let mut busy = State::demo_scene("group-room");
+        assert!(!busy.can_open_group_members_dialog());
+        assert!(!busy.open_group_members_dialog());
+        assert!(
+            busy.group_room_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("Finish or stop active group work")
+        );
+        let busy_binding = busy.selected_group_room.clone().unwrap();
+        if let Some(feed) = busy.group_room_feeds.get_mut(&busy_binding)
+            && let Some(driver) = feed
+                .snapshot
+                .as_mut()
+                .and_then(|snapshot| snapshot.driver_status.as_mut())
+        {
+            driver.working = false;
+            driver.blocked = false;
+            driver.pending_actions.clear();
+            driver.member_activity.clear();
+            driver.counts.clear();
+        }
+        assert!(busy.can_open_group_members_dialog());
+        assert!(busy.open_group_members_dialog());
+        assert_eq!(busy.group_members_selected().len(), 3);
+        assert_eq!(busy.selected_group_room_room_current().unwrap().revision, 3);
+    }
+
+    #[test]
+    fn group_members_editing_locks_peers_and_keeps_event_id_across_retries() {
+        let peer = group_room_test_member("peer-a", "peerprof", "peer", "Peer", true);
+        let local_a = group_room_test_member("team", "team", "team", "Team", false);
+        let local_b = group_room_test_member("ops", "ops", "ops", "Ops", false);
+        let mut state = group_manage_rpc_state(
+            vec![local_a.clone(), local_b.clone(), peer.clone()],
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(state.open_group_members_dialog());
+        let picker = state.group_members_picker();
+        let peer_entry = picker
+            .iter()
+            .find(|entry| entry.member_id == "peer-a")
+            .expect("peer entry");
+        assert!(!peer_entry.local && peer_entry.locked && peer_entry.selected);
+        // Peer seats cannot be toggled away or renamed.
+        state.toggle_group_members_profile("peerprof");
+        assert!(state.group_members_dialog.as_ref().unwrap().error.is_none());
+        assert_eq!(
+            state.group_members_selected(),
+            ["team".to_owned(), "ops".to_owned()]
+        );
+        // Removing a local seat keeps the peer descriptor unchanged and remains >= 2 members.
+        state.toggle_group_members_profile("ops");
+        let (members, _) = state.group_members_validation().unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].member_id, "team");
+        assert_eq!(members[1].member_id, "peer-a");
+        assert_eq!(members[1].target, peer.target);
+
+        // Without a connection the intent is kept; retrying the same selection reuses event_id.
+        state.demo = false;
+        state.submit_group_members();
+        let dialog = state.group_members_dialog.as_ref().unwrap();
+        assert!(dialog.error.as_deref().unwrap_or("").contains("reach"));
+        let first = dialog.intent.as_ref().unwrap().1.clone();
+        state.submit_group_members();
+        let second = state
+            .group_members_dialog
+            .as_ref()
+            .unwrap()
+            .intent
+            .as_ref()
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(first, second);
+        // A changed selection is a new intent and a fresh event id.
+        state.toggle_group_members_profile("other");
+        state.submit_group_members();
+        let third = state
+            .group_members_dialog
+            .as_ref()
+            .unwrap()
+            .intent
+            .as_ref()
+            .unwrap()
+            .1
+            .clone();
+        assert_ne!(first, third);
+
+        // Busy membership errors and data.detail stay inside the open dialog, redacted.
+        let dialog = state.group_members_dialog.as_mut().unwrap();
+        dialog.busy = true;
+        let seq = dialog.seq;
+        let binding = dialog.binding.clone();
+        let previous = dialog.base_members.clone();
+        let new_members: Vec<GroupRoomMember> = state
+            .group_members_validation()
+            .unwrap()
+            .0
+            .iter()
+            .map(group_member_input_to_member)
+            .collect();
+        assert!(state.handle_group_members_update_result(
+            seq,
+            &binding,
+            &previous,
+            &new_members,
+            Err(group_manage_rpc_error(
+                "room_membership_busy",
+                Some("membership changed token=secret123")
+            )),
+        ));
+        let dialog = state.group_members_dialog.as_ref().unwrap();
+        assert!(!dialog.busy);
+        let error = dialog.error.as_deref().unwrap_or("");
+        assert!(error.contains("membership changed"), "{error}");
+        assert!(error.contains("membership"), "{error}");
+        assert!(!error.contains("secret123"), "{error}");
+
+        // Reserved / duplicate / invalid local names are refused by validation.
+        let mut reserved = State::demo_scene("group-room-empty");
+        reserved.profiles.push(ProfileRow {
+            name: "all".to_owned(),
+            display_name: "All".to_owned(),
+            ..ProfileRow::default()
+        });
+        let route = reserved.active_group_capabilities_route().unwrap();
+        reserved.group_capabilities.insert(
+            route,
+            GroupCapabilitiesStatus::Ready(assess_group_capabilities(&json!({
+                "protocol_version": 2,
+                "driver": true,
+                "methods": ["groups.members.update"],
+                "seatable_profiles": ["default", "research", "programmer", "all"]
+            }))),
+        );
+        assert!(reserved.open_group_members_dialog());
+        let picker = reserved.group_members_picker();
+        assert!(
+            picker
+                .iter()
+                .any(|entry| entry.profile == "all" && entry.conflict && entry.locked)
+        );
+        reserved.toggle_group_members_profile("all");
+        assert!(
+            reserved
+                .group_members_dialog
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("reserved")
+        );
+    }
+
+    #[test]
+    fn group_settings_validates_notes_routing_lead_errors_and_refreshes() {
+        let mut state = State::demo_scene("group-room");
+        assert!(state.open_group_settings_dialog());
+        assert_eq!(
+            state.group_settings_delivery_target().as_deref(),
+            Some("room:demo-release@default")
+        );
+        assert_eq!(
+            state.group_settings_routing_modes(),
+            vec![
+                GroupRouting::Everyone,
+                GroupRouting::Lead,
+                GroupRouting::Auto,
+            ]
+        );
+        assert_eq!(state.group_settings_lead_member_id(), Some("hermes"));
+        let (purpose, notes, routing, lead) = state.group_settings_validation().unwrap();
+        assert_eq!(purpose, "Release reviews");
+        assert_eq!(notes, "");
+        assert_eq!(routing, None, "unchanged routing is omitted");
+        assert_eq!(lead, None, "unchanged lead is omitted");
+
+        // Purpose limit is measured in characters after trimming.
+        state.group_settings_dialog.as_mut().unwrap().purpose =
+            TextEdit::new(format!("  {}  ", "p".repeat(GROUP_ROOM_PURPOSE_MAX_CHARS)));
+        assert!(state.group_settings_validation().is_ok());
+        state.group_settings_dialog.as_mut().unwrap().purpose =
+            TextEdit::new("p".repeat(GROUP_ROOM_PURPOSE_MAX_CHARS + 1));
+        assert!(
+            state
+                .group_settings_validation()
+                .unwrap_err()
+                .contains("500")
+        );
+        state.group_settings_dialog.as_mut().unwrap().purpose = TextEdit::new("Release reviews");
+
+        // Notes limit is UTF-8 bytes after trimming, with a live byte counter.
+        let exact = "ą".repeat(GROUP_ROOM_NOTES_MAX_BYTES / 2);
+        assert_eq!(exact.len(), GROUP_ROOM_NOTES_MAX_BYTES);
+        state.group_settings_dialog.as_mut().unwrap().notes = TextEdit::new(format!("  {exact}  "));
+        assert_eq!(
+            state.group_settings_notes_bytes(),
+            GROUP_ROOM_NOTES_MAX_BYTES
+        );
+        assert!(state.group_settings_validation().is_ok());
+        state.group_settings_dialog.as_mut().unwrap().notes = TextEdit::new(format!("{exact}x"));
+        assert_eq!(
+            state.group_settings_notes_bytes(),
+            GROUP_ROOM_NOTES_MAX_BYTES + 1
+        );
+        assert!(
+            state
+                .group_settings_validation()
+                .unwrap_err()
+                .contains("4096")
+        );
+        assert!(!state.can_submit_group_settings());
+        state.group_settings_dialog.as_mut().unwrap().notes = TextEdit::new("  Shared notes  ");
+        assert_eq!(state.group_settings_validation().unwrap().1, "Shared notes");
+
+        // Routing/lead changes are sent; reverting to initial values omits them again.
+        state.set_group_settings_routing(GroupRouting::Lead);
+        state.set_group_settings_lead("reviewer");
+        let (_, _, routing, lead) = state.group_settings_validation().unwrap();
+        assert_eq!(routing, Some(GroupRouting::Lead));
+        assert_eq!(lead.as_deref(), Some("reviewer"));
+        state.set_group_settings_lead("missing");
+        assert_eq!(
+            state.group_settings_lead_member_id(),
+            Some("reviewer"),
+            "lead must be a current member"
+        );
+        state.set_group_settings_routing(GroupRouting::Everyone);
+        state.set_group_settings_lead("hermes");
+        let (_, _, routing, lead) = state.group_settings_validation().unwrap();
+        assert_eq!(routing, None);
+        assert_eq!(lead, None);
+
+        // Only offered routing modes can be selected.
+        let mut limited = group_manage_rpc_state(
+            vec![
+                group_room_test_member("team", "team", "team", "Team", false),
+                group_room_test_member("ops", "ops", "ops", "Ops", false),
+            ],
+            Some(GroupContext {
+                purpose: "P".to_owned(),
+                notes: String::new(),
+                routing: GroupRouting::Lead,
+                lead_member_id: "team".to_owned(),
+            }),
+            None,
+            Some(vec!["lead"]),
+            None,
+            None,
+        );
+        assert!(limited.open_group_settings_dialog());
+        assert_eq!(
+            limited.group_settings_routing_modes(),
+            vec![GroupRouting::Lead]
+        );
+        limited.set_group_settings_routing(GroupRouting::Auto);
+        assert_eq!(limited.group_settings_routing(), Some(GroupRouting::Lead));
+        let (_, _, routing, _) = limited.group_settings_validation().unwrap();
+        assert_eq!(routing, None);
+        limited.set_group_settings_lead("ops");
+        assert_eq!(
+            limited.group_settings_validation().unwrap().3.as_deref(),
+            Some("ops")
+        );
+
+        // Error responses keep the draft and reuse the same event id on retry.
+        limited.demo = false;
+        limited.group_settings_dialog.as_mut().unwrap().notes = TextEdit::new("Retry notes");
+        limited.submit_group_settings();
+        let first = limited
+            .group_settings_dialog
+            .as_ref()
+            .unwrap()
+            .intent
+            .as_ref()
+            .unwrap()
+            .1
+            .clone();
+        assert!(
+            limited
+                .group_settings_dialog
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("reach")
+        );
+        limited.submit_group_settings();
+        let second = limited
+            .group_settings_dialog
+            .as_ref()
+            .unwrap()
+            .intent
+            .as_ref()
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(first, second);
+        let dialog = limited.group_settings_dialog.as_mut().unwrap();
+        dialog.busy = true;
+        let seq = dialog.seq;
+        let binding = dialog.binding.clone();
+        let submitted = GroupContext {
+            purpose: "P".to_owned(),
+            notes: "Retry notes".to_owned(),
+            routing: GroupRouting::Lead,
+            lead_member_id: "ops".to_owned(),
+        };
+        assert!(limited.handle_group_settings_result(
+            seq,
+            &binding,
+            submitted,
+            Err(group_manage_rpc_error(
+                "invalid_params",
+                Some("notes rejected")
+            ))
+        ));
+        let dialog = limited.group_settings_dialog.as_ref().unwrap();
+        assert!(
+            dialog
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("notes rejected")
+        );
+        assert_eq!(dialog.notes.text, "Retry notes");
+        assert!(dialog.purpose.text == "P");
+
+        // Demo success updates the room context and appends room.context_changed.
+        let mut success = State::demo_scene("group-room");
+        assert!(success.open_group_settings_dialog());
+        success.group_settings_dialog.as_mut().unwrap().purpose = TextEdit::new("New purpose");
+        success.group_settings_dialog.as_mut().unwrap().notes = TextEdit::new("  Shared notes  ");
+        success.set_group_settings_routing(GroupRouting::Lead);
+        success.set_group_settings_lead("reviewer");
+        success.submit_group_settings();
+        assert!(success.group_settings_dialog.is_none());
+        assert_eq!(
+            success.group_room_notice.as_deref(),
+            Some("Room settings saved.")
+        );
+        let feed = success.active_group_room_feed().unwrap();
+        let context = feed.snapshot.as_ref().unwrap().context.clone().unwrap();
+        assert_eq!(context.purpose, "New purpose");
+        assert_eq!(context.notes, "Shared notes");
+        assert_eq!(context.routing, GroupRouting::Lead);
+        assert_eq!(context.lead_member_id, "reviewer");
+        assert!(
+            feed.events
+                .iter()
+                .any(|event| event.kind == "room.context_changed")
+        );
+    }
+
+    #[test]
+    fn group_rename_and_disband_validate_confirm_and_map_refusals() {
+        let mut state = State::demo_scene("group-room");
+        state.group_room_owners.push(GroupRoomOwnerRecord {
+            connection_id: "demo".to_owned(),
+            profile: "default".to_owned(),
+            room_id: "demo-release".to_owned(),
+            name: "Release room".to_owned(),
+        });
+        assert!(state.open_group_rename_dialog());
+        state.group_rename_dialog.as_mut().unwrap().name = TextEdit::new("   ");
+        assert_eq!(
+            state.group_rename_validation().unwrap_err(),
+            "Enter a group name."
+        );
+        state.group_rename_dialog.as_mut().unwrap().name =
+            TextEdit::new("x".repeat(GROUP_ROOM_NAME_MAX_CHARS + 1));
+        assert!(state.group_rename_validation().unwrap_err().contains("200"));
+        state.group_rename_dialog.as_mut().unwrap().name = TextEdit::new("  Renamed release  ");
+        assert_eq!(state.group_rename_validation().unwrap(), "Renamed release");
+        state.submit_group_rename();
+        assert!(state.group_rename_dialog.is_none());
+        assert_eq!(
+            state.group_room_notice.as_deref(),
+            Some("Group chat renamed.")
+        );
+        assert_eq!(
+            state.selected_group_room_room_current().unwrap().name,
+            "Renamed release"
+        );
+        assert_eq!(state.group_room_owners[0].name, "Renamed release");
+        let feed = state.active_group_room_feed().unwrap();
+        assert!(feed.events.iter().any(|event| event.kind == "room.renamed"));
+
+        // Rename error keeps the dialog and draft; response errors are mapped safely.
+        let mut failed = group_manage_rpc_state(
+            vec![
+                group_room_test_member("team", "team", "team", "Team", false),
+                group_room_test_member("ops", "ops", "ops", "Ops", false),
+            ],
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(failed.open_group_rename_dialog());
+        failed.group_rename_dialog.as_mut().unwrap().name = TextEdit::new("Keep this name");
+        failed.submit_group_rename();
+        let dialog = failed.group_rename_dialog.as_ref().unwrap();
+        assert_eq!(dialog.name.text, "Keep this name");
+        assert!(dialog.error.as_deref().unwrap_or("").contains("reach"));
+        let first = dialog.intent.as_ref().unwrap().1.clone();
+        failed.submit_group_rename();
+        assert_eq!(
+            first,
+            failed
+                .group_rename_dialog
+                .as_ref()
+                .unwrap()
+                .intent
+                .as_ref()
+                .unwrap()
+                .1
+        );
+        let dialog = failed.group_rename_dialog.as_mut().unwrap();
+        dialog.busy = true;
+        let seq = dialog.seq;
+        let binding = dialog.binding.clone();
+        assert!(failed.handle_group_rename_result(
+            seq,
+            &binding,
+            "Keep this name".to_owned(),
+            Err(group_manage_rpc_error("invalid_params", Some("bad name")))
+        ));
+        assert!(
+            failed
+                .group_rename_dialog
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("bad name")
+        );
+        assert_eq!(
+            failed.selected_group_room_room_current().unwrap().name,
+            "Team room"
+        );
+
+        // Tombsone parsing requires the exact room id and a finite numeric disbanded_at.
+        let matching = parse_group_disband_tombstone(
+            "room-1",
+            &json!({"tombstone":{"room_id":"room-1","disbanded_at":5.0,"idempotent":true}}),
+        )
+        .unwrap();
+        assert_eq!(matching.room_id, "room-1");
+        assert_eq!(matching.disbanded_at, 5.0);
+        assert!(
+            parse_group_disband_tombstone(
+                "room-1",
+                &json!({"tombstone":{"room_id":"other","disbanded_at":5.0}})
+            )
+            .unwrap_err()
+            .contains("different room")
+        );
+        assert!(
+            parse_group_disband_tombstone("room-1", &json!({"tombstone":{"room_id":"room-1"}}))
+                .unwrap_err()
+                .contains("did not confirm")
+        );
+        assert!(
+            parse_group_disband_tombstone(
+                "room-1",
+                &json!({"tombstone":{"room_id":"room-1","disbanded_at":null}})
+            )
+            .is_err()
+        );
+        assert!(parse_group_disband_tombstone("room-1", &json!({})).is_err());
+
+        // Disband handler rejects mismatched/malformed tombstones without closing anything.
+        let mut mismatch = State::demo_scene("group-room");
+        mismatch.group_room_owners.push(GroupRoomOwnerRecord {
+            connection_id: "demo".to_owned(),
+            profile: "default".to_owned(),
+            room_id: "demo-release".to_owned(),
+            name: "Release room".to_owned(),
+        });
+        assert!(mismatch.open_group_disband_dialog());
+        let dialog = mismatch.group_disband_dialog.as_mut().unwrap();
+        dialog.busy = true;
+        let seq = dialog.seq;
+        let binding = dialog.binding.clone();
+        assert!(mismatch.handle_group_disband_result(
+            seq,
+            &binding,
+            Ok(json!({"tombstone":{"room_id":"other","disbanded_at":5.0}}))
+        ));
+        assert!(mismatch.group_disband_dialog.is_some());
+        assert!(
+            mismatch
+                .group_disband_dialog
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("different room")
+        );
+        assert!(mismatch.selected_group_room.is_some());
+        assert_eq!(mismatch.group_room_owners.len(), 1);
+        let dialog = mismatch.group_disband_dialog.as_mut().unwrap();
+        dialog.busy = true;
+        let seq = dialog.seq;
+        assert!(mismatch.handle_group_disband_result(
+            seq,
+            &binding,
+            Ok(json!({"tombstone":{"room_id":"demo-release"}}))
+        ));
+        assert!(
+            mismatch
+                .group_disband_dialog
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("did not confirm")
+        );
+
+        // All typed refusal reasons map to distinct actionable messages.
+        let peer_unreachable =
+            group_disband_error_message(&group_manage_rpc_error("peer_unreachable", None));
+        assert!(peer_unreachable.contains("Work was stopped"));
+        let peer_revoke =
+            group_disband_error_message(&group_manage_rpc_error("peer_revoke_unsupported", None));
+        assert!(peer_revoke.contains("Work was stopped"));
+        let stop_pending =
+            group_disband_error_message(&group_manage_rpc_error("room_stop_pending", None));
+        assert!(stop_pending.contains("Retry or Discard"));
+        let home_unknown =
+            group_disband_error_message(&group_manage_rpc_error("member_home_unknown", None));
+        assert!(home_unknown.contains("hosted_rooms.profiles"));
+        let in_progress =
+            group_disband_error_message(&group_manage_rpc_error("room_disbanding_retry", None));
+        assert!(in_progress.contains("still disbanding"));
+        let runtime = group_disband_error_message(&group_manage_rpc_error(
+            "runtime_coordination_required",
+            None,
+        ));
+        assert!(runtime.contains("runtime"));
+        let unknown = group_disband_error_message(&ProtocolError::Rpc {
+            code: 4999,
+            message: "something odd".to_owned(),
+            data: Some(json!({"reason":"future_reason"})),
+        });
+        assert!(unknown.contains("refused"));
+        assert!(!unknown.contains("Work was stopped"));
+        let transport = group_disband_error_message(&ProtocolError::Timeout);
+        assert!(transport.contains("Could not confirm"));
+        assert!(!transport.contains("Work was stopped"));
+        let method = group_disband_error_message(&ProtocolError::Rpc {
+            code: -32601,
+            message: "Method not found".to_owned(),
+            data: None,
+        });
+        assert!(method.contains("does not support disbanding"));
+
+        // Transport uncertainty keeps the room/owner and dialog for retry.
+        let dialog = mismatch.group_disband_dialog.as_mut().unwrap();
+        dialog.busy = true;
+        let seq = dialog.seq;
+        assert!(mismatch.handle_group_disband_result(seq, &binding, Err(ProtocolError::Timeout)));
+        assert!(mismatch.group_disband_dialog.is_some());
+        assert!(mismatch.selected_group_room.is_some());
+        assert_eq!(mismatch.group_room_owners.len(), 1);
+        assert!(
+            mismatch
+                .group_disband_dialog
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Could not confirm")
+        );
+
+        // Only a matching tombstone disbands: closes workspace, drops row/owner, keeps notice.
+        let mut done = State::demo_scene("group-room");
+        done.group_room_owners.push(GroupRoomOwnerRecord {
+            connection_id: "demo".to_owned(),
+            profile: "default".to_owned(),
+            room_id: "demo-release".to_owned(),
+            name: "Release room".to_owned(),
+        });
+        assert!(done.open_group_disband_dialog());
+        done.confirm_group_disband();
+        assert!(done.group_disband_dialog.is_none());
+        assert!(done.selected_group_room.is_none());
+        assert!(done.group_room_owners.is_empty());
+        assert_eq!(
+            done.group_room_notice.as_deref(),
+            Some("The group chat was disbanded.")
+        );
+        assert!(
+            done.active_group_rooms_state()
+                .unwrap()
+                .rooms
+                .iter()
+                .all(|room| room.room_id != "demo-release")
+        );
+        assert!(
+            done.group_room_tombstones
+                .iter()
+                .any(|binding| binding.room_id == "demo-release")
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn group_manage_mock_gateway_updates_members_settings_rename_and_disband() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        async fn next_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        ) -> Value {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                    .await
+                    .expect("mock gateway timed out")
+                    .expect("mock socket ended")
+                    .expect("socket error");
+                if let Message::Text(text) = message {
+                    return serde_json::from_str(text.as_str()).unwrap();
+                }
+            }
+        }
+        async fn send_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            value: Value,
+        ) {
+            ws.send(Message::Text(value.to_string().into()))
+                .await
+                .unwrap();
+        }
+        async fn handshake(ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>) {
+            send_json(
+                ws,
+                json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}}),
+            )
+            .await;
+            let caps = next_json(ws).await;
+            assert_eq!(caps["method"], "client.capabilities");
+            send_json(
+                ws,
+                json!({"jsonrpc":"2.0","id":caps["id"],"result":{"server_requests":[]}}),
+            )
+            .await;
+        }
+
+        struct MockRoom {
+            room: Value,
+            context: Value,
+        }
+
+        async fn next_primary(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            room: &MockRoom,
+            primary: &str,
+        ) -> Value {
+            loop {
+                let request = next_json(ws).await;
+                let method = request["method"].as_str().unwrap();
+                match method {
+                    "groups.state" => {
+                        assert_eq!(request["params"]["profile"], "team");
+                        assert_eq!(request["params"]["room_id"], "room-1");
+                        send_json(
+                            ws,
+                            json!({
+                                "jsonrpc":"2.0","id":request["id"],
+                                "result":{
+                                    "room": room.room,
+                                    "context": room.context,
+                                    "driver_status": {
+                                        "routing_modes": ["everyone", "lead", "auto"]
+                                    },
+                                    "change_events": true
+                                }
+                            }),
+                        )
+                        .await;
+                    }
+                    "groups.log" => {
+                        send_json(
+                            ws,
+                            json!({
+                                "jsonrpc":"2.0","id":request["id"],
+                                "result":{"events":[],"has_more":false}
+                            }),
+                        )
+                        .await;
+                    }
+                    "groups.list" => {
+                        let rooms = if room.room.is_null() {
+                            json!([])
+                        } else {
+                            json!([room.room])
+                        };
+                        send_json(
+                            ws,
+                            json!({"jsonrpc":"2.0","id":request["id"],"result":{"rooms":rooms}}),
+                        )
+                        .await;
+                    }
+                    other if other == primary => return request,
+                    other => panic!("unexpected mock gateway request {other}: {request}"),
+                }
+            }
+        }
+
+        fn wait_for(
+            rt: &mut rune::Runtime<State>,
+            what: &str,
+            mut done: impl FnMut(&State) -> bool,
+        ) {
+            let deadline = std::time::Instant::now() + Duration::from_secs(4);
+            loop {
+                rt.frame(1.0 / 60.0);
+                if done(&rt.state) {
+                    return;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {what}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn act(
+            rt: &mut rune::Runtime<State>,
+            handle: &rune::AppHandle<State>,
+            update: impl FnOnce(&mut State) + Send + 'static,
+        ) {
+            handle.update(|state, tx| {
+                update(state);
+                tx.instant();
+            });
+            rt.frame(1.0 / 60.0);
+        }
+
+        let initial_room = json!({
+            "room_id": "room-1",
+            "name": "Team room",
+            "members": [
+                {"member_id": "team", "profile": "team", "handle": "team", "display_name": "Team", "target": {"kind": "local", "profile": "team"}},
+                {"member_id": "ops", "profile": "ops", "handle": "ops", "display_name": "Ops", "target": {"kind": "local", "profile": "ops"}}
+            ],
+            "authority_gateway_id": "install:test",
+            "authority_epoch": 1,
+            "revision": 3,
+            "updated_at": 100.0,
+            "latest_seq": 2
+        });
+        let initial_context = json!({
+            "purpose": "P",
+            "notes": "",
+            "routing": "everyone",
+            "lead_member_id": "team"
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            handshake(&mut ws).await;
+            let mut mock = MockRoom {
+                room: initial_room,
+                context: initial_context,
+            };
+
+            // 1. Membership update: busy refusal keeps the dialog, retry reuses event_id and
+            // expected_revision, success returns the new roster/revision.
+            let first_update = next_primary(&mut ws, &mock, "groups.members.update").await;
+            assert_eq!(first_update["params"]["profile"], "team");
+            assert_eq!(first_update["params"]["room_id"], "room-1");
+            assert_eq!(first_update["params"]["expected_revision"], 3);
+            assert!(
+                first_update["params"]["event_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty())
+            );
+            let requested_members = first_update["params"]["members"].as_array().unwrap();
+            assert_eq!(requested_members.len(), 3);
+            assert_eq!(requested_members[0]["member_id"], "team");
+            assert_eq!(requested_members[1]["member_id"], "ops");
+            assert_eq!(requested_members[2]["member_id"], "other");
+            assert_eq!(requested_members[2]["profile"], "other");
+            assert_eq!(requested_members[2]["handle"], "other");
+            assert_eq!(
+                requested_members[2]["target"],
+                json!({"kind": "local", "profile": "other"})
+            );
+            send_json(
+                &mut ws,
+                json!({
+                    "jsonrpc":"2.0","id":first_update["id"],
+                    "error":{
+                        "code":4001,
+                        "message":"room_membership_busy",
+                        "data":{
+                            "reason":"room_membership_busy",
+                            "detail":"roster changed token=secret123"
+                        }
+                    }
+                }),
+            )
+            .await;
+            let retried_update = next_primary(&mut ws, &mock, "groups.members.update").await;
+            assert_eq!(
+                retried_update["params"], first_update["params"],
+                "retry must reuse the stable event_id and expected_revision"
+            );
+            mock.room["members"] = first_update["params"]["members"].clone();
+            mock.room["revision"] = json!(4);
+            send_json(
+                &mut ws,
+                json!({
+                    "jsonrpc":"2.0","id":retried_update["id"],
+                    "result":{"room": mock.room}
+                }),
+            )
+            .await;
+
+            // 2. Settings: error keeps the draft; retry resends identical context and succeeds.
+            let first_context = next_primary(&mut ws, &mock, "groups.context").await;
+            assert_eq!(first_context["params"]["profile"], "team");
+            assert_eq!(first_context["params"]["room_id"], "room-1");
+            assert_eq!(first_context["params"]["purpose"], "Ship notes");
+            assert_eq!(first_context["params"]["notes"], "Shared checklist");
+            assert_eq!(first_context["params"]["routing"], "lead");
+            assert_eq!(first_context["params"]["lead_member_id"], "other");
+            assert!(
+                first_context["params"]["event_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty())
+            );
+            send_json(
+                &mut ws,
+                json!({
+                    "jsonrpc":"2.0","id":first_context["id"],
+                    "error":{
+                        "code":4001,
+                        "message":"invalid_params",
+                        "data":{"reason":"invalid_params","detail":"notes rejected"}
+                    }
+                }),
+            )
+            .await;
+            let retried_context = next_primary(&mut ws, &mock, "groups.context").await;
+            assert_eq!(
+                retried_context["params"], first_context["params"],
+                "settings retry must reuse event_id"
+            );
+            mock.context = json!({
+                "purpose": first_context["params"]["purpose"],
+                "notes": first_context["params"]["notes"],
+                "routing": first_context["params"]["routing"],
+                "lead_member_id": first_context["params"]["lead_member_id"]
+            });
+            mock.room["revision"] = json!(5);
+            send_json(
+                &mut ws,
+                json!({
+                    "jsonrpc":"2.0","id":retried_context["id"],
+                    "result":{"context": mock.context}
+                }),
+            )
+            .await;
+
+            // 3. Rename: error keeps the draft and room name; retried name succeeds.
+            let first_rename = next_primary(&mut ws, &mock, "groups.rename").await;
+            assert_eq!(first_rename["params"]["profile"], "team");
+            assert_eq!(first_rename["params"]["room_id"], "room-1");
+            assert_eq!(first_rename["params"]["name"], "Renamed room");
+            assert!(
+                first_rename["params"]["event_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty())
+            );
+            send_json(
+                &mut ws,
+                json!({
+                    "jsonrpc":"2.0","id":first_rename["id"],
+                    "error":{
+                        "code":4001,
+                        "message":"invalid_params",
+                        "data":{"reason":"invalid_params","detail":"name refused"}
+                    }
+                }),
+            )
+            .await;
+            let retried_rename = next_primary(&mut ws, &mock, "groups.rename").await;
+            assert_eq!(
+                retried_rename["params"], first_rename["params"],
+                "rename retry must reuse event_id"
+            );
+            mock.room["name"] = json!("Renamed room");
+            mock.room["revision"] = json!(6);
+            send_json(
+                &mut ws,
+                json!({
+                    "jsonrpc":"2.0","id":retried_rename["id"],
+                    "result":{"room": mock.room}
+                }),
+            )
+            .await;
+
+            // 4. Disband: typed refusal then mismatched tombstone both keep the room; retries
+            // reuse cancel_id; only the matching tombstone closes it.
+            let first_disband = next_primary(&mut ws, &mock, "groups.disband").await;
+            assert_eq!(first_disband["params"]["profile"], "team");
+            assert_eq!(first_disband["params"]["room_id"], "room-1");
+            let cancel_id = first_disband["params"]["cancel_id"]
+                .as_str()
+                .expect("cancel_id")
+                .to_owned();
+            assert!(!cancel_id.is_empty());
+            send_json(
+                &mut ws,
+                json!({
+                    "jsonrpc":"2.0","id":first_disband["id"],
+                    "error":{
+                        "code":4001,
+                        "message":"room_stop_pending",
+                        "data":{"reason":"room_stop_pending"}
+                    }
+                }),
+            )
+            .await;
+            let second_disband = next_primary(&mut ws, &mock, "groups.disband").await;
+            assert_eq!(second_disband["params"]["cancel_id"], cancel_id);
+            send_json(
+                &mut ws,
+                json!({
+                    "jsonrpc":"2.0","id":second_disband["id"],
+                    "result":{"tombstone":{"room_id":"room-2","disbanded_at":120.0}}
+                }),
+            )
+            .await;
+            let third_disband = next_primary(&mut ws, &mock, "groups.disband").await;
+            assert_eq!(third_disband["params"]["cancel_id"], cancel_id);
+            send_json(
+                &mut ws,
+                json!({
+                    "jsonrpc":"2.0","id":third_disband["id"],
+                    "result":{"tombstone":{
+                        "room_id":"room-1",
+                        "disbanded_at":121.5,
+                        "idempotent":false
+                    }}
+                }),
+            )
+            .await;
+            mock.room = Value::Null;
+
+            // Confirm the post-disband list refresh sees no room.
+            let list = next_json(&mut ws).await;
+            assert_eq!(list["method"], "groups.list");
+            send_json(
+                &mut ws,
+                json!({"jsonrpc":"2.0","id":list["id"],"result":{"rooms":[]}}),
+            )
+            .await;
+        });
+
+        async fn connect_mock(addr: std::net::SocketAddr) -> hermes_protocol::Connection {
+            tokio::task::spawn_blocking(move || {
+                let target =
+                    hermes_protocol::resolve_remote(&format!("ws://{addr}"), None).unwrap();
+                GatewayClient::connect(target, ClientIdentity::default()).unwrap()
+            })
+            .await
+            .unwrap()
+        }
+
+        let team = group_room_test_member("team", "team", "team", "Team", false);
+        let ops = group_room_test_member("ops", "ops", "ops", "Ops", false);
+        let conn = connect_mock(addr).await;
+        let mut state = group_manage_rpc_state(
+            vec![team.clone(), ops.clone()],
+            Some(GroupContext {
+                purpose: "P".to_owned(),
+                notes: String::new(),
+                routing: GroupRouting::Everyone,
+                lead_member_id: "team".to_owned(),
+            }),
+            None,
+            Some(vec!["everyone", "lead", "auto"]),
+            None,
+            Some(vec!["team", "ops", "other"]),
+        );
+        state.group_room_owners.push(GroupRoomOwnerRecord {
+            connection_id: "conn-team".to_owned(),
+            profile: "team".to_owned(),
+            room_id: "room-1".to_owned(),
+            name: "Team room".to_owned(),
+        });
+        state.client = Some(conn.client.clone());
+        let (mut rt, handle) = super::tests::state_headless_runtime(state);
+        rt.frame(0.0);
+
+        // Members: busy refusal displays safe detail and retry uses the same payload.
+        act(&mut rt, &handle, |s| {
+            assert!(s.open_group_members_dialog());
+            s.toggle_group_members_profile("other");
+        });
+        assert_eq!(
+            rt.state.group_members_selected(),
+            ["team".to_owned(), "ops".to_owned(), "other".to_owned()]
+        );
+        act(&mut rt, &handle, State::submit_group_members);
+        wait_for(&mut rt, "members refusal", |s| {
+            s.group_members_dialog
+                .as_ref()
+                .is_some_and(|d| !d.busy && d.error.is_some())
+        });
+        let error = rt
+            .state
+            .group_members_dialog
+            .as_ref()
+            .unwrap()
+            .error
+            .clone()
+            .unwrap_or_default();
+        assert!(error.contains("roster changed"), "{error}");
+        assert!(!error.contains("secret123"), "{error}");
+        act(&mut rt, &handle, State::submit_group_members);
+        wait_for(&mut rt, "members saved", |s| {
+            s.group_members_dialog.is_none()
+                && s.group_room_notice.as_deref() == Some("Room members updated.")
+        });
+        let room = rt.state.selected_group_room_room_current().unwrap();
+        assert_eq!(room.revision, 4);
+        assert_eq!(room.members.len(), 3);
+        assert!(
+            room.members
+                .iter()
+                .any(|member| member.member_id == "other")
+        );
+        assert_eq!(rt.state.group_room_owners.len(), 1);
+
+        // Settings: error keeps the draft and retry saves the same context.
+        act(&mut rt, &handle, |s| {
+            assert!(s.open_group_settings_dialog());
+            s.group_settings_dialog.as_mut().unwrap().purpose = TextEdit::new("Ship notes");
+            s.group_settings_dialog.as_mut().unwrap().notes = TextEdit::new("Shared checklist");
+            s.set_group_settings_routing(GroupRouting::Lead);
+            s.set_group_settings_lead("other");
+        });
+        act(&mut rt, &handle, State::submit_group_settings);
+        wait_for(&mut rt, "settings refusal", |s| {
+            s.group_settings_dialog
+                .as_ref()
+                .is_some_and(|d| !d.busy && d.error.is_some())
+        });
+        let dialog = rt.state.group_settings_dialog.as_ref().unwrap();
+        assert!(
+            dialog
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("notes rejected")
+        );
+        assert_eq!(dialog.notes.text, "Shared checklist");
+        assert_eq!(dialog.purpose.text, "Ship notes");
+        act(&mut rt, &handle, State::submit_group_settings);
+        wait_for(&mut rt, "settings saved", |s| {
+            s.group_settings_dialog.is_none()
+                && s.group_room_notice.as_deref() == Some("Room settings saved.")
+        });
+        let context = rt
+            .state
+            .active_group_room_feed()
+            .unwrap()
+            .snapshot
+            .unwrap()
+            .context
+            .unwrap();
+        assert_eq!(context.purpose, "Ship notes");
+        assert_eq!(context.notes, "Shared checklist");
+        assert_eq!(context.routing, GroupRouting::Lead);
+        assert_eq!(context.lead_member_id, "other");
+
+        // Rename: error keeps the draft/name; retry updates the room.
+        act(&mut rt, &handle, |s| {
+            assert!(s.open_group_rename_dialog());
+            s.group_rename_dialog.as_mut().unwrap().name = TextEdit::new("  Renamed room  ");
+        });
+        act(&mut rt, &handle, State::submit_group_rename);
+        wait_for(&mut rt, "rename refusal", |s| {
+            s.group_rename_dialog
+                .as_ref()
+                .is_some_and(|d| !d.busy && d.error.is_some())
+        });
+        assert!(
+            rt.state
+                .group_rename_dialog
+                .as_ref()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("name refused")
+        );
+        assert_eq!(
+            rt.state.group_rename_dialog.as_ref().unwrap().name.text,
+            "  Renamed room  "
+        );
+        assert_eq!(
+            rt.state.selected_group_room_room_current().unwrap().name,
+            "Team room"
+        );
+        act(&mut rt, &handle, State::submit_group_rename);
+        wait_for(&mut rt, "rename saved", |s| {
+            s.group_rename_dialog.is_none()
+                && s.group_room_notice.as_deref() == Some("Group chat renamed.")
+        });
+        assert_eq!(
+            rt.state.selected_group_room_room_current().unwrap().name,
+            "Renamed room"
+        );
+
+        // Disband: typed refusal and mismatched tombstone keep room/owner; retry with matching
+        // tombstone closes the workspace and drops the owner record.
+        act(&mut rt, &handle, |s| {
+            assert!(s.open_group_disband_dialog());
+        });
+        act(&mut rt, &handle, State::confirm_group_disband);
+        wait_for(&mut rt, "disband stop pending", |s| {
+            s.group_disband_dialog
+                .as_ref()
+                .is_some_and(|d| !d.busy && d.error.is_some())
+        });
+        let error = rt
+            .state
+            .group_disband_dialog
+            .as_ref()
+            .unwrap()
+            .error
+            .clone()
+            .unwrap_or_default();
+        assert!(error.contains("Retry or Discard"), "{error}");
+        assert!(!error.contains("Work was stopped"), "{error}");
+        assert!(rt.state.selected_group_room.is_some());
+        assert_eq!(rt.state.group_room_owners.len(), 1);
+
+        act(&mut rt, &handle, State::confirm_group_disband);
+        wait_for(&mut rt, "mismatched tombstone", |s| {
+            s.group_disband_dialog.as_ref().is_some_and(|d| {
+                !d.busy
+                    && d.error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("different room"))
+            })
+        });
+        assert!(rt.state.selected_group_room.is_some());
+        assert_eq!(rt.state.group_room_owners.len(), 1);
+
+        act(&mut rt, &handle, State::confirm_group_disband);
+        wait_for(&mut rt, "disbanded", |s| {
+            s.group_disband_dialog.is_none()
+                && s.selected_group_room.is_none()
+                && s.group_room_notice.as_deref() == Some("The group chat was disbanded.")
+                && s.group_rooms.values().all(|list| !list.loading)
+        });
+        assert!(rt.state.group_room_owners.is_empty());
+        assert!(
+            rt.state
+                .group_room_tombstones
+                .iter()
+                .any(|binding| binding.room_id == "room-1")
+        );
+        assert!(
+            rt.state
+                .active_group_rooms_state()
+                .unwrap()
+                .rooms
+                .iter()
+                .all(|room| room.room_id != "room-1")
+        );
+        drop(rt);
+        drop(handle);
+        drop(conn);
+        server.await.expect("mock gateway task");
     }
 }

@@ -401,6 +401,9 @@ fn main() {
             ("groups-sidebar", |s| {
                 *s = State::demo_scene("groups-sidebar")
             }),
+            ("group-room-settings", |s| {
+                *s = State::demo_scene("group-room-settings")
+            }),
             ("groups-sidebar-empty", |s| {
                 *s = State::demo_scene("groups-sidebar-empty")
             }),

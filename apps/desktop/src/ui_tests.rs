@@ -597,6 +597,322 @@ fn prompt_suggestion_renders_in_themes_narrow_windows_and_scene() {
 }
 
 #[test]
+fn group_room_settings_dialog_edits_routing_lead_notes_and_errors() {
+    let mut rt = runtime(State::demo_scene("group-room-settings"), true);
+    for key in [
+        "group-settings-dialog",
+        "group-settings-purpose",
+        "group-settings-notes",
+        "group-settings-notes-bytes",
+        "group-settings-routing-everyone",
+        "group-settings-routing-lead",
+        "group-settings-routing-auto",
+        "group-settings-lead-hermes",
+        "group-settings-lead-reviewer",
+        "group-settings-target",
+        "group-settings-save",
+        "group-settings-cancel",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    assert_eq!(
+        element_text(&rt, "group-settings-target"),
+        "room:demo-release@default"
+    );
+    assert!(element_text(&rt, "group-settings-purpose").contains("Release reviews"));
+    assert_eq!(element_text(&rt, "group-settings-notes-bytes"), "0 / 4096");
+
+    click(&mut rt, "group-settings-routing-lead");
+    click(&mut rt, "group-settings-lead-reviewer");
+    assert_eq!(
+        rt.state.group_settings_routing(),
+        Some(hermes_protocol::GroupRouting::Lead)
+    );
+    assert_eq!(rt.state.group_settings_lead_member_id(), Some("reviewer"));
+    click(&mut rt, "group-settings-notes");
+    rt.key(KeyEvent {
+        key: Key::Text("Shared checklist".to_owned()),
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.group_settings_dialog.as_ref().unwrap().notes.text,
+        "Shared checklist"
+    );
+
+    // Over-limit UTF-8 notes show the live byte counter and block saving.
+    rt.update(|state, tx| {
+        state.group_settings_dialog.as_mut().unwrap().notes = rune::TextEdit::new("ą".repeat(2049));
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        element_text(&rt, "group-settings-notes-bytes"),
+        "4098 / 4096"
+    );
+    assert!(element_disabled(&rt, "group-settings-save"));
+    assert!(element_text(&rt, "group-settings-error").contains("4096"));
+    rt.update(|state, tx| {
+        state.group_settings_dialog.as_mut().unwrap().notes =
+            rune::TextEdit::new("Shared checklist");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!element_disabled(&rt, "group-settings-save"));
+
+    click(&mut rt, "group-settings-save");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.group_settings_dialog.is_none());
+    assert!(element_text(&rt, "group-room-notice").contains("Room settings saved."));
+    let feed = rt.state.active_group_room_feed().unwrap();
+    let context = feed.snapshot.as_ref().unwrap().context.clone().unwrap();
+    assert_eq!(context.notes, "Shared checklist");
+    assert_eq!(context.routing, hermes_protocol::GroupRouting::Lead);
+    assert_eq!(context.lead_member_id, "reviewer");
+    assert!(
+        feed.events
+            .iter()
+            .any(|event| event.kind == "room.context_changed")
+    );
+
+    // Reopening reads the saved draft back; backend errors stay visible beside it.
+    click(&mut rt, "group-room-action-settings");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.group_settings_dialog.as_ref().unwrap().notes.text,
+        "Shared checklist"
+    );
+    assert_eq!(
+        rt.state.group_settings_routing(),
+        Some(hermes_protocol::GroupRouting::Lead)
+    );
+    assert_eq!(rt.state.group_settings_lead_member_id(), Some("reviewer"));
+    rt.update(|state, tx| {
+        state.group_settings_dialog.as_mut().unwrap().error =
+            Some("Gateway refused to save room settings.".to_owned());
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(element_text(&rt, "group-settings-error").contains("Gateway refused"));
+
+    // The same dialog renders in the light palette.
+    let mut light = State::demo_scene("group-room-settings");
+    light.appearance = Some(false);
+    let rt = runtime(light, false);
+    assert!(rt.find("group-settings-dialog").is_some());
+    assert!(rt.find("group-settings-routing-lead").is_some());
+}
+
+#[test]
+fn group_room_members_dialog_locks_busy_work_and_saves_roster() {
+    let rt = runtime(State::demo_scene("group-room"), true);
+    assert!(element_disabled(&rt, "group-room-action-members"));
+    assert!(element_text(&rt, "group-room-members-blocked").contains("active group work"));
+
+    // An idle room opens with its saved local roster and seatable candidates.
+    let mut state = State::demo_scene("group-room-empty");
+    state.seed_group_capabilities_status_for_test(crate::state::GroupCapabilitiesStatus::Ready(
+        hermes_protocol::assess_group_capabilities(&serde_json::json!({
+            "protocol_version": 2,
+            "driver": true,
+            "persistent_process": true,
+            "authority_gateway_id": "install:demo",
+            "features": ["room_identity", "monotonic_log", "replayable_disband"],
+            "methods": [
+                "groups.capabilities", "groups.list", "groups.state", "groups.log",
+                "groups.create", "groups.rename", "groups.members.update", "groups.context",
+                "groups.disband", "groups.send", "groups.stop", "groups.continue",
+                "groups.retry", "groups.discard", "groups.approve",
+                "groups.attachment.upload", "groups.attachment.download",
+                "groups.peer.register", "groups.peer.invite", "groups.peer.revoke"
+            ],
+            "max_log_limit": 500,
+            "seatable_profiles": ["default", "research", "programmer"]
+        })),
+    ));
+    let mut rt = runtime(state, true);
+    assert!(!element_disabled(&rt, "group-room-action-members"));
+    click(&mut rt, "group-room-action-members");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("group-members-dialog").is_some());
+    for key in [
+        "group-members-search",
+        "group-members-option-default",
+        "group-members-option-research",
+        "group-members-option-programmer",
+        "group-members-count",
+        "group-members-save",
+        "group-members-cancel",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+
+    // Removing the current lead is blocked in the dialog with the explanatory error.
+    rt.update(|state, tx| {
+        state.group_members_dialog.as_mut().unwrap().lead_member_id = "hermes".to_owned();
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "group-members-option-default");
+    assert_eq!(
+        rt.state.group_members_selected(),
+        ["default".to_owned(), "research".to_owned()]
+    );
+    assert!(element_text(&rt, "group-members-error").contains("lead in Settings"));
+
+    // One member is invalid; two members are valid and save updates header/list/notice.
+    click(&mut rt, "group-members-option-research");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.group_members_selected(), ["default".to_owned()]);
+    assert!(element_text(&rt, "group-members-error").contains("at least 2"));
+    assert!(element_disabled(&rt, "group-members-save"));
+    click(&mut rt, "group-members-option-programmer");
+    rt.frame(1.0 / 60.0);
+    assert_eq!(
+        rt.state.group_members_selected(),
+        ["default".to_owned(), "programmer".to_owned()]
+    );
+    assert!(!element_disabled(&rt, "group-members-save"));
+    click(&mut rt, "group-members-save");
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.group_members_dialog.is_none());
+    assert!(element_text(&rt, "group-room-notice").contains("Room members updated."));
+    assert!(rt.find("group-member-hermes").is_some());
+    assert!(rt.find("group-member-programmer").is_some());
+    assert!(rt.find("group-member-scout").is_none());
+    let feed = rt.state.active_group_room_feed().unwrap();
+    assert!(
+        feed.events
+            .iter()
+            .any(|event| event.kind == "room.members_changed")
+    );
+}
+
+#[test]
+fn group_room_older_gateway_after_membership_edit_shows_history_only_notice() {
+    let mut state = State::demo_scene("group-room");
+    state.seed_group_capabilities_status_for_test(crate::state::GroupCapabilitiesStatus::Ready(
+        hermes_protocol::assess_group_capabilities(&serde_json::json!({
+            "protocol_version": 2,
+            "driver": true,
+            "persistent_process": true,
+            "authority_gateway_id": "install:demo",
+            "features": ["room_identity", "monotonic_log", "replayable_disband"],
+            "methods": [
+                "groups.capabilities", "groups.list", "groups.state", "groups.log",
+                "groups.create", "groups.rename", "groups.context", "groups.disband",
+                "groups.send", "groups.stop", "groups.continue", "groups.retry",
+                "groups.discard", "groups.approve"
+            ],
+            "max_log_limit": 500,
+            "seatable_profiles": ["default", "research"]
+        })),
+    ));
+    let mut rt = runtime(state, true);
+    let notice = element_text(&rt, "group-room-membership-history-only");
+    assert!(notice.contains("newer gateway"), "{notice}");
+    assert!(notice.contains("saved history"), "{notice}");
+    assert!(notice.contains("cannot run more turns"), "{notice}");
+    assert!(rt.find("group-room-action-members").is_none());
+    rt.update(|state, tx| {
+        state.group_composer_draft = rune::TextEdit::new("Can this run?");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(element_disabled(&rt, "group-composer-send"));
+
+    // A supported gateway clears the notice and allows sending again.
+    rt.update(|state, tx| {
+        state.seed_group_capabilities_status_for_test(
+            crate::state::GroupCapabilitiesStatus::Ready(
+                hermes_protocol::assess_group_capabilities(&serde_json::json!({
+                    "protocol_version": 2,
+                    "driver": true,
+                    "persistent_process": true,
+                    "authority_gateway_id": "install:demo",
+                    "features": ["room_identity", "monotonic_log", "replayable_disband"],
+                    "methods": [
+                        "groups.capabilities", "groups.list", "groups.state", "groups.log",
+                        "groups.create", "groups.rename", "groups.members.update",
+                        "groups.context", "groups.disband", "groups.send", "groups.stop",
+                        "groups.continue", "groups.retry", "groups.discard", "groups.approve"
+                    ],
+                    "max_log_limit": 500,
+                    "seatable_profiles": ["default", "research"]
+                })),
+            ),
+        );
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("group-room-membership-history-only").is_none());
+    assert!(rt.find("group-room-action-members").is_some());
+    assert!(!element_disabled(&rt, "group-composer-send"));
+}
+
+#[test]
+fn group_room_rename_and_disband_dialogs_update_or_keep_the_room() {
+    let mut rt = runtime(State::demo_scene("group-room-empty"), true);
+    assert_eq!(element_text(&rt, "group-room-title"), "Research sync");
+    click(&mut rt, "group-room-action-rename");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("group-rename-dialog").is_some());
+    assert_eq!(element_text(&rt, "group-rename-name"), "Research sync");
+
+    // Empty names keep the dialog open with an inline error and disabled save.
+    rt.update(|state, tx| {
+        state.group_rename_dialog.as_mut().unwrap().name = rune::TextEdit::new("   ");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(element_text(&rt, "group-rename-error").contains("Enter a group name"));
+    assert!(element_disabled(&rt, "group-rename-save"));
+    click(&mut rt, "group-rename-backdrop");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.group_rename_dialog.is_none());
+
+    // A valid rename closes the dialog and updates the header/notice.
+    click(&mut rt, "group-room-action-rename");
+    rt.frame(1.0 / 60.0);
+    rt.update(|state, tx| {
+        state.group_rename_dialog.as_mut().unwrap().name = rune::TextEdit::new("  Renamed sync  ");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "group-rename-save");
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.group_rename_dialog.is_none());
+    assert_eq!(element_text(&rt, "group-room-title"), "Renamed sync");
+    assert!(element_text(&rt, "group-room-notice").contains("Group chat renamed."));
+
+    // Disband confirmation shows errors without closing; a matching tombstone closes the room.
+    click(&mut rt, "group-room-action-disband");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("group-disband-dialog").is_some());
+    rt.update(|state, tx| {
+        state.group_disband_dialog.as_mut().unwrap().error =
+            Some("The gateway refused to disband the group chat.".to_owned());
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(element_text(&rt, "group-disband-error").contains("refused"));
+    assert!(rt.state.selected_group_room.is_some());
+    rt.update(|state, tx| {
+        state.group_disband_dialog.as_mut().unwrap().error = None;
+        tx.instant();
+    });
+    click(&mut rt, "group-disband-confirm");
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.group_disband_dialog.is_none());
+    assert!(rt.state.selected_group_room.is_none());
+    assert!(element_text(&rt, "groups-panel-notice").contains("disbanded"));
+    assert!(rt.find("group-room-title").is_none());
+}
+
+#[test]
 fn history_ghost_paints_and_accepts_only_unmodified_tab_right_end() {
     for key in [Key::Tab, Key::Right, Key::End] {
         let mut rt = autopredict_runtime(true);
