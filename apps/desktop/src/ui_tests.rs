@@ -13027,3 +13027,56 @@ fn terminal_ended_scene_reports_the_shell_exit() {
     assert!(rt.find(&format!("terminal-status-{id}")).is_some());
     assert!(rt.find(&format!("terminal-stop-{id}")).is_none());
 }
+
+#[test]
+fn terminal_screen_takes_keyboard_focus_on_press_and_the_composer_takes_it_back() {
+    let state = State::demo_scene("terminal-open");
+    let id = terminal_tab_id(&state);
+    let mut rt = runtime(state, true);
+    let screen = format!("terminal-screen-{id}");
+    assert_ne!(
+        rt.presented_focus_key(),
+        Some(screen.as_str()),
+        "the screen does not take focus by itself"
+    );
+    click(&mut rt, &screen);
+    assert_eq!(rt.presented_focus_key(), Some(screen.as_str()));
+    click(&mut rt, "composer");
+    assert_eq!(
+        rt.presented_focus_key(),
+        Some("composer"),
+        "typing in the chat goes to the composer, not the shell"
+    );
+}
+
+#[test]
+fn terminal_copy_screen_puts_the_visible_text_on_the_clipboard() {
+    let state = State::demo_scene("terminal-open");
+    let id = terminal_tab_id(&state);
+    let mut rt = runtime(state, true);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    click(&mut rt, &format!("terminal-copy-{id}"));
+    rt.frame(1.0 / 60.0);
+    let copied = clipboard
+        .text()
+        .map(|text| text.to_string())
+        .unwrap_or_default();
+    assert!(copied.contains("demo@gateway"), "{copied:?}");
+    assert!(copied.contains("error: nothing to do"), "{copied:?}");
+}
+
+#[test]
+fn terminal_screen_and_status_have_accessible_labels() {
+    let state = State::demo_scene("terminal-open");
+    let id = terminal_tab_id(&state);
+    let rt = runtime(state, true);
+    assert!(rt.find(&format!("terminal-screen-{id}")).is_some());
+    let elements = rt.elements();
+    assert!(
+        elements
+            .iter()
+            .any(|element| element.label.as_deref() == Some("Terminal screen")),
+        "the screen is announced as a terminal"
+    );
+}

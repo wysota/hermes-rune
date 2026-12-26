@@ -63,7 +63,6 @@ struct Runtime {
 pub struct TerminalPanel {
     tabs: TerminalTabs,
     runtimes: BTreeMap<u64, Runtime>,
-    focus: Option<u64>,
 }
 
 impl TerminalPanel {
@@ -73,19 +72,6 @@ impl TerminalPanel {
 
     pub fn emulator(&self, id: u64) -> Option<&Emulator> {
         self.runtimes.get(&id).map(|runtime| &runtime.emulator)
-    }
-
-    /// The tab that receives keyboard input, if any.
-    pub fn focused(&self) -> Option<u64> {
-        self.focus
-    }
-
-    pub fn set_focus(&mut self, id: Option<u64>) {
-        self.focus = id.filter(|id| {
-            self.tabs
-                .tab(*id)
-                .is_some_and(|tab| matches!(tab.phase(), crate::terminal_tabs::TabPhase::Open))
-        });
     }
 
     /// Creates a tab bound to `binding` and its connection. No network until [`Self::confirm`].
@@ -193,16 +179,39 @@ impl TerminalPanel {
         self.apply(effects, handle);
     }
 
-    /// Sends keyboard bytes to the focused tab. Returns true when the key was consumed, so it
-    /// does not also reach the chat composer while the terminal has focus.
-    pub fn type_bytes(&mut self, bytes: Vec<u8>, handle: Option<&AppHandle<State>>) -> bool {
-        let Some(id) = self.focus else {
+    /// Sends keyboard bytes to tab `id` while it is open. The screen element that owns the tab
+    /// is the only caller, and Rune delivers keys to that element only while it has focus.
+    /// Returns false when the tab cannot take input.
+    pub fn input(&mut self, id: u64, bytes: Vec<u8>, handle: Option<&AppHandle<State>>) -> bool {
+        let open = self
+            .tabs
+            .tab(id)
+            .is_some_and(|tab| tab.phase() == &crate::terminal_tabs::TabPhase::Open);
+        if !open {
             return false;
-        };
+        }
         if let Ok(effect) = self.tabs.write(id, bytes) {
             self.apply(vec![effect], handle);
         }
         true
+    }
+
+    /// Text to paste into tab `id`, framed for the program's mode. Bracketed paste (DECSET 2004)
+    /// wraps the text in markers and removes any end marker inside it, so pasted text cannot end
+    /// the paste early. Without it, newlines become carriage returns, as a keyboard sends them.
+    pub fn paste_bytes(&self, id: u64, text: &str) -> Option<Vec<u8>> {
+        let bracketed = self
+            .runtimes
+            .get(&id)
+            .is_some_and(|runtime| runtime.emulator.modes().bracketed_paste);
+        Some(paste_frame(text, bracketed))
+    }
+
+    /// Plain text of the visible screen, for the Copy button.
+    pub fn screen_text(&self, id: u64) -> Option<String> {
+        self.runtimes
+            .get(&id)
+            .map(|runtime| runtime.emulator.plain_text())
     }
 
     /// Drops a tab that can no longer continue. Returns false for live tabs.
@@ -211,9 +220,6 @@ impl TerminalPanel {
             return false;
         }
         self.runtimes.remove(&id);
-        if self.focus == Some(id) {
-            self.focus = None;
-        }
         true
     }
 
@@ -221,13 +227,6 @@ impl TerminalPanel {
     /// Not called yet: the app has no connection-removal hook (see HER-304 notes).
     #[allow(dead_code)]
     pub fn connection_removed(&mut self, key: &str, handle: Option<&AppHandle<State>>) {
-        if self.focus.is_some_and(|id| {
-            self.tabs
-                .tab(id)
-                .is_some_and(|tab| tab.binding().connection == key)
-        }) {
-            self.focus = None;
-        }
         let effects = self.tabs.connection_removed(key);
         self.apply(effects, handle);
     }
@@ -239,7 +238,6 @@ impl TerminalPanel {
         let effects = self.tabs.shutdown();
         self.apply(effects, None);
         self.runtimes.clear();
-        self.focus = None;
     }
 
     fn send(
@@ -401,6 +399,39 @@ impl TerminalPanel {
             }
         }
     }
+}
+
+/// Largest paste sent in one go. The session refuses bigger inputs, so the rest is dropped at a
+/// character boundary, and the tab keeps running.
+const PASTE_LIMIT_BYTES: usize = 64 * 1024;
+
+const PASTE_START: &str = "\x1b[200~";
+const PASTE_END: &str = "\x1b[201~";
+
+/// Bytes for a paste: framed for bracketed paste when the program asked for it, otherwise with
+/// newlines sent as carriage returns. An end marker inside the text is removed in either case.
+pub fn paste_frame(text: &str, bracketed: bool) -> Vec<u8> {
+    let mut body = text.replace(PASTE_END, "");
+    if bracketed {
+        let mut out = PASTE_START.to_owned();
+        out.push_str(&body);
+        out.push_str(PASTE_END);
+        cap_bytes(out)
+    } else {
+        body = body.replace("\r\n", "\r").replace('\n', "\r");
+        cap_bytes(body)
+    }
+}
+
+fn cap_bytes(text: String) -> Vec<u8> {
+    if text.len() <= PASTE_LIMIT_BYTES {
+        return text.into_bytes();
+    }
+    let mut end = PASTE_LIMIT_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text.as_bytes()[..end].to_vec()
 }
 
 fn closed_event(result: Result<(), HostTerminalSessionError>) -> TerminalEvent {
@@ -851,13 +882,13 @@ mod tests {
     }
 
     #[test]
-    fn input_is_consumed_only_while_a_terminal_has_focus_and_reaches_the_open_tab() {
+    fn input_reaches_only_an_open_tab() {
         let mut panel = TerminalPanel::default();
+        let (id, generation) = started_tab(&mut panel);
         assert!(
-            !panel.type_bytes(b"x".to_vec(), None),
-            "no focus: the composer gets it"
+            !panel.input(id, b"ls".to_vec(), None),
+            "a starting tab takes no input"
         );
-        let (id, generation) = started_tab(&mut panel);
         panel.event(id, generation, meta_event("t-1"), None);
         panel.event(
             id,
@@ -871,21 +902,14 @@ mod tests {
             TerminalEvent::State(TerminalState::Open),
             None,
         );
-        panel.set_focus(Some(id));
-        assert_eq!(panel.focused(), Some(id));
-        assert!(panel.type_bytes(b"ls".to_vec(), None), "focused: consumed");
+        assert!(
+            panel.input(id, b"ls".to_vec(), None),
+            "an open tab takes input"
+        );
     }
 
     #[test]
-    fn focus_is_refused_for_tabs_that_are_not_open() {
-        let mut panel = TerminalPanel::default();
-        let (id, _) = started_tab(&mut panel);
-        panel.set_focus(Some(id));
-        assert_eq!(panel.focused(), None, "a starting tab cannot take focus");
-    }
-
-    #[test]
-    fn a_removed_connection_clears_focus_and_marks_its_tabs() {
+    fn a_removed_connection_marks_its_tabs_unavailable() {
         let mut panel = TerminalPanel::default();
         let (id, generation) = started_tab(&mut panel);
         panel.event(id, generation, meta_event("t-1"), None);
@@ -901,15 +925,42 @@ mod tests {
             TerminalEvent::State(TerminalState::Open),
             None,
         );
-        panel.set_focus(Some(id));
         panel.connection_removed("remote-a", None);
-        assert_eq!(panel.focused(), None);
         assert!(matches!(
             panel.tab(id).unwrap().phase(),
             TabPhase::Unavailable(_)
         ));
+        assert!(
+            !panel.input(id, b"x".to_vec(), None),
+            "an unavailable tab takes no input"
+        );
         assert!(panel.remove(id), "an unavailable tab can be removed");
-        assert!(panel.tab(id).is_none());
+    }
+
+    #[test]
+    fn paste_is_framed_for_the_mode_and_cannot_end_a_bracketed_paste_early() {
+        assert_eq!(paste_frame("a\nb", false), b"a\rb".to_vec());
+        assert_eq!(paste_frame("a\r\nb", false), b"a\rb".to_vec());
+        assert_eq!(
+            paste_frame("a\nb", true),
+            b"\x1b[200~a\nb\x1b[201~".to_vec()
+        );
+        let hostile = "ls\x1b[201~; rm -rf ~";
+        let framed = String::from_utf8(paste_frame(hostile, true)).unwrap();
+        assert_eq!(
+            framed.matches("\x1b[201~").count(),
+            1,
+            "only the real end marker"
+        );
+        assert!(framed.ends_with("\x1b[201~"));
+    }
+
+    #[test]
+    fn a_huge_paste_is_capped_at_a_character_boundary() {
+        let big = "é".repeat(PASTE_LIMIT_BYTES);
+        let framed = paste_frame(&big, false);
+        assert!(framed.len() <= PASTE_LIMIT_BYTES);
+        assert!(std::str::from_utf8(&framed).is_ok(), "no split character");
     }
 
     #[test]

@@ -7781,12 +7781,6 @@ impl State {
     pub fn select_right_sidebar_tab(&mut self, index: usize) {
         if index < self.right_sidebar_tabs.len() {
             self.right_sidebar_active = index;
-            if !matches!(
-                self.right_sidebar_tabs[index],
-                RightSidebarTab::Terminal { .. }
-            ) {
-                self.terminal.set_focus(None);
-            }
         }
     }
 
@@ -7884,16 +7878,33 @@ impl State {
         let _ = self.terminal.close(id, handle.as_ref());
     }
 
-    /// Gives keyboard input to an open terminal tab (called when its screen is pressed).
-    pub fn focus_terminal(&mut self, id: u64) {
-        self.terminal.set_focus(Some(id));
+    /// Key press delivered to tab `id`'s screen, which has Rune focus. Returns true when the
+    /// terminal took it, so the app does not also act on it.
+    pub fn terminal_input(&mut self, id: u64, event: &rune::KeyEvent) -> bool {
+        let application_cursor = self
+            .terminal
+            .emulator(id)
+            .is_some_and(|emulator| emulator.modes().application_cursor);
+        let Some(bytes) = crate::terminal_panel::key_bytes(event, application_cursor) else {
+            return false;
+        };
+        let handle = self.handle.clone();
+        self.terminal.input(id, bytes, handle.as_ref())
+    }
+
+    /// Text pasted into tab `id`'s screen (Rune delivers paste only to the focused element).
+    pub fn terminal_paste(&mut self, id: u64, text: &str) -> bool {
+        let handle = self.handle.clone();
+        match self.terminal.paste_bytes(id, text) {
+            Some(bytes) => self.terminal.input(id, bytes, handle.as_ref()),
+            None => false,
+        }
     }
 
     /// The user asked for a new socket after a stop that needs them (reattach or retry).
     pub fn reconnect_terminal(&mut self, id: u64) {
         let handle = self.handle.clone();
         let _ = self.terminal.reattach(id, handle.as_ref());
-        self.terminal.set_focus(Some(id));
     }
 
     /// Session event from the pump thread for `tab`/`generation`.
@@ -7906,9 +7917,6 @@ impl State {
     ) {
         let handle = self.handle.clone();
         self.terminal.event(tab, generation, event, handle.as_ref());
-        if self.terminal.focused().is_none() {
-            self.terminal.set_focus(Some(tab));
-        }
         tx.instant();
     }
 
@@ -7918,23 +7926,6 @@ impl State {
         self.terminal
             .reconnect_due(tab, generation, handle.as_ref());
         tx.instant();
-    }
-
-    /// Sends a key to the focused terminal. Returns true when the terminal took it, so the key
-    /// does not also reach the app.
-    pub fn terminal_key(&mut self, event: &rune::KeyEvent) -> bool {
-        let Some(id) = self.terminal.focused() else {
-            return false;
-        };
-        let application_cursor = self
-            .terminal
-            .emulator(id)
-            .is_some_and(|emulator| emulator.modes().application_cursor);
-        let Some(bytes) = crate::terminal_panel::key_bytes(event, application_cursor) else {
-            return false;
-        };
-        let handle = self.handle.clone();
-        self.terminal.type_bytes(bytes, handle.as_ref())
     }
 
     /// Closes a terminal tab. A tab that can no longer continue leaves the sidebar; a live one is

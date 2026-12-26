@@ -24332,7 +24332,23 @@ fn right_sidebar_terminal_view(state: &State, id: u64, p: &Palette) -> El {
         .px(8.0)
         .py(6.0)
         .fill(p.panel)
-        .on_press(move |s: &mut State| s.focus_terminal(id));
+        .focusable(true)
+        .label("Terminal screen")
+        .on_key(
+            move |s: &mut State, event: &rune::KeyEvent, tx: &mut rune::Tx| {
+                let taken = s.terminal_input(id, event);
+                if taken {
+                    tx.instant();
+                }
+                taken
+            },
+        )
+        .on_paste_content(
+            move |s: &mut State, content: &rune::ClipboardContent, tx: &mut rune::Tx| {
+                s.terminal_paste(id, content.text());
+                tx.instant();
+            },
+        );
     if let Some(emulator) = state.terminal.emulator(id) {
         // Drawn whether or not the tab has focus, but only while the session is live: a failed or
         // stopped tab shows its last screen without a caret.
@@ -24377,6 +24393,15 @@ fn right_sidebar_terminal_view(state: &State, id: u64, p: &Palette) -> El {
         tab.phase(),
         TabPhase::Open | TabPhase::Starting | TabPhase::Reconnecting { .. }
     ) {
+        footer = footer.child(
+            mini_action_button(&format!("terminal-copy-{id}"), "Copy screen", p).on_press(
+                move |s: &mut State, tx: &mut rune::Tx| {
+                    if let Some(text) = s.terminal.screen_text(id) {
+                        tx.copy(&text);
+                    }
+                },
+            ),
+        );
         footer = footer.child(
             mini_action_button(&format!("terminal-stop-{id}"), "Stop", p)
                 .on_press(move |s: &mut State| s.stop_terminal(id)),
