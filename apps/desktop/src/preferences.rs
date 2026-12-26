@@ -257,28 +257,41 @@ impl Preferences {
 /// User config path: `$HERMES_RUNE_CONFIG_DIR/preferences.json`, else
 /// `$XDG_CONFIG_HOME/hermes-rune/preferences.json`, else `$HOME/.config/hermes-rune/preferences.json`.
 pub fn default_path() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("HERMES_RUNE_CONFIG_DIR")
-        && !dir.is_empty()
+    #[cfg(test)]
     {
-        return Some(PathBuf::from(dir).join("preferences.json"));
-    }
-    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
-        && !xdg.is_empty()
-    {
+        // Tests must never overwrite the developer's real preferences. Every unit test
+        // process gets its own scratch config directory instead of reading HOME/XDG env.
         return Some(
-            PathBuf::from(xdg)
-                .join("hermes-rune")
+            std::env::temp_dir()
+                .join(format!("hermes-rune-test-config-{}", std::process::id()))
                 .join("preferences.json"),
         );
     }
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(|home| {
-            PathBuf::from(home)
-                .join(".config")
-                .join("hermes-rune")
-                .join("preferences.json")
-        })
+    #[cfg(not(test))]
+    {
+        if let Some(dir) = std::env::var_os("HERMES_RUNE_CONFIG_DIR")
+            && !dir.is_empty()
+        {
+            return Some(PathBuf::from(dir).join("preferences.json"));
+        }
+        if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
+            && !xdg.is_empty()
+        {
+            return Some(
+                PathBuf::from(xdg)
+                    .join("hermes-rune")
+                    .join("preferences.json"),
+            );
+        }
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(|home| {
+                PathBuf::from(home)
+                    .join(".config")
+                    .join("hermes-rune")
+                    .join("preferences.json")
+            })
+    }
 }
 
 pub fn load() -> Preferences {
@@ -326,6 +339,20 @@ pub fn save_to(path: &Path, preferences: &Preferences) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_tests_use_an_isolated_preferences_path() {
+        let path = default_path().expect("test config path");
+        assert!(
+            path.starts_with(std::env::temp_dir()),
+            "tests must not point at the user's config: {path:?}"
+        );
+        assert!(
+            path.to_string_lossy()
+                .contains(&format!("hermes-rune-test-config-{}", std::process::id())),
+            "unexpected test config path: {path:?}"
+        );
+    }
 
     #[test]
     fn preferences_round_trip_without_credentials() {

@@ -20003,7 +20003,7 @@ impl State {
                                 });
                             } else {
                                 let message = format!(
-                                    "{} requires browser sign-in ({}) rather than a stored session token. This spike supports username/password sign-in and reusing an existing Hermes Desktop sign-in; sign in with Hermes Desktop for this provider or configure a session token.",
+                                    "{} requires browser sign-in ({}) rather than a stored session token. Hermes Rune supports username/password sign-in and reusing an existing Hermes Desktop sign-in; sign in with Hermes Desktop for this provider or configure a session token.",
                                     info.display_host,
                                     info.provider_names()
                                 );
@@ -28845,7 +28845,7 @@ impl State {
             }
             Notice::UnsupportedServerRequest { method } => {
                 self.note = Some(format!(
-                    "Gateway asked for unsupported request `{method}`; the spike declined it."
+                    "Gateway asked for unsupported request `{method}`; Hermes Rune declined it."
                 ));
             }
             Notice::Closed { reason, .. } => {
@@ -28928,7 +28928,7 @@ impl State {
 
     fn decline_server_request(&mut self, id: Value, reason: &str) {
         if let Some(client) = self.client.clone() {
-            let message = format!("hermes-rune-spike declined the request: {reason}");
+            let message = format!("Hermes Rune declined the request: {reason}");
             let _ = rune::task::spawn("hermes decline request", move || {
                 let _ = client.respond_error(id, -32000, &message);
             });
@@ -33227,7 +33227,7 @@ fn demo_timeline() -> Timeline {
         &GatewayEvent::new("message.start", Some("demo-runtime"), json!({})),
         Some(now - 19.0),
     );
-    let reply = r#"The spike keeps the **existing Hermes gateway** as the source of truth. The Rune process only renders state and sends RPCs.
+    let reply = r#"Hermes Rune keeps the **existing Hermes gateway** as the source of truth. The Rune process only renders state and sends RPCs.
 
 ## One turn
 

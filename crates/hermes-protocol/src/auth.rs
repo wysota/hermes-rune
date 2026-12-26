@@ -2038,7 +2038,7 @@ pub fn sign_in_remote(
     }
     let Some(provider) = info.password_provider().cloned() else {
         return Err(ProtocolError::Auth(format!(
-            "This gateway only offers browser sign-in ({}). The Rune spike supports username and password sign-in here; configure a session token or use the Hermes Desktop browser sign-in.",
+            "This gateway only offers browser sign-in ({}). Hermes Rune supports username and password sign-in here; configure a session token or use the Hermes Desktop browser sign-in.",
             info.provider_names()
         )));
     };

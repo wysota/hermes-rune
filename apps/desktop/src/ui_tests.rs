@@ -1303,6 +1303,12 @@ fn history_ghost_renders_in_both_themes_and_hides_when_it_would_wrap() {
 }
 
 #[test]
+fn sidebar_shows_the_embedded_brand_logo() {
+    let rt = runtime(State::demo_scene("demo"), true);
+    assert!(rt.find("sidebar-logo").is_some());
+}
+
+#[test]
 fn demo_scene_exposes_the_primary_controls() {
     let rt = runtime(State::demo_scene("demo"), true);
     for key in [

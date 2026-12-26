@@ -91,62 +91,13 @@ fn dispatch_tray_event(handle: &AppHandle<State>, event: TrayEvent) {
     }
 }
 
+const TRAY_ICON_1X_PNG: &[u8] = include_bytes!("../assets/icons/tray-22.png");
+const TRAY_ICON_2X_PNG: &[u8] = include_bytes!("../assets/icons/tray-44.png");
+
 fn tray_icon() -> TrayIcon {
-    TrayIcon::rgba(22, 22, render_icon_rgba(22))
-        .with_rgba(44, 44, render_icon_rgba(44))
-        .point_size(22.0, 22.0)
-}
-
-/// Draws a small Hermes badge: amber disc with a dark H, supersampled for clean small-size edges.
-fn render_icon_rgba(size: u32) -> Vec<u8> {
-    const AMBER: [u8; 3] = [0xFF, 0xBF, 0x00];
-    const INK: [u8; 3] = [0x1B, 0x15, 0x00];
-    const SAMPLES: u32 = 4;
-    let dim = size as f32;
-    let mut pixels = vec![0u8; (size * size * 4) as usize];
-    for y in 0..size {
-        for x in 0..size {
-            let mut rgb = [0.0f32; 3];
-            let mut covered = 0u32;
-            for sy in 0..SAMPLES {
-                for sx in 0..SAMPLES {
-                    let fx = (x as f32 + (sx as f32 + 0.5) / SAMPLES as f32) / dim;
-                    let fy = (y as f32 + (sy as f32 + 0.5) / SAMPLES as f32) / dim;
-                    if !inside_badge(fx, fy) {
-                        continue;
-                    }
-                    let color = if inside_h(fx, fy) { INK } else { AMBER };
-                    for (channel, value) in rgb.iter_mut().zip(color) {
-                        *channel += f32::from(value);
-                    }
-                    covered += 1;
-                }
-            }
-            if covered == 0 {
-                continue;
-            }
-            let index = ((y * size + x) * 4) as usize;
-            let samples = (SAMPLES * SAMPLES) as f32;
-            for (offset, channel) in rgb.iter().enumerate() {
-                pixels[index + offset] = (channel / covered as f32).round() as u8;
-            }
-            pixels[index + 3] = (covered as f32 / samples * 255.0).round() as u8;
-        }
-    }
-    pixels
-}
-
-fn inside_badge(x: f32, y: f32) -> bool {
-    let dx = x - 0.5;
-    let dy = y - 0.5;
-    dx * dx + dy * dy <= 0.47 * 0.47
-}
-
-fn inside_h(x: f32, y: f32) -> bool {
-    let left = (0.30..=0.39).contains(&x) && (0.24..=0.76).contains(&y);
-    let right = (0.61..=0.70).contains(&x) && (0.24..=0.76).contains(&y);
-    let crossbar = (0.36..=0.64).contains(&x) && (0.455..=0.545).contains(&y);
-    left || right || crossbar
+    let icon_1x = TrayIcon::from_png(TRAY_ICON_1X_PNG).expect("embedded tray icon 22px decodes");
+    let icon_2x = TrayIcon::from_png(TRAY_ICON_2X_PNG).expect("embedded tray icon 44px decodes");
+    icon_1x.with_representation(icon_2x).point_size(22.0, 22.0)
 }
 
 #[cfg(test)]
@@ -154,18 +105,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tray_icon_contains_1x_and_2x_rgba_bitmaps() {
+    fn tray_icon_contains_the_embedded_1x_and_2x_bitmaps() {
         let icon = tray_icon();
         assert_eq!((icon.width, icon.height), (22, 22));
         assert_eq!(icon.rgba.len(), 22 * 22 * 4);
         assert_eq!(icon.variants.len(), 1);
         assert_eq!((icon.variants[0].width, icon.variants[0].height), (44, 44));
         assert_eq!(icon.variants[0].rgba.len(), 44 * 44 * 4);
-        // Transparent corners, opaque amber centre (dark H covers the exact middle, so sample a
-        // pixel inside the disc just outside the crossbar).
-        assert_eq!(&icon.rgba[0..4], &[0, 0, 0, 0]);
-        let sample = ((5 * 22 + 4) * 4) as usize;
-        assert_eq!(&icon.rgba[sample..sample + 4], &[0xFF, 0xBF, 0x00, 0xFF]);
+        let expected_1x = TrayIcon::from_png(TRAY_ICON_1X_PNG).unwrap();
+        let expected_2x = TrayIcon::from_png(TRAY_ICON_2X_PNG).unwrap();
+        assert_eq!(icon.rgba, expected_1x.rgba);
+        assert_eq!(icon.variants[0].rgba, expected_2x.rgba);
+        // The simplified mark is a full-bleed dark tile with opaque gold artwork.
+        assert!(icon.rgba.chunks_exact(4).all(|px| px[3] == 255));
+        assert!(
+            icon.rgba
+                .chunks_exact(4)
+                .any(|px| px[0] > 180 && px[1] > 120 && px[2] < 130)
+        );
     }
 
     #[test]

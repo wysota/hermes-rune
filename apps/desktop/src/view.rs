@@ -19,6 +19,7 @@ use rune_kit_core::{Kit, ScrollBar, ScrollBarStyle, Spinner, glyphs};
 
 use crate::agent_avatar::{self, AGENT_MASKS, AVATAR_GRID, AgentMask};
 use crate::agent_config::{self, FieldKind};
+use crate::branding;
 use crate::diff::{DiffLineKind, ParsedDiff, can_show_more_lines, parse_unified_diff_limited};
 use crate::group_content::{
     GroupLinkBlockReason, classify_group_link, group_handle_ranges, rich_group_fence,
@@ -5363,11 +5364,13 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
         .pt(16.0)
         .pb(12.0)
         .child(
-            el().size(32.0, 32.0)
-                .radius(9.0)
-                .fill(p.accent)
-                .center()
-                .child(text("H").font(BRAND).color(p.accent_text)),
+            el().key("sidebar-logo")
+                .size(32.0, 32.0)
+                .radius(8.0)
+                .clip_rounded(8.0)
+                .fill(p.panel_alt)
+                .pixels_fit(branding::logo_pixels(), SurfaceFit::Fit)
+                .a11y_hidden(),
         )
         .child(
             col()
@@ -5375,7 +5378,7 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
                 .min_w(0.0)
                 .gap(1.0)
                 .child(text("Hermes").font(BRAND).color(p.text))
-                .child(text("Rune spike").font(SMALL).color(p.text_faint)),
+                .child(text("Rune desktop").font(SMALL).color(p.text_faint)),
         )
         .child(if state.demo {
             badge("DEMO", p)

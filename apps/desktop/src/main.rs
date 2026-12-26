@@ -9,6 +9,7 @@
 mod agent_avatar;
 mod agent_config;
 mod backup;
+mod branding;
 mod changelog;
 mod diff;
 mod group_content;
@@ -206,7 +207,7 @@ fn parse_cli() -> Result<Cli, String> {
 
 fn print_help() {
     println!(
-        "hermes-rune {version} — native Rune spike for Hermes Agent\n\n\
+        "hermes-rune {version} — native Rune desktop client for Hermes Agent\n\n\
          USAGE:\n  hermes-rune [--demo | [--url URL [--token TOKEN | --token-env VAR] [--header 'Name: value']... | --local]] [--hermes-bin PATH] [--theme dark|light|system]\n\n\
          CONNECTION:\n  With no destination flag, the client follows Hermes Desktop's saved selection in\n  $HERMES_HOME/gateway-connections.json (normally ~/.hermes): the remote gateway named by\n  that registry is used directly, and a local selection falls back to running\n  `hermes gateway attach --json` against the local gateway. --url overrides the registry;\n  --local forces the local attach path. It never installs or starts the Hermes runtime.\n\n\
          REMOTE:\n  --url URL alone probes the gateway first: open gateways connect directly, a readable\n  Hermes Desktop cookie session is reused when present, and otherwise a username/password\n  gateway shows a sign-in card. Pass --token / --token-env only for a remote configured\n  with a deployment session token.\n\n\
@@ -340,6 +341,7 @@ fn main() {
         eprintln!("hermes-rune: {error}\nTry --help.");
         std::process::exit(2);
     });
+    branding::install_window_icon();
 
     let mut spec = AppSpec::<State> {
         setup: Some(|state: &mut State, waker: rune::Waker| state.attach_media_waker(waker)),
