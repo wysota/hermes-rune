@@ -23,6 +23,7 @@ mod preferences;
 mod session_source;
 mod session_tabs;
 mod state;
+mod terminal_emulator;
 mod terminal_tabs;
 mod theme;
 mod tool_content;
