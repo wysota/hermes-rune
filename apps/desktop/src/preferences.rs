@@ -261,11 +261,11 @@ pub fn default_path() -> Option<PathBuf> {
     {
         // Tests must never overwrite the developer's real preferences. Every unit test
         // process gets its own scratch config directory instead of reading HOME/XDG env.
-        return Some(
+        Some(
             std::env::temp_dir()
                 .join(format!("hermes-rune-test-config-{}", std::process::id()))
                 .join("preferences.json"),
-        );
+        )
     }
     #[cfg(not(test))]
     {

@@ -117,10 +117,11 @@ mod tests {
         assert_eq!(icon.rgba, expected_1x.rgba);
         assert_eq!(icon.variants[0].rgba, expected_2x.rgba);
         // The simplified mark is a full-bleed dark tile with opaque gold artwork.
-        assert!(icon.rgba.chunks_exact(4).all(|px| px[3] == 255));
+        let pixels = icon.rgba.as_chunks::<4>().0;
+        assert!(pixels.iter().all(|px| px[3] == 255));
         assert!(
-            icon.rgba
-                .chunks_exact(4)
+            pixels
+                .iter()
                 .any(|px| px[0] > 180 && px[1] > 120 && px[2] < 130)
         );
     }

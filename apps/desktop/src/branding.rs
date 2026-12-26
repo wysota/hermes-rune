@@ -69,7 +69,9 @@ mod tests {
         let rgba = pixels.rgba();
         assert_eq!(rgba.len(), 64 * 64 * 4);
         assert!(
-            rgba.chunks_exact(4)
+            rgba.as_chunks::<4>()
+                .0
+                .iter()
                 .any(|px| px[0] > 180 && px[1] > 120 && px[2] < 130),
             "gold artwork missing from decoded logo"
         );
