@@ -14564,7 +14564,6 @@ impl State {
             let mutated = if let Some(snapshot) = feed.snapshot.as_mut() {
                 snapshot.context = Some(context.clone());
                 snapshot.room.updated_at = unix_now();
-                snapshot.room.revision = snapshot.room.revision.saturating_add(1);
                 Some(snapshot.room.clone())
             } else {
                 None
@@ -49963,8 +49962,14 @@ mod external_link_tests {
         success.group_settings_dialog.as_mut().unwrap().notes = TextEdit::new("  Shared notes  ");
         success.set_group_settings_routing(GroupRouting::Lead);
         success.set_group_settings_lead("reviewer");
+        let revision_before_settings = success.selected_group_room_room_current().unwrap().revision;
         success.submit_group_settings();
         assert!(success.group_settings_dialog.is_none());
+        assert_eq!(
+            success.selected_group_room_room_current().unwrap().revision,
+            revision_before_settings,
+            "context updates append a log event without bumping the roster revision"
+        );
         assert_eq!(
             success.group_room_notice.as_deref(),
             Some("Room settings saved.")
