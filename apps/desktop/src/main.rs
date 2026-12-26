@@ -24,6 +24,7 @@ mod session_source;
 mod session_tabs;
 mod state;
 mod terminal_emulator;
+mod terminal_panel;
 mod terminal_tabs;
 mod theme;
 mod tool_content;
@@ -319,6 +320,10 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
                 return false;
             }
         }
+    }
+    if state.terminal_key(event) {
+        tx.instant();
+        return true;
     }
     if matches!(&event.key, Key::Escape) && state.dismiss_confirmations() {
         tx.instant();

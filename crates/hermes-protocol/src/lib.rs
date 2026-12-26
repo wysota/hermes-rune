@@ -114,7 +114,7 @@ pub use host_terminal::{
 };
 pub use host_terminal_session::{
     HostTerminalSession, HostTerminalSessionError, TerminalBytes, TerminalClose, TerminalEvent,
-    TerminalMeta, TerminalState, classify_close,
+    TerminalMeta, TerminalState, classify_close, close_host_terminal,
 };
 pub use model::{
     AdmissionRef, AdmissionStatus, ApprovalJob, ApprovalRequest, AttachInfo, AttachedImageResult,

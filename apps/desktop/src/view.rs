@@ -1999,6 +1999,28 @@ fn right_sidebar_shell(state: &State, p: &Palette, max_width: f32) -> El {
         )
         .child(
             row()
+                .key("right-sidebar-open-terminal")
+                .role("button")
+                .label("Open host terminal")
+                .focusable(true)
+                .press_on_return()
+                .items_center()
+                .gap(4.0)
+                .h(28.0)
+                .px(8.0)
+                .radius(7.0)
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .child(
+                    icon(&glyphs::FILE_CODE, 13.0)
+                        .color(p.text_muted)
+                        .a11y_hidden(),
+                )
+                .child(text("Terminal").font(SMALL).color(p.text_muted))
+                .on_press(|s: &mut State| s.open_terminal_tab()),
+        )
+        .child(
+            row()
                 .key("right-sidebar-close")
                 .role("button")
                 .label("Close right sidebar")
@@ -2040,6 +2062,9 @@ fn right_sidebar_shell(state: &State, p: &Palette, max_width: f32) -> El {
         }
         Some(crate::state::RightSidebarTab::Artifacts { .. }) => {
             right_sidebar_artifacts_view(state, effective_width, p)
+        }
+        Some(crate::state::RightSidebarTab::Terminal { id }) => {
+            right_sidebar_terminal_view(state, *id, p)
         }
     };
 
@@ -2119,6 +2144,12 @@ fn right_sidebar_tab_chip(
             "Artifacts".to_owned(),
             "Session artifacts".to_owned(),
             &glyphs::FILE_IMAGE,
+            true,
+        ),
+        crate::state::RightSidebarTab::Terminal { .. } => (
+            "Terminal".to_owned(),
+            "Host terminal".to_owned(),
+            &glyphs::FILE_CODE,
             true,
         ),
     };
@@ -24072,4 +24103,89 @@ fn relative_time(timestamp: f64) -> String {
     } else {
         format!("{}y", (seconds / (86_400.0 * 365.0)) as u64)
     }
+}
+
+/// Label for a terminal tab's phase, shown under its screen.
+fn terminal_status_label(tab: &crate::terminal_tabs::Tab) -> String {
+    use crate::terminal_tabs::TabPhase;
+    match tab.phase() {
+        TabPhase::Confirm => "Waiting to start".to_owned(),
+        TabPhase::Starting => "Starting".to_owned(),
+        TabPhase::Open => "Connected".to_owned(),
+        TabPhase::Reconnecting { attempt } => format!("Reconnecting (attempt {attempt})"),
+        TabPhase::Closing => "Closing".to_owned(),
+        TabPhase::Closed(_) => "Closed. Close the tab to remove it.".to_owned(),
+        TabPhase::TakenOver => "Another view took this terminal".to_owned(),
+        TabPhase::NeedsSignIn => "Sign in to the gateway to continue".to_owned(),
+        TabPhase::Stopped(_) => "Stopped".to_owned(),
+        TabPhase::Expired => "Session expired".to_owned(),
+        TabPhase::Unavailable(_) => "Unavailable: the connection was removed".to_owned(),
+        TabPhase::Failed(message) => message.clone(),
+    }
+}
+
+/// Foreground colour for a run. Background colours are not drawn in this version.
+fn terminal_run_color(attr: &crate::terminal_emulator::Attr, p: &Palette) -> Color {
+    let fg = if attr.reverse { attr.bg } else { attr.fg };
+    match crate::terminal_panel::rgb_of(fg) {
+        Some((r, g, b)) => rune::hex(&format!("#{r:02x}{g:02x}{b:02x}")).unwrap_or(p.text),
+        None => p.text,
+    }
+}
+
+/// Host terminal tab: the emulator screen as styled rows, a status line and reconnect.
+fn right_sidebar_terminal_view(state: &State, id: u64, p: &Palette) -> El {
+    use crate::terminal_tabs::TabPhase;
+    let Some(tab) = state.terminal.tab(id) else {
+        return col().key("terminal-missing").px(10.0).py(8.0).child(
+            text("This terminal is no longer open.")
+                .font(SMALL)
+                .color(p.text_muted),
+        );
+    };
+    let focused = state.terminal.focused() == Some(id);
+    let mut screen = col()
+        .key(format!("terminal-screen-{id}"))
+        .gap(0.0)
+        .px(8.0)
+        .py(6.0)
+        .fill(p.panel)
+        .on_press(move |s: &mut State| s.focus_terminal(id));
+    if let Some(emulator) = state.terminal.emulator(id) {
+        let cursor = (focused && emulator.modes().cursor_visible).then(|| emulator.cursor());
+        for (y, runs) in crate::terminal_panel::screen_runs(emulator, cursor)
+            .into_iter()
+            .enumerate()
+        {
+            let mut line = row().key(format!("terminal-row-{id}-{y}")).h(17.0);
+            for run in runs {
+                let color = terminal_run_color(&run.attr, p);
+                line = line.child(text(run.text).font(CODE).color(color));
+            }
+            screen = screen.child(line);
+        }
+    }
+    let mut footer = col()
+        .key(format!("terminal-status-{id}"))
+        .gap(4.0)
+        .px(10.0)
+        .py(6.0)
+        .child(
+            text(terminal_status_label(tab))
+                .font(SMALL)
+                .color(p.text_muted),
+        );
+    if let Some(notice) = tab.notice() {
+        footer = footer.child(text(notice.to_owned()).font(SMALL).color(p.text_muted));
+    }
+    if matches!(
+        tab.phase(),
+        TabPhase::TakenOver | TabPhase::NeedsSignIn | TabPhase::Stopped(_) | TabPhase::Failed(_)
+    ) {
+        footer = footer.child(
+            mini_action_button(&format!("terminal-reconnect-{id}"), "Reconnect", p)
+                .on_press(move |s: &mut State| s.reconnect_terminal(id)),
+        );
+    }
+    col().key("terminal-panel").child(screen).child(footer)
 }

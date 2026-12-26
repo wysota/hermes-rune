@@ -22,8 +22,7 @@
 //! Limits: scrollback is capped (default 2000 lines, primary screen only), CSI has at most 16
 //! parameters, OSC payloads are capped at 4 KiB, the reply queue at 64 entries, and dimensions at
 //! 1000.
-
-#![allow(dead_code)] // Wired into the terminal view in HER-304; until then only tests use it.
+#![allow(dead_code)] // Title, cwd, selection and scrollback are not shown in the view yet; tests cover them.
 
 use std::collections::VecDeque;
 

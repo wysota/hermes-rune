@@ -89,6 +89,7 @@ fn dial_for(
 fn next_event(session: &HostTerminalSession) -> TerminalEvent {
     session
         .events()
+        .expect("events not taken")
         .recv_timeout(WAIT)
         .expect("an event within the wait")
 }

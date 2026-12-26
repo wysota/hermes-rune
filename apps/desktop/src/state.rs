@@ -1679,6 +1679,10 @@ pub enum RightSidebarTab {
     Artifacts {
         id: u64,
     },
+    /// Host terminal tab (HER-304); the session, emulator and phase live in `State::terminal`.
+    Terminal {
+        id: u64,
+    },
 }
 
 /// App-level context menu opened on a chat image, anchored to the image element.
@@ -3351,6 +3355,8 @@ pub struct State {
     /// Tabs shown by the right sidebar; index 0 is always [`RightSidebarTab::Agent`].
     right_sidebar_tabs: Vec<RightSidebarTab>,
     right_sidebar_active: usize,
+    /// Host terminal tabs (HER-304): controller, live sessions and emulators.
+    pub terminal: crate::terminal_panel::TerminalPanel,
     next_right_sidebar_tab_id: u64,
     /// Monotonic generation for in-flight read-only file preview loads.
     file_preview_seq: u64,
@@ -4541,6 +4547,7 @@ impl State {
             right_sidebar_width: RIGHT_SIDEBAR_DEFAULT_WIDTH,
             right_sidebar_tabs: vec![RightSidebarTab::Agent],
             right_sidebar_active: 0,
+            terminal: Default::default(),
             next_right_sidebar_tab_id: 1,
             file_preview_seq: 0,
             files: WorkspaceFilesState::default(),
@@ -7749,6 +7756,12 @@ impl State {
     pub fn select_right_sidebar_tab(&mut self, index: usize) {
         if index < self.right_sidebar_tabs.len() {
             self.right_sidebar_active = index;
+            if !matches!(
+                self.right_sidebar_tabs[index],
+                RightSidebarTab::Terminal { .. }
+            ) {
+                self.terminal.set_focus(None);
+            }
         }
     }
 
@@ -7763,9 +7776,13 @@ impl State {
                     | RightSidebarTab::Files { .. }
                     | RightSidebarTab::FilePreview { .. }
                     | RightSidebarTab::Artifacts { .. }
+                    | RightSidebarTab::Terminal { .. }
             )
         {
             return false;
+        }
+        if let RightSidebarTab::Terminal { id } = self.right_sidebar_tabs[index] {
+            return self.close_terminal_sidebar_tab(index, id);
         }
         let removed = self.right_sidebar_tabs.remove(index);
         match removed {
@@ -7785,6 +7802,97 @@ impl State {
         }
         self.right_sidebar_active = self.right_sidebar_active.min(last);
         self.image_context_menu = None;
+        true
+    }
+
+    /// Opens a host terminal tab for the active connection and starts it (HER-304). Nothing opens
+    /// without an active connection. Starting needs the gateway; LocalAttach reports unsupported.
+    pub fn open_terminal_tab(&mut self) {
+        let Some(connection) = self.active_connection_key() else {
+            return;
+        };
+        let route = self.connections.route(&connection);
+        let binding = crate::terminal_tabs::TerminalBinding {
+            connection,
+            profile: self.profile.clone(),
+        };
+        let id = self.terminal.open(route, binding, None);
+        self.right_sidebar_tabs
+            .push(RightSidebarTab::Terminal { id });
+        self.right_sidebar_active = self.right_sidebar_tabs.len() - 1;
+        let handle = self.handle.clone();
+        let _ = self.terminal.confirm(id, handle.as_ref());
+    }
+
+    /// Gives keyboard input to an open terminal tab (called when its screen is pressed).
+    pub fn focus_terminal(&mut self, id: u64) {
+        self.terminal.set_focus(Some(id));
+    }
+
+    /// The user asked for a new socket after a stop that needs them (reattach or retry).
+    pub fn reconnect_terminal(&mut self, id: u64) {
+        let handle = self.handle.clone();
+        let _ = self.terminal.reattach(id, handle.as_ref());
+        self.terminal.set_focus(Some(id));
+    }
+
+    /// Session event from the pump thread for `tab`/`generation`.
+    pub fn terminal_event(
+        &mut self,
+        tab: u64,
+        generation: u64,
+        event: hermes_protocol::TerminalEvent,
+        tx: &mut rune::Tx,
+    ) {
+        let handle = self.handle.clone();
+        self.terminal.event(tab, generation, event, handle.as_ref());
+        if self.terminal.focused().is_none() {
+            self.terminal.set_focus(Some(tab));
+        }
+        tx.instant();
+    }
+
+    /// Reconnect timer for `tab`/`generation` fired.
+    pub fn terminal_reconnect_due(&mut self, tab: u64, generation: u64, tx: &mut rune::Tx) {
+        let handle = self.handle.clone();
+        self.terminal
+            .reconnect_due(tab, generation, handle.as_ref());
+        tx.instant();
+    }
+
+    /// Sends a key to the focused terminal. Returns true when the terminal took it, so the key
+    /// does not also reach the app.
+    pub fn terminal_key(&mut self, event: &rune::KeyEvent) -> bool {
+        let Some(id) = self.terminal.focused() else {
+            return false;
+        };
+        let application_cursor = self
+            .terminal
+            .emulator(id)
+            .is_some_and(|emulator| emulator.modes().application_cursor);
+        let Some(bytes) = crate::terminal_panel::key_bytes(event, application_cursor) else {
+            return false;
+        };
+        let handle = self.handle.clone();
+        self.terminal.type_bytes(bytes, handle.as_ref())
+    }
+
+    /// Closes a terminal tab. A tab that can no longer continue leaves the sidebar; a live one is
+    /// closed on the server and stays until it ends, then the same action removes it.
+    fn close_terminal_sidebar_tab(&mut self, index: usize, id: u64) -> bool {
+        if !self.terminal.remove(id) {
+            let handle = self.handle.clone();
+            let _ = self.terminal.close(id, handle.as_ref());
+            return false;
+        }
+        self.right_sidebar_tabs.remove(index);
+        let last = self.right_sidebar_tabs.len().saturating_sub(1);
+        if self.right_sidebar_active > index {
+            self.right_sidebar_active -= 1;
+        } else if self.right_sidebar_active == index {
+            self.right_sidebar_active = index.saturating_sub(1);
+        }
+        self.right_sidebar_active = self.right_sidebar_active.min(last);
         true
     }
 

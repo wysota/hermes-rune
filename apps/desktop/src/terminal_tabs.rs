@@ -1,6 +1,5 @@
 //! Host terminal tabs: the state machine that decides what each tab does next.
 //!
-#![allow(dead_code)] // Wired into the UI in HER-304; until then only tests use it.
 //! Events, timer firings and user actions go in; [`TabEffect`]s come out (dial, write, resize,
 //! schedule a reconnect, close, detach). This module has no network, threads or UI. The
 //! integration layer runs the effects against `HostTerminalSession` and feeds results back.
@@ -14,6 +13,7 @@
 //!   backoff and a limit. Close codes 4401/4403/4404/4408/4409/4410 and 1013 never retry.
 //! * Terminal ids, output and sizes are kept in memory only. Nothing here implements
 //!   `Serialize`, so preferences and backups cannot receive them. `Debug` hides the id.
+#![allow(dead_code)] // Resize, reattach-by-view and connection-change paths are not wired to the view yet; tests cover them.
 
 use std::fmt;
 
@@ -481,6 +481,25 @@ impl TerminalTabs {
             .collect();
         self.tabs.clear();
         effects
+    }
+
+    /// Drops a tab that can no longer continue: confirmation never started, or the tab ended.
+    /// Returns false for live tabs, which must be closed first.
+    pub fn remove_final(&mut self, id: u64) -> bool {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return false;
+        };
+        if !(self.tabs[index].phase == TabPhase::Confirm
+            || is_final(&self.tabs[index].phase)
+            || matches!(
+                self.tabs[index].phase,
+                TabPhase::Failed(_) | TabPhase::TakenOver | TabPhase::NeedsSignIn
+            ))
+        {
+            return false;
+        }
+        self.tabs.remove(index);
+        true
     }
 
     fn tab_mut(&mut self, id: u64) -> Result<&mut Tab, TabError> {
@@ -1059,6 +1078,23 @@ mod tests {
             &TabPhase::Closed(TabEnd::ProcessExited)
         );
         assert_eq!(tabs.tab(id).unwrap().notice(), Some("The shell exited."));
+    }
+
+    #[test]
+    fn remove_final_drops_only_tabs_that_cannot_continue() {
+        let mut tabs = TerminalTabs::new();
+        let (live, _) = open_tab(&mut tabs);
+        assert!(!tabs.remove_final(live), "a live tab must be closed first");
+        let waiting = tabs.open(binding(), 80, 24, None);
+        assert!(tabs.remove_final(waiting));
+        assert!(tabs.tab(waiting).is_none());
+        let (ended, generation) = open_tab(&mut tabs);
+        tabs.event(
+            ended,
+            generation,
+            TerminalEvent::Closed(TerminalClose::Normal),
+        );
+        assert!(tabs.remove_final(ended));
     }
 
     #[test]

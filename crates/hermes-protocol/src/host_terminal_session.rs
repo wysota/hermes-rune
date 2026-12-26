@@ -262,7 +262,7 @@ fn coalesce(commands: Vec<Command>) -> Vec<Command> {
 /// ends the session on the server.
 pub struct HostTerminalSession {
     commands: CommandSender<Command>,
-    events: Receiver<TerminalEvent>,
+    events: Option<Receiver<TerminalEvent>>,
 }
 
 impl HostTerminalSession {
@@ -284,13 +284,19 @@ impl HostTerminalSession {
             .map_err(|_| HostTerminalSessionError::Transport)?;
         Ok(Self {
             commands: command_tx,
-            events: event_rx,
+            events: Some(event_rx),
         })
     }
 
-    /// Events to drain from the UI (`try_recv`). The channel disconnects when the session ends.
-    pub fn events(&self) -> &Receiver<TerminalEvent> {
-        &self.events
+    /// Hands the event receiver to the caller (once), for example a pump thread that forwards
+    /// events to the UI. The channel disconnects when the session ends.
+    pub fn take_events(&mut self) -> Option<Receiver<TerminalEvent>> {
+        self.events.take()
+    }
+
+    /// Borrowed event receiver, if it has not been taken.
+    pub fn events(&self) -> Option<&Receiver<TerminalEvent>> {
+        self.events.as_ref()
     }
 
     /// Sends user input unchanged. Empty writes are ignored; oversized writes are refused.
@@ -329,6 +335,41 @@ impl HostTerminalSession {
                 TrySendError::Closed(_) => HostTerminalSessionError::Ended,
             })
     }
+}
+
+/// One-shot close of an attached host terminal, for a tab that is between sockets. Blocking:
+/// call it off the UI thread. Success means `{closed: true}` and the normal close (1000).
+pub fn close_host_terminal<D>(
+    dial: D,
+    options: HostTerminalOptions,
+) -> Result<(), HostTerminalSessionError>
+where
+    D: FnMut(&HostTerminalOptions) -> Result<HostTerminalDial, ProtocolError> + Send + 'static,
+{
+    if !options.close {
+        return Err(HostTerminalSessionError::Config(
+            "the close action is required",
+        ));
+    }
+    let terminal_id = options
+        .attach
+        .clone()
+        .ok_or(HostTerminalSessionError::Config(
+            "closing needs a terminal id",
+        ))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| HostTerminalSessionError::Transport)?;
+    runtime.block_on(async move {
+        let mut slot = Some(dial);
+        let description = dial_once(&mut slot, options).await?;
+        let socket = connect(&description).await?;
+        match tokio::time::timeout(CLOSE_ACK_TIMEOUT, await_close_ack(socket, &terminal_id)).await {
+            Ok(result) => result,
+            Err(_) => Err(HostTerminalSessionError::CloseNotConfirmed),
+        }
+    })
 }
 
 fn config_message(error: &crate::host_terminal::HostTerminalError) -> &'static str {
@@ -780,7 +821,7 @@ mod tests {
         let (_event_tx, event_rx) = sync_channel::<TerminalEvent>(1);
         let session = HostTerminalSession {
             commands: command_tx,
-            events: event_rx,
+            events: Some(event_rx),
         };
         assert!(session.write(Vec::new()).is_ok());
         assert_eq!(

@@ -1,0 +1,833 @@
+//! Host terminal panel runtime: the pure tab controller plus one live session and emulator per
+//! tab, and the executor that turns controller effects into session calls.
+//!
+//! Threads: session calls run on the UI thread and never block (they only queue commands). Each
+//! session's events are pumped by a small thread that hands them to `AppHandle::update`. The
+//! ticket dial and the one-shot close run on background threads. Without an app handle (tests,
+//! demo) effects are applied inline and no network work starts.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::mpsc::Receiver;
+use std::time::Duration;
+
+use hermes_protocol::{
+    ConnectionRoute, HostTerminalOptions, HostTerminalSession, HostTerminalSessionError,
+    TerminalClose, TerminalEvent, TerminalState, close_host_terminal,
+};
+use rune::{AppHandle, Key, KeyEvent, Tx};
+
+use crate::state::State;
+use crate::terminal_emulator::{Attr, Color as TermColor, Emulator};
+use crate::terminal_tabs::{Tab, TabEffect, TabError, TerminalBinding, TerminalTabs};
+
+/// Size used when a terminal opens. Resizing from the view is not wired yet.
+pub const OPEN_COLS: u16 = 80;
+pub const OPEN_ROWS: u16 = 24;
+
+struct Runtime {
+    route: Option<ConnectionRoute>,
+    session: Option<HostTerminalSession>,
+    emulator: Emulator,
+}
+
+/// Every host terminal tab with its live runtime.
+#[derive(Default)]
+pub struct TerminalPanel {
+    tabs: TerminalTabs,
+    runtimes: BTreeMap<u64, Runtime>,
+    focus: Option<u64>,
+}
+
+impl TerminalPanel {
+    pub fn tab(&self, id: u64) -> Option<&Tab> {
+        self.tabs.tab(id)
+    }
+
+    pub fn emulator(&self, id: u64) -> Option<&Emulator> {
+        self.runtimes.get(&id).map(|runtime| &runtime.emulator)
+    }
+
+    /// The tab that receives keyboard input, if any.
+    pub fn focused(&self) -> Option<u64> {
+        self.focus
+    }
+
+    pub fn set_focus(&mut self, id: Option<u64>) {
+        self.focus = id.filter(|id| {
+            self.tabs
+                .tab(*id)
+                .is_some_and(|tab| matches!(tab.phase(), crate::terminal_tabs::TabPhase::Open))
+        });
+    }
+
+    /// Creates a tab bound to `binding` and its connection. No network until [`Self::confirm`].
+    pub fn open(
+        &mut self,
+        route: Option<ConnectionRoute>,
+        binding: TerminalBinding,
+        cwd: Option<String>,
+    ) -> u64 {
+        let id = self.tabs.open(binding, OPEN_COLS, OPEN_ROWS, cwd);
+        self.runtimes.insert(
+            id,
+            Runtime {
+                route,
+                session: None,
+                emulator: Emulator::new(usize::from(OPEN_COLS), usize::from(OPEN_ROWS)),
+            },
+        );
+        id
+    }
+
+    /// The user confirmed the start: dial a new session.
+    pub fn confirm(&mut self, id: u64, handle: Option<&AppHandle<State>>) -> Result<(), TabError> {
+        let effects = self.tabs.confirm(id)?;
+        self.apply(effects, handle);
+        Ok(())
+    }
+
+    /// The user closes the tab on the server.
+    pub fn close(&mut self, id: u64, handle: Option<&AppHandle<State>>) -> Result<(), TabError> {
+        let effects = self.tabs.close(id)?;
+        self.apply(effects, handle);
+        Ok(())
+    }
+
+    /// The user explicitly reattaches or retries after a stop that needs them.
+    pub fn reattach(&mut self, id: u64, handle: Option<&AppHandle<State>>) -> Result<(), TabError> {
+        let effects = self.tabs.reconnect_now(id)?;
+        self.apply(effects, handle);
+        Ok(())
+    }
+
+    /// Socket event for `generation`, from the pump or a test.
+    pub fn event(
+        &mut self,
+        id: u64,
+        generation: u64,
+        event: TerminalEvent,
+        handle: Option<&AppHandle<State>>,
+    ) {
+        let current = self
+            .tabs
+            .tab(id)
+            .is_some_and(|tab| tab.generation() == generation);
+        if current
+            && matches!(event, TerminalEvent::State(TerminalState::Open))
+            && let Some(runtime) = self.runtimes.get_mut(&id)
+        {
+            // Replay is over: queries from the terminal's own program may be answered again.
+            runtime.emulator.set_replies_enabled(true);
+        }
+        let effects = self.tabs.event(id, generation, event);
+        self.apply(effects, handle);
+    }
+
+    /// Reconnect timer fired for `generation`.
+    pub fn reconnect_due(&mut self, id: u64, generation: u64, handle: Option<&AppHandle<State>>) {
+        let effects = self.tabs.reconnect_due(id, generation);
+        self.apply(effects, handle);
+    }
+
+    /// Sends keyboard bytes to the focused tab. Returns true when the key was consumed, so it
+    /// does not also reach the chat composer while the terminal has focus.
+    pub fn type_bytes(&mut self, bytes: Vec<u8>, handle: Option<&AppHandle<State>>) -> bool {
+        let Some(id) = self.focus else {
+            return false;
+        };
+        if let Ok(effect) = self.tabs.write(id, bytes) {
+            self.apply(vec![effect], handle);
+        }
+        true
+    }
+
+    /// Drops a tab that can no longer continue. Returns false for live tabs.
+    pub fn remove(&mut self, id: u64) -> bool {
+        if !self.tabs.remove_final(id) {
+            return false;
+        }
+        self.runtimes.remove(&id);
+        if self.focus == Some(id) {
+            self.focus = None;
+        }
+        true
+    }
+
+    /// The connection `key` was removed: its tabs stop and detach. Other tabs are untouched.
+    /// Not called yet: the app has no connection-removal hook (see HER-304 notes).
+    #[allow(dead_code)]
+    pub fn connection_removed(&mut self, key: &str, handle: Option<&AppHandle<State>>) {
+        if self.focus.is_some_and(|id| {
+            self.tabs
+                .tab(id)
+                .is_some_and(|tab| tab.binding().connection == key)
+        }) {
+            self.focus = None;
+        }
+        let effects = self.tabs.connection_removed(key);
+        self.apply(effects, handle);
+    }
+
+    /// The app is exiting: detach every live socket. Not called yet: `main` exits with
+    /// `std::process::exit` and has no shutdown hook (see HER-304 notes).
+    #[allow(dead_code)]
+    pub fn shutdown(&mut self) {
+        let effects = self.tabs.shutdown();
+        self.apply(effects, None);
+        self.runtimes.clear();
+        self.focus = None;
+    }
+
+    fn send(
+        &self,
+        tab: u64,
+        action: impl FnOnce(&HostTerminalSession) -> Result<(), HostTerminalSessionError>,
+    ) -> Result<(), HostTerminalSessionError> {
+        match self
+            .runtimes
+            .get(&tab)
+            .and_then(|runtime| runtime.session.as_ref())
+        {
+            Some(session) => action(session),
+            None => Err(HostTerminalSessionError::Ended),
+        }
+    }
+
+    /// Runs controller effects. Results that come back synchronously (for example a refused
+    /// dial) are applied in the same pass.
+    fn apply(&mut self, effects: Vec<TabEffect>, handle: Option<&AppHandle<State>>) {
+        let mut queue: VecDeque<TabEffect> = effects.into();
+        while let Some(effect) = queue.pop_front() {
+            match effect {
+                TabEffect::Dial {
+                    tab,
+                    generation,
+                    options,
+                } => {
+                    let Some(runtime) = self.runtimes.get_mut(&tab) else {
+                        continue;
+                    };
+                    // Replacing the session drops the previous socket (a detach).
+                    runtime.session = None;
+                    let Some(route) = runtime.route.clone() else {
+                        continue;
+                    };
+                    match HostTerminalSession::start(options, move |opts| {
+                        route.host_terminal_dial(opts)
+                    }) {
+                        Ok(mut session) => {
+                            if let (Some(events), Some(handle)) = (session.take_events(), handle) {
+                                spawn_pump(handle, tab, generation, events);
+                            }
+                            runtime.session = Some(session);
+                        }
+                        Err(error) => {
+                            queue.extend(self.tabs.event(
+                                tab,
+                                generation,
+                                TerminalEvent::Error(error),
+                            ));
+                        }
+                    }
+                }
+                TabEffect::CloseDial {
+                    tab,
+                    generation,
+                    options,
+                } => {
+                    let route = self
+                        .runtimes
+                        .get(&tab)
+                        .and_then(|runtime| runtime.route.clone());
+                    let Some(route) = route else {
+                        queue.extend(self.tabs.event(
+                            tab,
+                            generation,
+                            TerminalEvent::Error(HostTerminalSessionError::Ended),
+                        ));
+                        continue;
+                    };
+                    match handle {
+                        Some(handle) => spawn_close(handle, tab, generation, route, options),
+                        None => {
+                            let result =
+                                close_host_terminal(move |o| route.host_terminal_dial(o), options);
+                            queue.extend(self.tabs.event(tab, generation, closed_event(result)));
+                        }
+                    }
+                }
+                TabEffect::ScheduleReconnect {
+                    tab,
+                    generation,
+                    delay_ms,
+                } => {
+                    let scheduled = handle.is_some_and(|handle| {
+                        spawn_reconnect(handle, tab, generation, delay_ms).is_ok()
+                    });
+                    if !scheduled {
+                        queue.extend(self.tabs.reconnect_due(tab, generation));
+                    }
+                }
+                TabEffect::Close { tab, .. } => {
+                    if let Err(error) = self.send(tab, HostTerminalSession::close) {
+                        let generation = self.tabs.tab(tab).map_or(0, Tab::generation);
+                        queue.extend(
+                            self.tabs
+                                .event(tab, generation, TerminalEvent::Error(error)),
+                        );
+                    }
+                }
+                TabEffect::Detach { tab, .. } => {
+                    if let Some(runtime) = self.runtimes.get_mut(&tab) {
+                        runtime.session = None;
+                    }
+                }
+                TabEffect::Write { tab, bytes, .. } => {
+                    // A write that the socket refuses is dropped; the tab stays as it is.
+                    let _ = self.send(tab, |session| session.write(bytes.into_vec()));
+                }
+                TabEffect::Resize {
+                    tab, cols, rows, ..
+                } => {
+                    let _ = self.send(tab, |session| session.resize(cols, rows));
+                }
+                TabEffect::NudgeSize {
+                    tab, cols, rows, ..
+                } => {
+                    if rows > 1 {
+                        let _ = self.send(tab, |session| session.resize(cols, rows - 1));
+                    }
+                    let _ = self.send(tab, |session| session.resize(cols, rows));
+                }
+                TabEffect::Replay {
+                    tab,
+                    clear_screen,
+                    bytes,
+                    ..
+                } => {
+                    if let Some(runtime) = self.runtimes.get_mut(&tab) {
+                        if clear_screen {
+                            runtime.emulator.reset();
+                        }
+                        // Recorded queries are not answered again during replay.
+                        runtime.emulator.set_replies_enabled(false);
+                        runtime.emulator.feed(bytes.as_bytes());
+                    }
+                }
+                TabEffect::Output { tab, bytes, .. } => {
+                    let replies = match self.runtimes.get_mut(&tab) {
+                        Some(runtime) => {
+                            runtime.emulator.feed(bytes.as_bytes());
+                            runtime.emulator.take_replies()
+                        }
+                        None => Vec::new(),
+                    };
+                    for reply in replies {
+                        let _ = self.send(tab, |session| session.write(reply));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn closed_event(result: Result<(), HostTerminalSessionError>) -> TerminalEvent {
+    match result {
+        Ok(()) => TerminalEvent::Closed(TerminalClose::Normal),
+        Err(error) => TerminalEvent::Error(error),
+    }
+}
+
+/// Forwards one session's events to the UI, in order, until the session ends.
+fn spawn_pump(
+    handle: &AppHandle<State>,
+    tab: u64,
+    generation: u64,
+    events: Receiver<TerminalEvent>,
+) {
+    let handle = handle.clone();
+    let _ = std::thread::Builder::new()
+        .name("hermes-terminal-events".to_owned())
+        .spawn(move || {
+            for event in events {
+                handle.update(move |s: &mut State, tx: &mut Tx| {
+                    s.terminal_event(tab, generation, event, tx);
+                });
+            }
+        });
+}
+
+fn spawn_close(
+    handle: &AppHandle<State>,
+    tab: u64,
+    generation: u64,
+    route: ConnectionRoute,
+    options: HostTerminalOptions,
+) {
+    let handle = handle.clone();
+    let _ = std::thread::Builder::new()
+        .name("hermes-terminal-close".to_owned())
+        .spawn(move || {
+            let event = closed_event(close_host_terminal(
+                move |o| route.host_terminal_dial(o),
+                options,
+            ));
+            handle.update(move |s: &mut State, tx: &mut Tx| {
+                s.terminal_event(tab, generation, event, tx);
+            });
+        });
+}
+
+fn spawn_reconnect(
+    handle: &AppHandle<State>,
+    tab: u64,
+    generation: u64,
+    delay_ms: u64,
+) -> std::io::Result<()> {
+    let handle = handle.clone();
+    rune::task::spawn_after(
+        "hermes terminal reconnect",
+        Duration::from_millis(delay_ms),
+        move || {
+            handle.update(move |s: &mut State, tx: &mut Tx| {
+                s.terminal_reconnect_due(tab, generation, tx);
+            });
+        },
+    )
+}
+
+/// Bytes a key press sends to the terminal, or `None` when the key belongs to the app.
+/// `application_cursor` is the DECCKM mode the program asked for (arrows use SS3 then).
+pub fn key_bytes(event: &KeyEvent, application_cursor: bool) -> Option<Vec<u8>> {
+    let mods = event.mods;
+    let csi = |code: &str| format!("\x1b[{code}").into_bytes();
+    let arrow = |letter: char| {
+        if application_cursor {
+            format!("\x1bO{letter}").into_bytes()
+        } else {
+            format!("\x1b[{letter}").into_bytes()
+        }
+    };
+    match &event.key {
+        Key::Text(text) => {
+            if mods.ctrl && !mods.alt {
+                return control_byte(text);
+            }
+            if mods.cmd && !mods.ctrl {
+                return None;
+            }
+            if mods.alt {
+                let mut bytes = vec![0x1b];
+                bytes.extend_from_slice(text.as_bytes());
+                return Some(bytes);
+            }
+            Some(text.as_bytes().to_vec())
+        }
+        Key::Command(letter) => {
+            // Ctrl+letter is an interrupt or control code in a terminal; Ctrl+Shift+letter stays
+            // an app chord, as do Cmd and Alt chords.
+            if mods.ctrl && !mods.shift && !mods.alt && letter.is_ascii_alphabetic() {
+                control_byte(&letter.to_string())
+            } else {
+                None
+            }
+        }
+        Key::Enter => Some(b"\r".to_vec()),
+        Key::Backspace => Some(vec![0x7f]),
+        Key::Tab => Some(if mods.shift {
+            b"\x1b[Z".to_vec()
+        } else {
+            b"\t".to_vec()
+        }),
+        Key::Escape => Some(vec![0x1b]),
+        Key::Delete => Some(csi("3~")),
+        Key::Insert => Some(csi("2~")),
+        Key::PageUp => Some(csi("5~")),
+        Key::PageDown => Some(csi("6~")),
+        Key::Home => Some(if application_cursor {
+            b"\x1bOH".to_vec()
+        } else {
+            csi("H")
+        }),
+        Key::End => Some(if application_cursor {
+            b"\x1bOF".to_vec()
+        } else {
+            csi("F")
+        }),
+        Key::Up => Some(arrow('A')),
+        Key::Down => Some(arrow('B')),
+        Key::Right => Some(arrow('C')),
+        Key::Left => Some(arrow('D')),
+        Key::Function(number) => function_key(*number),
+        _ => None,
+    }
+}
+
+fn control_byte(text: &str) -> Option<Vec<u8>> {
+    let mut chars = text.chars();
+    match (chars.next(), chars.next()) {
+        (Some(letter), None) if letter.is_ascii_alphabetic() => {
+            Some(vec![letter.to_ascii_lowercase() as u8 - b'a' + 1])
+        }
+        _ => None,
+    }
+}
+
+fn function_key(number: u8) -> Option<Vec<u8>> {
+    let code = match number {
+        1..=4 => {
+            let letter = char::from(b'P' + (number - 1));
+            return Some(format!("\x1bO{letter}").into_bytes());
+        }
+        5 => "15~",
+        6 => "17~",
+        7 => "18~",
+        8 => "19~",
+        9 => "20~",
+        10 => "21~",
+        11 => "23~",
+        12 => "24~",
+        _ => return None,
+    };
+    Some(format!("\x1b[{code}").into_bytes())
+}
+
+/// RGB for a terminal colour. `None` means the default colour (the palette decides).
+pub fn rgb_of(color: TermColor) -> Option<(u8, u8, u8)> {
+    const ANSI: [(u8, u8, u8); 16] = [
+        (0x1d, 0x1f, 0x21),
+        (0xcc, 0x66, 0x66),
+        (0xb5, 0xbd, 0x68),
+        (0xf0, 0xc6, 0x74),
+        (0x81, 0xa2, 0xbe),
+        (0xb2, 0x94, 0xbb),
+        (0x8a, 0xbe, 0xb7),
+        (0xc5, 0xc8, 0xc6),
+        (0x66, 0x66, 0x66),
+        (0xd5, 0x4e, 0x53),
+        (0xb9, 0xca, 0x4a),
+        (0xe7, 0xc5, 0x47),
+        (0x7a, 0xa6, 0xda),
+        (0xc3, 0x97, 0xd8),
+        (0x70, 0xc0, 0xb1),
+        (0xea, 0xea, 0xea),
+    ];
+    match color {
+        TermColor::Default => None,
+        TermColor::Rgb(r, g, b) => Some((r, g, b)),
+        TermColor::Indexed(index @ 0..=15) => Some(ANSI[usize::from(index)]),
+        TermColor::Indexed(index @ 16..=231) => {
+            let index = index - 16;
+            let level = |n: u8| if n == 0 { 0 } else { 55 + 40 * n };
+            Some((level(index / 36), level((index / 6) % 6), level(index % 6)))
+        }
+        TermColor::Indexed(index) => {
+            let gray = 8 + 10 * (index - 232);
+            Some((gray, gray, gray))
+        }
+    }
+}
+
+/// One styled run of text on a terminal row: consecutive cells with the same attributes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Run {
+    pub text: String,
+    pub attr: Attr,
+}
+
+/// Rows of styled runs for the visible screen. When `cursor` is given, that cell is drawn
+/// reversed so the caret is visible.
+pub fn screen_runs(emulator: &Emulator, cursor: Option<(usize, usize)>) -> Vec<Vec<Run>> {
+    emulator
+        .screen_rows()
+        .iter()
+        .enumerate()
+        .map(|(y, row)| {
+            let mut runs: Vec<Run> = Vec::new();
+            for (x, cell) in row.iter().enumerate() {
+                let mut attr = cell.attr;
+                if cursor == Some((x, y)) {
+                    attr.reverse = !attr.reverse;
+                }
+                match runs.last_mut() {
+                    Some(run) if run.attr == attr => run.text.push(cell.ch),
+                    _ => runs.push(Run {
+                        text: cell.ch.to_string(),
+                        attr,
+                    }),
+                }
+            }
+            runs
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::terminal_tabs::TabPhase;
+    use hermes_protocol::{TerminalBytes, TerminalMeta, TerminalState};
+    use rune::Mods;
+
+    fn key(key: Key) -> KeyEvent {
+        KeyEvent {
+            key,
+            mods: Mods::default(),
+        }
+    }
+
+    fn ctrl(key: Key) -> KeyEvent {
+        KeyEvent {
+            key,
+            mods: Mods {
+                ctrl: true,
+                cmd: true,
+                ..Mods::default()
+            },
+        }
+    }
+
+    #[test]
+    fn keys_map_to_terminal_bytes_with_application_cursor_mode() {
+        assert_eq!(key_bytes(&key(Key::Enter), false), Some(b"\r".to_vec()));
+        assert_eq!(key_bytes(&key(Key::Backspace), false), Some(vec![0x7f]));
+        assert_eq!(key_bytes(&key(Key::Up), false), Some(b"\x1b[A".to_vec()));
+        assert_eq!(key_bytes(&key(Key::Up), true), Some(b"\x1bOA".to_vec()));
+        assert_eq!(key_bytes(&key(Key::Home), false), Some(b"\x1b[H".to_vec()));
+        assert_eq!(
+            key_bytes(&key(Key::Function(1)), false),
+            Some(b"\x1bOP".to_vec())
+        );
+        assert_eq!(
+            key_bytes(&key(Key::Function(5)), false),
+            Some(b"\x1b[15~".to_vec())
+        );
+        assert_eq!(key_bytes(&key(Key::Function(13)), false), None);
+        assert_eq!(
+            key_bytes(&key(Key::Text("é".to_owned())), false),
+            Some("é".as_bytes().to_vec())
+        );
+    }
+
+    #[test]
+    fn ctrl_letters_become_control_codes_including_interrupt_but_app_chords_stay_out() {
+        assert_eq!(
+            key_bytes(&ctrl(Key::Text("c".to_owned())), false),
+            Some(vec![3])
+        );
+        assert_eq!(key_bytes(&ctrl(Key::Command('c')), false), Some(vec![3]));
+        assert_eq!(key_bytes(&ctrl(Key::Command('d')), false), Some(vec![4]));
+        let ctrl_shift = KeyEvent {
+            key: Key::Command('c'),
+            mods: Mods {
+                ctrl: true,
+                cmd: true,
+                shift: true,
+                ..Mods::default()
+            },
+        };
+        assert_eq!(
+            key_bytes(&ctrl_shift, false),
+            None,
+            "Ctrl+Shift+C stays a copy chord"
+        );
+        let meta = KeyEvent {
+            key: Key::Text("v".to_owned()),
+            mods: Mods {
+                cmd: true,
+                logo: true,
+                ..Mods::default()
+            },
+        };
+        assert_eq!(key_bytes(&meta, false), None);
+    }
+
+    #[test]
+    fn rgb_palette_covers_ansi_cube_and_grey_ramp() {
+        assert_eq!(rgb_of(TermColor::Default), None);
+        assert_eq!(rgb_of(TermColor::Indexed(1)), Some((0xcc, 0x66, 0x66)));
+        assert_eq!(rgb_of(TermColor::Indexed(16)), Some((0, 0, 0)));
+        assert_eq!(rgb_of(TermColor::Indexed(196)), Some((255, 0, 0)));
+        assert_eq!(rgb_of(TermColor::Indexed(232)), Some((8, 8, 8)));
+        assert_eq!(rgb_of(TermColor::Indexed(255)), Some((238, 238, 238)));
+        assert_eq!(rgb_of(TermColor::Rgb(1, 2, 3)), Some((1, 2, 3)));
+    }
+
+    fn meta_event(id: &str) -> TerminalEvent {
+        TerminalEvent::Meta(
+            serde_json::from_str::<TerminalMeta>(&format!("{{\"terminalId\":\"{id}\"}}"))
+                .expect("meta"),
+        )
+    }
+
+    /// A tab opened without a route stays in `Starting` after confirmation, so events can be fed
+    /// in by hand and the emulator and phases checked without a gateway.
+    fn started_tab(panel: &mut TerminalPanel) -> (u64, u64) {
+        let id = panel.open(
+            None,
+            TerminalBinding {
+                connection: "remote-a".to_owned(),
+                profile: "default".to_owned(),
+            },
+            None,
+        );
+        panel.confirm(id, None).expect("confirm");
+        let generation = panel.tab(id).expect("tab").generation();
+        (id, generation)
+    }
+
+    #[test]
+    fn output_reaches_the_emulator_and_replay_resets_on_reconnect() {
+        let mut panel = TerminalPanel::default();
+        let (id, generation) = started_tab(&mut panel);
+        panel.event(id, generation, meta_event("t-1"), None);
+        panel.event(
+            id,
+            generation,
+            TerminalEvent::Replay(TerminalBytes::new(b"old history".to_vec())),
+            None,
+        );
+        panel.event(
+            id,
+            generation,
+            TerminalEvent::State(TerminalState::Open),
+            None,
+        );
+        assert_eq!(panel.tab(id).unwrap().phase(), &TabPhase::Open);
+        panel.event(
+            id,
+            generation,
+            TerminalEvent::Output(TerminalBytes::new(b"\r\n\x1b[31mred\x1b[0m".to_vec())),
+            None,
+        );
+        let emulator = panel.emulator(id).unwrap();
+        assert_eq!(emulator.plain_text().lines().next(), Some("old history"));
+        assert_eq!(emulator.plain_text().lines().nth(1), Some("red"));
+    }
+
+    #[test]
+    fn a_replay_during_a_resume_replaces_the_screen_instead_of_appending() {
+        let mut panel = TerminalPanel::default();
+        let (id, generation) = started_tab(&mut panel);
+        panel.event(id, generation, meta_event("t-1"), None);
+        panel.event(
+            id,
+            generation,
+            TerminalEvent::Replay(TerminalBytes::new(b"first".to_vec())),
+            None,
+        );
+        panel.event(
+            id,
+            generation,
+            TerminalEvent::State(TerminalState::Open),
+            None,
+        );
+        // Drop and reattach: the controller asks for a clear-screen replay on the new socket.
+        panel.event(
+            id,
+            generation,
+            TerminalEvent::Closed(TerminalClose::Dropped),
+            None,
+        );
+        let reconnect = panel.tab(id).unwrap().generation();
+        panel.reconnect_due(id, reconnect, None);
+        let generation = panel.tab(id).unwrap().generation();
+        // The server marks a resumed session; that is what asks for a clear-screen replay.
+        let reconnected = TerminalEvent::Meta(
+            serde_json::from_str::<TerminalMeta>(r#"{"terminalId":"t-1","reconnected":true}"#)
+                .expect("meta"),
+        );
+        panel.event(id, generation, reconnected, None);
+        panel.event(
+            id,
+            generation,
+            TerminalEvent::Replay(TerminalBytes::new(b"second".to_vec())),
+            None,
+        );
+        let text = panel.emulator(id).unwrap().plain_text();
+        assert_eq!(text.lines().next(), Some("second"));
+        assert!(
+            !text.contains("first"),
+            "the old snapshot must not survive a resume"
+        );
+    }
+
+    #[test]
+    fn input_is_consumed_only_while_a_terminal_has_focus_and_reaches_the_open_tab() {
+        let mut panel = TerminalPanel::default();
+        assert!(
+            !panel.type_bytes(b"x".to_vec(), None),
+            "no focus: the composer gets it"
+        );
+        let (id, generation) = started_tab(&mut panel);
+        panel.event(id, generation, meta_event("t-1"), None);
+        panel.event(
+            id,
+            generation,
+            TerminalEvent::Replay(TerminalBytes::new(Vec::new())),
+            None,
+        );
+        panel.event(
+            id,
+            generation,
+            TerminalEvent::State(TerminalState::Open),
+            None,
+        );
+        panel.set_focus(Some(id));
+        assert_eq!(panel.focused(), Some(id));
+        assert!(panel.type_bytes(b"ls".to_vec(), None), "focused: consumed");
+    }
+
+    #[test]
+    fn focus_is_refused_for_tabs_that_are_not_open() {
+        let mut panel = TerminalPanel::default();
+        let (id, _) = started_tab(&mut panel);
+        panel.set_focus(Some(id));
+        assert_eq!(panel.focused(), None, "a starting tab cannot take focus");
+    }
+
+    #[test]
+    fn a_removed_connection_clears_focus_and_marks_its_tabs() {
+        let mut panel = TerminalPanel::default();
+        let (id, generation) = started_tab(&mut panel);
+        panel.event(id, generation, meta_event("t-1"), None);
+        panel.event(
+            id,
+            generation,
+            TerminalEvent::Replay(TerminalBytes::new(Vec::new())),
+            None,
+        );
+        panel.event(
+            id,
+            generation,
+            TerminalEvent::State(TerminalState::Open),
+            None,
+        );
+        panel.set_focus(Some(id));
+        panel.connection_removed("remote-a", None);
+        assert_eq!(panel.focused(), None);
+        assert!(matches!(
+            panel.tab(id).unwrap().phase(),
+            TabPhase::Unavailable(_)
+        ));
+        assert!(panel.remove(id), "an unavailable tab can be removed");
+        assert!(panel.tab(id).is_none());
+    }
+
+    #[test]
+    fn screen_runs_group_equal_attributes_and_mark_the_cursor() {
+        let mut emulator = Emulator::new(6, 1);
+        emulator.feed(b"ab\x1b[31mcd");
+        let runs = screen_runs(&emulator, Some((0, 0)));
+        // The cursor cell is its own reversed run, so "ab" splits into "a" and "b".
+        let text: String = runs[0].iter().map(|run| run.text.as_str()).collect();
+        assert_eq!(text, "abcd  ");
+        assert_eq!(runs[0][0].text, "a");
+        assert!(runs[0][0].attr.reverse, "cursor cell reversed");
+        let red = runs[0]
+            .iter()
+            .find(|run| run.attr.fg == TermColor::Indexed(1))
+            .expect("a red run");
+        assert_eq!(red.text, "cd");
+    }
+}
