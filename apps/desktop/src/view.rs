@@ -9362,7 +9362,7 @@ fn thought_row(
     let display = reasoning_display_text(&entry.text);
     let snippet = thought_snippet(&entry.text, live);
     let label_el = if live && !reduced_motion {
-        shimmer_tool_title(&format!("{key}-title"), label.clone(), SMALL, p)
+        shimmer_tool_title(&format!("{key}-title"), label.clone(), Vec::new(), SMALL, p)
     } else {
         text(label.clone())
             .key(format!("{key}-title"))
@@ -10828,13 +10828,22 @@ fn tool_row(
             dark,
         )
     };
+    // Tool titles and details are agent text: backtick spans render as code (HER-283).
+    let (title_plain, title_spans) = agent_code_spans(&title);
     let title_el = if entry.status == EntryStatus::Running && !reduced_motion {
-        shimmer_tool_title(&format!("{key}-title"), title.clone(), SMALL_STRONG, p)
+        shimmer_tool_title(
+            &format!("{key}-title"),
+            title_plain,
+            title_spans,
+            SMALL_STRONG,
+            p,
+        )
     } else {
-        text(title.clone())
+        text(title_plain)
             .key(format!("{key}-title"))
             .font(SMALL_STRONG)
             .color(p.text)
+            .spans(code_span_runs(&title_spans, SMALL_STRONG, p))
             .truncate()
     };
     // A shell command moves into the expanded output console, leaving just the trigger title
@@ -10870,14 +10879,16 @@ fn tool_row(
         })
         .child(status_indicator)
         .child(title_el)
-        .child(
-            text(header_detail)
+        .child({
+            let (detail_plain, detail_spans) = agent_code_spans(&header_detail);
+            text(detail_plain)
                 .font(SMALL)
                 .color(p.text_muted)
+                .spans(code_span_runs(&detail_spans, SMALL, p))
                 .grow(1.0)
                 .min_w(0.0)
-                .truncate(),
-        )
+                .truncate()
+        })
         .child(text(status_label).font(SMALL).color(status_color));
     if expandable {
         header = header
@@ -11066,7 +11077,14 @@ fn tool_row(
 
 /// OpenCode Desktop's `TextShimmer` sweep for an active tool trigger: a muted label with a
 /// soft-edged bright copy counter-sliding through a clipped window that sweeps across it.
-fn shimmer_tool_title(key: &str, words: String, font: TextStyle, p: &Palette) -> El {
+fn shimmer_tool_title(
+    key: &str,
+    words: String,
+    spans: Vec<crate::markdown::InlineSpan>,
+    font: TextStyle,
+    p: &Palette,
+) -> El {
+    let runs = code_span_runs(&spans, font, p);
     const BAND_WIDTH: f32 = 140.0;
     const SPEED: f32 = 145.0;
     const INTENSITY: f32 = 0.85;
@@ -11095,6 +11113,7 @@ fn shimmer_tool_title(key: &str, words: String, font: TextStyle, p: &Palette) ->
             text(words.clone())
                 .font(font)
                 .color(p.text_muted.mix(p.text, INTENSITY))
+                .spans(runs.clone())
                 .absolute(0.0, 0.0),
         );
     let sheen = el()
@@ -11116,7 +11135,8 @@ fn shimmer_tool_title(key: &str, words: String, font: TextStyle, p: &Palette) ->
             text(words)
                 .key(format!("{key}-label"))
                 .font(font)
-                .color(p.text_muted),
+                .color(p.text_muted)
+                .spans(runs),
         )
         .child(sheen)
 }
@@ -11915,6 +11935,23 @@ fn media_placeholder(key: &str, name: &str, message: &str, p: &Palette, failed: 
 /// Agent or gateway text with inline code only: backtick spans render as code; links, HTML and
 /// mentions are never created here. Used by approval and clarify cards.
 fn agent_inline_text(source: &str, style: TextStyle, p: &Palette, color: Color) -> El {
+    let (text, spans) = agent_code_spans(source);
+    inline_text(
+        Inline {
+            text,
+            spans,
+            links: Vec::new(),
+            mentions: Vec::new(),
+        },
+        style,
+        p,
+        color,
+    )
+}
+
+/// The plain text of agent text plus its backtick code spans (HER-283). Backticks are removed
+/// from the text; an unmatched backtick leaves the whole source literal, as in approvals.
+fn agent_code_spans(source: &str) -> (String, Vec<crate::markdown::InlineSpan>) {
     use crate::markdown::{InlineSpan, InlineStyle};
     let segments: Vec<&str> = source.split('`').collect();
     let balanced = segments.len() % 2 == 1;
@@ -11939,22 +11976,16 @@ fn agent_inline_text(source: &str, style: TextStyle, p: &Palette, color: Color) 
     } else {
         text.push_str(source);
     }
-    inline_text(
-        Inline {
-            text,
-            spans,
-            links: Vec::new(),
-            mentions: Vec::new(),
-        },
-        style,
-        p,
-        color,
-    )
+    (text, spans)
 }
 
-fn inline_text(inline: Inline, style: TextStyle, p: &Palette, base_color: Color) -> El {
-    let mut spans: Vec<Span> = inline
-        .spans
+/// Styled spans for a plain label built from [`agent_code_spans`].
+fn code_span_runs(
+    spans: &[crate::markdown::InlineSpan],
+    style: TextStyle,
+    p: &Palette,
+) -> Vec<Span> {
+    spans
         .iter()
         .map(|span| {
             let mut run = Span::new(span.start, span.end);
@@ -11973,7 +12004,11 @@ fn inline_text(inline: Inline, style: TextStyle, p: &Palette, base_color: Color)
             }
             run
         })
-        .collect();
+        .collect()
+}
+
+fn inline_text(inline: Inline, style: TextStyle, p: &Palette, base_color: Color) -> El {
+    let mut spans: Vec<Span> = code_span_runs(&inline.spans, style, p);
     let mut links: Vec<InlineLink> = inline.links.clone();
     for mention in &inline.mentions {
         spans.push(

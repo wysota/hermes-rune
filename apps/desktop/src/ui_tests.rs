@@ -12296,3 +12296,47 @@ fn history_ghost_stays_on_the_caret_line_of_a_scrolled_composer() {
         "ghost top {ghost_top} should be field top {field_top} minus scroll {offset}"
     );
 }
+
+#[test]
+fn agent_text_code_spans_render_tool_rows_and_action_headers_without_backticks() {
+    let mut state = State::demo_scene("empty");
+    state.selected = Some("demo-rust".to_owned());
+    state.runtime_session = Some("live-runtime".to_owned());
+    state.handle_event(GatewayEvent::new(
+        "tool.start",
+        Some("live-runtime"),
+        json!({
+            "tool_id":"t1",
+            "name":"Run `make test`",
+            "args":{}
+        }),
+    ));
+    state.handle_event(GatewayEvent::new(
+        "tool.complete",
+        Some("live-runtime"),
+        json!({
+            "tool_id":"t1",
+            "name":"Run `make test`",
+            "result":{"stdout":"ok","exit_code":0},
+            "is_error":false
+        }),
+    ));
+    let mut rt = runtime(state, true);
+    click(&mut rt, "tool-group-toggle-t1");
+    rt.settle_all();
+    rt.frame(1.0 / 60.0);
+
+    let rendered: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .filter(|text| text.contains("make test"))
+        .collect();
+    assert!(!rendered.is_empty(), "the tool row shows its title text");
+    for text in &rendered {
+        assert!(
+            !text.contains('`'),
+            "a literal backtick reached the screen: {text:?}"
+        );
+    }
+}
