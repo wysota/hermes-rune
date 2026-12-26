@@ -10433,3 +10433,84 @@ fn operations_logs_live_tail_toggle_renders_off_and_is_disabled_in_demo() {
         .join("\n");
     assert!(rendered.contains("Live tail: off"), "{rendered}");
 }
+
+#[test]
+fn billing_settings_path_renders_usage_cards_with_equal_heights() {
+    fn rect(rt: &Runtime<State>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element `{key}`"))
+            .rect
+    }
+
+    for width in [1240.0_f32, 1024.0] {
+        let mut state = State::demo_scene("empty");
+        state.settings_open = true;
+        state.set_settings_section(crate::state::SettingsSection::Billing);
+        // Demo fills billing_data and usage_billing, the same data Settings → Billing renders.
+        state.refresh_billing_page();
+        let rt = runtime_with_size(state, true, (width, 2400.0));
+        assert!(
+            rt.find("settings-card-billing").is_some(),
+            "{width}: billing card"
+        );
+        let row = rect(&rt, "usage-billing-cards");
+        let keys = [
+            "usage-billing-card-tokens",
+            "usage-billing-card-cost",
+            "usage-billing-card-plan",
+        ];
+        let cards: Vec<[f32; 4]> = keys.iter().map(|key| rect(&rt, key)).collect();
+        for (index, card) in cards.iter().enumerate() {
+            assert!(
+                card[0] >= row[0] - 1.0 && card[0] + card[2] <= row[0] + row[2] + 1.0,
+                "{width}: card {index} leaves the row horizontally: card={card:?} row={row:?}"
+            );
+        }
+        let first_line: Vec<&[f32; 4]> = cards
+            .iter()
+            .filter(|card| (card[1] - cards[0][1]).abs() < 1.0)
+            .collect();
+        for card in &first_line {
+            assert!(
+                (card[3] - first_line[0][3]).abs() < 1.0,
+                "{width}: cards on one line must have equal heights: {first_line:?}"
+            );
+        }
+        if width >= 1100.0 {
+            assert_eq!(
+                first_line.len(),
+                3,
+                "{width}: wide layout keeps all cards on one line"
+            );
+        }
+
+        // The raw key/value list under the cards: a long key must end before its value starts.
+        let elements = rt.elements();
+        let key = "subscription.status.credits_remaining_usd";
+        let key_rect = elements
+            .iter()
+            .find(|element| element.text.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{width}: raw key `{key}` is not rendered"))
+            .rect;
+        let value_rect = elements
+            .iter()
+            .filter(|element| element.text.as_deref() == Some("12.45"))
+            .map(|element| element.rect)
+            .filter(|rect| (rect[1] - key_rect[1]).abs() < 2.0)
+            .min_by(|a, b| a[0].total_cmp(&b[0]))
+            .unwrap_or_else(|| panic!("{width}: value for `{key}` is not on its line"));
+        assert!(
+            key_rect[0] + key_rect[2] <= value_rect[0] + 1.0,
+            "{width}: key overlaps its value: key={key_rect:?} value={value_rect:?}"
+        );
+        // A 12 px mono glyph is about 7.2 px wide; the key must fit its column without truncation.
+        let needed = key.chars().count() as f32 * 7.2;
+        assert!(
+            needed <= key_rect[2] + 1.0,
+            "{width}: key needs ~{needed} px but its column is {} px",
+            key_rect[2]
+        );
+    }
+}

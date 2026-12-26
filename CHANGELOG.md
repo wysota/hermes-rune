@@ -11,6 +11,8 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Settings → Billing & usage has a headless test with loaded data (cards on one row at 1240 and 1024 px,
+  equal heights) and a `settings-billing` demo scene.
 - Group room content safety: room messages and read-only archived history render Markdown through
   a restricted mode that keeps raw HTML literal, shows `MEDIA:`/images/previews/directives and rich
   `listing`/`mermaid`/`svg` fences as inert source only (no media/image loading, directive cards or
@@ -86,6 +88,8 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Fixed
 
+- Long raw keys in the Operations and Billing & usage lists no longer run into their values; the key
+  column is 310 px and truncates anything longer.
 - Agent configuration sidebar now scrolls the active section tab (including Skills, Toolsets and
   MCP servers) fully into view on open and when switching sections, with scroll margin and bottom
   padding so the last row has breathing room and the CAPABILITIES heading stays visible. The

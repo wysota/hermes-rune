@@ -25207,6 +25207,15 @@ impl State {
             state.set_settings_section(SettingsSection::Operations);
             state.select_operations_module(OperationalModule::UsageBilling);
         }
+        if name == "settings-billing" {
+            state.selected = Some("demo-rust".to_owned());
+            state.title = "Settings billing demo".to_owned();
+            state.timeline = demo_timeline();
+            state.draft = TextEdit::new("Explain the approval bridge");
+            state.settings_open = true;
+            state.set_settings_section(SettingsSection::Billing);
+            state.refresh_billing_page();
+        }
         if name == "operations-logs" {
             state.selected = Some("demo-rust".to_owned());
             state.title = "Logs & maintenance operations demo".to_owned();

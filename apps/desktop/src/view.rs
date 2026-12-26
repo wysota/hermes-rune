@@ -18506,7 +18506,9 @@ fn operational_page_rows(
                     .gap(12.0)
                     .child(
                         text(key)
-                            .w(210.0)
+                            .w(310.0)
+                            .min_w(0.0)
+                            .truncate()
                             .font(TextStyle::new(12.0, 500.0).lh(18.0).mono())
                             .color(p.text_muted),
                     )
