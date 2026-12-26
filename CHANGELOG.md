@@ -70,6 +70,24 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Gateway group chat room feed sync (`groups.state` + `groups.log`): one serialized read with one
+  queued follow-up shared by push/poll/refresh/retry callers, mutation invalidation that drops an
+  in-flight result and forces a fresh read, and rejection of stale replies from another
+  route/socket generation or selection. Log pages follow `since_seq` (`limit` 100) while `has_more`
+  and must stay contiguous after the cursor; gaps, duplicates/backwards sequences and empty
+  `has_more` pages become the static “Couldn't load more of this group chat's history” error. The
+  log resets on an `authority_epoch` change or a shorter re-hosted log, skips log reads when
+  `latest_seq == cursor`, keeps the last good snapshot/log across failures and maps timeouts to the
+  static “gateway may be waiting for the bot's computer” message with Refresh/Retry support.
+  `groups.changed` filters by connection tag and touched room, dedupes `broadcast_id`, triggers an
+  immediate read and leaves polling at 2 s (15 s backstop only when `change_events` is true). Pure
+  protocol derivations add per-thread user discussions/focus, member outcomes (`turn.settled`
+  passed/replied, failed reason/detail, cancelled, deferred unavailable), live status priority over
+  outcomes with 120 s stalled calculation, 1-based room round cycles/stop confirmation (no
+  stopped until counts/activity/pending actions are clear), and `@mention` handoffs followed by a
+  turn in the same discussion. Includes protocol fixture tests (`groups_log`) and state/mock-gateway
+  tests (`group_room_feed`) for paging, gaps, epoch resets, timeouts, push filtering, read
+  serialization and queued reads.
 - Session artifact gallery in the right sidebar: a closable **Artifacts** tab (also opened from the
   right-sidebar header **Artifacts** button, and shown by the `artifacts` demo scene) derives
   the selected session's artifacts from assistant `MEDIA:`/Markdown image/preview blocks, tool

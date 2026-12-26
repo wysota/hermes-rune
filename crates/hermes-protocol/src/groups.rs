@@ -1045,6 +1045,611 @@ pub fn validate_group_list_next_offset(
     }
 }
 
+// ── Room log paging and derived room status ──────────────────────────────────────────────────
+
+/// A running member with no sign of life for this many seconds reads as stalled.
+pub const GROUP_STALL_AFTER_SECONDS: f64 = 120.0;
+
+/// Why a `groups.log` page cannot be appended after the current cursor. Messages are static.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupLogCursorError {
+    /// The cursor was negative or otherwise invalid.
+    InvalidCursor,
+    /// The fresh events would leave a hole or repeat/reverse a sequence.
+    NonContiguous,
+}
+
+impl fmt::Display for GroupLogCursorError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidCursor => f.write_str("invalid group log cursor"),
+            Self::NonContiguous => f.write_str("group log page is not contiguous after its cursor"),
+        }
+    }
+}
+
+impl std::error::Error for GroupLogCursorError {}
+
+/// Keep only events after `cursor` and require them to be contiguous from `cursor + 1`.
+/// Already-held events (`seq <= cursor`) are skipped, matching the gateway's append-only log;
+/// gaps, duplicates and backwards sequences are refused so the view always holds a prefix.
+pub fn group_log_page_after(
+    cursor: i64,
+    events: &[GroupLogEvent],
+) -> Result<Vec<GroupLogEvent>, GroupLogCursorError> {
+    if cursor < 0 {
+        return Err(GroupLogCursorError::InvalidCursor);
+    }
+    let fresh: Vec<GroupLogEvent> = events
+        .iter()
+        .filter(|event| event.seq > cursor)
+        .cloned()
+        .collect();
+    for (index, event) in fresh.iter().enumerate() {
+        let expected = cursor
+            .checked_add(1)
+            .and_then(|first| first.checked_add(index as i64))
+            .ok_or(GroupLogCursorError::InvalidCursor)?;
+        if event.seq != expected {
+            return Err(GroupLogCursorError::NonContiguous);
+        }
+    }
+    Ok(fresh)
+}
+
+/// True when a fresh `groups.state` answer means the room log must start over: its authority
+/// epoch changed, or a re-hosted log is shorter than what the view already showed.
+pub fn group_log_should_reset(
+    current_epoch: Option<i64>,
+    last_shown_seq: i64,
+    next_epoch: i64,
+    latest_seq: Option<i64>,
+) -> bool {
+    current_epoch != Some(next_epoch) || latest_seq.is_some_and(|latest| latest < last_shown_seq)
+}
+
+fn log_payload_str<'a>(event: &'a GroupLogEvent, key: &str) -> &'a str {
+    event.payload.get(key).and_then(Value::as_str).unwrap_or("")
+}
+
+fn log_payload_integer(event: &GroupLogEvent, key: &str) -> Option<i64> {
+    let value = event.payload.get(key)?;
+    match value {
+        Value::Number(number) => number.as_i64().or_else(|| {
+            number
+                .as_f64()
+                .filter(|value| value.is_finite() && value.fract() == 0.0)
+                .map(|value| value as i64)
+        }),
+        Value::String(text) => text.trim().parse::<i64>().ok(),
+        _ => None,
+    }
+}
+
+fn log_is_user_message(event: &GroupLogEvent) -> bool {
+    event.kind == "message.user" || event.kind == "message"
+}
+
+fn log_thread_id(event: &GroupLogEvent) -> &str {
+    log_payload_str(event, "thread_id")
+}
+
+/// Each thread's current discussion: its newest user message's `event_id`.
+pub fn group_thread_discussions(events: &[GroupLogEvent]) -> HashMap<String, String> {
+    let mut discussions = HashMap::new();
+    for event in events {
+        if log_is_user_message(event) && !event.event_id.is_empty() {
+            discussions.insert(log_thread_id(event).to_owned(), event.event_id.clone());
+        }
+    }
+    discussions
+}
+
+/// The thread a room is read in: the explicit reply thread, else the newest user message's.
+pub fn group_focus_thread(events: &[GroupLogEvent], reply_thread: Option<&str>) -> Option<String> {
+    if let Some(thread) = reply_thread.filter(|thread| !thread.is_empty()) {
+        return Some(thread.to_owned());
+    }
+    events
+        .iter()
+        .rev()
+        .find_map(|event| log_is_user_message(event).then(|| log_thread_id(event).to_owned()))
+}
+
+/// One member's last turn outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum GroupMemberOutcomeKind {
+    Cancelled,
+    Failed,
+    Passed,
+    Replied,
+    Unavailable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupMemberOutcome {
+    pub kind: GroupMemberOutcomeKind,
+    /// Short reason for a failure (`reason_code`, else the error's first non-empty line).
+    pub reason: Option<String>,
+    /// Full error text (no raw transport/RPC payloads).
+    pub detail: Option<String>,
+}
+
+fn terminal_outcome(event: &GroupLogEvent) -> Option<GroupMemberOutcome> {
+    match event.kind.as_str() {
+        "turn.settled" => {
+            let passed = event
+                .payload
+                .get("passed")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            Some(GroupMemberOutcome {
+                kind: if passed {
+                    GroupMemberOutcomeKind::Passed
+                } else {
+                    GroupMemberOutcomeKind::Replied
+                },
+                reason: None,
+                detail: None,
+            })
+        }
+        "turn.failed" => {
+            let error = log_payload_str(event, "error");
+            let reason_code = log_payload_str(event, "reason_code").trim();
+            let reason = if !reason_code.is_empty() {
+                Some(reason_code.to_owned())
+            } else {
+                error
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map(str::to_owned)
+            };
+            Some(GroupMemberOutcome {
+                kind: GroupMemberOutcomeKind::Failed,
+                reason,
+                detail: (!error.is_empty()).then(|| error.to_owned()),
+            })
+        }
+        "turn.cancelled" => Some(GroupMemberOutcome {
+            kind: GroupMemberOutcomeKind::Cancelled,
+            reason: None,
+            detail: None,
+        }),
+        "turn.deferred" if log_payload_str(event, "reason") == "member_unavailable" => {
+            Some(GroupMemberOutcome {
+                kind: GroupMemberOutcomeKind::Unavailable,
+                reason: None,
+                detail: None,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Each member's last turn outcome, read per thread: only turns belonging to that thread's
+/// current discussion count, and later turns win. A newer user message in a thread supersedes
+/// older outcomes there without hiding another thread's outcome.
+pub fn group_member_outcomes(events: &[GroupLogEvent]) -> HashMap<String, GroupMemberOutcome> {
+    let discussions = group_thread_discussions(events);
+    let mut outcomes = HashMap::new();
+    for event in events {
+        let member = log_payload_str(event, "member_id");
+        if member.is_empty() {
+            continue;
+        }
+        let Some(outcome) = terminal_outcome(event) else {
+            continue;
+        };
+        let thread = log_thread_id(event);
+        let Some(current) = discussions.get(thread) else {
+            continue;
+        };
+        if log_payload_str(event, "discussion_event_id") != current {
+            continue;
+        }
+        outcomes.insert(member.to_owned(), outcome);
+    }
+    outcomes
+}
+
+/// One member's live outcome/status, derived without reading the wall clock.
+#[derive(Debug, Clone, PartialEq)]
+pub enum GroupMemberStatus {
+    Idle,
+    Queued,
+    Working {
+        started_at: Option<f64>,
+        last_sign_at: Option<f64>,
+        tool: Option<String>,
+    },
+    Failed {
+        reason: Option<String>,
+        detail: Option<String>,
+    },
+    Passed,
+    Replied,
+    Cancelled,
+    Unavailable,
+}
+
+/// One live task row (running outranks queued) beats the last recorded outcome.
+pub fn group_member_status(
+    member_id: &str,
+    activity: &[GroupMemberActivity],
+    outcomes: &HashMap<String, GroupMemberOutcome>,
+) -> GroupMemberStatus {
+    let rows: Vec<&GroupMemberActivity> = activity
+        .iter()
+        .filter(|row| row.member_id == member_id)
+        .collect();
+    if let Some(running) = rows.iter().copied().find(|row| row.status != "queued") {
+        let last_sign_at = running.progress_at.or(running.started_at);
+        return GroupMemberStatus::Working {
+            started_at: running.started_at,
+            last_sign_at,
+            tool: running.tool.clone().filter(|tool| !tool.is_empty()),
+        };
+    }
+    if !rows.is_empty() {
+        return GroupMemberStatus::Queued;
+    }
+    match outcomes.get(member_id) {
+        Some(outcome) => match outcome.kind {
+            GroupMemberOutcomeKind::Cancelled => GroupMemberStatus::Cancelled,
+            GroupMemberOutcomeKind::Failed => GroupMemberStatus::Failed {
+                reason: outcome.reason.clone(),
+                detail: outcome.detail.clone(),
+            },
+            GroupMemberOutcomeKind::Passed => GroupMemberStatus::Passed,
+            GroupMemberOutcomeKind::Replied => GroupMemberStatus::Replied,
+            GroupMemberOutcomeKind::Unavailable => GroupMemberStatus::Unavailable,
+        },
+        None => GroupMemberStatus::Idle,
+    }
+}
+
+/// True only for a running member (queued and finished members are not busy).
+pub fn group_is_busy_status(status: &GroupMemberStatus) -> bool {
+    matches!(status, GroupMemberStatus::Working { .. })
+}
+
+/// How a running member reads at `now_s`: stalled once it has been quiet for the threshold.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupBusyStatus {
+    pub stalled: bool,
+    pub elapsed_s: Option<f64>,
+    pub quiet_s: Option<f64>,
+    pub tool: Option<String>,
+}
+
+pub fn group_busy_at(status: &GroupMemberStatus, now_s: f64) -> Option<GroupBusyStatus> {
+    let GroupMemberStatus::Working {
+        started_at,
+        last_sign_at,
+        tool,
+    } = status
+    else {
+        return None;
+    };
+    let elapsed_s = started_at.map(|started| (now_s - started).max(0.0));
+    let quiet_s = last_sign_at.map(|signed| (now_s - signed).max(0.0));
+    Some(GroupBusyStatus {
+        stalled: quiet_s.is_some_and(|quiet| quiet >= GROUP_STALL_AFTER_SECONDS),
+        elapsed_s,
+        quiet_s,
+        tool: tool.clone(),
+    })
+}
+
+/// Where a room's current discussion is in its round cycle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GroupRoomCycle {
+    Working {
+        round: i64,
+        max_rounds: Option<i64>,
+        /// The live members of the thread whose round is shown.
+        members: Vec<String>,
+    },
+    Bounded,
+    MessageCap,
+    Settled,
+    Stopped,
+    StopRequested,
+}
+
+fn room_ending(event: &GroupLogEvent) -> Option<GroupRoomCycle> {
+    match event.kind.as_str() {
+        "room.activity" => match log_payload_str(event, "status") {
+            "settled" => Some(GroupRoomCycle::Settled),
+            "bounded" => {
+                if log_payload_str(event, "reason_code") == "max_messages" {
+                    Some(GroupRoomCycle::MessageCap)
+                } else {
+                    Some(GroupRoomCycle::Bounded)
+                }
+            }
+            _ => None,
+        },
+        "room.stop_requested" => Some(GroupRoomCycle::StopRequested),
+        _ => None,
+    }
+}
+
+fn room_ended(events: &[GroupLogEvent], discussion: Option<&str>) -> Option<GroupRoomCycle> {
+    let discussion = discussion.filter(|discussion| !discussion.is_empty())?;
+    let user_at = events
+        .iter()
+        .position(|event| event.event_id == discussion)?;
+    let mut result = None;
+    for event in events.iter().skip(user_at + 1) {
+        if let Some(ending) = room_ending(event) {
+            let scoped = event.kind == "room.stop_requested"
+                || log_payload_str(event, "discussion_event_id") == discussion;
+            if scoped {
+                result = Some(ending);
+            }
+        }
+    }
+    result
+}
+
+fn guessed_round(events: &[GroupLogEvent], discussion: Option<&str>, live: &[String]) -> i64 {
+    let mut round = -1i64;
+    let mut done_in_round: HashMap<i64, std::collections::HashSet<String>> = HashMap::new();
+    for event in events {
+        let Some(index) = log_payload_integer(event, "round_index") else {
+            continue;
+        };
+        if index < 0 || terminal_outcome(event).is_none() {
+            continue;
+        }
+        let Some(discussion) = discussion.filter(|discussion| !discussion.is_empty()) else {
+            continue;
+        };
+        if log_payload_str(event, "discussion_event_id") != discussion {
+            continue;
+        }
+        round = round.max(index);
+        done_in_round
+            .entry(index)
+            .or_default()
+            .insert(log_payload_str(event, "member_id").to_owned());
+    }
+    if round < 0 {
+        return 0;
+    }
+    if live.iter().any(|member| {
+        done_in_round
+            .get(&round)
+            .is_some_and(|done| done.contains(member))
+    }) {
+        round + 1
+    } else {
+        round
+    }
+}
+
+/// True only when a stop has been confirmed: the driver is not working, no live activity or
+/// pending action remains, and every task count is finished/settled.
+pub fn group_stop_confirmed(driver: Option<&GroupDriverStatus>) -> bool {
+    let Some(driver) = driver else {
+        return false;
+    };
+    !driver.working
+        && driver.member_activity.is_empty()
+        && driver.pending_actions.is_empty()
+        && driver.counts.iter().all(|(status, count)| {
+            *count == 0 || matches!(status.as_str(), "settled" | "cancelled" | "failed")
+        })
+}
+
+/// Compute the room cycle from the log, live member activity, max rounds and focus thread.
+/// The round is the live tasks' own thread (focused thread with live work first, else whichever
+/// thread works, else the focused thread's queued work). `stopped` requires `stop_confirmed`.
+pub fn group_room_cycle(
+    events: &[GroupLogEvent],
+    activity: &[GroupMemberActivity],
+    max_rounds: Option<i64>,
+    focus: Option<&str>,
+    stop_confirmed: bool,
+) -> Option<GroupRoomCycle> {
+    let discussions = group_thread_discussions(events);
+    if discussions.is_empty() {
+        return None;
+    }
+    let default_focus = focus
+        .filter(|focus| !focus.is_empty())
+        .map(str::to_owned)
+        .or_else(|| group_focus_thread(events, None));
+    let focus = default_focus.as_deref();
+    if activity.is_empty() {
+        let cycle = room_ended(
+            events,
+            focus.and_then(|thread| discussions.get(thread).map(String::as_str)),
+        );
+        return match cycle {
+            Some(GroupRoomCycle::StopRequested) if stop_confirmed => Some(GroupRoomCycle::Stopped),
+            other => other,
+        };
+    }
+
+    let is_live = |row: &GroupMemberActivity| row.status != "queued";
+    let in_thread = |thread: &str| -> Vec<&GroupMemberActivity> {
+        activity
+            .iter()
+            .filter(|row| row.thread_id.as_deref() == Some(thread))
+            .collect()
+    };
+    let in_focus = focus.map(in_thread).unwrap_or_default();
+    let running_thread = activity
+        .iter()
+        .find(|row| is_live(row) && row.thread_id.is_some())
+        .and_then(|row| row.thread_id.clone());
+    let owning: Vec<&GroupMemberActivity> = if in_focus.iter().any(|row| is_live(row)) {
+        in_focus
+    } else if let Some(thread) = running_thread.as_deref() {
+        in_thread(thread)
+    } else if !in_focus.is_empty() {
+        in_focus
+    } else {
+        activity.iter().collect()
+    };
+    let rounds: Vec<i64> = owning
+        .iter()
+        .filter_map(|row| row.round_index)
+        .filter(|index| *index >= 0)
+        .collect();
+    let thread = owning
+        .iter()
+        .find_map(|row| row.thread_id.clone())
+        .or_else(|| focus.map(str::to_owned));
+    let live: Vec<String> = owning
+        .iter()
+        .filter(|row| is_live(row))
+        .map(|row| row.member_id.clone())
+        .collect();
+    let current = if rounds.is_empty() {
+        guessed_round(
+            events,
+            thread
+                .as_deref()
+                .and_then(|thread| discussions.get(thread).map(String::as_str)),
+            &live,
+        )
+    } else {
+        *rounds.iter().max().unwrap_or(&0)
+    };
+    let max = max_rounds.filter(|rounds| *rounds > 0);
+    Some(GroupRoomCycle::Working {
+        round: current.saturating_add(1),
+        max_rounds: max,
+        members: live,
+    })
+}
+
+/// Convenience wrapper over [`group_room_cycle`] using `driver_status` for activity, max rounds
+/// and stop confirmation and the newest user message for the focus thread.
+pub fn group_room_cycle_from_driver(
+    events: &[GroupLogEvent],
+    driver: Option<&GroupDriverStatus>,
+    focus: Option<&str>,
+) -> Option<GroupRoomCycle> {
+    let focus = focus
+        .map(str::to_owned)
+        .or_else(|| group_focus_thread(events, None));
+    let activity = driver
+        .map(|driver| driver.member_activity.as_slice())
+        .unwrap_or(&[]);
+    group_room_cycle(
+        events,
+        activity,
+        driver.and_then(|driver| driver.max_rounds),
+        focus.as_deref(),
+        group_stop_confirmed(driver),
+    )
+}
+
+/// A visible handoff: a member's reply mentioning a teammate who then took a turn in the same
+/// discussion. Display only; routing is the gateway's business.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRoomHandoff {
+    pub after_seq: i64,
+    pub from: String,
+    pub to: String,
+}
+
+fn group_text_mentions(text: &str, handle: &str) -> bool {
+    if handle.is_empty() {
+        return false;
+    }
+    let text = text.to_lowercase();
+    let needle = format!("@{}", handle.to_lowercase());
+    let mut search_from = 0usize;
+    while let Some(relative) = text[search_from..].find(&needle) {
+        let at = search_from + relative;
+        let after = at + needle.len();
+        let before_ok = text[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '@'));
+        let after_ok = text[after..]
+            .chars()
+            .next()
+            .is_none_or(|ch| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'));
+        if before_ok && after_ok {
+            return true;
+        }
+        search_from = after;
+    }
+    false
+}
+
+pub fn group_room_handoffs(
+    events: &[GroupLogEvent],
+    members: &[GroupRoomMember],
+) -> Vec<GroupRoomHandoff> {
+    let mut per_discussion: HashMap<(String, String), usize> = HashMap::new();
+    let mut last_any: HashMap<String, usize> = HashMap::new();
+    for (index, event) in events.iter().enumerate() {
+        let member = log_payload_str(event, "member_id");
+        if !member.is_empty() && terminal_outcome(event).is_some() {
+            per_discussion.insert(
+                (
+                    member.to_owned(),
+                    log_payload_str(event, "discussion_event_id").to_owned(),
+                ),
+                index,
+            );
+            last_any.insert(member.to_owned(), index);
+        }
+    }
+    let mut handoffs = Vec::new();
+    for (index, event) in events.iter().enumerate() {
+        let from = if event.kind == "message.member" && event.actor.kind == "member" {
+            event.actor.id.as_str()
+        } else {
+            ""
+        };
+        if from.is_empty() {
+            continue;
+        }
+        let text = {
+            let text = log_payload_str(event, "text");
+            if !text.is_empty() {
+                text
+            } else {
+                log_payload_str(event, "content")
+            }
+        };
+        if text.is_empty() {
+            continue;
+        }
+        let discussion = log_payload_str(event, "discussion_event_id");
+        for member in members {
+            if member.member_id == from || member.handle.is_empty() {
+                continue;
+            }
+            let turn_at = if discussion.is_empty() {
+                last_any.get(&member.member_id).copied()
+            } else {
+                per_discussion
+                    .get(&(member.member_id.clone(), discussion.to_owned()))
+                    .copied()
+            };
+            if turn_at.is_some_and(|turn| turn > index) && group_text_mentions(text, &member.handle)
+            {
+                handoffs.push(GroupRoomHandoff {
+                    after_seq: event.seq,
+                    from: from.to_owned(),
+                    to: member.member_id.clone(),
+                });
+            }
+        }
+    }
+    handoffs
+}
+
 // ── Response DTOs ─────────────────────────────────────────────────────────────────────────────
 
 fn null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
@@ -2958,5 +3563,524 @@ mod tests {
         assert_eq!(payload["members"].as_array().unwrap().len(), 2);
         assert!(!payload.to_string().contains("null"));
         assert_eq!(payload["members"][0]["target"]["kind"], json!("local"));
+    }
+
+    fn groups_log_event(value: Value) -> GroupLogEvent {
+        serde_json::from_value(value).expect("group log event fixture")
+    }
+
+    fn groups_log_fixture_user(seq: i64, id: &str, thread: Option<&str>) -> GroupLogEvent {
+        let mut value =
+            json!({"seq": seq, "event_id": id, "kind": "message.user", "payload": {"text": "go"}});
+        if let Some(thread) = thread {
+            value["payload"]["thread_id"] = json!(thread);
+        }
+        groups_log_event(value)
+    }
+
+    fn groups_log_fixture_turn(
+        seq: i64,
+        kind: &str,
+        member: &str,
+        discussion: &str,
+        thread: Option<&str>,
+        round: i64,
+        extra: Value,
+    ) -> GroupLogEvent {
+        let mut payload = json!({
+            "member_id": member,
+            "discussion_event_id": discussion,
+            "round_index": round,
+        });
+        if let Some(thread) = thread {
+            payload["thread_id"] = json!(thread);
+        }
+        if let (Some(payload), Some(extra)) = (payload.as_object_mut(), extra.as_object()) {
+            for (key, value) in extra {
+                payload.insert(key.clone(), value.clone());
+            }
+        }
+        groups_log_event(json!({"seq": seq, "kind": kind, "payload": payload}))
+    }
+
+    #[test]
+    fn groups_log_page_after_accepts_only_contiguous_fresh_events() {
+        let message = |seq: i64| -> GroupLogEvent {
+            groups_log_event(json!({
+                "seq": seq,
+                "kind": "message.user",
+                "payload": {"text": format!("m{seq}")}
+            }))
+        };
+        let seqs = |events: &[GroupLogEvent]| events.iter().map(|e| e.seq).collect::<Vec<_>>();
+
+        assert_eq!(
+            seqs(&group_log_page_after(2, &[message(3), message(4)]).unwrap()),
+            [3, 4]
+        );
+        // Already-held events are skipped, matching the gateway's cursor semantics.
+        assert_eq!(
+            seqs(&group_log_page_after(2, &[message(2), message(3)]).unwrap()),
+            [3]
+        );
+        assert!(group_log_page_after(2, &[]).unwrap().is_empty());
+
+        // Gaps, duplicates, backwards and negative cursors are refused.
+        assert_eq!(
+            group_log_page_after(2, &[message(4)]),
+            Err(GroupLogCursorError::NonContiguous)
+        );
+        assert_eq!(
+            group_log_page_after(2, &[message(3), message(5)]),
+            Err(GroupLogCursorError::NonContiguous)
+        );
+        assert_eq!(
+            group_log_page_after(2, &[message(3), message(3)]),
+            Err(GroupLogCursorError::NonContiguous)
+        );
+        assert_eq!(
+            group_log_page_after(2, &[message(4), message(3)]),
+            Err(GroupLogCursorError::NonContiguous)
+        );
+        assert_eq!(
+            group_log_page_after(-1, &[]),
+            Err(GroupLogCursorError::InvalidCursor)
+        );
+
+        assert!(group_log_should_reset(None, 0, 1, Some(1)));
+        assert!(!group_log_should_reset(Some(1), 3, 1, Some(3)));
+        assert!(group_log_should_reset(Some(1), 3, 2, Some(3)));
+        assert!(group_log_should_reset(Some(1), 3, 1, Some(2)));
+        assert!(!group_log_should_reset(Some(1), 3, 1, Some(5)));
+        assert!(!group_log_should_reset(Some(1), 3, 1, None));
+    }
+
+    #[test]
+    fn groups_log_status_derives_member_outcomes_and_threads() {
+        let events = vec![
+            groups_log_fixture_user(1, "a1", Some("A")),
+            groups_log_fixture_turn(2, "turn.settled", "a", "a1", Some("A"), 0, json!({})),
+            groups_log_fixture_turn(
+                3,
+                "turn.failed",
+                "b",
+                "a1",
+                Some("A"),
+                0,
+                json!({"error": "upstream 502
+stack...", "reason_code": "provider_error"}),
+            ),
+            groups_log_fixture_turn(4, "turn.settled", "c", "a1", Some("A"), 0, json!({})),
+            groups_log_fixture_user(5, "b1", Some("B")),
+        ];
+        let outcomes = group_member_outcomes(&events);
+        assert_eq!(
+            outcomes.get("b").map(|outcome| outcome.kind),
+            Some(GroupMemberOutcomeKind::Failed)
+        );
+        assert_eq!(
+            outcomes
+                .get("b")
+                .and_then(|outcome| outcome.reason.as_deref()),
+            Some("provider_error")
+        );
+        assert_eq!(
+            outcomes.get("a").map(|o| o.kind),
+            Some(GroupMemberOutcomeKind::Replied)
+        );
+        assert_eq!(group_focus_thread(&events, None).as_deref(), Some("B"));
+        assert_eq!(group_focus_thread(&events, Some("A")).as_deref(), Some("A"));
+
+        let activity = vec![GroupMemberActivity {
+            member_id: "c".to_owned(),
+            status: "running".to_owned(),
+            thread_id: Some("A".to_owned()),
+            round_index: Some(1),
+            started_at: Some(10.0),
+            tool: Some("terminal".to_owned()),
+            progress_at: Some(55.0),
+        }];
+        assert_eq!(
+            group_member_status("b", &activity, &outcomes),
+            GroupMemberStatus::Failed {
+                reason: Some("provider_error".to_owned()),
+                detail: Some(
+                    "upstream 502
+stack..."
+                        .to_owned()
+                )
+            }
+        );
+        assert!(matches!(
+            group_member_status("c", &activity, &outcomes),
+            GroupMemberStatus::Working { .. }
+        ));
+        // A newer message in thread A supersedes its older outcomes.
+        let mut newer = events.clone();
+        newer.push(groups_log_fixture_user(6, "a2", Some("A")));
+        assert!(!group_member_outcomes(&newer).contains_key("b"));
+        // Another thread's failure stays while thread B runs.
+        assert_eq!(
+            group_member_status(
+                "b",
+                &[GroupMemberActivity {
+                    member_id: "a".to_owned(),
+                    status: "running".to_owned(),
+                    thread_id: Some("B".to_owned()),
+                    round_index: Some(0),
+                    ..GroupMemberActivity::default()
+                }],
+                &group_member_outcomes(&events),
+            ),
+            GroupMemberStatus::Failed {
+                reason: Some("provider_error".to_owned()),
+                detail: Some(
+                    "upstream 502
+stack..."
+                        .to_owned()
+                )
+            }
+        );
+    }
+
+    #[test]
+    fn groups_log_status_derives_outcomes_failures_and_stall_threshold() {
+        let events = vec![
+            groups_log_fixture_user(1, "d1", None),
+            groups_log_fixture_turn(
+                2,
+                "turn.failed",
+                "ada",
+                "d1",
+                None,
+                0,
+                json!({"error": "old"}),
+            ),
+            groups_log_fixture_user(3, "d2", None),
+            groups_log_fixture_turn(
+                4,
+                "turn.settled",
+                "ada",
+                "d2",
+                None,
+                0,
+                json!({"passed": false}),
+            ),
+            groups_log_fixture_turn(
+                5,
+                "turn.settled",
+                "linus",
+                "d2",
+                None,
+                0,
+                json!({"passed": true}),
+            ),
+            groups_log_fixture_turn(
+                6,
+                "turn.failed",
+                "grace",
+                "d2",
+                None,
+                0,
+                json!({"error": "HTTP 401: bad key\nstack..."}),
+            ),
+            groups_log_fixture_turn(
+                7,
+                "turn.failed",
+                "alan",
+                "d2",
+                None,
+                0,
+                json!({"error": "boom", "reason_code": "rate_limited"}),
+            ),
+            groups_log_fixture_turn(
+                8,
+                "turn.deferred",
+                "scout",
+                "d2",
+                None,
+                0,
+                json!({"reason": "member_unavailable"}),
+            ),
+        ];
+        let outcomes = group_member_outcomes(&events);
+        assert_eq!(
+            outcomes.get("ada").map(|o| o.kind),
+            Some(GroupMemberOutcomeKind::Replied)
+        );
+        assert_eq!(
+            outcomes.get("linus").map(|o| o.kind),
+            Some(GroupMemberOutcomeKind::Passed)
+        );
+        assert_eq!(
+            outcomes.get("grace").and_then(|o| o.reason.as_deref()),
+            Some("HTTP 401: bad key")
+        );
+        assert_eq!(
+            outcomes.get("grace").and_then(|o| o.detail.as_deref()),
+            Some("HTTP 401: bad key\nstack...")
+        );
+        assert_eq!(
+            outcomes.get("alan").and_then(|o| o.reason.as_deref()),
+            Some("rate_limited")
+        );
+        assert_eq!(
+            group_member_status("scout", &[], &outcomes),
+            GroupMemberStatus::Unavailable
+        );
+        // A live queued/running task outranks a finished outcome.
+        assert_eq!(
+            group_member_status(
+                "ada",
+                &[GroupMemberActivity {
+                    member_id: "ada".to_owned(),
+                    status: "queued".to_owned(),
+                    ..GroupMemberActivity::default()
+                }],
+                &outcomes
+            ),
+            GroupMemberStatus::Queued
+        );
+
+        let now = 10_000.0;
+        let running = GroupMemberStatus::Working {
+            started_at: Some(now - 600.0),
+            last_sign_at: Some(now - 5.0),
+            tool: Some("terminal".to_owned()),
+        };
+        let busy = group_busy_at(&running, now).unwrap();
+        assert!(!busy.stalled);
+        assert_eq!(busy.elapsed_s, Some(600.0));
+        assert_eq!(busy.tool.as_deref(), Some("terminal"));
+        let stalled = GroupMemberStatus::Working {
+            started_at: Some(now - 600.0),
+            last_sign_at: Some(now - GROUP_STALL_AFTER_SECONDS),
+            tool: None,
+        };
+        assert!(group_busy_at(&stalled, now).unwrap().stalled);
+        let start_only = GroupMemberStatus::Working {
+            started_at: Some(now - 30.0),
+            last_sign_at: Some(now - 30.0),
+            tool: None,
+        };
+        assert!(!group_busy_at(&start_only, now).unwrap().stalled);
+        assert_eq!(group_busy_at(&GroupMemberStatus::Queued, now), None);
+    }
+
+    #[test]
+    fn groups_log_cycle_handoffs_and_thread_rounds_match_upstream() {
+        let events = vec![
+            groups_log_fixture_user(1, "d", Some("A")),
+            groups_log_fixture_turn(2, "turn.settled", "ada", "d", Some("A"), 0, json!({})),
+            groups_log_fixture_turn(3, "turn.settled", "linus", "d", Some("A"), 0, json!({})),
+        ];
+        let activity = |member: &str, status: &str, thread: Option<&str>, round: Option<i64>| {
+            GroupMemberActivity {
+                member_id: member.to_owned(),
+                status: status.to_owned(),
+                thread_id: thread.map(str::to_owned),
+                round_index: round,
+                ..GroupMemberActivity::default()
+            }
+        };
+        // Older gateway without round_index: ada answered round 0 and works again -> round 2/3.
+        assert_eq!(
+            group_room_cycle(
+                &events,
+                &[activity("ada", "running", None, None)],
+                Some(3),
+                None,
+                false
+            ),
+            Some(GroupRoomCycle::Working {
+                round: 2,
+                max_rounds: Some(3),
+                members: vec!["ada".to_owned()],
+            })
+        );
+        assert_eq!(
+            group_room_cycle(
+                &events,
+                &[activity("grace", "running", None, None)],
+                None,
+                None,
+                false
+            ),
+            Some(GroupRoomCycle::Working {
+                round: 1,
+                max_rounds: None,
+                members: vec!["grace".to_owned()],
+            })
+        );
+        assert_eq!(group_room_cycle(&[], &[], Some(3), None, false), None);
+
+        let ending = |seq: i64, kind: &str, payload: Value| {
+            groups_log_event(json!({"seq": seq, "kind": kind, "payload": payload}))
+        };
+        let to_end = |event: GroupLogEvent| {
+            let mut all = events.clone();
+            all.push(event);
+            all
+        };
+        assert_eq!(
+            group_room_cycle(
+                &to_end(ending(
+                    9,
+                    "room.activity",
+                    json!({"discussion_event_id": "d", "status": "settled"})
+                )),
+                &[],
+                Some(3),
+                None,
+                false
+            ),
+            Some(GroupRoomCycle::Settled)
+        );
+        assert_eq!(
+            group_room_cycle(
+                &to_end(ending(
+                    9,
+                    "room.activity",
+                    json!({"discussion_event_id": "d", "status": "bounded", "reason_code": "max_rounds"})
+                )),
+                &[],
+                Some(3),
+                None,
+                false
+            ),
+            Some(GroupRoomCycle::Bounded)
+        );
+        assert_eq!(
+            group_room_cycle(
+                &to_end(ending(
+                    9,
+                    "room.activity",
+                    json!({"discussion_event_id": "d", "status": "bounded", "reason_code": "max_messages"})
+                )),
+                &[],
+                Some(3),
+                None,
+                false
+            ),
+            Some(GroupRoomCycle::MessageCap)
+        );
+        let stopped_events = to_end(ending(9, "room.stop_requested", json!({})));
+        assert_eq!(
+            group_room_cycle(&stopped_events, &[], Some(3), None, false),
+            Some(GroupRoomCycle::StopRequested)
+        );
+        assert_eq!(
+            group_room_cycle(&stopped_events, &[], Some(3), None, true),
+            Some(GroupRoomCycle::Stopped)
+        );
+        let mut driver = GroupDriverStatus {
+            working: false,
+            counts: HashMap::from([("settled".to_owned(), 2)]),
+            ..GroupDriverStatus::default()
+        };
+        assert!(group_stop_confirmed(Some(&driver)));
+        driver.pending_actions.push(GroupPendingAction::default());
+        assert!(!group_stop_confirmed(Some(&driver)));
+        assert_eq!(
+            group_room_cycle_from_driver(
+                &stopped_events,
+                Some(&GroupDriverStatus {
+                    working: false,
+                    counts: HashMap::from([("settled".to_owned(), 1)]),
+                    ..GroupDriverStatus::default()
+                }),
+                None
+            ),
+            Some(GroupRoomCycle::Stopped)
+        );
+
+        // Thread-scoped rounds: a focused thread with running work wins, even over other threads.
+        let threaded = vec![
+            groups_log_fixture_user(1, "a1", Some("A")),
+            groups_log_fixture_turn(2, "turn.settled", "a", "a1", Some("A"), 0, json!({})),
+            groups_log_fixture_turn(3, "turn.settled", "c", "a1", Some("A"), 0, json!({})),
+            groups_log_fixture_user(5, "b1", Some("B")),
+        ];
+        assert_eq!(
+            group_room_cycle(
+                &threaded,
+                &[activity("c", "running", Some("A"), Some(1))],
+                Some(3),
+                group_focus_thread(&threaded, None).as_deref(),
+                false
+            ),
+            Some(GroupRoomCycle::Working {
+                round: 2,
+                max_rounds: Some(3),
+                members: vec!["c".to_owned()],
+            })
+        );
+        let both = vec![
+            activity("c", "running", Some("A"), Some(1)),
+            activity("a", "running", Some("B"), Some(0)),
+        ];
+        assert_eq!(
+            group_room_cycle(&threaded, &both, Some(3), Some("B"), false),
+            Some(GroupRoomCycle::Working {
+                round: 1,
+                max_rounds: Some(3),
+                members: vec!["a".to_owned()],
+            })
+        );
+        let queued_focus = vec![
+            activity("c", "running", Some("A"), Some(1)),
+            activity("a", "queued", Some("B"), Some(0)),
+        ];
+        assert_eq!(
+            group_room_cycle(&threaded, &queued_focus, Some(3), Some("B"), false),
+            Some(GroupRoomCycle::Working {
+                round: 2,
+                max_rounds: Some(3),
+                members: vec!["c".to_owned()],
+            })
+        );
+
+        // Handoffs appear only when the mentioned teammate then took a turn in the same discussion.
+        let members = vec![
+            GroupRoomMember {
+                member_id: "ada".to_owned(),
+                handle: "ada".to_owned(),
+                ..GroupRoomMember::default()
+            },
+            GroupRoomMember {
+                member_id: "linus".to_owned(),
+                handle: "linus".to_owned(),
+                ..GroupRoomMember::default()
+            },
+            GroupRoomMember {
+                member_id: "grace".to_owned(),
+                handle: "grace".to_owned(),
+                ..GroupRoomMember::default()
+            },
+        ];
+        let reply = groups_log_event(json!({
+            "seq": 2,
+            "kind": "message.member",
+            "actor": {"kind": "member", "id": "ada"},
+            "payload": {"text": "Done; @linus please review. cc grace@example.com", "discussion_event_id": "d"}
+        }));
+        let handoff_events = vec![
+            groups_log_fixture_user(1, "d", None),
+            reply.clone(),
+            groups_log_fixture_turn(3, "turn.settled", "linus", "d", None, 1, json!({})),
+        ];
+        assert_eq!(
+            group_room_handoffs(&handoff_events, &members),
+            vec![GroupRoomHandoff {
+                after_seq: 2,
+                from: "ada".to_owned(),
+                to: "linus".to_owned(),
+            }]
+        );
+        assert!(
+            group_room_handoffs(&[groups_log_fixture_user(1, "d", None), reply], &members)
+                .is_empty()
+        );
+        assert_eq!(group_room_handoffs(&handoff_events, &[]), Vec::new());
     }
 }

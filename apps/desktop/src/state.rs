@@ -42,31 +42,32 @@ use hermes_protocol::{
     CompletionItem, CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse,
     ConfigSetReceipt, ConnectionRegistry, ConnectionRoute, ContextBreakdownResult,
     DEFAULT_LOGIN_TIMEOUT, DetachedHold, Endpoint, Entry, FileAttachResult, GROUPS_CAPABILITIES,
-    GROUPS_CREATE, GROUPS_LIST, GatewayClient, GatewayEvent, GroupCapabilitiesAssessment,
-    GroupExecutionMode, GroupListPage, GroupMethods, GroupRoom, GroupRoomMemberInput,
-    GroupRoomResult, GroupTombstone, GroupUnavailableReason, GroupsChangedRouter,
-    LocalGroupMemberSeed, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
-    ModelOptionsResult, ModelProvider, Notice, OpenRequestEntry, OperationAction,
-    OperationalModule, PaginatedSessions, ProfileModelPin, ProfileRow, ProfilesConfigureResult,
-    ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult,
-    ProfilesSetAssetResult, PromptHistoryListResult, PromptReceiptResult,
-    PromptRecheckDetachedHoldResult, PromptSubmitResult, ProtocolError, RemoteAuthInfo,
-    RollbackCheckpoint, RollbackDiffResult, RollbackListResult, RollbackRestoreResult,
-    RollbackSessionDiffResult, RoutedNotice, ServerRequestCard, SessionAccountUsage,
-    SessionActiveItem, SessionActiveListResult, SessionCompressResult, SessionControlReadResult,
-    SessionControlResult, SessionControlSnapshot, SessionCorrectionResult, SessionCreateResult,
-    SessionEventsSinceResult, SessionExportResult, SessionInfoLite, SessionInfoResult,
-    SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow, SessionSearchHit,
-    SessionSearchResult, SessionStats, SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry,
-    SlashExecResult, SubagentInterruptResult, SubagentListResult, SubagentSteerResult,
-    SubagentTailResult, SupervisionPolicy, Timeline, ToolsetEntry, assess_group_capabilities,
-    base64_data_url, build_local_group_roster, classify_group_capabilities_protocol_error,
-    decode_data_url, encode_base64, encode_path_segment, flatten_project_sessions,
-    groups_capabilities_params, groups_create_params, groups_list_params,
-    import_hermes_session_with_headers, is_supported_server_request, normalize_remote_headers,
-    oauth_session_from_tokens_with_headers, probe_remote_auth_with_headers, read_gateway_media_for,
-    request_operation, resolve_target, sign_in_remote_with_provider_with_headers,
-    start_native_login,
+    GROUPS_CREATE, GROUPS_LIST, GROUPS_LOG, GROUPS_STATE, GatewayClient, GatewayEvent,
+    GroupCapabilitiesAssessment, GroupDriverStatus, GroupExecutionMode, GroupListPage,
+    GroupLogEvent, GroupLogPage, GroupMethods, GroupRoom, GroupRoomMemberInput, GroupRoomResult,
+    GroupState, GroupTombstone, GroupUnavailableReason, GroupsChangedRouter, LocalGroupMemberSeed,
+    LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt, ModelOptionsResult,
+    ModelProvider, Notice, OpenRequestEntry, OperationAction, OperationalModule, PaginatedSessions,
+    ProfileModelPin, ProfileRow, ProfilesConfigureResult, ProfilesCreateResult,
+    ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
+    PromptHistoryListResult, PromptReceiptResult, PromptRecheckDetachedHoldResult,
+    PromptSubmitResult, ProtocolError, RemoteAuthInfo, RollbackCheckpoint, RollbackDiffResult,
+    RollbackListResult, RollbackRestoreResult, RollbackSessionDiffResult, RoutedNotice,
+    ServerRequestCard, SessionAccountUsage, SessionActiveItem, SessionActiveListResult,
+    SessionCompressResult, SessionControlReadResult, SessionControlResult, SessionControlSnapshot,
+    SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult, SessionExportResult,
+    SessionInfoLite, SessionInfoResult, SessionListResult, SessionMessagesResult,
+    SessionResumeResult, SessionRow, SessionSearchHit, SessionSearchResult, SessionStats,
+    SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry, SlashExecResult,
+    SubagentInterruptResult, SubagentListResult, SubagentSteerResult, SubagentTailResult,
+    SupervisionPolicy, Timeline, ToolsetEntry, assess_group_capabilities, base64_data_url,
+    build_local_group_roster, classify_group_capabilities_protocol_error, decode_data_url,
+    encode_base64, encode_path_segment, flatten_project_sessions, group_log_page_after,
+    group_log_should_reset, groups_capabilities_params, groups_create_params, groups_list_params,
+    groups_log_params, groups_state_params, import_hermes_session_with_headers,
+    is_supported_server_request, normalize_remote_headers, oauth_session_from_tokens_with_headers,
+    probe_remote_auth_with_headers, read_gateway_media_for, request_operation, resolve_target,
+    sign_in_remote_with_provider_with_headers, start_native_login,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -93,6 +94,19 @@ const GROUP_ROOMS_ERROR_NEXT_PAGE: &str = "Could not load the next page of group
 const GROUP_ROOMS_ERROR_UNREADABLE: &str =
     "The gateway returned a group chat list this client could not read.";
 const GROUP_ROOMS_ERROR_UNSUPPORTED: &str = "This gateway does not support group chats.";
+
+/// Polling cadence for an open group room: fast when the backend has no change pushes, or after
+/// a failed read; the slow backstop when `groups.state.change_events` is true.
+pub const GROUP_ROOM_POLL_DELAY: Duration = Duration::from_secs(2);
+pub const GROUP_ROOM_BACKSTOP_DELAY: Duration = Duration::from_secs(15);
+pub const GROUP_ROOM_LOG_PAGE_LIMIT: i64 = 100;
+pub const GROUP_ROOM_READ_TIMEOUT_MESSAGE: &str =
+    "The gateway may be waiting for the bot's computer. Refresh or retry.";
+pub const GROUP_ROOM_LOG_CURSOR_MESSAGE: &str = "Couldn't load more of this group chat's history.";
+pub const GROUP_ROOM_READ_ERROR_GENERIC: &str = "Could not read this group chat from the gateway.";
+pub const GROUP_ROOM_READ_UNREADABLE: &str =
+    "The gateway returned group chat data this client could not read.";
+pub const GROUP_ROOM_READ_NO_CONNECTION: &str = "Not connected to a gateway.";
 
 /// Placeholder shown instead of connection header values in Settings; unchanged masked lines
 /// keep their in-memory value on Apply.
@@ -1746,6 +1760,67 @@ pub struct GroupRoomListState {
     pub error: Option<String>,
 }
 
+/// Read model for one open group room: the latest `groups.state` snapshot, the append-only log
+/// prefix (reset on authority-epoch changes or a shorter re-hosted log), and the last read error.
+/// The last good snapshot/log stay visible across transient failures.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupRoomFeed {
+    pub binding: GroupRoomBinding,
+    pub snapshot: Option<GroupState>,
+    pub events: Vec<GroupLogEvent>,
+    pub epoch: Option<i64>,
+    pub loaded: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub change_events: bool,
+}
+
+impl GroupRoomFeed {
+    pub fn new(binding: GroupRoomBinding) -> Self {
+        Self {
+            binding,
+            snapshot: None,
+            events: Vec::new(),
+            epoch: None,
+            loaded: false,
+            loading: false,
+            error: None,
+            change_events: false,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn room(&self) -> Option<&GroupRoom> {
+        self.snapshot.as_ref().map(|state| &state.room)
+    }
+
+    #[allow(dead_code)]
+    pub fn driver_status(&self) -> Option<&GroupDriverStatus> {
+        self.snapshot
+            .as_ref()
+            .and_then(|state| state.driver_status.as_ref())
+    }
+}
+
+/// One complete `groups.state` + `groups.log` read, returned from the worker and merged on the
+/// UI thread only while the request still matches the active route/selection/revision.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupRoomRead {
+    pub state: GroupState,
+    pub events: Vec<GroupLogEvent>,
+    pub reset: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GroupRoomReadFlight {
+    token: u64,
+    route: GroupCapabilitiesRoute,
+    binding: GroupRoomBinding,
+    revision: u64,
+    base_epoch: Option<i64>,
+    base_last_seq: i64,
+}
+
 /// Local owner record saved after `groups.create` confirms a room. Contains only non-secret
 /// routing identity and the user-visible room name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2233,6 +2308,13 @@ pub struct State {
     group_room_tombstones: HashSet<GroupRoomBinding>,
     group_changed_router: GroupsChangedRouter,
     pub selected_group_room: Option<GroupRoomBinding>,
+    /// Per-room feed state (last good state/log prefix and safe read error).
+    group_room_feeds: HashMap<GroupRoomBinding, GroupRoomFeed>,
+    group_room_read: Option<GroupRoomReadFlight>,
+    group_room_read_seq: u64,
+    group_room_feed_revision: u64,
+    group_room_read_queued: bool,
+    group_room_poll_seq: u64,
     /// "New group chat" dialog state, frozen create intent and local owner records.
     pub group_create_dialog_open: bool,
     pub group_create_name: TextEdit,
@@ -3217,6 +3299,12 @@ impl State {
             group_room_tombstones: HashSet::new(),
             group_changed_router: GroupsChangedRouter::new(),
             selected_group_room: None,
+            group_room_feeds: HashMap::new(),
+            group_room_read: None,
+            group_room_read_seq: 0,
+            group_room_feed_revision: 0,
+            group_room_read_queued: false,
+            group_room_poll_seq: 0,
             group_create_dialog_open: false,
             group_create_name: TextEdit::new(""),
             group_create_search: TextEdit::new(""),
@@ -3819,6 +3907,7 @@ impl State {
         self.reset_files_for_workspace_change();
         self.reset_screenshot_state();
         self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
+        self.cancel_group_room_feed_reads();
         self.profile = name.to_owned();
         self.profile_picker_open = false;
         self.selected = None;
@@ -4240,6 +4329,7 @@ impl State {
                 if !self.group_chat_view_visible() {
                     self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
                     self.group_rooms_seq = self.group_rooms_seq.wrapping_add(1);
+                    self.cancel_group_room_feed_reads();
                 }
             }
             self.agents_open = false;
@@ -7208,6 +7298,7 @@ impl State {
             if !self.group_chat_view_visible() {
                 self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
                 self.group_rooms_seq = self.group_rooms_seq.wrapping_add(1);
+                self.cancel_group_room_feed_reads();
             }
         }
         self.rename_open = false;
@@ -10206,6 +10297,7 @@ impl State {
             GroupCapabilitiesStatus::Ready(_)
         ) {
             self.refresh_group_rooms();
+            self.refresh_group_room_feed();
         }
     }
 
@@ -10214,6 +10306,7 @@ impl State {
         if !self.group_chat_view_visible() {
             self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
             self.group_rooms_seq = self.group_rooms_seq.wrapping_add(1);
+            self.cancel_group_room_feed_reads();
         }
     }
 
@@ -10341,9 +10434,23 @@ impl State {
         if ready {
             if self.group_chat_view_visible() {
                 self.refresh_group_rooms();
+                if self
+                    .selected_group_room
+                    .as_ref()
+                    .is_some_and(|binding| binding.matches_route(route))
+                {
+                    self.refresh_group_room_feed();
+                }
             }
         } else {
             self.group_rooms_seq = self.group_rooms_seq.wrapping_add(1);
+            if self
+                .selected_group_room
+                .as_ref()
+                .is_some_and(|binding| binding.matches_route(route))
+            {
+                self.cancel_group_room_feed_reads();
+            }
         }
         if retryable && self.group_chat_view_visible() && self.phase == Phase::Ready {
             self.schedule_group_capabilities_retry(
@@ -10389,6 +10496,10 @@ impl State {
             .retain(|route, _| !(route.connection_id == connection_id && route.profile == profile));
         self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
         self.group_rooms_seq = self.group_rooms_seq.wrapping_add(1);
+        self.cancel_group_room_feed_reads();
+        self.group_room_feeds.retain(|binding, _| {
+            !(binding.connection_id == connection_id && binding.profile == profile)
+        });
     }
 
     #[cfg(test)]
@@ -10474,7 +10585,11 @@ impl State {
         if !exists {
             return;
         }
-        self.selected_group_room = Some(GroupRoomBinding::from_route(&route, room_id));
+        let binding = GroupRoomBinding::from_route(&route, room_id);
+        self.group_room_feeds
+            .entry(binding.clone())
+            .or_insert_with(|| GroupRoomFeed::new(binding.clone()));
+        self.selected_group_room = Some(binding);
         self.groups_open = true;
         self.settings_open = false;
         self.agents_open = false;
@@ -10484,6 +10599,7 @@ impl State {
         self.session_menu_open = false;
         self.close_screenshot_menu();
         self.close_completions();
+        self.refresh_group_room_feed();
     }
 
     /// Entry point for the sidebar's "New group chat" row: opens a fresh creation dialog/intent.
@@ -11074,6 +11190,14 @@ impl State {
             return false;
         }
         self.group_room_tombstones.insert(binding.clone());
+        self.group_room_feeds.remove(binding);
+        if self
+            .group_room_read
+            .as_ref()
+            .is_some_and(|read| &read.binding == binding)
+        {
+            self.cancel_group_room_feed_reads();
+        }
         for (route, state) in &mut self.group_rooms {
             if binding.matches_route(route) {
                 state.rooms.retain(|room| room.room_id != binding.room_id);
@@ -11222,15 +11346,36 @@ impl State {
         });
     }
 
+    #[allow(dead_code)]
     pub(crate) fn handle_groups_changed_event(&mut self, payload: &Value) {
+        self.handle_groups_changed_event_from(payload, None);
+    }
+
+    /// Route a `groups.changed` notification. Events stamped with another connection are ignored;
+    /// an untagged event comes from the local/legacy primary socket and may carry this route.
+    pub(crate) fn handle_groups_changed_event_from(
+        &mut self,
+        payload: &Value,
+        connection_id: Option<&str>,
+    ) {
         let Some(route) = self.active_group_capabilities_route() else {
             return;
         };
-        let notify_route =
-            hermes_protocol::GroupRoute::new(route.connection_id.clone(), route.profile.clone());
+        if let Some(source) = connection_id
+            .map(str::trim)
+            .filter(|source| !source.is_empty())
+            && source != route.connection_id
+        {
+            return;
+        }
         let Ok(change) = hermes_protocol::GroupsChanged::from_value(payload) else {
             return;
         };
+        let touches_selected = self.selected_group_room.as_ref().is_some_and(|binding| {
+            binding.matches_route(&route) && change.touches_room(&binding.room_id)
+        });
+        let notify_route =
+            hermes_protocol::GroupRoute::new(route.connection_id.clone(), route.profile.clone());
         if self
             .group_changed_router
             .route_change(notify_route, change)
@@ -11241,11 +11386,292 @@ impl State {
         if self.suppress_side_effects {
             return;
         }
-        if matches!(
+        let ready = matches!(
             self.group_capabilities.get(&route),
             Some(GroupCapabilitiesStatus::Ready(_))
-        ) {
+        );
+        if ready {
             self.refresh_group_rooms();
+            if touches_selected {
+                self.refresh_group_room_feed();
+            }
+        }
+    }
+
+    fn group_room_feed_visible(&self) -> bool {
+        self.selected_group_room.is_some() && self.group_chat_view_visible()
+    }
+
+    /// The selected room's feed when it belongs to the active ready route.
+    #[allow(dead_code)]
+    pub fn active_group_room_feed(&self) -> Option<GroupRoomFeed> {
+        let binding = self.selected_group_room.as_ref()?;
+        let route = self.active_group_capabilities_route()?;
+        if !binding.matches_route(&route)
+            || !matches!(
+                self.group_capabilities.get(&route),
+                Some(GroupCapabilitiesStatus::Ready(_))
+            )
+        {
+            return None;
+        }
+        let mut feed = self
+            .group_room_feeds
+            .get(binding)
+            .cloned()
+            .unwrap_or_else(|| GroupRoomFeed::new(binding.clone()));
+        if !feed.loaded && feed.error.is_none() && self.group_room_read.is_some() {
+            feed.loading = true;
+        }
+        Some(feed)
+    }
+
+    #[allow(dead_code)]
+    pub fn group_room_feed_for_binding(
+        &self,
+        binding: &GroupRoomBinding,
+    ) -> Option<&GroupRoomFeed> {
+        self.group_room_feeds.get(binding)
+    }
+
+    /// Refresh the selected room's `groups.state` + `groups.log`. One read runs at a time; a call
+    /// while a read is in flight queues exactly one follow-up read shared by every caller.
+    pub fn refresh_group_room_feed(&mut self) {
+        if !self.group_room_feed_visible() {
+            return;
+        }
+        let Some(binding) = self.selected_group_room.clone() else {
+            return;
+        };
+        let Some(route) = self.active_group_capabilities_route() else {
+            return;
+        };
+        if !binding.matches_route(&route)
+            || !matches!(
+                self.group_capabilities.get(&route),
+                Some(GroupCapabilitiesStatus::Ready(_))
+            )
+        {
+            return;
+        }
+        // A new request supersedes any scheduled poll timer; the timer is re-armed when the
+        // queued reads finish.
+        self.group_room_poll_seq = self.group_room_poll_seq.wrapping_add(1);
+        if self.group_room_read.is_some() {
+            self.group_room_read_queued = true;
+            return;
+        }
+        if self.demo {
+            let room = self.selected_group_room_room();
+            let feed = self
+                .group_room_feeds
+                .entry(binding.clone())
+                .or_insert_with(|| GroupRoomFeed::new(binding.clone()));
+            if let Some(room) = room
+                && feed.snapshot.is_none()
+            {
+                feed.epoch = Some(room.authority_epoch);
+                feed.snapshot = Some(GroupState {
+                    room,
+                    ..GroupState::default()
+                });
+            }
+            feed.loaded = true;
+            feed.loading = false;
+            feed.error = None;
+            return;
+        }
+        let (base_epoch, base_last_seq) = {
+            let feed = self
+                .group_room_feeds
+                .entry(binding.clone())
+                .or_insert_with(|| GroupRoomFeed::new(binding.clone()));
+            feed.loading = true;
+            (
+                feed.epoch,
+                feed.events.last().map(|event| event.seq).unwrap_or(0),
+            )
+        };
+        let revision = self.group_room_feed_revision;
+        let token = self.group_room_read_seq.wrapping_add(1);
+        self.group_room_read_seq = token;
+        let flight = GroupRoomReadFlight {
+            token,
+            route: route.clone(),
+            binding: binding.clone(),
+            revision,
+            base_epoch,
+            base_last_seq,
+        };
+        self.group_room_read = Some(flight.clone());
+        self.group_room_read_queued = false;
+        let Some(client) = self.client.clone() else {
+            self.finish_group_room_read_without_task(
+                &flight,
+                GROUP_ROOM_READ_NO_CONNECTION.to_owned(),
+            );
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            self.finish_group_room_read_without_task(
+                &flight,
+                GROUP_ROOM_READ_ERROR_GENERIC.to_owned(),
+            );
+            return;
+        };
+        let request_flight = flight.clone();
+        let profile = route.profile.clone();
+        let room_id = binding.room_id.clone();
+        let spawned = rune::task::spawn("hermes groups.state", move || {
+            let result =
+                fetch_group_room_read(&client, &profile, &room_id, base_epoch, base_last_seq);
+            handle.update(move |s, tx| {
+                if s.apply_group_room_read_result(&request_flight, result) {
+                    tx.instant();
+                }
+            });
+        });
+        if spawned.is_err() {
+            self.finish_group_room_read_without_task(
+                &flight,
+                GROUP_ROOM_READ_ERROR_GENERIC.to_owned(),
+            );
+        }
+    }
+
+    fn finish_group_room_read_without_task(
+        &mut self,
+        flight: &GroupRoomReadFlight,
+        message: String,
+    ) {
+        if self.group_room_read.as_ref().map(|read| read.token) != Some(flight.token) {
+            return;
+        }
+        self.group_room_read = None;
+        if let Some(feed) = self.group_room_feeds.get_mut(&flight.binding) {
+            feed.loading = false;
+            feed.error = Some(message);
+        }
+        self.group_room_read_queued = false;
+        if self.group_room_feed_visible() {
+            self.schedule_group_room_poll(
+                flight.binding.clone(),
+                flight.route.clone(),
+                GROUP_ROOM_POLL_DELAY,
+            );
+        }
+    }
+
+    /// Force a fresh room read after a mutation (send/stop/rename/...): an in-flight read from
+    /// before the mutation is discarded and one read is queued behind it.
+    #[allow(dead_code)]
+    pub fn refresh_group_room_feed_after_change(&mut self) {
+        self.group_room_feed_revision = self.group_room_feed_revision.wrapping_add(1);
+        if self.group_room_read.is_some() {
+            self.group_room_read_queued = true;
+        } else {
+            self.refresh_group_room_feed();
+        }
+    }
+
+    pub(crate) fn apply_group_room_read_result(
+        &mut self,
+        flight: &GroupRoomReadFlight,
+        result: Result<GroupRoomRead, String>,
+    ) -> bool {
+        if self.group_room_read.as_ref().map(|read| read.token) != Some(flight.token) {
+            return false;
+        }
+        self.group_room_read = None;
+        let current = self.active_group_capabilities_route().as_ref() == Some(&flight.route)
+            && self.selected_group_room.as_ref() == Some(&flight.binding)
+            && self.group_room_feed_revision == flight.revision
+            && self.group_room_feed_visible()
+            && matches!(
+                self.group_capabilities.get(&flight.route),
+                Some(GroupCapabilitiesStatus::Ready(_))
+            );
+        let mut changed = false;
+        let mut delay = GROUP_ROOM_POLL_DELAY;
+        if current {
+            let feed = self
+                .group_room_feeds
+                .entry(flight.binding.clone())
+                .or_insert_with(|| GroupRoomFeed::new(flight.binding.clone()));
+            feed.loading = false;
+            match result {
+                Ok(read) => {
+                    let epoch = read.state.room.authority_epoch;
+                    if read.reset {
+                        feed.events = read.events;
+                    } else {
+                        feed.events.extend(read.events);
+                    }
+                    feed.epoch = Some(epoch);
+                    feed.change_events = read.state.change_events == Some(true);
+                    feed.snapshot = Some(read.state);
+                    feed.loaded = true;
+                    feed.error = None;
+                }
+                Err(message) => {
+                    // Keep the last good snapshot/log and show the safe read error alongside it.
+                    feed.error = Some(message);
+                }
+            }
+            delay = group_room_poll_delay(feed);
+            changed = true;
+        }
+        let queued = std::mem::take(&mut self.group_room_read_queued);
+        if queued && self.group_room_feed_visible() {
+            self.refresh_group_room_feed();
+            return true;
+        }
+        if current && self.group_room_feed_visible() {
+            self.schedule_group_room_poll(flight.binding.clone(), flight.route.clone(), delay);
+        }
+        changed
+    }
+
+    fn schedule_group_room_poll(
+        &mut self,
+        binding: GroupRoomBinding,
+        route: GroupCapabilitiesRoute,
+        delay: Duration,
+    ) {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        self.group_room_poll_seq = self.group_room_poll_seq.wrapping_add(1);
+        let poll_seq = self.group_room_poll_seq;
+        let _ = rune::task::spawn_after("hermes groups.state poll", delay, move || {
+            handle.update(move |s, tx| {
+                if s.group_room_poll_seq != poll_seq || !s.group_room_feed_visible() {
+                    return;
+                }
+                if s.selected_group_room.as_ref() != Some(&binding)
+                    || s.active_group_capabilities_route().as_ref() != Some(&route)
+                    || !matches!(
+                        s.group_capabilities.get(&route),
+                        Some(GroupCapabilitiesStatus::Ready(_))
+                    )
+                {
+                    return;
+                }
+                s.refresh_group_room_feed();
+                tx.instant();
+            });
+        });
+    }
+
+    fn cancel_group_room_feed_reads(&mut self) {
+        self.group_room_read_seq = self.group_room_read_seq.wrapping_add(1);
+        self.group_room_read = None;
+        self.group_room_read_queued = false;
+        self.group_room_poll_seq = self.group_room_poll_seq.wrapping_add(1);
+        if let Some(binding) = self.selected_group_room.clone()
+            && let Some(feed) = self.group_room_feeds.get_mut(&binding)
+        {
+            feed.loading = false;
         }
     }
 
@@ -21158,7 +21584,13 @@ impl State {
                 }
             }
             "groups.changed" => {
-                self.handle_groups_changed_event(&event.payload);
+                let connection_id = event
+                    .extra
+                    .get("connection_id")
+                    .or_else(|| event.extra.get("connectionId"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                self.handle_groups_changed_event_from(&event.payload, connection_id.as_deref());
             }
             "sessions.changed" | "projects.changed" => {
                 if !self.busy {
@@ -23731,6 +24163,107 @@ fn group_rooms_load_error(error: &ProtocolError) -> String {
         } => "The gateway refused to list group chats for this active profile.".to_owned(),
         _ => GROUP_ROOMS_ERROR_GENERIC.to_owned(),
     }
+}
+
+fn group_room_poll_delay(feed: &GroupRoomFeed) -> Duration {
+    if feed.error.is_some() || !feed.change_events {
+        GROUP_ROOM_POLL_DELAY
+    } else {
+        GROUP_ROOM_BACKSTOP_DELAY
+    }
+}
+
+fn group_room_read_error(error: &ProtocolError) -> String {
+    if matches!(error, ProtocolError::Timeout) {
+        return GROUP_ROOM_READ_TIMEOUT_MESSAGE.to_owned();
+    }
+    match hermes_protocol::decode_group_error(error) {
+        hermes_protocol::GroupError::MethodUnavailable => {
+            "This gateway does not support group chats.".to_owned()
+        }
+        _ => GROUP_ROOM_READ_ERROR_GENERIC.to_owned(),
+    }
+}
+
+fn group_room_request(
+    client: &GatewayClient,
+    method: &str,
+    params: Value,
+    timeout: Option<Duration>,
+) -> Result<Value, String> {
+    match timeout {
+        Some(timeout) => client.request_with_timeout(method, params, timeout),
+        None => client.request(method, params),
+    }
+    .map_err(|error| group_room_read_error(&error))
+}
+
+fn fetch_group_room_read_with_timeout(
+    client: &GatewayClient,
+    profile: &str,
+    room_id: &str,
+    base_epoch: Option<i64>,
+    base_last_seq: i64,
+    timeout: Option<Duration>,
+) -> Result<GroupRoomRead, String> {
+    let state_value = group_room_request(
+        client,
+        GROUPS_STATE,
+        groups_state_params(profile, room_id, false),
+        timeout,
+    )?;
+    let state: GroupState =
+        serde_json::from_value(state_value).map_err(|_| GROUP_ROOM_READ_UNREADABLE.to_owned())?;
+    let epoch = state.room.authority_epoch;
+    let latest = state.room.latest_seq;
+    let reset = group_log_should_reset(base_epoch, base_last_seq, epoch, latest);
+    let mut cursor = if reset { 0 } else { base_last_seq };
+    let mut events = Vec::new();
+    if latest != Some(cursor) {
+        loop {
+            let page_value = group_room_request(
+                client,
+                GROUPS_LOG,
+                groups_log_params(
+                    profile,
+                    room_id,
+                    Some(cursor),
+                    Some(GROUP_ROOM_LOG_PAGE_LIMIT),
+                    false,
+                ),
+                timeout,
+            )?;
+            let page: GroupLogPage = serde_json::from_value(page_value)
+                .map_err(|_| GROUP_ROOM_READ_UNREADABLE.to_owned())?;
+            let fresh = group_log_page_after(cursor, &page.events)
+                .map_err(|_| GROUP_ROOM_LOG_CURSOR_MESSAGE.to_owned())?;
+            if page.has_more && fresh.is_empty() {
+                return Err(GROUP_ROOM_LOG_CURSOR_MESSAGE.to_owned());
+            }
+            if let Some(last) = fresh.last() {
+                cursor = last.seq;
+            }
+            events.extend(fresh);
+            if !page.has_more {
+                break;
+            }
+        }
+    }
+    Ok(GroupRoomRead {
+        state,
+        events,
+        reset,
+    })
+}
+
+fn fetch_group_room_read(
+    client: &GatewayClient,
+    profile: &str,
+    room_id: &str,
+    base_epoch: Option<i64>,
+    base_last_seq: i64,
+) -> Result<GroupRoomRead, String> {
+    fetch_group_room_read_with_timeout(client, profile, room_id, base_epoch, base_last_seq, None)
 }
 
 fn fetch_group_rooms(client: &GatewayClient, profile: &str) -> Result<Vec<GroupRoom>, String> {
@@ -35490,26 +36023,49 @@ mod tests {
                 }),
             )
             .await;
-            let list = next_json(&mut ws).await;
-            assert_eq!(list["method"], "groups.list");
-            send_json(
-                &mut ws,
-                json!({
-                    "jsonrpc":"2.0","id":list["id"],
-                    "result":{"rooms":[{
-                        "room_id": room_id,
-                        "name": name,
-                        "members": retry["params"]["members"].clone(),
-                        "authority_gateway_id": "install:test",
-                        "authority_epoch": 1,
-                        "revision": 1,
-                        "updated_at": 100.0,
-                        "latest_seq": 0
-                    }]}
-                }),
-            )
-            .await;
-            let _ = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+            let room = json!({
+                "room_id": room_id,
+                "name": name,
+                "members": retry["params"]["members"].clone(),
+                "authority_gateway_id": "install:test",
+                "authority_epoch": 1,
+                "revision": 1,
+                "updated_at": 100.0,
+                "latest_seq": 0
+            });
+            let mut saw_list = false;
+            let mut saw_state = false;
+            while !(saw_list && saw_state) {
+                let request = next_json(&mut ws).await;
+                match request["method"].as_str().unwrap() {
+                    "groups.list" => {
+                        assert_eq!(request["params"]["room_id"], Value::Null);
+                        saw_list = true;
+                        send_json(
+                            &mut ws,
+                            json!({
+                                "jsonrpc":"2.0","id":request["id"],
+                                "result":{"rooms":[room.clone()]}
+                            }),
+                        )
+                        .await;
+                    }
+                    "groups.state" => {
+                        assert_eq!(request["params"]["room_id"], json!(room_id));
+                        saw_state = true;
+                        send_json(
+                            &mut ws,
+                            json!({
+                                "jsonrpc":"2.0","id":request["id"],
+                                "result":{"room":room.clone(),"driver_status":{},"change_events":true}
+                            }),
+                        )
+                        .await;
+                    }
+                    other => panic!("unexpected post-create request {other}"),
+                }
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(100), ws.next()).await;
         });
 
         async fn connect_mock(addr: std::net::SocketAddr) -> hermes_protocol::Connection {
@@ -35935,5 +36491,926 @@ mod tests {
             1
         );
         assert!(state.right_sidebar_open());
+    }
+
+    fn group_room_feed_state(epoch: i64, latest_seq: i64, name: &str) -> GroupState {
+        let mut room = group_room_json("r1", name);
+        room["authority_epoch"] = json!(epoch);
+        room["latest_seq"] = json!(latest_seq);
+        serde_json::from_value(json!({
+            "room": room,
+            "driver_status": {},
+            "change_events": true
+        }))
+        .unwrap()
+    }
+
+    fn group_room_feed_event(seq: i64) -> GroupLogEvent {
+        serde_json::from_value(json!({
+            "seq": seq,
+            "event_id": format!("e{seq}"),
+            "room_id": "r1",
+            "kind": "message.user",
+            "payload": {"text": format!("m{seq}")},
+            "created_at": 1.0
+        }))
+        .unwrap()
+    }
+
+    fn seed_group_room_feed_binding(
+        state: &mut State,
+    ) -> (GroupCapabilitiesRoute, GroupRoomBinding) {
+        let route = state.active_group_capabilities_route().unwrap();
+        state.group_capabilities.insert(
+            route.clone(),
+            GroupCapabilitiesStatus::Ready(assess_group_capabilities(
+                &gateway_group_capabilities_value(),
+            )),
+        );
+        let binding = GroupRoomBinding::from_route(&route, "r1");
+        state.selected_group_room = Some(binding.clone());
+        state
+            .group_room_feeds
+            .insert(binding.clone(), GroupRoomFeed::new(binding.clone()));
+        (route, binding)
+    }
+
+    fn set_group_room_feed_flight(
+        state: &mut State,
+        route: &GroupCapabilitiesRoute,
+        binding: &GroupRoomBinding,
+        revision: u64,
+        base_epoch: Option<i64>,
+        base_last_seq: i64,
+    ) -> GroupRoomReadFlight {
+        let token = state.group_room_read_seq.wrapping_add(1);
+        state.group_room_read_seq = token;
+        let flight = GroupRoomReadFlight {
+            token,
+            route: route.clone(),
+            binding: binding.clone(),
+            revision,
+            base_epoch,
+            base_last_seq,
+        };
+        state.group_room_read = Some(flight.clone());
+        flight
+    }
+
+    #[test]
+    fn group_room_feed_merges_log_prefix_resets_epochs_and_keeps_last_good_on_error() {
+        let mut state = live_group_capabilities_state();
+        let (route, binding) = seed_group_room_feed_binding(&mut state);
+        assert_eq!(state.group_room_read_seq, 0);
+
+        // Initial read: epoch 1, pages 1..2, reset because there was no prior epoch.
+        let flight = set_group_room_feed_flight(&mut state, &route, &binding, 0, None, 0);
+        assert!(state.apply_group_room_read_result(
+            &flight,
+            Ok(GroupRoomRead {
+                state: group_room_feed_state(1, 2, "Room"),
+                events: vec![group_room_feed_event(1), group_room_feed_event(2)],
+                reset: true,
+            })
+        ));
+        let feed = state.active_group_room_feed().unwrap();
+        assert!(feed.loaded && !feed.loading);
+        assert_eq!(feed.epoch, Some(1));
+        assert_eq!(feed.error, None);
+        assert!(feed.change_events);
+        assert_eq!(
+            feed.events
+                .iter()
+                .map(|event| event.seq)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+
+        // Delta read appends only new contiguous events.
+        let flight = set_group_room_feed_flight(&mut state, &route, &binding, 0, Some(1), 2);
+        assert!(state.apply_group_room_read_result(
+            &flight,
+            Ok(GroupRoomRead {
+                state: group_room_feed_state(1, 4, "Room"),
+                events: vec![group_room_feed_event(3), group_room_feed_event(4)],
+                reset: false,
+            })
+        ));
+        assert_eq!(
+            state
+                .active_group_room_feed()
+                .unwrap()
+                .events
+                .iter()
+                .map(|event| event.seq)
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 4]
+        );
+
+        // A response from another token/route/socket does not publish, and a mutation revision
+        // invalidates an in-flight read result (the forced follow-up read is what updates state).
+        let flight = set_group_room_feed_flight(&mut state, &route, &binding, 0, Some(1), 4);
+        let wrong_token = GroupRoomReadFlight {
+            token: flight.token + 1,
+            ..flight.clone()
+        };
+        assert!(!state.apply_group_room_read_result(
+            &wrong_token,
+            Ok(GroupRoomRead {
+                state: group_room_feed_state(1, 5, "Wrong"),
+                events: vec![group_room_feed_event(5)],
+                reset: false,
+            })
+        ));
+        state.group_room_feed_revision = 1;
+        assert!(!state.apply_group_room_read_result(
+            &flight,
+            Ok(GroupRoomRead {
+                state: group_room_feed_state(1, 5, "Stale"),
+                events: vec![group_room_feed_event(5)],
+                reset: false,
+            })
+        ));
+        let feed = state.active_group_room_feed().unwrap();
+        assert_eq!(feed.events.len(), 4);
+        assert_eq!(feed.room().unwrap().name, "Room");
+
+        // Authority epoch change resets the whole log even when the log length could match.
+        state.group_room_feed_revision = 2;
+        let flight = set_group_room_feed_flight(&mut state, &route, &binding, 2, Some(1), 4);
+        assert!(state.apply_group_room_read_result(
+            &flight,
+            Ok(GroupRoomRead {
+                state: group_room_feed_state(2, 2, "Rehosted"),
+                events: vec![group_room_feed_event(1), group_room_feed_event(2)],
+                reset: true,
+            })
+        ));
+        let feed = state.active_group_room_feed().unwrap();
+        assert_eq!(feed.epoch, Some(2));
+        assert_eq!(
+            feed.events
+                .iter()
+                .map(|event| event.seq)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(feed.room().unwrap().name, "Rehosted");
+
+        // A shorter log after re-host resets as well.
+        let flight = set_group_room_feed_flight(&mut state, &route, &binding, 2, Some(2), 2);
+        assert!(state.apply_group_room_read_result(
+            &flight,
+            Ok(GroupRoomRead {
+                state: group_room_feed_state(2, 1, "Rehosted"),
+                events: vec![group_room_feed_event(1)],
+                reset: true,
+            })
+        ));
+        assert_eq!(
+            state
+                .active_group_room_feed()
+                .unwrap()
+                .events
+                .iter()
+                .map(|event| event.seq)
+                .collect::<Vec<_>>(),
+            [1]
+        );
+
+        // A transient error keeps the last good log/snapshot and shows the safe message; the next
+        // successful read clears the error without discarding events.
+        let flight = set_group_room_feed_flight(&mut state, &route, &binding, 2, Some(2), 1);
+        assert!(state.apply_group_room_read_result(
+            &flight,
+            Err(GROUP_ROOM_READ_TIMEOUT_MESSAGE.to_owned())
+        ));
+        let feed = state.active_group_room_feed().unwrap();
+        assert_eq!(feed.error.as_deref(), Some(GROUP_ROOM_READ_TIMEOUT_MESSAGE));
+        assert_eq!(feed.events.len(), 1);
+        assert!(feed.loaded);
+        assert_eq!(group_room_poll_delay(&feed), GROUP_ROOM_POLL_DELAY);
+
+        let flight = set_group_room_feed_flight(&mut state, &route, &binding, 2, Some(2), 1);
+        assert!(state.apply_group_room_read_result(
+            &flight,
+            Ok(GroupRoomRead {
+                state: group_room_feed_state(2, 1, "Rehosted"),
+                events: Vec::new(),
+                reset: false,
+            })
+        ));
+        let feed = state.active_group_room_feed().unwrap();
+        assert_eq!(feed.error, None);
+        assert_eq!(feed.events.len(), 1);
+        assert_eq!(group_room_poll_delay(&feed), GROUP_ROOM_BACKSTOP_DELAY);
+
+        // A backend without change pushes uses the fast 2 s poll; errors always retry fast.
+        let mut no_push = feed.clone();
+        no_push.change_events = false;
+        assert_eq!(group_room_poll_delay(&no_push), GROUP_ROOM_POLL_DELAY);
+        let mut errored = feed.clone();
+        errored.error = Some(GROUP_ROOM_READ_ERROR_GENERIC.to_owned());
+        assert_eq!(group_room_poll_delay(&errored), GROUP_ROOM_POLL_DELAY);
+
+        // A stale route/socket generation cannot overwrite the feed.
+        state.connection_instance = Some(8);
+        let stale_route = GroupCapabilitiesRoute {
+            socket_generation: 7,
+            ..route.clone()
+        };
+        state.group_room_read_seq = state.group_room_read_seq.wrapping_add(1);
+        let stale_flight = GroupRoomReadFlight {
+            token: state.group_room_read_seq,
+            route: stale_route,
+            binding: binding.clone(),
+            revision: 2,
+            base_epoch: Some(2),
+            base_last_seq: 1,
+        };
+        state.group_room_read = Some(stale_flight.clone());
+        assert!(!state.apply_group_room_read_result(
+            &stale_flight,
+            Ok(GroupRoomRead {
+                state: group_room_feed_state(2, 2, "Stale socket"),
+                events: vec![group_room_feed_event(2)],
+                reset: false,
+            })
+        ));
+        assert_eq!(
+            state
+                .group_room_feed_for_binding(&binding)
+                .unwrap()
+                .events
+                .len(),
+            1,
+            "stale socket result was applied"
+        );
+    }
+
+    #[test]
+    fn group_room_feed_serializes_reads_queues_once_and_filters_push_events() {
+        let mut state = live_group_capabilities_state();
+        let (_route, binding) = seed_group_room_feed_binding(&mut state);
+        state.group_room_feeds.insert(
+            binding.clone(),
+            GroupRoomFeed {
+                snapshot: Some(group_room_feed_state(1, 1, "Room")),
+                epoch: Some(1),
+                loaded: true,
+                change_events: true,
+                events: vec![group_room_feed_event(1)],
+                ..GroupRoomFeed::new(binding.clone())
+            },
+        );
+
+        // A push refreshes the linked room list and starts the room feed read. Other connection
+        // tags and other rooms are ignored; duplicate broadcast ids are dropped.
+        let before_rooms = state.group_rooms_seq;
+        let before_feed = state.group_room_read_seq;
+        state.handle_groups_changed_event_from(&json!({"room_ids": ["r1"]}), Some("other-machine"));
+        assert_eq!(state.group_room_read_seq, before_feed);
+        state.handle_groups_changed_event_from(
+            &json!({"room_ids": ["another-room"]}),
+            Some("conn-team"),
+        );
+        assert_eq!(state.group_room_read_seq, before_feed);
+        assert!(state.group_rooms_seq > before_rooms);
+
+        state.handle_groups_changed_event_from(
+            &json!({"room_ids": ["r1"], "broadcast_id": "p1:7"}),
+            Some("conn-team"),
+        );
+        let after_first = state.group_room_read_seq;
+        assert!(after_first > before_feed);
+        // Without a client the spawned read settles immediately with the safe no-connection error.
+        assert_eq!(
+            state.active_group_room_feed().unwrap().error.as_deref(),
+            Some(GROUP_ROOM_READ_NO_CONNECTION)
+        );
+        let after_first_error = state.active_group_room_feed().unwrap().error;
+        state.handle_groups_changed_event_from(
+            &json!({"room_ids": ["r1"], "broadcast_id": "p1:7"}),
+            Some("conn-team"),
+        );
+        assert_eq!(
+            state.group_room_read_seq, after_first,
+            "duplicate broadcast refreshed the room feed"
+        );
+        assert_eq!(
+            state.active_group_room_feed().unwrap().error,
+            after_first_error
+        );
+        state.handle_groups_changed_event_from(&json!({"broadcast_id": "p1:8"}), Some("conn-team"));
+        assert!(state.group_room_read_seq > after_first);
+
+        // An untagged legacy event still matches the active route; malformed payloads do not.
+        let before = state.group_room_read_seq;
+        state.handle_groups_changed_event(&json!({"room_ids": ["r1"]}));
+        assert!(state.group_room_read_seq > before);
+        let before = state.group_room_read_seq;
+        state.handle_groups_changed_event(&json!({"room_ids": 7}));
+        assert_eq!(state.group_room_read_seq, before);
+
+        // One read in flight + any number of callers queue exactly one follow-up.
+        let (_route, binding) = (
+            state.active_group_capabilities_route().unwrap(),
+            state.selected_group_room.clone().unwrap(),
+        );
+        let route = state.active_group_capabilities_route().unwrap();
+        state.group_room_read_queued = false;
+        let flight = set_group_room_feed_flight(&mut state, &route, &binding, 0, Some(1), 1);
+        state.refresh_group_room_feed();
+        state.refresh_group_room_feed();
+        state.refresh_group_room_feed();
+        assert!(state.group_room_read_queued);
+        assert_eq!(
+            state.group_room_read.as_ref().map(|flight| flight.token),
+            Some(flight.token)
+        );
+        // The manual flight predates the queued refresh and is still the only active read. Its
+        // result triggers the one queued read (which without a client settles with the safe error).
+        assert!(state.apply_group_room_read_result(
+            &flight,
+            Ok(GroupRoomRead {
+                state: group_room_feed_state(1, 2, "Room"),
+                events: vec![group_room_feed_event(2)],
+                reset: false,
+            })
+        ));
+        assert!(!state.group_room_read_queued);
+        let feed = state.active_group_room_feed().unwrap();
+        assert_eq!(
+            feed.events
+                .iter()
+                .map(|event| event.seq)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+        assert_eq!(
+            feed.error.as_deref(),
+            Some(GROUP_ROOM_READ_NO_CONNECTION),
+            "the queued follow-up ran and settled once"
+        );
+
+        // A mutation drops the revision and queues one fresh read behind the in-flight one.
+        state.group_room_read_seq = state.group_room_read_seq.wrapping_add(1);
+        let flight = GroupRoomReadFlight {
+            token: state.group_room_read_seq,
+            route,
+            binding,
+            revision: 0,
+            base_epoch: Some(1),
+            base_last_seq: 2,
+        };
+        state.group_room_read = Some(flight.clone());
+        state.refresh_group_room_feed_after_change();
+        assert!(state.group_room_read_queued);
+        let _ = state.apply_group_room_read_result(
+            &flight,
+            Ok(GroupRoomRead {
+                state: group_room_feed_state(1, 3, "Stale"),
+                events: vec![group_room_feed_event(3)],
+                reset: false,
+            }),
+        );
+        let feed = state.active_group_room_feed().unwrap();
+        assert_eq!(
+            feed.events
+                .iter()
+                .map(|event| event.seq)
+                .collect::<Vec<_>>(),
+            [1, 2],
+            "pre-mutation result must be dropped"
+        );
+    }
+
+    #[test]
+    fn group_room_feed_poll_runs_only_while_the_room_is_visible_and_current() {
+        assert_eq!(GROUP_ROOM_POLL_DELAY, Duration::from_secs(2));
+        assert_eq!(GROUP_ROOM_BACKSTOP_DELAY, Duration::from_secs(15));
+        let mut state = live_group_capabilities_state();
+        let (route, binding) = seed_group_room_feed_binding(&mut state);
+        let (mut rt, _handle) = state_headless_runtime(state);
+        rt.frame(0.0);
+        let seq = rt.state.group_room_poll_seq + 1;
+        rt.state.group_room_poll_seq = seq;
+        rt.state.schedule_group_room_poll(
+            binding.clone(),
+            route.clone(),
+            Duration::from_millis(25),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            rt.frame(1.0 / 60.0);
+            if rt
+                .state
+                .active_group_room_feed()
+                .is_some_and(|feed| feed.error.as_deref() == Some(GROUP_ROOM_READ_NO_CONNECTION))
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "group room feed poll did not run"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Hiding the room cancels the scheduled poll, and a stale poll token does nothing.
+        let mut state = live_group_capabilities_state();
+        let (route, binding) = seed_group_room_feed_binding(&mut state);
+        let (mut rt, _handle) = state_headless_runtime(state);
+        rt.frame(0.0);
+        let token = rt.state.group_room_poll_seq;
+        rt.state.left_sidebar_open = false;
+        rt.state.groups_open = false;
+        rt.state.cancel_group_room_feed_reads();
+        let quiet_until = std::time::Instant::now() + Duration::from_millis(80);
+        while std::time::Instant::now() < quiet_until {
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_ne!(rt.state.group_room_poll_seq, token);
+        rt.state.group_room_poll_seq = token;
+        rt.state
+            .schedule_group_room_poll(binding, route, Duration::from_millis(20));
+        // The timer was scheduled while hidden, so when it fires it must see the room still hidden
+        // and skip the refresh.
+        rt.state.left_sidebar_open = false;
+        rt.state.groups_open = false;
+        let before = rt.state.group_room_read_seq;
+        let quiet_until = std::time::Instant::now() + Duration::from_millis(80);
+        while std::time::Instant::now() < quiet_until {
+            rt.frame(1.0 / 60.0);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rt.state.group_room_read_seq, before);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn group_room_feed_fetches_pages_rejects_cursor_gaps_epochs_and_maps_timeout_through_mock_gateway()
+     {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        async fn next_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        ) -> Value {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                    .await
+                    .expect("mock gateway timed out")
+                    .expect("mock socket ended")
+                    .expect("socket error");
+                if let Message::Text(text) = message {
+                    return serde_json::from_str(text.as_str()).unwrap();
+                }
+            }
+        }
+        async fn send_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            value: Value,
+        ) {
+            ws.send(Message::Text(value.to_string().into()))
+                .await
+                .unwrap();
+        }
+        fn mock_event(seq: i64) -> Value {
+            json!({
+                "seq": seq,
+                "event_id": format!("e{seq}"),
+                "room_id": "r1",
+                "kind": "message.user",
+                "payload": {"text": format!("m{seq}")},
+                "created_at": 1.0
+            })
+        }
+        fn mock_state(room_id: &str, epoch: i64, latest: i64) -> Value {
+            let mut room = group_room_json(room_id, "Room");
+            room["authority_epoch"] = json!(epoch);
+            room["latest_seq"] = json!(latest);
+            json!({
+                "room": room,
+                "driver_status": {},
+                "change_events": true
+            })
+        }
+
+        let listened_logs = Arc::new(AtomicUsize::new(0));
+        let listened_logs_server = listened_logs.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            send_json(
+                &mut ws,
+                json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}}),
+            )
+            .await;
+            let caps = next_json(&mut ws).await;
+            assert_eq!(caps["method"], "client.capabilities");
+            send_json(
+                &mut ws,
+                json!({"jsonrpc":"2.0","id":caps["id"],"result":{"server_requests":[]}}),
+            )
+            .await;
+            loop {
+                let request = match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
+                    Ok(Some(Ok(Message::Text(text)))) => {
+                        serde_json::from_str::<Value>(text.as_str()).unwrap()
+                    }
+                    Ok(Some(Ok(_))) => continue,
+                    _ => break,
+                };
+                let method = request["method"].as_str().unwrap_or_default();
+                let params = &request["params"];
+                let room = params["room_id"].as_str().unwrap_or_default();
+                assert_eq!(params["profile"], "team");
+                assert!(params.get("include_disbanded").is_none());
+                let result = match (room, method) {
+                    ("paged", "groups.state") => mock_state(room, 1, 5),
+                    ("paged", "groups.log") => {
+                        assert_eq!(params["limit"], 100);
+                        match params["since_seq"].as_i64() {
+                            Some(0) => {
+                                json!({"events": [mock_event(1), mock_event(2)], "has_more": true})
+                            }
+                            Some(2) => {
+                                json!({"events": [mock_event(3), mock_event(4), mock_event(5)], "has_more": false})
+                            }
+                            other => panic!("unexpected paged since_seq {other:?}"),
+                        }
+                    }
+                    ("delta", "groups.state")
+                    | ("canned", "groups.state")
+                    | ("gap", "groups.state") => {
+                        let (latest, has_log) = match room {
+                            "delta" | "canned" => (7, room == "delta"),
+                            _ => (8, true),
+                        };
+                        let _ = has_log;
+                        mock_state(room, 1, latest)
+                    }
+                    ("delta", "groups.log") => {
+                        assert_eq!(params["since_seq"], 5);
+                        json!({"events": [mock_event(6), mock_event(7)], "has_more": false})
+                    }
+                    ("canned", "groups.log") => {
+                        listened_logs_server.fetch_add(1, Ordering::SeqCst);
+                        json!({"events": [], "has_more": false})
+                    }
+                    ("gap", "groups.log") => {
+                        assert_eq!(params["since_seq"], 7);
+                        json!({"events": [mock_event(9)], "has_more": false})
+                    }
+                    ("empty", "groups.state") => mock_state(room, 1, 10),
+                    ("empty", "groups.log") => {
+                        assert_eq!(params["since_seq"], 8);
+                        json!({"events": [], "has_more": true})
+                    }
+                    ("epoch", "groups.state") => mock_state(room, 2, 2),
+                    ("epoch", "groups.log") => {
+                        assert_eq!(params["since_seq"], 0);
+                        json!({"events": [mock_event(1), mock_event(2)], "has_more": false})
+                    }
+                    ("slow", "groups.state") => {
+                        tokio::time::sleep(Duration::from_millis(180)).await;
+                        mock_state(room, 1, 0)
+                    }
+                    other => panic!("unexpected mock request {other:?}"),
+                };
+                let _ = send_json(
+                    &mut ws,
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
+                )
+                .await;
+            }
+        });
+
+        let target = hermes_protocol::resolve_remote(&format!("ws://{addr}"), None).unwrap();
+        let connection = tokio::task::spawn_blocking(move || {
+            GatewayClient::connect(target, ClientIdentity::default()).unwrap()
+        })
+        .await
+        .unwrap();
+        let client = connection.client.clone();
+
+        let fetch = {
+            let client = client.clone();
+            move |room: &'static str, epoch: Option<i64>, last: i64, timeout: Option<Duration>| {
+                let client = client.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        fetch_group_room_read_with_timeout(
+                            &client, "team", room, epoch, last, timeout,
+                        )
+                    })
+                    .await
+                    .unwrap()
+                }
+            }
+        };
+
+        // Pages: starts at since_seq 0, follows has_more, and appends all events.
+        let paged = fetch("paged", None, 0, None).await.unwrap();
+        assert!(paged.reset);
+        assert_eq!(
+            paged
+                .events
+                .iter()
+                .map(|event| event.seq)
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5]
+        );
+        // Delta after cursor 5.
+        let delta = fetch("delta", Some(1), 5, None).await.unwrap();
+        assert!(!delta.reset);
+        assert_eq!(
+            delta
+                .events
+                .iter()
+                .map(|event| event.seq)
+                .collect::<Vec<_>>(),
+            [6, 7]
+        );
+        // latest_seq == cursor: no groups.log request at all.
+        let canned = fetch("canned", Some(1), 7, None).await.unwrap();
+        assert!(canned.events.is_empty());
+        assert!(!canned.reset);
+        assert_eq!(listened_logs.load(Ordering::SeqCst), 0);
+
+        // Gap and empty-with-more pages become the static cursor error (never server/event text).
+        let gap = fetch("gap", Some(1), 7, None).await.unwrap_err();
+        assert_eq!(gap, GROUP_ROOM_LOG_CURSOR_MESSAGE);
+        assert!(!gap.contains("seq") && !gap.contains('9'));
+        let empty = fetch("empty", Some(1), 8, None).await.unwrap_err();
+        assert_eq!(empty, GROUP_ROOM_LOG_CURSOR_MESSAGE);
+
+        // Authority epoch change resets and re-reads from since_seq 0.
+        let epoch = fetch("epoch", Some(1), 7, None).await.unwrap();
+        assert!(epoch.reset);
+        assert_eq!(
+            epoch
+                .events
+                .iter()
+                .map(|event| event.seq)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+
+        // Timeout maps to the static "gateway may be waiting for the bot's computer" message.
+        let timeout = fetch("slow", Some(1), 7, Some(Duration::from_millis(40)))
+            .await
+            .unwrap_err();
+        assert_eq!(timeout, GROUP_ROOM_READ_TIMEOUT_MESSAGE);
+        assert!(timeout.contains("bot's computer"));
+        assert!(!timeout.contains("slow") && !timeout.contains("timed out"));
+
+        drop(client);
+        connection.join();
+        server.await.expect("mock gateway");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn group_room_feed_runs_one_read_at_a_time_and_queues_one_follow_up_through_mock_gateway()
+    {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+        use tokio::sync::oneshot;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        async fn next_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        ) -> Value {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                    .await
+                    .expect("mock gateway timed out")
+                    .expect("mock socket ended")
+                    .expect("socket error");
+                if let Message::Text(text) = message {
+                    return serde_json::from_str(text.as_str()).unwrap();
+                }
+            }
+        }
+        async fn send_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            value: Value,
+        ) {
+            ws.send(Message::Text(value.to_string().into()))
+                .await
+                .unwrap();
+        }
+        fn mock_event(seq: i64) -> Value {
+            json!({
+                "seq": seq,
+                "event_id": format!("e{seq}"),
+                "room_id": "race",
+                "kind": "message.user",
+                "payload": {"text": format!("m{seq}")},
+                "created_at": 1.0
+            })
+        }
+        fn mock_state(latest: i64) -> Value {
+            let mut room = group_room_json("race", "Race");
+            room["authority_epoch"] = json!(1);
+            room["latest_seq"] = json!(latest);
+            json!({"room": room, "driver_status": {}, "change_events": true})
+        }
+
+        let state_requests = Arc::new(AtomicUsize::new(0));
+        let state_requests_server = state_requests.clone();
+        let calls = Arc::new(Mutex::new(Vec::<(String, i64)>::new()));
+        let calls_server = calls.clone();
+        let (seen_tx, seen_rx) = std::sync::mpsc::channel::<usize>();
+        let (release_tx, release_rx) = oneshot::channel::<()>();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            send_json(
+                &mut ws,
+                json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}}),
+            )
+            .await;
+            let caps = next_json(&mut ws).await;
+            send_json(
+                &mut ws,
+                json!({"jsonrpc":"2.0","id":caps["id"],"result":{"server_requests":[]}}),
+            )
+            .await;
+            let mut release_rx = Some(release_rx);
+            let mut latest = 1i64;
+            loop {
+                let request = match tokio::time::timeout(Duration::from_secs(5), ws.next()).await {
+                    Ok(Some(Ok(Message::Text(text)))) => {
+                        serde_json::from_str::<Value>(text.as_str()).unwrap()
+                    }
+                    Ok(Some(Ok(_))) => continue,
+                    _ => break,
+                };
+                let method = request["method"].as_str().unwrap_or_default();
+                let params = &request["params"];
+                let result = match method {
+                    "groups.state" => {
+                        let number = state_requests_server.fetch_add(1, Ordering::SeqCst) + 1;
+                        calls_server
+                            .lock()
+                            .unwrap()
+                            .push(("state".to_owned(), number as i64));
+                        if number == 1 {
+                            seen_tx.send(1).unwrap();
+                            let _ = release_rx.take().expect("first release").await;
+                            latest = 1;
+                            mock_state(1)
+                        } else if number == 2 {
+                            latest = 2;
+                            seen_tx.send(2).unwrap();
+                            mock_state(2)
+                        } else {
+                            panic!(
+                                "more than two state reads ran for one in-flight + one queued read"
+                            );
+                        }
+                    }
+                    "groups.log" => {
+                        let since = params["since_seq"].as_i64().unwrap();
+                        calls_server.lock().unwrap().push(("log".to_owned(), since));
+                        let events: Vec<Value> = (1..=latest)
+                            .filter(|seq| *seq > since)
+                            .map(mock_event)
+                            .collect();
+                        json!({"events": events, "has_more": false})
+                    }
+                    "groups.list" => {
+                        json!({"rooms": [group_room_json("race", "Race")]})
+                    }
+                    other => panic!("unexpected method {other}"),
+                };
+                let _ = send_json(
+                    &mut ws,
+                    json!({"jsonrpc":"2.0","id":request["id"],"result":result}),
+                )
+                .await;
+            }
+        });
+
+        let target = hermes_protocol::resolve_remote(&format!("ws://{addr}"), None).unwrap();
+        let connection = tokio::task::spawn_blocking(move || {
+            GatewayClient::connect(target, ClientIdentity::default()).unwrap()
+        })
+        .await
+        .unwrap();
+
+        let mut state = live_group_capabilities_state();
+        let route = state.active_group_capabilities_route().unwrap();
+        state.group_capabilities.insert(
+            route.clone(),
+            GroupCapabilitiesStatus::Ready(assess_group_capabilities(
+                &gateway_group_capabilities_value(),
+            )),
+        );
+        let room: GroupRoom = serde_json::from_value(group_room_json("race", "Race")).unwrap();
+        state.group_rooms.insert(
+            route.clone(),
+            GroupRoomListState {
+                rooms: vec![room],
+                loading: false,
+                loaded: true,
+                error: None,
+            },
+        );
+        state.client = Some(connection.client.clone());
+        let (mut rt, _handle) = state_headless_runtime(state);
+        rt.frame(0.0);
+        rt.state.open_group_room("race");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            rt.frame(1.0 / 60.0);
+            match seen_rx.try_recv() {
+                Ok(1) => break,
+                Ok(_) => panic!("second read started before the first ended"),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => panic!("mock server died"),
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "first state read never started"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // Two pushes while the first read is held queue ONE follow-up read, not two.
+        rt.state.handle_groups_changed_event_from(
+            &json!({"room_ids": ["race"], "broadcast_id": "p:1"}),
+            Some("conn-team"),
+        );
+        rt.state.handle_groups_changed_event_from(
+            &json!({"room_ids": ["race"], "broadcast_id": "p:2"}),
+            Some("conn-team"),
+        );
+        assert!(rt.state.group_room_read_queued);
+        assert_eq!(state_requests.load(Ordering::SeqCst), 1);
+        release_tx.send(()).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            rt.frame(1.0 / 60.0);
+            let loaded = rt.state.active_group_room_feed().is_some_and(|feed| {
+                feed.loaded
+                    && feed
+                        .events
+                        .iter()
+                        .map(|event| event.seq)
+                        .collect::<Vec<_>>()
+                        == [1, 2]
+                    && feed.room().is_some_and(|room| room.latest_seq == Some(2))
+            });
+            if loaded && !rt.state.group_room_read_queued && rt.state.group_room_read.is_none() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "queued group room read did not finish: feed={:?}",
+                rt.state.active_group_room_feed()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(state_requests.load(Ordering::SeqCst), 2);
+        let recorded = calls.lock().unwrap().clone();
+        assert_eq!(
+            recorded,
+            vec![
+                ("state".to_owned(), 1),
+                ("log".to_owned(), 0),
+                ("state".to_owned(), 2),
+                ("log".to_owned(), 1),
+            ],
+            "reads must serialize and the queued read must be a delta after the first prefix"
+        );
+        let feed = rt.state.active_group_room_feed().unwrap();
+        assert_eq!(feed.epoch, Some(1));
+        assert!(feed.change_events);
+        assert_eq!(feed.error, None);
+        assert_eq!(
+            feed.events
+                .iter()
+                .map(|event| event.seq)
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+
+        drop(rt);
+        connection.join();
+        server.await.expect("mock gateway");
     }
 }
