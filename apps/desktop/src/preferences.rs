@@ -143,6 +143,9 @@ pub struct Preferences {
     /// Width of the central chat panel.
     #[serde(default)]
     pub chat_width: ChatWidth,
+    /// Compact one-line rows in the session list with the last activity time beside the title.
+    #[serde(default)]
+    pub compact_session_list: bool,
     #[serde(default)]
     pub connections: Vec<SavedConnection>,
     /// Active saved connection id.
@@ -197,6 +200,7 @@ impl Default for Preferences {
             cloud_region: default_cloud_region(),
             keybindings: BTreeMap::new(),
             chat_width: ChatWidth::default(),
+            compact_session_list: false,
             connections: Vec::new(),
             active_connection: None,
             pinned_sessions: BTreeMap::new(),
@@ -245,6 +249,7 @@ impl Preferences {
             cloud_region: default_cloud_region(),
             keybindings: BTreeMap::new(),
             chat_width: ChatWidth::default(),
+            compact_session_list: false,
             connections: Vec::new(),
             active_connection: None,
             pinned_sessions: BTreeMap::new(),
@@ -423,6 +428,22 @@ mod tests {
         let restored: Preferences =
             serde_json::from_str(&serde_json::to_string(&true_prefs).unwrap()).unwrap();
         assert!(restored.composer_autopredict);
+    }
+
+    #[test]
+    fn compact_session_list_defaults_off_and_roundtrips_as_safe_setting() {
+        assert!(!Preferences::default().compact_session_list);
+        let legacy: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.compact_session_list);
+        let prefs = Preferences {
+            compact_session_list: true,
+            ..Preferences::default()
+        };
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(json.contains("\"compact_session_list\":true"));
+        assert!(!json.contains("token"));
+        let restored: Preferences = serde_json::from_str(&json).unwrap();
+        assert!(restored.compact_session_list);
     }
 
     #[test]

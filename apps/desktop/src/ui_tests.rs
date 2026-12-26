@@ -2158,59 +2158,156 @@ fn command_palette_scene_renders_in_both_themes_and_activation_happens_once() {
 }
 
 #[test]
-fn session_bulk_selection_bar_actions_and_delete_confirmation_render() {
-    let state = State::demo_scene("demo");
-    let mut rt = runtime(state, true);
-    assert!(rt.find("session-bulk-toggle").is_some());
-    click(&mut rt, "session-bulk-toggle");
-    assert!(rt.state.session_bulk_mode);
-    for key in [
-        "session-bulk-bar",
-        "session-bulk-count",
-        "session-bulk-select-all",
-        "session-bulk-archive",
-        "session-bulk-export",
-        "session-bulk-delete",
-        "session-bulk-check-0",
-        "session-bulk-check-1",
-    ] {
-        assert!(rt.find(key).is_some(), "missing `{key}`");
-    }
-    click(&mut rt, "session-bulk-check-0");
-    assert_eq!(rt.state.session_bulk_selected_count(), 1);
-    assert!(rt.state.is_session_bulk_selected(&rt.state.sessions[0].id));
-    click(&mut rt, "session-bulk-select-all");
-    if rt.state.all_bulk_sessions_selected() {
-        // Selecting all from a partial selection selects every active-profile session.
-        assert!(rt.state.session_bulk_selected_count() >= 2);
-        click(&mut rt, "session-bulk-select-all");
-    }
-    assert_eq!(rt.state.session_bulk_selected_count(), 0);
-
-    // Select two sessions and archive them in demo.
-    click(&mut rt, "session-bulk-check-0");
-    click(&mut rt, "session-bulk-check-1");
-    let before = rt.state.sessions.len();
-    click(&mut rt, "session-bulk-archive");
-    assert!(rt.state.sessions.len() < before);
-    assert!(rt.find("session-bulk-result-0").is_some());
-    assert!(rt.find("session-bulk-status").is_some());
-
-    // Delete requires the inline confirmation card.
-    click(&mut rt, "session-bulk-select-all");
-    assert!(rt.state.session_bulk_selected_count() > 0);
-    click(&mut rt, "session-bulk-delete");
-    assert!(rt.find("session-bulk-confirm-delete").is_some());
-    click(&mut rt, "session-bulk-confirm-delete-cancel");
-    assert!(rt.find("session-bulk-confirm-delete").is_none());
-    click(&mut rt, "session-bulk-delete");
-    click(&mut rt, "session-bulk-confirm-delete-execute");
-    assert!(rt.find("session-bulk-confirm-delete").is_none());
-    assert!(rt.state.sessions.is_empty());
-
-    click(&mut rt, "session-bulk-toggle");
-    assert!(!rt.state.session_bulk_mode);
+fn sidebar_drops_bulk_selection_and_puts_new_chat_plus_in_the_agent_pill() {
+    let mut rt = runtime(State::demo_scene("demo"), true);
+    assert!(rt.find("session-bulk-toggle").is_none());
     assert!(rt.find("session-bulk-bar").is_none());
+    let rect = |key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element `{key}`"))
+            .rect
+    };
+    let pill = rect("profile-pill");
+    let plus = rect("new-chat");
+    let caret = rect("profile-picker-caret");
+    assert!(
+        plus[0] >= pill[0]
+            && plus[1] >= pill[1]
+            && plus[0] + plus[2] <= pill[0] + pill[2] + 1.0
+            && plus[1] + plus[3] <= pill[1] + pill[3] + 1.0,
+        "the + button should sit inside the agent pill: plus={plus:?} pill={pill:?}"
+    );
+    assert!(
+        caret[0] - (plus[0] + plus[2]) >= 12.0,
+        "the + button should be spaced away from the dropdown caret: plus={plus:?} caret={caret:?}"
+    );
+
+    // The + symbol is muted at rest and turns yellow only while hovered.
+    let palette = crate::theme::palette(true);
+    let plus_text = |rt: &Runtime<State>| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("new-chat-plus"))
+            .expect("new chat plus symbol")
+    };
+    assert_eq!(plus_text(&rt).text_color, Some(palette.text_muted));
+    rt.pointer_move(plus[0] + plus[2] * 0.5, plus[1] + plus[3] * 0.5);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(plus_text(&rt).text_color, Some(palette.accent));
+    rt.pointer_leave();
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(plus_text(&rt).text_color, Some(palette.text_muted));
+
+    click(&mut rt, "new-chat");
+    assert!(rt.state.selected.is_none());
+    assert!(!rt.state.profile_picker_open);
+    assert!(rt.find("profile-picker").is_none());
+}
+
+#[test]
+fn session_rows_expose_ellipsis_and_context_menus_with_pin_archive_delete() {
+    for key in ["session-menu-button-0", "session-menu-button-1"] {
+        let rt = runtime(State::demo_scene("demo"), true);
+        assert!(
+            rt.find(key).is_some(),
+            "missing per-row actions button `{key}`"
+        );
+    }
+
+    // The ellipsis on a non-selected row selects that row and opens its action menu.
+    let mut rt = runtime(State::demo_scene("demo"), true);
+    click(&mut rt, "session-menu-button-1");
+    assert_eq!(rt.state.selected.as_deref(), Some("demo-audit"));
+    assert!(rt.find("session-menu-popup").is_some());
+    for key in [
+        "session-menu-pin",
+        "session-menu-archive",
+        "session-menu-delete",
+    ] {
+        assert!(rt.find(key).is_some(), "missing menu action `{key}`");
+    }
+
+    // Right-clicking a row opens its context menu without activating that session.
+    let mut context = runtime(State::demo_scene("demo"), true);
+    let (x, y) = context.find("session-row-1").expect("second session row");
+    context.secondary_down(x, y);
+    context.secondary_up(x, y);
+    context.frame(1.0 / 60.0);
+    context.frame(1.0 / 60.0);
+    assert_eq!(context.state.selected.as_deref(), Some("demo-rust"));
+    assert_eq!(
+        context.state.session_menu_session.as_deref(),
+        Some("demo-audit")
+    );
+    assert!(
+        context
+            .state
+            .session_menu_anchor
+            .starts_with("session-card-")
+    );
+    assert!(context.find("session-menu-popup").is_some());
+    assert!(context.find("session-menu-pin").is_some());
+    assert!(context.find("session-menu-archive").is_some());
+    assert!(context.find("session-menu-delete").is_some());
+
+    // Pinning the targeted row keeps the active session unchanged.
+    click(&mut context, "session-menu-pin");
+    assert_eq!(context.state.selected.as_deref(), Some("demo-rust"));
+    assert!(context.state.is_session_pinned("demo-audit"));
+    assert!(context.find("pinned-sessions-header").is_some());
+
+    // Context-menu archive removes the targeted row into the archive view, keeping the active one.
+    let mut archive = runtime(State::demo_scene("demo"), true);
+    let (x, y) = archive.find("session-row-1").expect("second session row");
+    archive.secondary_down(x, y);
+    archive.secondary_up(x, y);
+    archive.frame(1.0 / 60.0);
+    archive.frame(1.0 / 60.0);
+    click(&mut archive, "session-menu-archive");
+    assert_eq!(archive.state.selected.as_deref(), Some("demo-rust"));
+    assert!(
+        archive
+            .state
+            .sessions
+            .iter()
+            .all(|row| row.id != "demo-audit")
+    );
+    assert!(
+        archive
+            .state
+            .archived_sessions
+            .iter()
+            .any(|row| row.id == "demo-audit")
+    );
+
+    // The same context menu can delete a non-active session after the inline confirmation.
+    let mut delete = runtime(State::demo_scene("demo"), true);
+    let (x, y) = delete.find("session-row-1").expect("second session row");
+    delete.secondary_down(x, y);
+    delete.secondary_up(x, y);
+    delete.frame(1.0 / 60.0);
+    delete.frame(1.0 / 60.0);
+    click(&mut delete, "session-menu-delete");
+    delete.settle_all();
+    for _ in 0..60 {
+        delete.frame(1.0 / 60.0);
+    }
+    assert_eq!(delete.state.selected.as_deref(), Some("demo-rust"));
+    assert!(delete.find("session-delete-panel").is_some());
+    assert!(delete.find("session-menu-popup").is_none());
+    click(&mut delete, "session-delete-confirm");
+    assert_eq!(delete.state.selected.as_deref(), Some("demo-rust"));
+    assert!(
+        delete
+            .state
+            .sessions
+            .iter()
+            .all(|row| row.id != "demo-audit")
+    );
 }
 
 #[test]
@@ -4325,8 +4422,8 @@ fn sidebar_search_and_session_actions_are_wired() {
 
     let mut rt = runtime(State::demo_scene("demo"), true);
     assert!(rt.find("session-actions").is_none());
-    assert!(rt.find("session-menu-button").is_some());
-    click(&mut rt, "session-menu-button");
+    assert!(rt.find("session-menu-button-0").is_some());
+    click(&mut rt, "session-menu-button-0");
     assert!(rt.find("session-menu-popup").is_some());
     for key in [
         "session-menu-rename",
@@ -4343,7 +4440,7 @@ fn sidebar_search_and_session_actions_are_wired() {
     assert!(rt.find("session-rename-input").is_some());
     click(&mut rt, "session-rename-cancel");
     assert!(!rt.state.rename_open);
-    click(&mut rt, "session-menu-button");
+    click(&mut rt, "session-menu-button-0");
     click(&mut rt, "session-menu-delete");
     assert!(rt.find("session-delete-panel").is_some());
     assert!(rt.find("session-delete-confirm").is_some());
@@ -4362,7 +4459,7 @@ fn session_rename_is_inline_in_card_and_delete_confirm_sits_under_selected_row()
 
     let mut rt = runtime(State::demo_scene("demo"), true);
     let card_before = rect(&rt, "session-card-0");
-    click(&mut rt, "session-menu-button");
+    click(&mut rt, "session-menu-button-0");
     click(&mut rt, "session-menu-rename");
     assert!(rt.state.rename_open);
     let card_renaming = rect(&rt, "session-card-0");
@@ -4395,7 +4492,7 @@ fn session_rename_is_inline_in_card_and_delete_confirm_sits_under_selected_row()
     rt.frame(1.0 / 60.0);
     assert!(!rt.state.rename_open, "Escape should cancel inline rename");
 
-    click(&mut rt, "session-menu-button");
+    click(&mut rt, "session-menu-button-0");
     click(&mut rt, "session-menu-delete");
     rt.settle_all();
     for _ in 0..20 {
@@ -4669,7 +4766,32 @@ fn load_more_button_appears_when_the_remote_reports_more_rows() {
     state.sessions.truncate(1);
     state.sessions_total = 25;
     let rt = runtime(state, true);
-    assert!(rt.find("load-more-sessions").is_some());
+    let more = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("load-more-sessions"))
+        .expect("load more sessions control");
+    let list = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("session-list"))
+        .expect("session list");
+    assert!(
+        more.effective_fill.is_none(),
+        "load more should be a text-style action without a button background"
+    );
+    assert!(
+        more.rect[0] + more.rect[2] >= list.rect[0] + list.rect[2] - 16.0,
+        "load more should align to the right edge of the session list: more={:?} list={:?}",
+        more.rect,
+        list.rect
+    );
+    let label = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.text.as_deref() == Some("Load more sessions"))
+        .expect("load more label");
+    assert_eq!(label.text_style.expect("load more text style").size, 12.0);
 
     let mut complete = State::demo_scene("demo");
     complete.demo = false;
@@ -9164,6 +9286,105 @@ fn chat_width_setting_controls_transcript_panel_width_and_persists_choice() {
 }
 
 #[test]
+fn session_density_setting_switches_rows_to_one_line_with_time_on_the_right() {
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.settings_section = crate::state::SettingsSection::Preferences;
+    let mut rt = runtime_with_size(state, true, (1240.0, 900.0));
+    for key in [
+        "settings-session-density-standard",
+        "settings-session-density-compact",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    click(&mut rt, "settings-session-density-compact");
+    assert!(rt.state.compact_session_list);
+    assert!(rt.state.build_preferences_for_tests().compact_session_list);
+    click(&mut rt, "settings-session-density-standard");
+    assert!(!rt.state.compact_session_list);
+    assert!(!rt.state.build_preferences_for_tests().compact_session_list);
+
+    let card_height = |compact: bool| {
+        let mut state = State::demo_scene("demo");
+        state.compact_session_list = compact;
+        let rt = runtime(state, true);
+        let card = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("session-card-0"))
+            .expect("first session card");
+        (rt, card.rect[3])
+    };
+    let (standard, standard_height) = card_height(false);
+    assert!(standard.find("session-meta-0").is_some());
+    assert!(standard.find("session-time-0").is_none());
+    let standard_title_size = standard
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("session-title-0"))
+        .expect("standard session title")
+        .text_style
+        .expect("standard title style")
+        .size;
+    let (mut compact, compact_height) = card_height(true);
+    assert!(
+        compact_height < standard_height - 10.0,
+        "compact rows should be shorter: standard={standard_height} compact={compact_height}"
+    );
+    assert!(compact.find("session-meta-0").is_none());
+    assert!(
+        compact.find("session-menu-button-0").is_none(),
+        "compact rows should not show the three-dot menu button"
+    );
+    let time = compact
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("session-time-0"))
+        .expect("compact session time");
+    assert!(
+        time.text_style.expect("compact time style").size < standard_title_size,
+        "compact time should use a smaller font"
+    );
+    let title = compact
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("session-title-0"))
+        .expect("compact session title");
+    assert!(
+        title.text_style.expect("compact title style").size < standard_title_size,
+        "compact title should use a slightly smaller font"
+    );
+    assert!(
+        !time.text.clone().unwrap_or_default().is_empty(),
+        "compact row should show the relative time"
+    );
+    assert!(
+        time.rect[0] >= title.rect[0] + title.rect[2] - 1.0,
+        "time should sit to the right of the session name: title={:?} time={:?}",
+        title.rect,
+        time.rect
+    );
+
+    // Compact rows rely on the context menu for session actions.
+    let (x, y) = compact.find("session-row-0").expect("compact session row");
+    compact.secondary_down(x, y);
+    compact.secondary_up(x, y);
+    compact.frame(1.0 / 60.0);
+    compact.frame(1.0 / 60.0);
+    assert!(compact.find("session-menu-popup").is_some());
+    for key in [
+        "session-menu-pin",
+        "session-menu-archive",
+        "session-menu-delete",
+    ] {
+        assert!(
+            compact.find(key).is_some(),
+            "missing context action `{key}`"
+        );
+    }
+}
+
+#[test]
 fn compaction_handoff_scaffolding_is_hidden_and_preserved_live_asks_render() {
     let summary = "[CONTEXT COMPACTION — REFERENCE ONLY] Earlier turns were compacted into the summary below.\n\n--- END OF CONTEXT SUMMARY — respond to the message below, not the summary above ---";
     let mut state = State::demo_scene("empty");
@@ -9216,13 +9437,25 @@ fn session_pin_menu_moves_row_to_pinned_section_and_persists() {
     assert_eq!(rt.state.visible_sessions()[0].id, "demo-audit");
     assert!(rt.find("pinned-sessions-header").is_some());
     assert!(rt.find("sessions-recent-header").is_some());
-    assert!(rt.find("session-pinned-badge-0").is_some());
+    // Pinned rows already sit in the PINNED section; no extra "Pinned" label is repeated.
+    assert!(rt.find("session-pinned-badge-0").is_none());
+    let texts = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.text)
+        .collect::<Vec<_>>();
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text == "Pinned" || text.contains("Pinned ·")),
+        "pinned session row repeats the Pinned label: {texts:?}"
+    );
     assert_eq!(
         rt.state.build_preferences_for_tests().pinned_sessions["default"],
         ["demo-audit"]
     );
 
-    click(&mut rt, "session-menu-button");
+    click(&mut rt, "session-menu-button-0");
     assert!(rt.find("session-menu-pin").is_some());
     click(&mut rt, "session-menu-pin");
     assert!(!rt.state.is_session_pinned("demo-audit"));
@@ -9462,7 +9695,7 @@ fn pinned_session_menu_moves_pin_up_and_down() {
             .collect::<Vec<_>>(),
         ["demo-audit", "demo-rust"]
     );
-    click(&mut rt, "session-menu-button");
+    click(&mut rt, "session-menu-button-0");
     click(&mut rt, "session-menu-pin-down");
     assert_eq!(
         rt.state

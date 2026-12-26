@@ -50,6 +50,9 @@ const BODY_STRONG: TextStyle = TextStyle::new(14.0, 600.0).lh(21.5);
 const SMALL: TextStyle = TextStyle::new(12.0, 500.0).lh(17.0);
 const SMALL_REGULAR: TextStyle = TextStyle::new(12.0, 400.0).lh(17.0);
 const SMALL_STRONG: TextStyle = TextStyle::new(12.0, 600.0).lh(17.0);
+const COMPACT_SESSION: TextStyle = TextStyle::new(13.0, 400.0).lh(18.0);
+const COMPACT_SESSION_STRONG: TextStyle = TextStyle::new(13.0, 600.0).lh(18.0);
+const COMPACT_SESSION_TIME: TextStyle = TextStyle::new(11.0, 400.0).lh(15.0);
 const THOUGHT: TextStyle = TextStyle::new(13.0, 400.0).lh(20.0);
 const THOUGHT_STRONG: TextStyle = TextStyle::new(13.0, 600.0).lh(20.0);
 const TITLE: TextStyle = TextStyle::new(15.5, 600.0).lh(21.0);
@@ -5391,18 +5394,6 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
             el().size(0.0, 0.0)
         });
 
-    let new_chat = row().w_full().px(12.0).child(
-        button(
-            "new-chat",
-            "+  New chat",
-            p,
-            ButtonKind::Secondary,
-            !matches!(state.phase, Phase::SignInRequired | Phase::Connecting),
-            |s| s.new_chat(),
-        )
-        .w_full(),
-    );
-
     let archive_enabled = state.phase == Phase::Ready || state.demo;
     let archive_toggle = row().w_full().px(12.0).pt(6.0).child(
         button(
@@ -5431,26 +5422,6 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
         )
         .w_full(),
     );
-
-    let bulk_toggle = if state.session_archive_view {
-        el()
-    } else {
-        row().w_full().px(12.0).pt(4.0).child(
-            button(
-                "session-bulk-toggle",
-                if state.session_bulk_mode {
-                    "Done selecting"
-                } else {
-                    "Select sessions"
-                },
-                p,
-                ButtonKind::Secondary,
-                archive_enabled && !state.session_bulk_busy,
-                |s| s.toggle_session_bulk_mode(),
-            )
-            .w_full(),
-        )
-    };
 
     let mut list = col().key("session-list").w_full().gap(3.0).px(10.0).py(4.0);
     if state.session_archive_view {
@@ -5537,9 +5508,6 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
             );
         }
     } else {
-        if state.session_bulk_mode {
-            list = list.child(session_bulk_bar(state, p));
-        }
         let visible = state.visible_sessions();
         if visible.is_empty() {
             let searching = !state.session_search.text.trim().is_empty();
@@ -5590,17 +5558,26 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
                 ),
             );
         } else if state.can_load_more() {
-            list = list.child(
-                button(
-                    "load-more-sessions",
-                    "Load more sessions",
-                    p,
-                    ButtonKind::Secondary,
-                    true,
-                    |s| s.load_more_sessions(),
-                )
-                .w_full(),
-            );
+            let load_more = row()
+                .key("load-more-sessions")
+                .role("button")
+                .label("Load more sessions")
+                .focusable(true)
+                .press_on_return()
+                .items_center()
+                .h(26.0)
+                .px(6.0)
+                .radius(6.0)
+                .fill(Color::TRANSPARENT)
+                .hover_fill(p.hover)
+                .press_fill(p.selected)
+                .on_press(|s: &mut State| s.load_more_sessions())
+                .child(
+                    text("Load more sessions")
+                        .font(SMALL_REGULAR)
+                        .color(p.text_muted),
+                );
+            list = list.child(row().w_full().justify_end().pr(4.0).child(load_more));
         }
     }
     let list = col()
@@ -5629,10 +5606,8 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
                 .pb(8.0)
                 .child(profile_pill(state, p)),
         )
-        .child(new_chat)
         .child(archive_toggle)
-        .child(groups_toggle)
-        .child(bulk_toggle);
+        .child(groups_toggle);
 
     let mut search_section = col().key("session-search-section").w_full();
     if !state.session_archive_view {
@@ -5916,177 +5891,6 @@ fn archived_restore_panel(p: &Palette) -> El {
         )
 }
 
-fn session_bulk_bar(state: &State, p: &Palette) -> El {
-    let count = state.session_bulk_selected_count();
-    let busy = state.session_bulk_busy;
-    let can_act = count > 0 && !busy && !state.session_bulk_confirm_delete;
-    let all_selected = state.all_bulk_sessions_selected();
-    let mut bar = col()
-        .key("session-bulk-bar")
-        .w_full()
-        .min_w(0.0)
-        .gap(5.0)
-        .px(4.0)
-        .py(6.0)
-        .radius(9.0)
-        .fill(p.panel_alt)
-        .border(1.0, p.border_soft)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(6.0)
-                .child(
-                    text(format!("{count} selected"))
-                        .key("session-bulk-count")
-                        .grow(1.0)
-                        .font(SMALL_STRONG)
-                        .color(p.text),
-                )
-                .child(
-                    mini_action_button(
-                        "session-bulk-select-all",
-                        if all_selected { "Clear" } else { "Select all" },
-                        p,
-                    )
-                    .on_press(|s: &mut State| s.toggle_all_bulk_sessions()),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .flex_wrap()
-                .items_center()
-                .gap(5.0)
-                .child(agent_action_button(
-                    "session-bulk-archive",
-                    "Archive",
-                    can_act,
-                    p,
-                    |s| s.bulk_archive_selected(),
-                ))
-                .child(if can_act {
-                    mini_action_button("session-bulk-export", "Export", p).on_press(
-                        |_: &mut State, tx: &mut rune::Tx| {
-                            let options = FileDialogOptions {
-                                title: "Export selected sessions".into(),
-                                file_name: Some("sessions-export.md".into()),
-                                confirm_label: Some("Export".into()),
-                                ..Default::default()
-                            };
-                            tx.save_file(options, move |s: &mut State, result, tx| match result {
-                                Ok(Some(path)) => {
-                                    s.bulk_export_selected_to_path(&path);
-                                    tx.instant();
-                                }
-                                Ok(None) => {}
-                                Err(error) => {
-                                    s.session_bulk_status =
-                                        Some(format!("Export dialog unavailable: {error}"));
-                                    tx.instant();
-                                }
-                            });
-                        },
-                    )
-                } else {
-                    mini_action_button("session-bulk-export", "Export", p).disabled(true)
-                })
-                .child(agent_action_button(
-                    "session-bulk-delete",
-                    "Delete",
-                    can_act,
-                    p,
-                    |s| s.request_bulk_delete_selected(),
-                )),
-        );
-    if state.session_bulk_confirm_delete {
-        bar = bar.child(
-            col()
-                .key("session-bulk-confirm-delete")
-                .w_full()
-                .min_w(0.0)
-                .gap(5.0)
-                .px(8.0)
-                .py(6.0)
-                .radius(8.0)
-                .fill(p.danger_bg)
-                .border(1.0, p.danger)
-                .child(
-                    text(format!(
-                        "Delete {count} selected session(s)? This cannot be undone."
-                    ))
-                    .w_full()
-                    .wrap()
-                    .font(SMALL_STRONG)
-                    .color(p.danger),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(5.0)
-                        .child(
-                            mini_action_button(
-                                "session-bulk-confirm-delete-execute",
-                                &format!("Delete {count}"),
-                                p,
-                            )
-                            .on_press(|s: &mut State| s.confirm_bulk_delete_selected()),
-                        )
-                        .child(
-                            mini_action_button("session-bulk-confirm-delete-cancel", "Cancel", p)
-                                .on_press(|s: &mut State| s.cancel_bulk_delete_selected()),
-                        ),
-                )
-                .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.cancel_bulk_delete_selected()),
-        );
-    }
-    if let Some(status) = &state.session_bulk_status {
-        bar = bar.child(
-            text(status.clone())
-                .key("session-bulk-status")
-                .role("status")
-                .w_full()
-                .wrap()
-                .font(SMALL)
-                .color(
-                    if state
-                        .session_bulk_results
-                        .iter()
-                        .any(|result| result.error.is_some())
-                    {
-                        p.danger
-                    } else {
-                        p.text_muted
-                    },
-                ),
-        );
-    }
-    for (index, result) in state.session_bulk_results.iter().enumerate() {
-        let line = match &result.error {
-            Some(error) => format!(
-                "{} ({}): failed — {}",
-                result.title, result.session_id, error
-            ),
-            None => format!("{} ({}): ok", result.title, result.session_id),
-        };
-        bar = bar.child(
-            text(clip(&line, 240))
-                .key(format!("session-bulk-result-{index}"))
-                .w_full()
-                .wrap()
-                .font(SMALL)
-                .color(if result.error.is_some() {
-                    p.danger
-                } else {
-                    p.text_faint
-                }),
-        );
-    }
-    bar
-}
-
 fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, dark: bool) -> El {
     let selected = state.selected.as_deref() == Some(session.id.as_str());
     // Gateway list rows mark any session active in the last 300s via `is_active`; that heuristic
@@ -6098,19 +5902,13 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, d
     let title = session.display_title().to_owned();
     let id = session.id.clone();
     let source_badge = crate::session_source::messaging_badge(&session.source);
-    let pinned = state.is_session_pinned(&session.id);
-    let bulk_mode = state.session_bulk_mode;
-    let bulk_selected = state.is_session_bulk_selected(&session.id);
-    let mut meta = if pinned {
-        format!("Pinned · {} messages", session.message_count)
-    } else {
-        format!("{} messages", session.message_count)
-    };
+    let compact = state.compact_session_list;
+    let mut meta = format!("{} messages", session.message_count);
     if let Some(label) = crate::session_source::source_label(&session.source) {
         meta = format!("{} · {}", label, meta);
     }
     let stamp = relative_time(session.recency());
-    if !stamp.is_empty() {
+    if !compact && !stamp.is_empty() {
         meta = format!("{} · {}", meta, stamp);
     }
     let fill = if selected { p.selected } else { p.sidebar };
@@ -6119,7 +5917,13 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, d
         .grow(1.0)
         .min_w(0.0)
         .gap(3.0)
-        .py(if renaming { 7.0 } else { 9.0 });
+        .py(if renaming {
+            7.0
+        } else if compact {
+            6.0
+        } else {
+            9.0
+        });
     if !renaming {
         main = main
             .role("button")
@@ -6183,36 +5987,39 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, d
         }
         title_row = title_row.child(
             text(title.clone())
+                .key(format!("session-title-{index}"))
                 .grow(1.0)
                 .min_w(0.0)
                 .truncate()
-                .font(if selected { BODY_STRONG } else { BODY })
+                .font(if compact {
+                    if selected {
+                        COMPACT_SESSION_STRONG
+                    } else {
+                        COMPACT_SESSION
+                    }
+                } else if selected {
+                    BODY_STRONG
+                } else {
+                    BODY
+                })
                 .color(if selected { p.text } else { p.text_muted }),
         );
-        if pinned {
+        if compact && !stamp.is_empty() {
             title_row = title_row.child(
-                text("Pinned")
-                    .key(format!("session-pinned-badge-{index}"))
-                    .font(TextStyle::new(9.0, 700.0).lh(12.0))
-                    .color(p.accent),
+                text(stamp.clone())
+                    .key(format!("session-time-{index}"))
+                    .font(COMPACT_SESSION_TIME)
+                    .color(p.text_faint),
             );
         }
-        main = main
-            .child(title_row)
-            .child(session_meta_row(index, source_badge, &meta, p));
+        main = main.child(title_row);
+        if !compact {
+            main = main.child(session_meta_row(index, source_badge, &meta, p));
+        }
     }
     if enabled && !renaming {
-        if bulk_mode {
-            let toggle_id = id.clone();
-            main = main
-                .role("checkbox")
-                .label(format!("Select session {title}"))
-                .checked(bulk_selected)
-                .on_press(move |s: &mut State| s.toggle_session_bulk_selection(&toggle_id));
-        } else {
-            let open_id = id.clone();
-            main = main.on_press(move |s: &mut State| s.select_session(&open_id));
-        }
+        let open_id = id.clone();
+        main = main.on_press(move |s: &mut State| s.select_session(&open_id));
     } else if !enabled && !renaming {
         main = main.disabled(true);
     }
@@ -6221,53 +6028,27 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, d
         .w_full()
         .items_center()
         .gap(4.0)
-        .pl(if bulk_mode { 6.0 } else { 10.0 })
+        .pl(10.0)
         .pr(5.0)
         .radius(9.0)
         .fill(fill)
         .border(1.0, if selected { p.border } else { p.sidebar });
-    if bulk_mode {
-        let check_id = id.clone();
-        card = card.child(
-            row()
-                .key(format!("session-bulk-check-{index}"))
-                .role("checkbox")
-                .label(format!("Select {title}"))
-                .checked(bulk_selected)
-                .focusable(true)
-                .press_on_return()
-                .size(24.0, 24.0)
-                .center()
-                .radius(6.0)
-                .fill(if bulk_selected {
-                    p.accent_soft
-                } else {
-                    p.panel
-                })
-                .border(
-                    1.0,
-                    if bulk_selected {
-                        p.accent
-                    } else {
-                        p.border_soft
-                    },
-                )
-                .hover_fill(p.hover)
-                .press_fill(p.selected)
-                .on_press(move |s: &mut State| s.toggle_session_bulk_selection(&check_id))
-                .child(
-                    text(if bulk_selected { "✓" } else { "" })
-                        .font(SMALL_STRONG)
-                        .color(p.accent),
-                ),
+    if enabled && !renaming {
+        let context_id = id.clone();
+        card = card.on_secondary_press(
+            move |s: &mut State, _press: PointerPress, _tx: &mut rune::Tx| {
+                s.open_session_context_menu(&context_id, index);
+            },
         );
     }
     card = card.child(main);
-    if !bulk_mode && selected && enabled && !renaming && !state.busy {
-        let open = state.session_menu_open;
+    if enabled && !renaming && !state.busy && !compact {
+        let anchor = format!("session-menu-button-{index}");
+        let open = state.session_menu_open && state.session_menu_anchor == anchor;
+        let menu_id = id.clone();
         card = card.child(
             row()
-                .key("session-menu-button")
+                .key(format!("session-menu-button-{index}"))
                 .role("button")
                 .label(format!("Actions for {title}"))
                 .expanded(open)
@@ -6282,11 +6063,11 @@ fn session_row(index: usize, session: &SessionRow, state: &State, p: &Palette, d
                 .border(1.0, if open { p.border } else { Color::TRANSPARENT })
                 .hover_fill(p.hover)
                 .press_fill(p.selected)
-                .on_press(|s: &mut State| s.toggle_session_menu())
+                .on_press(move |s: &mut State| s.toggle_session_menu_for(&menu_id, index))
                 .child(
                     text("···")
                         .font(TextStyle::new(15.0, 700.0).lh(16.0))
-                        .color(p.text_muted),
+                        .color(if selected { p.text_muted } else { p.text_faint }),
                 ),
         );
     }
@@ -6338,7 +6119,11 @@ fn session_meta_row(index: usize, badge: Option<SourceBadge>, meta: &str, p: &Pa
 }
 
 fn session_menu(state: &State, p: &Palette) -> El {
-    let Some(session) = state.selected.as_deref().and_then(|id| {
+    let target_id = state
+        .session_menu_session
+        .as_deref()
+        .or(state.selected.as_deref());
+    let Some(session) = target_id.and_then(|id| {
         state
             .sessions
             .iter()
@@ -6347,14 +6132,31 @@ fn session_menu(state: &State, p: &Palette) -> El {
     }) else {
         return el();
     };
+    let session_id = session.id.clone();
+    let is_selected = state.selected.as_deref() == Some(session_id.as_str());
     let id = session.id.clone();
     let pin_id = session.id.clone();
     let pin_up_id = session.id.clone();
     let pin_down_id = session.id.clone();
+    let archive_id = session.id.clone();
+    let delete_id = session.id.clone();
     let pinned = state.is_session_pinned(&session.id);
     let pin_label = if pinned { "Unpin" } else { "Pin" };
-    let export_name = state.suggested_export_filename();
-    let transcript_markdown = state.transcript_markdown();
+    let anchor = if !state.session_menu_anchor.is_empty() {
+        state.session_menu_anchor.clone()
+    } else {
+        let index = state
+            .visible_sessions()
+            .iter()
+            .position(|row| row.id == session_id)
+            .unwrap_or(0);
+        format!("session-menu-button-{index}")
+    };
+    let (anchor_side, anchor_align) = if anchor.starts_with("session-card-") {
+        (Side::Bottom, Align::Start)
+    } else {
+        (Side::Bottom, Align::End)
+    };
     let menu_row = |key: &str, label: &str, danger: bool| {
         row()
             .key(key)
@@ -6397,23 +6199,25 @@ fn session_menu(state: &State, p: &Palette) -> El {
                 a: 0.42,
             },
         )
-        .anchored("session-menu-button", Side::Bottom, Align::End, 6.0)
+        .anchored(anchor.clone(), anchor_side, anchor_align, 6.0)
         .modal(true, State::close_session_menu)
         .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_session_menu())
-        .focus_return("session-menu-button")
-        .child(menu_row("session-menu-rename", "Rename…", false).on_press(
+        .focus_return(anchor);
+    if is_selected {
+        menu = menu.child(menu_row("session-menu-rename", "Rename…", false).on_press(
             |s: &mut State, tx: &mut rune::Tx| {
                 s.close_session_menu();
                 s.begin_rename_session();
                 tx.focus("session-rename-input", true);
             },
-        ))
-        .child(
-            menu_row("session-menu-pin", pin_label, false).on_press(move |s: &mut State| {
-                s.close_session_menu();
-                s.set_session_pinned(&pin_id, !pinned);
-            }),
-        );
+        ));
+    }
+    menu = menu.child(menu_row("session-menu-pin", pin_label, false).on_press(
+        move |s: &mut State| {
+            s.close_session_menu();
+            s.set_session_pinned(&pin_id, !pinned);
+        },
+    ));
     if pinned {
         menu = menu
             .child(
@@ -6433,65 +6237,71 @@ fn session_menu(state: &State, p: &Palette) -> El {
                 ),
             );
     }
+    if is_selected {
+        let export_name = state.suggested_export_filename();
+        let transcript_markdown = state.transcript_markdown();
+        menu = menu
+            .child(
+                menu_row("session-menu-branch", "Branch", false).on_press(|s: &mut State| {
+                    s.close_session_menu();
+                    s.branch_current();
+                }),
+            )
+            .child(
+                menu_row("session-menu-compact", "Compact", false).on_press(|s: &mut State| {
+                    s.close_session_menu();
+                    s.compress_current(None);
+                }),
+            );
+        menu = menu
+            .child(
+                menu_row("session-menu-copy-transcript", "Copy transcript", false).on_press(
+                    move |s: &mut State, tx: &mut rune::Tx| {
+                        s.close_session_menu();
+                        tx.copy(&transcript_markdown);
+                    },
+                ),
+            )
+            .child(
+                menu_row("session-menu-export", "Export transcript…", false).on_press(
+                    move |s: &mut State, tx: &mut rune::Tx| {
+                        s.close_session_menu();
+                        let options = FileDialogOptions {
+                            title: "Export transcript".into(),
+                            file_name: Some(export_name.clone()),
+                            confirm_label: Some("Export".into()),
+                            ..Default::default()
+                        };
+                        tx.save_file(options, move |s: &mut State, result, tx| match result {
+                            Ok(Some(path)) => {
+                                s.export_session_to_path(&path);
+                                tx.instant();
+                            }
+                            Ok(None) => {}
+                            Err(error) => {
+                                s.error = Some(format!("Export dialog unavailable: {error}"));
+                                tx.instant();
+                            }
+                        });
+                    },
+                ),
+            );
+    }
     menu.child(
-        menu_row("session-menu-branch", "Branch", false).on_press(|s: &mut State| {
-            s.close_session_menu();
-            s.branch_current();
-        }),
-    )
-    .child(
-        menu_row("session-menu-compact", "Compact", false).on_press(|s: &mut State| {
-            s.close_session_menu();
-            s.compress_current(None);
-        }),
-    )
-    .child(
         menu_row("session-menu-copy-id", "Copy ID", false)
             .on_press(move |_: &mut State, tx: &mut rune::Tx| tx.copy(&id)),
     )
-    .child(
-        menu_row("session-menu-copy-transcript", "Copy transcript", false).on_press(
-            move |s: &mut State, tx: &mut rune::Tx| {
-                s.close_session_menu();
-                tx.copy(&transcript_markdown);
-            },
-        ),
-    )
-    .child(
-        menu_row("session-menu-export", "Export transcript…", false).on_press(
-            move |s: &mut State, tx: &mut rune::Tx| {
-                s.close_session_menu();
-                let options = FileDialogOptions {
-                    title: "Export transcript".into(),
-                    file_name: Some(export_name.clone()),
-                    confirm_label: Some("Export".into()),
-                    ..Default::default()
-                };
-                tx.save_file(options, move |s: &mut State, result, tx| match result {
-                    Ok(Some(path)) => {
-                        s.export_session_to_path(&path);
-                        tx.instant();
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        s.error = Some(format!("Export dialog unavailable: {error}"));
-                        tx.instant();
-                    }
-                });
-            },
-        ),
-    )
     .child(el().w_full().h(1.0).fill(p.border_soft).my(4.0))
     .child(
-        menu_row("session-menu-archive", "Archive", false).on_press(|s: &mut State| {
+        menu_row("session-menu-archive", "Archive", false).on_press(move |s: &mut State| {
             s.close_session_menu();
-            s.archive_current();
+            s.archive_session(&archive_id);
         }),
     )
     .child(
-        menu_row("session-menu-delete", "Delete", true).on_press(|s: &mut State| {
+        menu_row("session-menu-delete", "Delete", true).on_press(move |s: &mut State| {
             s.close_session_menu();
-            s.request_delete_current();
+            s.request_delete_session(&delete_id);
         }),
     )
 }
@@ -13838,7 +13648,40 @@ fn session_delete_panel(p: &Palette) -> El {
 fn profile_pill(state: &State, p: &Palette) -> El {
     let label = state.profile_label();
     let enabled = state.phase == Phase::Ready || state.demo;
+    let new_chat_enabled = !matches!(state.phase, Phase::SignInRequired | Phase::Connecting);
     let open = state.profile_picker_open;
+    let mut plus_text = text("+")
+        .key("new-chat-plus")
+        .font(TextStyle::new(19.0, 600.0).lh(19.0))
+        .color(if new_chat_enabled {
+            p.text_muted
+        } else {
+            p.text_faint
+        });
+    if new_chat_enabled {
+        plus_text = plus_text.group_color(p.accent);
+    }
+    let mut new_chat = row()
+        .key("new-chat")
+        .role("button")
+        .label("New chat")
+        .focusable(new_chat_enabled)
+        .press_on_return()
+        .size(28.0, 28.0)
+        .center()
+        .radius(7.0)
+        .fill(Color::TRANSPARENT)
+        .hover_fill(p.hover)
+        .press_fill(p.selected)
+        .child(plus_text);
+    if new_chat_enabled {
+        new_chat = new_chat.hover_group_pointer().on_press(|s: &mut State| {
+            s.close_profile_picker();
+            s.new_chat();
+        });
+    } else {
+        new_chat = new_chat.disabled(true);
+    }
     let mut pill = row()
         .key("profile-pill")
         .role("button")
@@ -13883,7 +13726,15 @@ fn profile_pill(state: &State, p: &Palette) -> El {
                     .color(p.text_faint),
                 ),
         )
-        .child(text("▾").font(SMALL).color(p.text_muted));
+        .child(new_chat)
+        .child(
+            row().pl(6.0).child(
+                text("▾")
+                    .key("profile-picker-caret")
+                    .font(SMALL)
+                    .color(p.text_muted),
+            ),
+        );
     if enabled {
         pill = pill
             .hover_fill(p.hover)
@@ -21410,6 +21261,23 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                     p,
                     |s: &mut State| s.set_chat_width(ChatWidth::Full),
                 ));
+            let session_density = row()
+                .items_center()
+                .gap(6.0)
+                .child(settings_choice_button(
+                    "settings-session-density-standard",
+                    "Standard",
+                    !state.compact_session_list,
+                    p,
+                    |s: &mut State| s.set_compact_session_list(false),
+                ))
+                .child(settings_choice_button(
+                    "settings-session-density-compact",
+                    "Compact",
+                    state.compact_session_list,
+                    p,
+                    |s: &mut State| s.set_compact_session_list(true),
+                ));
             settings_card(
                 "settings-card-preferences",
                 "General",
@@ -21424,6 +21292,12 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                         "Chat panel width",
                         "Standard centers the transcript at 880 pt, Wide at 1200 pt, Full uses all available space beside the sidebars.",
                         chat_width,
+                        p,
+                    ),
+                    settings_row(
+                        "Session list density",
+                        "Standard shows session metadata on two lines. Compact fits each session on one line with the last activity time beside the title.",
+                        session_density,
                         p,
                     ),
                     settings_row(

@@ -1762,21 +1762,6 @@ pub struct WorkspaceFilesState {
     pub previews: Vec<FilePreviewState>,
 }
 
-/// One per-session result of a bulk sidebar action (partial failures stay visible).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BulkSessionOutcome {
-    pub session_id: String,
-    pub title: String,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Clone)]
-enum BulkSessionAction {
-    Archive,
-    Delete,
-    Export(PathBuf),
-}
-
 /// Per-profile UI workspace kept in memory so switching profiles does not discard session
 /// list/selection, transcript, draft, models, approval/clarify/queue/server-request cards,
 /// session panels, errors or routing metadata.
@@ -1885,6 +1870,8 @@ struct ProfileWorkspace {
     rename_draft: TextEdit,
     confirm_delete: Option<String>,
     session_menu_open: bool,
+    session_menu_anchor: String,
+    session_menu_session: Option<String>,
     active_model: Option<ModelChoice>,
     preferred_model: Option<ModelChoice>,
     pending_model: Option<ModelChoice>,
@@ -3395,14 +3382,6 @@ pub struct State {
     pub sidebar_project_by_profile: BTreeMap<String, String>,
     projects_tree_seq: u64,
     archived_preview_seq: u64,
-    /// Sidebar multi-select mode (bulk actions operate only on the active profile's sessions).
-    pub session_bulk_mode: bool,
-    pub session_bulk_selected: Vec<String>,
-    pub session_bulk_busy: bool,
-    pub session_bulk_confirm_delete: bool,
-    pub session_bulk_status: Option<String>,
-    pub session_bulk_results: Vec<BulkSessionOutcome>,
-    session_bulk_seq: u64,
     pub selected: Option<String>,
     /// Runtime id the gateway uses in events; differs from the durable session id.
     pub runtime_session: Option<String>,
@@ -3573,8 +3552,12 @@ pub struct State {
     pub rename_open: bool,
     pub rename_draft: TextEdit,
     pub confirm_delete: Option<String>,
-    /// Session action (`…`) menu for the selected row.
+    /// Session action (`…`) / context menu for the selected row.
     pub session_menu_open: bool,
+    /// Element key the session menu is anchored to (`session-menu-button-N` or `session-card-N`).
+    pub session_menu_anchor: String,
+    /// Session id the open menu targets; may differ from `selected` for a right-click menu.
+    pub session_menu_session: Option<String>,
     /// Pending confirmation for branching from a specific message (busy turn / draft present).
     pub pending_branch_message: Option<PendingBranchMessage>,
     pub branch_title_draft: TextEdit,
@@ -3668,6 +3651,8 @@ pub struct State {
     pub notification_sound: bool,
     pub compact_keybindings: bool,
     pub chat_width: ChatWidth,
+    /// Compact one-line rows in the session list with the last activity time beside the title.
+    pub compact_session_list: bool,
     /// Shared preference for inline history ghost and next-message suggestions.
     pub composer_autopredict: bool,
     pub locale: String,
@@ -4573,13 +4558,6 @@ impl State {
             sidebar_project_by_profile: BTreeMap::new(),
             projects_tree_seq: 0,
             archived_preview_seq: 0,
-            session_bulk_mode: false,
-            session_bulk_selected: Vec::new(),
-            session_bulk_busy: false,
-            session_bulk_confirm_delete: false,
-            session_bulk_status: None,
-            session_bulk_results: Vec::new(),
-            session_bulk_seq: 0,
             selected: None,
             runtime_session: None,
             execution_generation: None,
@@ -4694,6 +4672,8 @@ impl State {
             rename_draft: TextEdit::new(""),
             confirm_delete: None,
             session_menu_open: false,
+            session_menu_anchor: String::new(),
+            session_menu_session: None,
             pending_branch_message: None,
             branch_title_draft: TextEdit::new(""),
             branch_source_label: None,
@@ -4780,6 +4760,7 @@ impl State {
             notification_sound: true,
             compact_keybindings: false,
             chat_width: ChatWidth::default(),
+            compact_session_list: false,
             composer_autopredict: true,
             locale: "system".to_owned(),
             backup_encrypted: true,
@@ -5347,6 +5328,14 @@ impl State {
             &mut self.session_menu_open,
             &mut workspace.session_menu_open,
         );
+        std::mem::swap(
+            &mut self.session_menu_anchor,
+            &mut workspace.session_menu_anchor,
+        );
+        std::mem::swap(
+            &mut self.session_menu_session,
+            &mut workspace.session_menu_session,
+        );
         std::mem::swap(&mut self.active_model, &mut workspace.active_model);
         std::mem::swap(&mut self.preferred_model, &mut workspace.preferred_model);
         std::mem::swap(&mut self.pending_model, &mut workspace.pending_model);
@@ -5626,7 +5615,6 @@ impl State {
         self.loading_history = false;
         self.loading_more_sessions = false;
         self.session_archive_view = false;
-        self.clear_session_bulk_state();
         self.archived_sessions.clear();
         self.archived_sessions_total = 0;
         self.archived_sessions_loading = false;
@@ -5881,6 +5869,7 @@ impl State {
         self.notification_sound = prefs.notification_sound;
         self.compact_keybindings = prefs.compact_keybindings;
         self.chat_width = prefs.chat_width;
+        self.compact_session_list = prefs.compact_session_list;
         self.composer_autopredict = prefs.composer_autopredict;
         self.locale = prefs.locale;
         self.backup_encrypted = prefs.backup_encrypted;
@@ -5953,6 +5942,7 @@ impl State {
         prefs.notification_sound = self.notification_sound;
         prefs.compact_keybindings = self.compact_keybindings;
         prefs.chat_width = self.chat_width;
+        prefs.compact_session_list = self.compact_session_list;
         prefs.composer_autopredict = self.composer_autopredict;
         prefs.locale = self.locale.clone();
         prefs.backup_encrypted = self.backup_encrypted;
@@ -8566,6 +8556,18 @@ impl State {
         self.chat_width = width;
         self.persist_preferences();
         self.note = Some(format!("Chat panel width: {}", width.label()));
+    }
+
+    pub fn set_compact_session_list(&mut self, compact: bool) {
+        if self.compact_session_list == compact {
+            return;
+        }
+        self.compact_session_list = compact;
+        self.persist_preferences();
+        self.note = Some(format!(
+            "Session list density: {}.",
+            if compact { "Compact" } else { "Standard" }
+        ));
     }
 
     /// The assigned canonical chord, or an empty string when the action is unassigned.
@@ -19898,7 +19900,6 @@ impl State {
         }
         self.client = None;
         self.connection_instance = None;
-        self.clear_session_bulk_state();
         self.reset_files_for_workspace_change();
         self.reset_screenshot_state();
         self.phase = Phase::Connecting;
@@ -21517,7 +21518,6 @@ impl State {
         if self.phase != Phase::Ready && !self.demo {
             return;
         }
-        self.clear_session_bulk_state();
         self.session_archive_view = !self.session_archive_view;
         self.session_menu_open = false;
         self.confirm_delete = None;
@@ -22519,7 +22519,6 @@ impl State {
         }
         self.busy = false;
         self.can_stop = false;
-        self.clear_session_bulk_selection();
         self.reset_files_for_workspace_change();
         self.reset_screenshot_state();
         self.close_completions();
@@ -22657,7 +22656,6 @@ impl State {
         self.reconnect_attempt = 0;
         self.auto_reconnect = false;
         self.session_archive_view = false;
-        self.clear_session_bulk_state();
         self.reset_files_for_workspace_change();
         self.reset_screenshot_state();
         self.confirm_restore_session = None;
@@ -22673,6 +22671,7 @@ impl State {
         self.model_picker_open = false;
         self.model_options_open = false;
         self.pending_model_confirmation = None;
+        self.profile_picker_open = false;
         self.session_menu_open = false;
         self.confirm_delete = None;
         self.rename_open = false;
@@ -22711,23 +22710,52 @@ impl State {
         }
     }
 
-    pub fn toggle_session_menu(&mut self) {
-        if self.busy || self.selected.is_none() || (self.phase != Phase::Ready && !self.demo) {
+    fn session_menu_allowed(&self) -> bool {
+        !self.busy && (self.phase == Phase::Ready || self.demo)
+    }
+
+    fn open_session_menu_at(&mut self, anchor: String, target: Option<String>) {
+        self.session_menu_open = true;
+        self.session_menu_anchor = anchor;
+        self.session_menu_session = target;
+        self.profile_picker_open = false;
+        self.model_picker_open = false;
+        self.model_options_open = false;
+        self.close_screenshot_menu();
+        self.rename_open = false;
+        self.confirm_delete = None;
+    }
+
+    /// Toggle the `…` menu on one visible session row. Opening it selects the row so every menu
+    /// action (pin, archive, delete, rename, export) targets that session.
+    pub fn toggle_session_menu_for(&mut self, id: &str, index: usize) {
+        if !self.session_menu_allowed() {
             return;
         }
-        self.session_menu_open = !self.session_menu_open;
-        if self.session_menu_open {
-            self.profile_picker_open = false;
-            self.model_picker_open = false;
-            self.model_options_open = false;
-            self.close_screenshot_menu();
-            self.rename_open = false;
-            self.confirm_delete = None;
+        let anchor = format!("session-menu-button-{index}");
+        if self.session_menu_open && self.session_menu_anchor == anchor {
+            self.close_session_menu();
+            return;
         }
+        if self.selected.as_deref() != Some(id) {
+            self.select_session(id);
+        }
+        self.open_session_menu_at(anchor, Some(id.to_owned()));
+    }
+
+    /// Open the context menu (right-click / long press) for one visible session row. This never
+    /// changes the active session.
+    pub fn open_session_context_menu(&mut self, id: &str, index: usize) {
+        if !self.session_menu_allowed() {
+            return;
+        }
+        self.open_session_menu_at(format!("session-card-{index}"), Some(id.to_owned()));
     }
 
     pub fn close_session_menu(&mut self) {
         self.session_menu_open = false;
+        self.session_menu_anchor.clear();
+        self.session_menu_session = None;
     }
 
     pub fn pinned_session_ids(&self) -> &[String] {
@@ -23266,437 +23294,40 @@ impl State {
         self.start_session_action(SessionAction::Rename(title));
     }
 
+    /// Archive one specific session row without requiring it to be the active session.
+    pub fn archive_session(&mut self, id: &str) {
+        let id = id.trim();
+        if self.busy || id.is_empty() {
+            return;
+        }
+        if self.demo {
+            if let Some(index) = self.sessions.iter().position(|row| row.id == id) {
+                let mut row = self.sessions.remove(index);
+                row.archived = true;
+                self.archived_sessions.retain(|existing| existing.id != id);
+                self.archived_sessions.insert(0, row);
+                self.archived_sessions_total = self.archived_sessions.len() as i64;
+            }
+            self.sessions.retain(|row| row.id != id);
+            self.forget_pinned_session(id);
+            if self.selected.as_deref() == Some(id) {
+                self.clear_active_after_removal();
+            }
+            self.note = Some("Demo: session archived locally.".to_owned());
+            return;
+        }
+        if self.selected.as_deref() == Some(id) {
+            self.start_session_action(SessionAction::Archive(true));
+        } else {
+            self.start_targeted_session_action(id, SessionAction::Archive(true));
+        }
+    }
+
     pub fn archive_current(&mut self) {
-        if self.busy || self.selected.is_none() {
-            return;
-        }
-        if self.demo {
-            if let Some(id) = self.selected.clone() {
-                if let Some(index) = self.sessions.iter().position(|row| row.id == id) {
-                    let mut row = self.sessions.remove(index);
-                    row.archived = true;
-                    self.archived_sessions.retain(|existing| existing.id != id);
-                    self.archived_sessions.insert(0, row);
-                    self.archived_sessions_total = self.archived_sessions.len() as i64;
-                }
-                self.sessions.retain(|row| row.id != id);
-                self.forget_pinned_session(&id);
-                self.clear_active_after_removal();
-                self.note = Some("Demo: session archived locally.".to_owned());
-            }
-            return;
-        }
-        self.start_session_action(SessionAction::Archive(true));
-    }
-
-    pub fn clear_session_bulk_state(&mut self) {
-        self.session_bulk_mode = false;
-        self.session_bulk_selected.clear();
-        self.session_bulk_busy = false;
-        self.session_bulk_confirm_delete = false;
-        self.session_bulk_status = None;
-        self.session_bulk_results.clear();
-        self.session_bulk_seq = self.session_bulk_seq.wrapping_add(1);
-    }
-
-    pub fn toggle_session_bulk_mode(&mut self) {
-        if self.session_bulk_busy || self.session_archive_view {
-            return;
-        }
-        self.session_bulk_mode = !self.session_bulk_mode;
-        self.session_bulk_selected.clear();
-        self.session_bulk_confirm_delete = false;
-        self.session_bulk_status = None;
-        self.session_bulk_results.clear();
-        if self.session_bulk_mode {
-            self.session_menu_open = false;
-            self.confirm_delete = None;
-            self.rename_open = false;
-        }
-    }
-
-    pub fn is_session_bulk_selected(&self, id: &str) -> bool {
-        self.session_bulk_selected
-            .iter()
-            .any(|selected| selected == id)
-    }
-
-    pub fn session_bulk_selected_count(&self) -> usize {
-        self.session_bulk_selected
-            .iter()
-            .filter(|id| self.sessions.iter().any(|row| row.id == **id))
-            .count()
-    }
-
-    pub fn session_bulk_selected_ids(&self) -> Vec<String> {
-        self.sessions
-            .iter()
-            .filter(|row| self.is_session_bulk_selected(&row.id))
-            .map(|row| row.id.clone())
-            .collect()
-    }
-
-    pub fn all_bulk_sessions_selected(&self) -> bool {
-        !self.sessions.is_empty()
-            && self
-                .sessions
-                .iter()
-                .all(|row| self.is_session_bulk_selected(&row.id))
-    }
-
-    pub fn toggle_session_bulk_selection(&mut self, id: &str) {
-        if !self.session_bulk_mode
-            || self.session_bulk_busy
-            || (self.phase != Phase::Ready && !self.demo)
-            || !self.sessions.iter().any(|row| row.id == id)
-        {
-            return;
-        }
-        if let Some(index) = self
-            .session_bulk_selected
-            .iter()
-            .position(|selected| selected == id)
-        {
-            self.session_bulk_selected.remove(index);
-        } else {
-            self.session_bulk_selected.push(id.to_owned());
-        }
-        self.session_bulk_confirm_delete = false;
-    }
-
-    pub fn toggle_all_bulk_sessions(&mut self) {
-        if !self.session_bulk_mode || self.session_bulk_busy {
-            return;
-        }
-        if self.all_bulk_sessions_selected() {
-            self.session_bulk_selected.clear();
-        } else {
-            self.session_bulk_selected = self.sessions.iter().map(|row| row.id.clone()).collect();
-        }
-        self.session_bulk_confirm_delete = false;
-    }
-
-    pub fn clear_session_bulk_selection(&mut self) {
-        if self.session_bulk_busy {
-            return;
-        }
-        self.session_bulk_selected.clear();
-        self.session_bulk_confirm_delete = false;
-        self.session_bulk_status = None;
-        self.session_bulk_results.clear();
-    }
-
-    fn bulk_selected_rows(&self) -> Vec<(String, String)> {
-        let ids = self.session_bulk_selected_ids();
-        ids.into_iter()
-            .filter_map(|id| {
-                self.sessions
-                    .iter()
-                    .find(|row| row.id == id)
-                    .map(|row| (id, row.display_title().to_owned()))
-            })
-            .collect()
-    }
-
-    pub fn bulk_archive_selected(&mut self) {
-        if !self.session_bulk_mode || self.session_bulk_busy {
-            return;
-        }
-        self.session_bulk_confirm_delete = false;
-        self.run_bulk_session_action(BulkSessionAction::Archive);
-    }
-
-    pub fn request_bulk_delete_selected(&mut self) {
-        if !self.session_bulk_mode
-            || self.session_bulk_busy
-            || self.session_bulk_selected_count() == 0
-        {
-            return;
-        }
-        self.session_bulk_confirm_delete = true;
-        self.session_bulk_status = None;
-    }
-
-    pub fn cancel_bulk_delete_selected(&mut self) {
-        self.session_bulk_confirm_delete = false;
-    }
-
-    pub fn confirm_bulk_delete_selected(&mut self) {
-        if !self.session_bulk_confirm_delete {
-            return;
-        }
-        self.session_bulk_confirm_delete = false;
-        self.run_bulk_session_action(BulkSessionAction::Delete);
-    }
-
-    pub fn bulk_export_selected_to_path(&mut self, path: &std::path::Path) {
-        if !self.session_bulk_mode || self.session_bulk_busy {
-            return;
-        }
-        self.run_bulk_session_action(BulkSessionAction::Export(path.to_path_buf()));
-    }
-
-    fn run_bulk_session_action(&mut self, action: BulkSessionAction) {
-        if self.session_bulk_busy {
-            return;
-        }
-        let rows = self.bulk_selected_rows();
-        if rows.is_empty() {
-            self.session_bulk_status = Some("Select at least one session.".to_owned());
-            return;
-        }
-        self.session_bulk_busy = true;
-        self.session_bulk_results.clear();
-        self.session_bulk_status = Some(
-            match action {
-                BulkSessionAction::Archive => "Archiving selected sessions…",
-                BulkSessionAction::Delete => "Deleting selected sessions…",
-                BulkSessionAction::Export(_) => "Exporting selected sessions…",
-            }
-            .to_owned(),
-        );
-        if self.demo {
-            let outcomes = self.demo_bulk_outcomes(&action, &rows);
-            self.session_bulk_busy = false;
-            self.apply_bulk_outcomes(&action, outcomes);
-            return;
-        }
-        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
-            self.session_bulk_busy = false;
-            self.session_bulk_status = Some("Connect to a gateway first.".to_owned());
+        let Some(id) = self.selected.clone() else {
             return;
         };
-        self.session_bulk_seq = self.session_bulk_seq.wrapping_add(1);
-        let seq = self.session_bulk_seq;
-        let generation = self.connect_gen;
-        let profile = self.profile.clone();
-        let key = self.active_connection_key();
-        let action_for_ui = action.clone();
-        let _ = rune::task::spawn("hermes bulk session action", move || {
-            let outcomes = match action {
-                BulkSessionAction::Archive | BulkSessionAction::Delete => {
-                    let delete = matches!(action, BulkSessionAction::Delete);
-                    rows.into_iter()
-                        .map(|(session_id, title)| {
-                            let result = session_action_blocking(
-                                &client,
-                                Some(session_id.clone()),
-                                None,
-                                None,
-                                None,
-                                if delete {
-                                    SessionAction::Delete
-                                } else {
-                                    SessionAction::Archive(true)
-                                },
-                            );
-                            BulkSessionOutcome {
-                                session_id,
-                                title,
-                                error: result.err().map(|error| friendly_error(&error)),
-                            }
-                        })
-                        .collect()
-                }
-                BulkSessionAction::Export(path) => {
-                    let mut outcomes = Vec::new();
-                    let mut sections = Vec::new();
-                    for (session_id, title) in rows {
-                        let result = client
-                            .request(
-                                "session.export",
-                                session_export_params(&session_id, Some("markdown")),
-                            )
-                            .and_then(|value| {
-                                parse_value::<SessionExportResult>(value, "session.export")
-                            });
-                        match result {
-                            Ok(export) => {
-                                sections.push(export.content);
-                                outcomes.push(BulkSessionOutcome {
-                                    session_id,
-                                    title,
-                                    error: None,
-                                });
-                            }
-                            Err(error) => {
-                                outcomes.push(BulkSessionOutcome {
-                                    session_id,
-                                    title,
-                                    error: Some(friendly_error(&error)),
-                                });
-                            }
-                        }
-                    }
-                    if outcomes.iter().any(|outcome| outcome.error.is_none()) {
-                        let content = sections.join("\n\n---\n\n");
-                        if let Err(message) = std::fs::write(&path, content) {
-                            let message = format!("Could not write export file: {message}");
-                            for outcome in &mut outcomes {
-                                if outcome.error.is_none() {
-                                    outcome.error = Some(message.clone());
-                                }
-                            }
-                        }
-                    }
-                    outcomes
-                }
-            };
-            handle.update(move |s, tx| {
-                if s.connect_gen != generation
-                    || s.session_bulk_seq != seq
-                    || s.profile != profile
-                    || key
-                        .as_deref()
-                        .is_some_and(|key| s.active_connection_key().as_deref() != Some(key))
-                {
-                    return;
-                }
-                s.session_bulk_busy = false;
-                s.apply_bulk_outcomes(&action_for_ui, outcomes);
-                tx.instant();
-            });
-        });
-    }
-
-    fn demo_bulk_outcomes(
-        &mut self,
-        action: &BulkSessionAction,
-        rows: &[(String, String)],
-    ) -> Vec<BulkSessionOutcome> {
-        match action {
-            BulkSessionAction::Archive => {
-                let mut active_removed = false;
-                let outcomes = rows
-                    .iter()
-                    .map(|(session_id, title)| {
-                        if let Some(index) =
-                            self.sessions.iter().position(|row| row.id == *session_id)
-                        {
-                            let mut row = self.sessions.remove(index);
-                            row.archived = true;
-                            self.archived_sessions
-                                .retain(|existing| existing.id != *session_id);
-                            self.archived_sessions.insert(0, row);
-                            self.archived_sessions_total = self.archived_sessions.len() as i64;
-                            self.forget_pinned_session(session_id);
-                            if self.selected.as_deref() == Some(session_id.as_str()) {
-                                active_removed = true;
-                            }
-                        }
-                        BulkSessionOutcome {
-                            session_id: session_id.clone(),
-                            title: title.clone(),
-                            error: None,
-                        }
-                    })
-                    .collect();
-                if active_removed {
-                    self.clear_active_after_removal();
-                }
-                self.sessions_total = self.sessions.len() as i64;
-                outcomes
-            }
-            BulkSessionAction::Delete => {
-                let mut active_removed = false;
-                let outcomes = rows
-                    .iter()
-                    .map(|(session_id, title)| {
-                        self.sessions.retain(|row| row.id != *session_id);
-                        self.forget_pinned_session(session_id);
-                        if self.selected.as_deref() == Some(session_id.as_str()) {
-                            active_removed = true;
-                        }
-                        BulkSessionOutcome {
-                            session_id: session_id.clone(),
-                            title: title.clone(),
-                            error: None,
-                        }
-                    })
-                    .collect();
-                if active_removed {
-                    self.clear_active_after_removal();
-                }
-                self.sessions_total = self.sessions.len() as i64;
-                outcomes
-            }
-            BulkSessionAction::Export(path) => {
-                let selected = self.selected.clone();
-                let selected_export = self.fallback_session_export();
-                let mut sections = Vec::new();
-                for (session_id, title) in rows {
-                    if selected.as_deref() == Some(session_id.as_str()) {
-                        sections.push(selected_export.content.clone());
-                    } else {
-                        sections.push(format!(
-                            "# {title}\n\n_Demo session {session_id} exported locally._\n"
-                        ));
-                    }
-                }
-                let write_error = std::fs::write(path, sections.join("\n\n---\n\n"))
-                    .err()
-                    .map(|error| format!("Could not write export file: {error}"));
-                rows.iter()
-                    .map(|(session_id, title)| BulkSessionOutcome {
-                        session_id: session_id.clone(),
-                        title: title.clone(),
-                        error: write_error.clone(),
-                    })
-                    .collect()
-            }
-        }
-    }
-
-    fn apply_bulk_outcomes(
-        &mut self,
-        action: &BulkSessionAction,
-        outcomes: Vec<BulkSessionOutcome>,
-    ) {
-        let failed: Vec<String> = outcomes
-            .iter()
-            .filter(|outcome| outcome.error.is_some())
-            .map(|outcome| outcome.session_id.clone())
-            .collect();
-        self.session_bulk_selected
-            .retain(|id| failed.iter().any(|failed_id| failed_id == id));
-        if !matches!(action, BulkSessionAction::Export(_)) {
-            let mut active_removed = false;
-            for outcome in outcomes.iter().filter(|outcome| outcome.error.is_none()) {
-                self.sessions.retain(|row| row.id != outcome.session_id);
-                self.forget_pinned_session(&outcome.session_id);
-                if self.selected.as_deref() == Some(outcome.session_id.as_str()) {
-                    active_removed = true;
-                }
-            }
-            if active_removed {
-                self.clear_active_after_removal();
-            }
-            self.sessions_total = self.sessions.len() as i64;
-        }
-        let ok = outcomes
-            .iter()
-            .filter(|outcome| outcome.error.is_none())
-            .count();
-        let total = outcomes.len();
-        let failed_count = total - ok;
-        let verb = match action {
-            BulkSessionAction::Archive => "Archived",
-            BulkSessionAction::Delete => "Deleted",
-            BulkSessionAction::Export(_) => "Exported",
-        };
-        let mut status = if failed_count == 0 {
-            format!("{verb} {ok} of {total} session(s).")
-        } else {
-            format!("{verb} {ok} of {total} sessions; {failed_count} failed.")
-        };
-        if let BulkSessionAction::Export(path) = action {
-            status.push_str(&format!(" File: {}", path.display()));
-        }
-        self.session_bulk_status = Some(status);
-        self.session_bulk_results = outcomes;
-        if !self.demo && !matches!(action, BulkSessionAction::Export(_)) {
-            self.refresh_sessions();
-        }
+        self.archive_session(&id);
     }
 
     pub fn branch_current(&mut self) {
@@ -23985,13 +23616,21 @@ impl State {
         self.start_session_action(SessionAction::Compress(focus));
     }
 
-    pub fn request_delete_current(&mut self) {
-        if self.busy {
+    /// Ask for deletion of one specific session row (it does not need to be active).
+    pub fn request_delete_session(&mut self, id: &str) {
+        if self.busy || id.trim().is_empty() {
             return;
         }
-        self.confirm_delete = self.selected.clone();
+        self.confirm_delete = Some(id.trim().to_owned());
         self.rename_open = false;
         self.session_menu_open = false;
+    }
+
+    pub fn request_delete_current(&mut self) {
+        let Some(id) = self.selected.clone() else {
+            return;
+        };
+        self.request_delete_session(&id);
     }
 
     pub fn cancel_delete_session(&mut self) {
@@ -24002,12 +23641,6 @@ impl State {
         let Some(id) = self.confirm_delete.take() else {
             return;
         };
-        if self.selected.as_deref() != Some(id.as_str()) {
-            self.error = Some(
-                "That session is no longer selected. Reopen its menu to delete it.".to_owned(),
-            );
-            return;
-        }
         if self.demo {
             self.sessions.retain(|row| row.id != id);
             self.forget_pinned_session(&id);
@@ -24017,7 +23650,11 @@ impl State {
             self.note = Some("Demo: session deleted locally.".to_owned());
             return;
         }
-        self.start_session_action(SessionAction::Delete);
+        if self.selected.as_deref() == Some(id.as_str()) {
+            self.start_session_action(SessionAction::Delete);
+        } else {
+            self.start_targeted_session_action(&id, SessionAction::Delete);
+        }
     }
 
     fn clear_active_after_removal(&mut self) {
@@ -24059,13 +23696,37 @@ impl State {
     }
 
     fn start_session_action(&mut self, action: SessionAction) {
-        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
-            return;
-        };
-        let selected = self.selected.clone();
+        let target = self.selected.clone();
         let runtime = self.runtime_session.clone();
         let revision = self.session_revision;
         let execution_generation = self.execution_generation;
+        self.spawn_session_action(
+            target,
+            runtime,
+            revision,
+            execution_generation,
+            true,
+            action,
+        );
+    }
+
+    fn start_targeted_session_action(&mut self, id: &str, action: SessionAction) {
+        self.spawn_session_action(Some(id.to_owned()), None, None, None, false, action);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_session_action(
+        &mut self,
+        target: Option<String>,
+        runtime: Option<String>,
+        revision: Option<i64>,
+        execution_generation: Option<i64>,
+        active_target: bool,
+        action: SessionAction,
+    ) {
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
         self.busy = true;
         self.can_stop = false;
         self.note = Some(
@@ -24082,12 +23743,13 @@ impl State {
         let seq = self.session_action_seq;
         let connect_gen = self.connect_gen;
         let view_seq = self.history_seq;
+        let target_for_ui = target.clone();
         let action_for_blocking = action.clone();
         let action_for_ui = action;
         let _ = rune::task::spawn("hermes session action", move || {
             let outcome = session_action_blocking(
                 &client,
-                selected,
+                target,
                 runtime,
                 revision,
                 execution_generation,
@@ -24105,16 +23767,18 @@ impl State {
                 match outcome {
                     Ok(outcome) => {
                         let active_id = s.selected.clone();
-                        s.runtime_session = Some(outcome.runtime_id.clone());
-                        if let Some(key) = s.current_active.clone()
-                            && let Some(entry) = s.active_sessions.get_mut(&key)
-                        {
-                            entry.runtime_id = outcome.runtime_id.clone();
-                        }
-                        s.session_revision = Some(outcome.revision);
-                        s.note_generation(Some(outcome.execution_generation));
-                        if !matches!(action_for_ui, SessionAction::Delete) {
-                            s.request_session_info(&outcome.runtime_id);
+                        if active_target {
+                            s.runtime_session = Some(outcome.runtime_id.clone());
+                            if let Some(key) = s.current_active.clone()
+                                && let Some(entry) = s.active_sessions.get_mut(&key)
+                            {
+                                entry.runtime_id = outcome.runtime_id.clone();
+                            }
+                            s.session_revision = Some(outcome.revision);
+                            s.note_generation(Some(outcome.execution_generation));
+                            if !matches!(action_for_ui, SessionAction::Delete) {
+                                s.request_session_info(&outcome.runtime_id);
+                            }
                         }
                         match action_for_ui {
                             SessionAction::Rename(title) => {
@@ -24122,10 +23786,16 @@ impl State {
                                 s.note = Some("Session renamed.".to_owned());
                             }
                             SessionAction::Archive(_) => {
-                                if let Some(id) = active_id.clone() {
+                                let removed = target_for_ui
+                                    .clone()
+                                    .or(active_id.clone())
+                                    .or(outcome.stored_session_id.clone());
+                                if let Some(id) = removed {
                                     s.sessions.retain(|row| row.id != id);
                                     s.forget_pinned_session(&id);
-                                    s.clear_active_after_removal();
+                                    if s.selected.as_deref() == Some(id.as_str()) {
+                                        s.clear_active_after_removal();
+                                    }
                                 }
                                 s.sessions_total = s.sessions.len() as i64;
                                 s.note = Some("Session archived.".to_owned());
@@ -24171,8 +23841,10 @@ impl State {
                                 );
                             }
                             SessionAction::Delete => {
-                                let removed =
-                                    active_id.clone().or(outcome.stored_session_id.clone());
+                                let removed = target_for_ui
+                                    .clone()
+                                    .or(active_id.clone())
+                                    .or(outcome.stored_session_id.clone());
                                 if let Some(id) = removed {
                                     s.sessions.retain(|row| row.id != id);
                                     s.forget_pinned_session(&id);
@@ -35418,178 +35090,6 @@ mod tests {
     }
 
     #[test]
-    fn session_bulk_selection_stays_on_active_profile_and_runs_actions() {
-        let mut state = State::demo_scene("empty");
-        state.sessions = ["s-a", "s-b", "s-c"]
-            .into_iter()
-            .map(|id| SessionRow {
-                id: id.to_owned(),
-                title: id.to_owned(),
-                ..SessionRow::default()
-            })
-            .collect();
-        state.selected = Some("s-a".to_owned());
-        state.toggle_session_bulk_mode();
-        assert!(state.session_bulk_mode);
-        state.toggle_session_bulk_selection("s-a");
-        state.toggle_session_bulk_selection("s-c");
-        assert_eq!(state.session_bulk_selected_count(), 2);
-        assert_eq!(state.session_bulk_selected_ids(), ["s-a", "s-c"]);
-        // Only sessions in the active profile's list can be selected.
-        state.toggle_session_bulk_selection("other-profile-session");
-        assert_eq!(state.session_bulk_selected_count(), 2);
-        state.toggle_all_bulk_sessions();
-        assert!(state.all_bulk_sessions_selected());
-        state.toggle_all_bulk_sessions();
-        assert_eq!(state.session_bulk_selected_count(), 0);
-
-        // Archive selected sessions in demo: active selected session is cleared, pins dropped.
-        state.set_session_pinned("s-a", true);
-        state.toggle_session_bulk_selection("s-a");
-        state.toggle_session_bulk_selection("s-c");
-        state.bulk_archive_selected();
-        assert_eq!(
-            state
-                .sessions
-                .iter()
-                .map(|row| row.id.as_str())
-                .collect::<Vec<_>>(),
-            ["s-b"]
-        );
-        assert!(state.archived_sessions.iter().any(|row| row.id == "s-a"));
-        assert!(state.archived_sessions.iter().any(|row| row.id == "s-c"));
-        assert!(!state.is_session_pinned("s-a"));
-        assert!(state.selected.is_none());
-        assert_eq!(state.session_bulk_selected_count(), 0);
-        assert!(
-            state
-                .session_bulk_status
-                .as_deref()
-                .unwrap_or("")
-                .contains("Archived 2 of 2")
-        );
-        assert_eq!(state.session_bulk_results.len(), 2);
-        assert!(
-            state
-                .session_bulk_results
-                .iter()
-                .all(|result| result.error.is_none())
-        );
-
-        // Bulk delete requires confirmation; cancel leaves selection and sessions untouched.
-        state.toggle_session_bulk_selection("s-b");
-        state.request_bulk_delete_selected();
-        assert!(state.session_bulk_confirm_delete);
-        state.cancel_bulk_delete_selected();
-        assert!(!state.session_bulk_confirm_delete);
-        assert_eq!(state.session_bulk_selected_count(), 1);
-        state.request_bulk_delete_selected();
-        state.confirm_bulk_delete_selected();
-        assert!(state.sessions.is_empty());
-        assert!(state.session_bulk_selected.is_empty());
-        assert!(
-            state
-                .session_bulk_status
-                .as_deref()
-                .unwrap_or("")
-                .contains("Deleted 1 of 1")
-        );
-
-        // Profile switch clears selection/mode so sessions from two profiles can never mix.
-        state.sessions = vec![SessionRow {
-            id: "alpha-1".to_owned(),
-            title: "Alpha".to_owned(),
-            ..SessionRow::default()
-        }];
-        state.toggle_session_bulk_selection("alpha-1");
-        state.switch_profile_state("beta");
-        assert!(!state.session_bulk_mode);
-        assert!(state.session_bulk_selected.is_empty());
-        assert!(state.session_bulk_results.is_empty());
-    }
-
-    #[test]
-    fn session_bulk_export_and_partial_failures_are_reported_per_session() {
-        let mut state = State::demo_scene("empty");
-        state.sessions = ["s-a", "s-b", "s-c"]
-            .into_iter()
-            .map(|id| SessionRow {
-                id: id.to_owned(),
-                title: format!("Title {id}"),
-                ..SessionRow::default()
-            })
-            .collect();
-        state.selected = Some("s-a".to_owned());
-        state.toggle_session_bulk_mode();
-        state.toggle_session_bulk_selection("s-a");
-        state.toggle_session_bulk_selection("s-b");
-        let path =
-            std::env::temp_dir().join(format!("hermes-rune-bulk-export-{}.md", std::process::id()));
-        state.bulk_export_selected_to_path(&path);
-        let written = std::fs::read_to_string(&path).expect("bulk export file");
-        assert!(written.contains("Demo session s-b exported locally."));
-        assert!(written.contains("---"));
-        assert_eq!(state.session_bulk_results.len(), 2);
-        assert!(
-            state
-                .session_bulk_status
-                .as_deref()
-                .unwrap_or("")
-                .contains("Exported 2 of 2")
-        );
-        assert!(state.session_bulk_selected.is_empty());
-        let _ = std::fs::remove_file(&path);
-
-        // Partial failure keeps the failed session selected and reports both successes and error.
-        state.toggle_session_bulk_selection("s-a");
-        state.toggle_session_bulk_selection("s-b");
-        state.toggle_session_bulk_selection("s-c");
-        state.apply_bulk_outcomes(
-            &BulkSessionAction::Archive,
-            vec![
-                BulkSessionOutcome {
-                    session_id: "s-a".to_owned(),
-                    title: "Title s-a".to_owned(),
-                    error: None,
-                },
-                BulkSessionOutcome {
-                    session_id: "s-b".to_owned(),
-                    title: "Title s-b".to_owned(),
-                    error: Some("gateway refused".to_owned()),
-                },
-                BulkSessionOutcome {
-                    session_id: "s-c".to_owned(),
-                    title: "Title s-c".to_owned(),
-                    error: None,
-                },
-            ],
-        );
-        assert_eq!(
-            state
-                .sessions
-                .iter()
-                .map(|row| row.id.as_str())
-                .collect::<Vec<_>>(),
-            ["s-b"]
-        );
-        assert_eq!(state.session_bulk_selected, ["s-b"]);
-        let status = state.session_bulk_status.as_deref().unwrap_or("");
-        assert!(
-            status.contains("Archived 2 of 3 sessions; 1 failed"),
-            "{status}"
-        );
-        assert_eq!(
-            state
-                .session_bulk_results
-                .iter()
-                .filter(|result| result.error.is_some())
-                .map(|result| result.session_id.as_str())
-                .collect::<Vec<_>>(),
-            ["s-b"]
-        );
-    }
-
-    #[test]
     fn command_palette_keybinding_navigation_focus_and_modal_guard() {
         let mut state = State::demo_scene("empty");
         assert_eq!(
@@ -42473,6 +41973,42 @@ mod tests {
         assert_eq!(
             state.build_preferences(false).chat_width,
             ChatWidth::Standard
+        );
+    }
+
+    #[test]
+    fn compact_session_list_setting_persists_only_safe_preference() {
+        let mut state = State::demo_scene("empty");
+        assert!(!state.compact_session_list);
+        state.set_compact_session_list(true);
+        assert!(state.compact_session_list);
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Session list density: Compact")
+        );
+        let prefs = state.build_preferences(false);
+        assert!(prefs.compact_session_list);
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(json.contains("\"compact_session_list\":true"));
+        assert!(!json.contains("Pinned"));
+        state.apply_preferences(crate::preferences::Preferences {
+            compact_session_list: false,
+            ..crate::preferences::Preferences::default()
+        });
+        assert!(!state.compact_session_list);
+        state.set_compact_session_list(true);
+        state.set_compact_session_list(false);
+        assert!(!state.compact_session_list);
+        assert!(!state.build_preferences(false).compact_session_list);
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Session list density: Standard")
         );
     }
 
