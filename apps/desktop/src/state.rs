@@ -2270,6 +2270,66 @@ pub fn parse_operations_capabilities(data: &Value) -> OperationsCapabilities {
     out
 }
 
+/// A gateway method the app needs for one Operations module (HER-265). The list comes from
+/// [`OperationalModule`], so each module's method is named in one place only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RequiredGatewayFeature {
+    pub module: OperationalModule,
+    pub method: &'static str,
+}
+
+/// How the gateway's feature matrix answers for one required method.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequiredFeatureStatus {
+    /// Listed and supported.
+    Supported,
+    /// Listed as unsupported.
+    Unsupported,
+    /// Listed without a support flag, or the gateway sent no matrix to compare with.
+    NotReported,
+    /// The matrix is present but does not name the method.
+    Missing,
+}
+
+/// Every gateway method the Operations modules call, in module order.
+pub fn required_gateway_features() -> Vec<RequiredGatewayFeature> {
+    OperationalModule::ALL
+        .iter()
+        .map(|&module| RequiredGatewayFeature {
+            module,
+            method: module.primary_method(),
+        })
+        .collect()
+}
+
+/// Compare the app's required methods with the gateway's feature matrix. This only describes the
+/// gap: it never blocks the Capabilities panel or any module.
+pub fn required_feature_statuses(
+    features: &[OperationsCapabilityFeature],
+) -> Vec<(RequiredGatewayFeature, RequiredFeatureStatus)> {
+    required_gateway_features()
+        .into_iter()
+        .map(|required| {
+            let status = if features.is_empty() {
+                RequiredFeatureStatus::NotReported
+            } else {
+                match features
+                    .iter()
+                    .find(|feature| feature.name == required.method)
+                {
+                    Some(feature) => match feature.supported {
+                        Some(true) => RequiredFeatureStatus::Supported,
+                        Some(false) => RequiredFeatureStatus::Unsupported,
+                        None => RequiredFeatureStatus::NotReported,
+                    },
+                    None => RequiredFeatureStatus::Missing,
+                }
+            };
+            (required, status)
+        })
+        .collect()
+}
+
 /// One endpoint row in the Operations → Webhooks panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationsWebhookEndpoint {
@@ -49516,6 +49576,72 @@ mod rollback_diff_collapse_tests {
         assert!(
             state.rollback_diff_collapsed.is_empty(),
             "a new or cleared diff must not keep old file indexes collapsed"
+        );
+    }
+}
+
+#[cfg(test)]
+mod capabilities_required_tests {
+    use super::*;
+
+    fn feature(name: &str, supported: Option<bool>) -> OperationsCapabilityFeature {
+        OperationsCapabilityFeature {
+            name: name.to_owned(),
+            supported,
+        }
+    }
+
+    #[test]
+    fn capabilities_required_methods_come_once_each_from_the_operational_modules() {
+        let required = required_gateway_features();
+        assert_eq!(required.len(), OperationalModule::ALL.len());
+        let mut methods: Vec<&str> = required.iter().map(|item| item.method).collect();
+        methods.sort_unstable();
+        methods.dedup();
+        assert_eq!(
+            methods.len(),
+            OperationalModule::ALL.len(),
+            "no duplicate methods"
+        );
+        for item in &required {
+            assert_eq!(item.method, item.module.primary_method());
+        }
+    }
+
+    #[test]
+    fn capabilities_required_status_marks_missing_and_unsupported_without_dropping_rows() {
+        let features = [
+            feature("cron.list", Some(true)),
+            feature("logs.list", Some(false)),
+            feature("starmap.get", None),
+        ];
+        let statuses = required_feature_statuses(&features);
+        assert_eq!(
+            statuses.len(),
+            OperationalModule::ALL.len(),
+            "every row stays"
+        );
+        let status_of = |method: &str| {
+            statuses
+                .iter()
+                .find(|(item, _)| item.method == method)
+                .map(|(_, status)| *status)
+                .expect("required method listed")
+        };
+        assert_eq!(status_of("cron.list"), RequiredFeatureStatus::Supported);
+        assert_eq!(status_of("logs.list"), RequiredFeatureStatus::Unsupported);
+        assert_eq!(status_of("starmap.get"), RequiredFeatureStatus::NotReported);
+        assert_eq!(status_of("webhooks.list"), RequiredFeatureStatus::Missing);
+    }
+
+    #[test]
+    fn capabilities_required_without_a_matrix_reports_not_reported_and_never_fails() {
+        let statuses = required_feature_statuses(&[]);
+        assert_eq!(statuses.len(), OperationalModule::ALL.len());
+        assert!(
+            statuses
+                .iter()
+                .all(|(_, status)| *status == RequiredFeatureStatus::NotReported)
         );
     }
 }

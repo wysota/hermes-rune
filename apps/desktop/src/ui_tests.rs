@@ -12340,3 +12340,41 @@ fn agent_text_code_spans_render_tool_rows_and_action_headers_without_backticks()
         );
     }
 }
+
+#[test]
+fn capabilities_required_rows_mark_gaps_and_show_with_an_empty_matrix() {
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.set_settings_section(crate::state::SettingsSection::Operations);
+    state.select_operations_module(hermes_protocol::OperationalModule::Capabilities);
+    state.operations_data = Some(serde_json::json!({
+        "version": "0.9.1",
+        "features": {"cron.list": true}
+    }));
+    let rt = runtime(state, true);
+    assert!(rt.find("capabilities-required").is_some());
+    assert!(
+        rt.find("capabilities-required-0").is_some(),
+        "required rows render next to the matrix"
+    );
+    let row_text = |index: usize| {
+        rt.elements()
+            .into_iter()
+            .filter(|element| {
+                element.key.as_deref() == Some(&format!("capabilities-required-{index}"))
+            })
+            .count()
+    };
+    assert!(row_text(0) >= 1);
+
+    // With no matrix at all, the required list still shows and never hides the panel.
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.set_settings_section(crate::state::SettingsSection::Operations);
+    state.select_operations_module(hermes_protocol::OperationalModule::Capabilities);
+    state.operations_data = Some(serde_json::json!({"version": "0.9.1"}));
+    let rt = runtime(state, true);
+    assert!(rt.find("capabilities-features-empty").is_some());
+    assert!(rt.find("capabilities-panel").is_some());
+    assert!(rt.find("capabilities-required-0").is_some());
+}

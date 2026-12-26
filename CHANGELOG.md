@@ -35,6 +35,7 @@ GitHub and shown inside the app are extracted from the matching version section.
   shows a history-only notice and disables Send. Protocol builders/DTOs/refusal decoding, state
   validation/error tests, a mock-gateway retry/response test, headless dialog tests and the
   `group-room-settings` demo scene cover the feature.
+- The Operations → Capabilities panel lists the gateway methods this app calls under "Required by this app", marking each as supported, unsupported, not reported or missing from the gateway. The list is read from the operational modules, and a gap is only described, never blocking.
 - Tool rows and their action headers render backtick code spans as code instead of showing the backticks, including the running shimmer title.
 - The composer history ghost stays visible in a long, scrolled draft: the composer now grows to about seven lines and then scrolls, and the ghost follows the field's scroll offset and is clipped to the field.
 - Checkpoint diff files show their own `+added -removed` counts and collapse or expand from the file header. Collapsed files hide their rows but keep their keys; the line budget still applies.

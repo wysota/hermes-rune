@@ -33,7 +33,9 @@ use crate::media::{self, MediaStatus};
 use crate::palette::{PaletteCategory, PaletteEffect};
 use crate::preferences::{ChatWidth, ToolActionPreview};
 use crate::session_source::{SourceBadge, SourceGlyph};
-use crate::state::{AttachmentKind, ComposerAttachment};
+use crate::state::{
+    AttachmentKind, ComposerAttachment, RequiredFeatureStatus, required_feature_statuses,
+};
 use crate::state::{
     CompletionTrigger, DiagramViewer, ImageViewer, MIN_MAIN_CHAT_WIDTH, Phase, REASONING_EFFORTS,
     SignInState, State, clip, effort_label, effort_short_label, normalize_effort,
@@ -19259,7 +19261,7 @@ fn operations_capabilities_panel(state: &State, p: &Palette) -> El {
         );
     }
     if caps.features.is_empty() {
-        return panel.child(
+        panel = panel.child(
             text("No feature matrix reported by this gateway.")
                 .key("capabilities-features-empty")
                 .font(SMALL)
@@ -19289,7 +19291,45 @@ fn operations_capabilities_panel(state: &State, p: &Palette) -> El {
                 .child(text(mark).font(SMALL).color(color)),
         );
     }
-    panel
+    // What this app calls, compared with the gateway's matrix. A gap is shown, never blocking.
+    let mut required = col()
+        .key("capabilities-required")
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(
+            text("Required by this app")
+                .font(SMALL_STRONG)
+                .color(p.text_muted),
+        );
+    for (index, (feature, status)) in required_feature_statuses(&caps.features)
+        .into_iter()
+        .enumerate()
+    {
+        let (mark, color) = match status {
+            RequiredFeatureStatus::Supported => ("supported", p.success),
+            RequiredFeatureStatus::Unsupported => ("unsupported", p.danger),
+            RequiredFeatureStatus::NotReported => ("not reported", p.text_faint),
+            RequiredFeatureStatus::Missing => ("missing from gateway", p.warning),
+        };
+        required = required.child(
+            row()
+                .key(format!("capabilities-required-{index}"))
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(format!("{} · {}", feature.method, feature.module.id()))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(SMALL)
+                        .color(p.text),
+                )
+                .child(text(mark).font(SMALL).color(color)),
+        );
+    }
+    panel.child(required)
 }
 
 fn operations_messaging_panel(state: &State, p: &Palette) -> El {
