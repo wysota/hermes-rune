@@ -9228,3 +9228,76 @@ fn group_room_view_workspace_gates_header_actions_by_confirmed_methods() {
     assert!(rt.find("group-composer-send").is_some());
     assert!(element_disabled(&rt, "group-composer-send"));
 }
+
+#[test]
+fn agent_sidebar_scrolls_active_section_into_view_with_bottom_room() {
+    fn rect(rt: &Runtime<State>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing `{key}`"))
+            .rect
+    }
+    fn assert_revealed(rt: &Runtime<State>, active_key: &str) {
+        let scroll = rect(rt, "agent-sidebar-scroll");
+        let active = rect(rt, active_key);
+        assert!(
+            active[1] >= scroll[1] - 0.5 && active[1] + active[3] <= scroll[1] + scroll[3] + 0.5,
+            "active `{active_key}` {active:?} is not fully inside sidebar viewport {scroll:?}"
+        );
+        assert!(
+            active[1] + active[3] <= scroll[1] + scroll[3] - 0.5,
+            "active `{active_key}` {active:?} touches the bottom edge of {scroll:?}"
+        );
+    }
+
+    for (scene, active_key) in [
+        ("agent-skills", "agent-tab-skills"),
+        ("agent-toolsets", "agent-tab-toolsets"),
+        ("agent-mcp", "agent-tab-mcp"),
+    ] {
+        let mut rt = runtime(State::demo_scene(scene), true);
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_revealed(&rt, active_key);
+        // Search and New agent remain visible and usable above the scroll region.
+        let sidebar = rect(&rt, "agent-sidebar");
+        let search = rect(&rt, "agent-search");
+        let create = rect(&rt, "agent-create");
+        for (name, rect) in [("search", search), ("new agent", create)] {
+            assert!(
+                rect[1] >= sidebar[1] && rect[1] + rect[3] <= sidebar[1] + sidebar[3],
+                "{name} {rect:?} left the sidebar {sidebar:?}"
+            );
+        }
+        // Light theme uses the same scroll reveal.
+        let mut light = runtime(State::demo_scene(scene), false);
+        for _ in 0..4 {
+            light.frame(1.0 / 60.0);
+        }
+        assert_revealed(&light, active_key);
+    }
+
+    // Switching sections by clicking a visible tab scrolls the new active tab into view.
+    let mut rt = runtime(State::demo_scene("agent-skills"), true);
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    click(&mut rt, "agent-tab-toolsets");
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.agent_section, crate::state::AgentSection::Toolsets);
+    assert_revealed(&rt, "agent-tab-toolsets");
+
+    // Programmatic section changes (for example opening a config section) also reveal it.
+    rt.update(|s, tx| {
+        s.set_agent_section(crate::state::AgentSection::McpServers);
+        tx.instant();
+    });
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_revealed(&rt, "agent-tab-mcp");
+}

@@ -12087,7 +12087,7 @@ fn full_page_nav_item(
     selected: bool,
     enabled: bool,
     p: &Palette,
-    on_press: impl Fn(&mut State) + 'static,
+    on_press: impl Fn(&mut State, &mut rune::Tx) + 'static,
 ) -> El {
     let mut item = row()
         .key(key)
@@ -12141,7 +12141,7 @@ fn full_page_nav_item(
         item = item
             .hover_fill(p.hover)
             .press_fill(p.selected)
-            .on_press(move |s: &mut State| on_press(s));
+            .on_press(move |s: &mut State, tx: &mut rune::Tx| on_press(s, tx));
     } else {
         item = item.disabled(true);
     }
@@ -13596,26 +13596,25 @@ fn agents_panel(state: &State, p: &Palette) -> El {
         .key("agent-directory")
         .w_full()
         .gap(8.0)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(6.0)
-                .child(
-                    text("AGENTS")
-                        .font(TextStyle::new(10.5, 700.0).lh(14.0))
-                        .color(p.text_faint),
-                )
-                .child(el().grow(1.0))
-                .child(agent_action_button(
-                    "agent-create",
-                    "New agent",
-                    !state.agent_busy && !state.agent_manage_busy,
-                    p,
-                    |s| s.open_create_agent_dialog(None),
-                )),
-        )
         .child(directory);
+    let directory_header = row()
+        .key("agent-sidebar-top-row")
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .child(
+            text("AGENTS")
+                .font(TextStyle::new(10.5, 700.0).lh(14.0))
+                .color(p.text_faint),
+        )
+        .child(el().grow(1.0))
+        .child(agent_action_button(
+            "agent-create",
+            "New agent",
+            !state.agent_busy && !state.agent_manage_busy,
+            p,
+            |s| s.open_create_agent_dialog(None),
+        ));
 
     let can_back = !state.agent_busy
         && !state.agent_manage_busy
@@ -13657,6 +13656,19 @@ fn agents_panel(state: &State, p: &Palette) -> El {
                 .on_edit(|s: &mut State| &mut s.agent_search),
         );
 
+    let active_tab_key = match state.agent_section {
+        crate::state::AgentSection::General => "agent-tab-general",
+        crate::state::AgentSection::Instructions => "agent-tab-instructions",
+        crate::state::AgentSection::Model => "agent-tab-model",
+        crate::state::AgentSection::Chat => "agent-tab-chat",
+        crate::state::AgentSection::Memory => "agent-tab-memory",
+        crate::state::AgentSection::Workspace => "agent-tab-workspace",
+        crate::state::AgentSection::Limits => "agent-tab-limits",
+        crate::state::AgentSection::Safety => "agent-tab-safety",
+        crate::state::AgentSection::Skills => "agent-tab-skills",
+        crate::state::AgentSection::Toolsets => "agent-tab-toolsets",
+        crate::state::AgentSection::McpServers => "agent-tab-mcp",
+    };
     let sidebar = col()
         .key("agent-sidebar")
         .w(312.0)
@@ -13674,6 +13686,7 @@ fn agents_panel(state: &State, p: &Palette) -> El {
             |s| s.close_agents_panel(),
         ))
         .child(search)
+        .child(directory_header)
         .child(
             col()
                 .key("agent-sidebar-scroll")
@@ -13683,11 +13696,13 @@ fn agents_panel(state: &State, p: &Palette) -> El {
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })
+                .scroll_margin(12.0)
                 .child(
                     col()
                         .key("agent-sidebar-content")
                         .w_full()
                         .pr(8.0)
+                        .pb(28.0)
                         .gap(14.0)
                         .child(directory_pane)
                         .child(
@@ -13703,6 +13718,18 @@ fn agents_panel(state: &State, p: &Palette) -> El {
                                 .wrap()
                                 .font(SMALL)
                                 .color(p.text_faint),
+                        )
+                        .child(
+                            el()
+                                .key(format!("agent-sidebar-reveal-{active_tab_key}"))
+                                .size(0.0, 0.0)
+                                .absolute(0.0, 0.0)
+                                .on_mount(move |_: &mut State, tx: &mut rune::Tx| {
+                                    tx.scroll_center_unless_visible_in_instant(
+                                        "agent-sidebar-scroll",
+                                        active_tab_key,
+                                    );
+                                }),
                         ),
                 )
                 .scroll_bar_styled(avatar_scroll_bar(p)),
@@ -14332,6 +14359,7 @@ fn agent_section_tabs(state: &State, p: &Palette) -> El {
         let enabled = !state.agent_manage_busy
             && state.agent_dialog == crate::state::AgentDialog::None
             && state.agent_profile().is_some();
+        let target_key = key;
         tabs = tabs.child(full_page_nav_item(
             key,
             label,
@@ -14339,7 +14367,11 @@ fn agent_section_tabs(state: &State, p: &Palette) -> El {
             selected,
             enabled,
             p,
-            move |s| s.set_agent_section(section),
+            move |s, tx| {
+                s.set_agent_section(section);
+                tx.scroll_center_unless_visible_in_instant("agent-sidebar-scroll", target_key);
+                tx.instant();
+            },
         ));
     }
     tabs
@@ -17415,7 +17447,7 @@ fn settings_popup(state: &State, p: &Palette) -> El {
             selected,
             true,
             p,
-            move |s| s.set_settings_section(section),
+            move |s, _tx| s.set_settings_section(section),
         ));
     }
     if visible_sections == 0 {

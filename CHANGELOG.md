@@ -11,6 +11,13 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Fixed
 
+- Agent configuration sidebar now scrolls the active section tab (including Skills, Toolsets and
+  MCP servers) fully into view on open and when switching sections, with scroll margin and bottom
+  padding so the last row has breathing room and the CAPABILITIES heading stays visible. The
+  search field and **New agent** action moved to a fixed header above the scroll region so they
+  stay reachable while the directory/sections scroll; covered by state/render-tree checks for
+  `agent-skills`, `agent-toolsets` and `agent-mcp` plus headless click/programmatic section-switch
+  tests in light and dark themes.
 - Settings cards for Billing & usage, System, Saved connections and Operations now use the same
   inner padding as settings rows, so their text no longer touches the card border. A headless audit
   checks every settings section at 1240×800 and 1024×720.
