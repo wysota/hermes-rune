@@ -24416,6 +24416,7 @@ fn right_sidebar_terminal_view(state: &State, id: u64, p: &Palette) -> El {
     }
     let mut footer = col()
         .key(format!("terminal-status-{id}"))
+        .role("status")
         .gap(4.0)
         .px(10.0)
         .py(6.0)

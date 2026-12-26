@@ -13163,3 +13163,17 @@ fn terminal_wheel_scrolls_the_scrollback_unless_the_program_asked_for_mouse_repo
         "mouse mode should keep the wheel for the program: bottom={bottom}, after={after}"
     );
 }
+
+#[test]
+fn terminal_status_line_is_a_status_region_for_assistive_tech() {
+    let state = State::demo_scene("terminal-open");
+    let id = terminal_tab_id(&state);
+    let rt = runtime(state, true);
+    let status_key = format!("terminal-status-{id}");
+    let elements = rt.elements();
+    let status = elements
+        .iter()
+        .find(|element| element.key.as_deref() == Some(status_key.as_str()))
+        .expect("status line element");
+    assert_eq!(status.role, "status", "the status line announces changes");
+}
