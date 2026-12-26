@@ -25,6 +25,7 @@ use crate::group_content::{
 };
 
 use crate::keybindings::KeybindingAction;
+use crate::keycaps;
 use crate::markdown::{
     Block, Inline, InlineLink, SyntaxClass, SyntaxSpan, TableAlign, highlight_code, parse_blocks,
     parse_blocks_streaming, parse_inline,
@@ -1718,8 +1719,29 @@ fn command_palette_overlay(state: &State, p: &Palette) -> El {
                 );
             }
             if let Some(shortcut) = &item.shortcut {
-                item_row =
-                    item_row.child(text(shortcut.clone()).font(CODE_LABEL).color(p.text_faint));
+                item_row = item_row.child(
+                    keycaps::from_chord(
+                        p,
+                        shortcut,
+                        if state.compact_keybindings {
+                            keycaps::Size::Sm
+                        } else {
+                            keycaps::Size::Md
+                        },
+                        if is_selected {
+                            keycaps::Tone::Selected
+                        } else {
+                            keycaps::Tone::Quiet
+                        },
+                        state.compact_keybindings,
+                    )
+                    .key(format!("palette-shortcut-{index}"))
+                    .role("group")
+                    .label(format!(
+                        "Shortcut: {}",
+                        keycaps::labels_for_chord(shortcut, state.compact_keybindings).join(" ")
+                    )),
+                );
             }
             let hover_index = index;
             item_row = item_row.on_hover(move |s: &mut State| {
@@ -1804,11 +1826,7 @@ fn command_palette_overlay(state: &State, p: &Palette) -> El {
                         .color(p.text_faint),
                 )
                 .child(el().grow(1.0))
-                .child(
-                    text("↑↓/Tab navigate · Enter run · Esc close")
-                        .font(SMALL)
-                        .color(p.text_faint),
-                ),
+                .child(palette_shortcut_footer(state, p)),
         );
     let scrim = Color {
         r: 0.0,
@@ -22106,9 +22124,24 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                         .items_center()
                         .gap(6.0)
                         .child(
-                            text(chord)
-                                .font(TextStyle::new(12.0, 500.0).lh(17.0).mono())
-                                .color(p.text),
+                            keycaps::from_chord(
+                                p,
+                                &chord,
+                                if state.compact_keybindings {
+                                    keycaps::Size::Sm
+                                } else {
+                                    keycaps::Size::Md
+                                },
+                                keycaps::Tone::Row,
+                                state.compact_keybindings,
+                            )
+                            .key(format!("keybinding-keys-{}", action.id()))
+                            .role("group")
+                            .label(format!(
+                                "Current shortcut: {}",
+                                keycaps::labels_for_chord(&chord, state.compact_keybindings)
+                                    .join(" ")
+                            )),
                         )
                         .child(agent_action_button(
                             &format!("keybinding-edit-{}", action.id()),
@@ -23237,20 +23270,116 @@ fn composer_controls(state: &State, p: &Palette) -> El {
         .child(model_pill(state, p))
         .child(options_pill(state, p))
         .child(el().grow(1.0));
-    let controls = match composer_hint_mode(p.composer_width, composer_status_text(state)) {
-        ComposerHint::Full => controls.child(
-            text("Enter = send  ·  Shift + Enter / Ctrl + J = newline")
-                .font(SMALL)
-                .color(p.text_faint),
-        ),
-        ComposerHint::Short => controls.child(text("Enter = send").font(SMALL).color(p.text_faint)),
-        ComposerHint::Hidden => controls,
+    let mode = composer_hint_mode(p.composer_width, composer_status_text(state));
+    let controls = match composer_shortcut_hints(state, p, mode) {
+        Some(hint) => controls.child(hint),
+        None => controls,
     };
     controls.child(
         text(composer_status_text(state))
             .font(SMALL)
             .color(if state.busy { p.accent } else { p.text_faint }),
     )
+}
+
+fn keycap_labels(tokens: &[&str], compact: bool) -> Vec<String> {
+    tokens
+        .iter()
+        .map(|token| keycaps::label_for_token(token, compact))
+        .collect()
+}
+
+fn composer_shortcut_hints(state: &State, p: &Palette, mode: ComposerHint) -> Option<El> {
+    let compact = state.compact_keybindings;
+    let size = keycaps::Size::Sm;
+    let tone = keycaps::Tone::Row;
+    let label = |text_value: &str| text(text_value.to_owned()).font(SMALL).color(p.text_faint);
+    let mut row_el = row()
+        .key("composer-shortcut-hints")
+        .role("status")
+        .items_center()
+        .gap(5.0);
+    match mode {
+        ComposerHint::Full => {
+            row_el = row_el
+                .label(if compact {
+                    "⌃ Enter sends, ⇧ Enter or ⌃ J inserts a newline"
+                } else {
+                    "Enter sends, Shift Enter or Ctrl J inserts a newline"
+                })
+                .child(keycaps::chord(
+                    p,
+                    keycap_labels(&["Enter"], compact),
+                    size,
+                    tone,
+                ))
+                .child(label("send"))
+                .child(label("·"))
+                .child(keycaps::chord(
+                    p,
+                    keycap_labels(&["Shift", "Enter"], compact),
+                    size,
+                    tone,
+                ))
+                .child(label("/"))
+                .child(keycaps::chord(
+                    p,
+                    keycap_labels(&["Ctrl", "J"], compact),
+                    size,
+                    tone,
+                ))
+                .child(label("newline"));
+        }
+        ComposerHint::Short => {
+            row_el = row_el
+                .label("Enter sends")
+                .child(keycaps::chord(
+                    p,
+                    keycap_labels(&["Enter"], compact),
+                    size,
+                    tone,
+                ))
+                .child(label("send"));
+        }
+        ComposerHint::Hidden => return None,
+    }
+    Some(row_el)
+}
+
+fn palette_shortcut_footer(state: &State, p: &Palette) -> El {
+    let compact = state.compact_keybindings;
+    let size = keycaps::Size::Sm;
+    let tone = keycaps::Tone::Quiet;
+    let label = |value: &str| text(value.to_owned()).font(SMALL).color(p.text_faint);
+    row()
+        .key("palette-footer-shortcuts")
+        .role("status")
+        .label("Up and Down or Tab navigate, Enter runs, Esc closes")
+        .items_center()
+        .gap(4.0)
+        .child(keycaps::chord(p, ["↑", "↓"], size, tone))
+        .child(label("/"))
+        .child(keycaps::cap(
+            p,
+            &keycaps::label_for_token("Tab", compact),
+            size,
+            tone,
+        ))
+        .child(label("navigate ·"))
+        .child(keycaps::cap(
+            p,
+            &keycaps::label_for_token("Enter", compact),
+            size,
+            tone,
+        ))
+        .child(label("run ·"))
+        .child(keycaps::cap(
+            p,
+            &keycaps::label_for_token("Esc", compact),
+            size,
+            tone,
+        ))
+        .child(label("close"))
 }
 
 fn prompt_suggestion_placeholder(text: &str) -> String {
@@ -23263,7 +23392,7 @@ fn prompt_suggestion_placeholder(text: &str) -> String {
     out
 }
 
-fn composer_suggestion_hint(p: &Palette) -> El {
+fn composer_suggestion_hint(state: &State, p: &Palette) -> El {
     row()
         .key("composer-prompt-suggestion-hint")
         .role("button")
@@ -23284,7 +23413,15 @@ fn composer_suggestion_hint(p: &Palette) -> El {
                 tx.instant();
             }
         })
-        .child(text("Tab").font(SMALL_STRONG).color(p.accent))
+        .child(
+            keycaps::cap(
+                p,
+                &keycaps::label_for_token("Tab", state.compact_keybindings),
+                keycaps::Size::Sm,
+                keycaps::Tone::Outline,
+            )
+            .key("composer-suggestion-keycap"),
+        )
 }
 
 fn composer(state: &State, p: &Palette) -> El {
@@ -23581,7 +23718,7 @@ fn composer(state: &State, p: &Palette) -> El {
 
     let mut input_row = row().w_full().items_end().gap(8.0).child(composer_field);
     if has_prompt_suggestion {
-        input_row = input_row.child(composer_suggestion_hint(p));
+        input_row = input_row.child(composer_suggestion_hint(state, p));
     }
     shell = shell
         .child(input_row.child(action))

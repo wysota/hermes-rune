@@ -16,6 +16,7 @@ mod group_send;
 mod history_ghost;
 mod html_preview;
 mod keybindings;
+mod keycaps;
 mod markdown;
 mod media;
 mod palette;

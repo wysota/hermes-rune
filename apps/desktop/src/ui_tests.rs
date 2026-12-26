@@ -8406,6 +8406,121 @@ fn queue_edit_save_and_cancel() {
 }
 
 #[test]
+fn keycaps_show_shortcut_hints_in_composer_palette_and_settings() {
+    // Composer footer: OpenCode-style keycaps with full labels, and compact symbols when chosen.
+    let mut rt = runtime(State::demo_scene("empty"), true);
+    let hints = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("composer-shortcut-hints"))
+        .expect("composer shortcut hints");
+    assert_eq!(hints.role, "status");
+    assert!(
+        hints.label.as_deref().unwrap_or("").contains("Enter sends"),
+        "{:?}",
+        hints.label
+    );
+    assert!(
+        hints.label.as_deref().unwrap_or("").contains("Ctrl J"),
+        "{:?}",
+        hints.label
+    );
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join(" ");
+    for expected in ["ENTER", "send", "SHIFT", "CTRL", "newline"] {
+        assert!(
+            rendered.contains(expected),
+            "missing `{expected}` in {rendered}"
+        );
+    }
+
+    // Command palette items and footer render keycaps instead of raw chord strings.
+    rt.update(|state, tx| {
+        assert!(state.open_command_palette());
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    let shortcut = rt
+        .elements()
+        .into_iter()
+        .find(|element| {
+            element
+                .key
+                .as_deref()
+                .is_some_and(|key| key.starts_with("palette-shortcut-"))
+        })
+        .expect("palette shortcut keycaps");
+    assert_eq!(shortcut.role, "group");
+    assert!(
+        shortcut.label.as_deref().unwrap_or("").contains("Ctrl"),
+        "{:?}",
+        shortcut.label
+    );
+    let footer = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("palette-footer-shortcuts"))
+        .expect("palette footer keycaps");
+    assert_eq!(footer.role, "status");
+    assert!(
+        footer
+            .label
+            .as_deref()
+            .unwrap_or("")
+            .contains("Up and Down")
+    );
+    rt.update(|state, tx| {
+        state.close_command_palette();
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+
+    // Settings keybinding rows show keycaps and react to Compact vs Full.
+    rt.update(|state, tx| {
+        state.settings_open = true;
+        state.settings_section = crate::state::SettingsSection::KeybindingsNotifications;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    let keys = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("keybinding-keys-new_chat"))
+        .expect("settings shortcut keycaps");
+    assert_eq!(keys.label.as_deref(), Some("Current shortcut: Ctrl N"));
+    click(&mut rt, "settings-keybindings-compact");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.compact_keybindings);
+    let compact = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("keybinding-keys-new_chat"))
+        .expect("compact settings shortcut keycaps");
+    assert_eq!(compact.label.as_deref(), Some("Current shortcut: ⌃ N"));
+    let compact_hints = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("composer-shortcut-hints"))
+        .expect("compact composer hints");
+    assert!(
+        compact_hints.label.as_deref().unwrap_or("").contains('⌃'),
+        "{:?}",
+        compact_hints.label
+    );
+    // Light palette keeps keycaps visible too.
+    let mut light_state = State::demo_scene("empty");
+    light_state.appearance = Some(false);
+    light_state.open_command_palette();
+    let light = runtime(light_state, false);
+    assert!(light.find("palette-footer-shortcuts").is_some());
+    assert!(light.find("composer-shortcut-hints").is_some());
+}
+
+#[test]
 fn keybinding_editor_rebinds_conflicts_and_resets_from_settings() {
     let mut state = State::demo_scene("empty");
     state.settings_open = true;
@@ -10141,13 +10256,11 @@ fn right_sidebar_scenes_keep_chat_and_composer_clear_of_the_sidebar() {
 
             // The keyboard hint is sized to the composer. When shown it must not be clipped at the
             // sidebar edge; when the composer is too narrow it is hidden.
-            let hint = rt.elements().into_iter().find(|element| {
-                element
-                    .text
-                    .as_deref()
-                    .is_some_and(|text| text.starts_with("Enter = send"))
-            });
-            if let Some(hint) = hint {
+            if let Some(hint) = rt
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("composer-shortcut-hints"))
+            {
                 assert!(
                     hint.rect[0] + hint.rect[2] <= shell_right + 1.0,
                     "{context}: keyboard hint is clipped by the composer frame: {:?}",
