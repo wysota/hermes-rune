@@ -8182,6 +8182,11 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
     if let Some(pending) = &state.pending_server_request {
         column = column.child(server_request_card(pending, state, p));
     }
+    for (index, consent) in state.device.consents.iter().enumerate() {
+        if state.runtime_session.as_deref() == Some(consent.session_id.as_str()) {
+            column = column.child(device_consent_card(index, consent, state, p));
+        }
+    }
     let viewport = col()
         .key(transcript_key)
         .w_full()
@@ -12659,6 +12664,100 @@ fn approval_card(pending: &crate::state::PendingApproval, state: &State, p: &Pal
         choices = choices.child(button);
     }
     card.child(choices)
+}
+
+/// "Let <agent> on <machine> use this computer?" (HER-296): the card a remote agent's first use of
+/// this computer parks in its chat, once per agent. Allow saves On, Don't allow saves Off.
+fn device_consent_card(
+    index: usize,
+    consent: &crate::device_execution::PendingConsent,
+    state: &State,
+    p: &Palette,
+) -> El {
+    let machine = if state.device.machine_label.is_empty() {
+        "this computer".to_owned()
+    } else {
+        state.device.machine_label.clone()
+    };
+    let title = format!("Let {} on {} use this computer?", consent.profile, machine);
+    let summary = consent.summary.clone();
+    let allow_key = consent.agent_key.clone();
+    let deny_key = consent.agent_key.clone();
+    let mut card = col()
+        .key(format!("device-consent-{index}"))
+        .role("alert")
+        .w_full()
+        .gap(10.0)
+        .px(16.0)
+        .py(14.0)
+        .radius(13.0)
+        .fill(p.panel)
+        .border(1.0, p.accent)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(el().size(8.0, 8.0).radius(4.0).fill(p.accent))
+                .child(
+                    text(title)
+                        .key("device-consent-title")
+                        .font(TextStyle::new(11.0, 700.0).lh(15.0))
+                        .color(p.accent),
+                ),
+        );
+    if !summary.is_empty() {
+        card = card.child(
+            text(summary)
+                .key("device-consent-summary")
+                .w_full()
+                .wrap()
+                .font(CODE_LABEL)
+                .color(p.text),
+        );
+    }
+    card.child(
+        text("It can run commands, edit files and use apps here, through your usual command approvals. Don’t allow turns this off for that agent; you can turn it back on from its page.")
+            .w_full()
+            .wrap()
+            .font(SMALL_STRONG)
+            .color(p.text_muted),
+    )
+    .child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(el().grow(1.0))
+            .child(
+                el().key("device-consent-deny")
+                    .role("button")
+                    .label("Don’t allow")
+                    .focusable(true)
+                    .press_on_return()
+                    .px(14.0)
+                    .py(8.0)
+                    .radius(9.0)
+                    .hover_fill(p.hover)
+                    .on_press(move |s: &mut State| s.answer_device_consent(&deny_key, false))
+                    .child(text("Don’t allow").font(SMALL_STRONG).color(p.text)),
+            )
+            .child(
+                el().key("device-consent-allow")
+                    .role("button")
+                    .label("Allow")
+                    .focusable(true)
+                    .press_on_return()
+                    .px(14.0)
+                    .py(8.0)
+                    .radius(9.0)
+                    .fill(p.accent)
+                    .border(1.0, p.accent)
+                    .hover_fill(p.accent)
+                    .on_press(move |s: &mut State| s.answer_device_consent(&allow_key, true))
+                    .child(text("Allow").font(SMALL_STRONG).color(p.accent_text)),
+            ),
+    )
 }
 
 fn clarify_card(pending: &crate::state::PendingClarify, state: &State, p: &Palette) -> El {

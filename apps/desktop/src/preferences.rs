@@ -94,6 +94,16 @@ pub struct SavedGroupRoom {
     pub name: String,
 }
 
+/// The saved part of "Execution on this computer". Only the install id and the per-agent answers
+/// (`on` or `off`; absent means not asked yet) are kept. Grants and running scripts never are.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceExecutionPrefs {
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub agents: BTreeMap<String, String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Preferences {
     #[serde(default)]
@@ -148,6 +158,9 @@ pub struct Preferences {
     pub compact_session_list: bool,
     #[serde(default)]
     pub connections: Vec<SavedConnection>,
+    /// "Execution on this computer": this install's id and each agent's saved setting.
+    #[serde(default)]
+    pub device_execution: DeviceExecutionPrefs,
     /// Active saved connection id.
     #[serde(default)]
     pub active_connection: Option<String>,
@@ -182,6 +195,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             active_profile: None,
+            device_execution: DeviceExecutionPrefs::default(),
             default_profile: None,
             appearance: None,
             preferred_model: None,
@@ -223,6 +237,7 @@ impl Preferences {
         auto_check: bool,
     ) -> Self {
         Self {
+            device_execution: DeviceExecutionPrefs::default(),
             active_profile: Some(profile.trim().to_owned()).filter(|profile| !profile.is_empty()),
             default_profile: default_profile
                 .map(str::trim)

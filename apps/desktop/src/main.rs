@@ -12,6 +12,7 @@ mod agent_reads;
 mod backup;
 mod branding;
 mod changelog;
+mod device_execution;
 mod diff;
 mod group_content;
 mod group_send;
@@ -364,6 +365,9 @@ fn main() {
                 *s = State::demo_scene("terminal-confirm")
             }),
             ("terminal-open", |s| *s = State::demo_scene("terminal-open")),
+            ("device-consent", |s| {
+                *s = State::demo_scene("device-consent")
+            }),
             ("terminal-unavailable", |s| {
                 *s = State::demo_scene("terminal-unavailable")
             }),

@@ -27,6 +27,10 @@ pub const SUPPORTED_SERVER_REQUESTS: &[&str] = &[
     "clarify",
     "terminal.read",
     "preview.read",
+    "device.authorize",
+    "device.exec",
+    "device.cancel",
+    "device.release",
 ];
 
 /// True when `method` is a server→client request this client knows how to present and answer.
@@ -548,19 +552,13 @@ mod tests {
     }
 
     #[test]
-    fn device_preview_act_and_window_requests_stay_refused() {
+    fn preview_act_and_window_requests_stay_refused() {
         // The gateway asks the desktop for these (HER-209). terminal.read and preview.read are
         // answered from the active buffers (HER-296); the rest must keep getting method-not-found.
         assert!(is_supported_server_request("terminal.read"));
         assert!(is_supported_server_request("preview.read"));
-        for method in [
-            "device.authorize",
-            "device.exec",
-            "device.cancel",
-            "device.release",
-            "preview.act",
-            "window.read",
-        ] {
+        assert!(is_supported_server_request("device.exec"));
+        for method in ["preview.act", "window.read"] {
             assert!(
                 !is_supported_server_request(method),
                 "{method} must stay refused"

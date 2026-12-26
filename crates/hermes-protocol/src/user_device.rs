@@ -241,9 +241,163 @@ pub fn parse_exec_params(params: &Value) -> Result<DeviceExecParams, DeviceRefus
     })
 }
 
+/// The facts this computer declares to the gateway (the original's `UserDeviceDescriptor`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceHost {
+    pub device_id: String,
+    pub os: &'static str,
+    pub os_version: String,
+    pub arch: String,
+    pub hostname: String,
+    pub username: String,
+    pub home: String,
+    /// The shell `device.exec` runs, or `None` when there is none (Windows without Git Bash).
+    pub shell: Option<String>,
+    pub temp_dir: String,
+}
+
+/// A new install id: 32 random hex digits (the gateway accepts 8 to 64 of `[A-Za-z0-9_-]`).
+pub fn new_device_id() -> String {
+    let mut bytes = [0_u8; 16];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .expect("the system random source is available");
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// This computer's host name, or `unknown` when none can be read.
+pub fn local_hostname() -> String {
+    std::env::var("HOSTNAME")
+        .ok()
+        .filter(|name| !name.is_empty())
+        .or_else(|| {
+            std::fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|name| name.trim().to_owned())
+                .filter(|name| !name.is_empty())
+        })
+        .unwrap_or_else(|| "unknown".to_owned())
+}
+
+/// Gathers this computer's facts. Runs commands (`sw_vers`) on macOS, so call it off the UI thread.
+pub fn probe_host(device_id: &str, shell: Option<&std::path::Path>) -> DeviceHost {
+    let os = match std::env::consts::OS {
+        "windows" => "windows",
+        "macos" => "macos",
+        _ => "linux",
+    };
+    let env = |key: &str| std::env::var(key).ok().filter(|value| !value.is_empty());
+    let os_version = match os {
+        "macos" => std::process::Command::new("sw_vers")
+            .arg("-productVersion")
+            .output()
+            .ok()
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|version| format!("macOS {}", version.trim()))
+            .unwrap_or_else(|| "macOS".to_owned()),
+        "windows" => "Windows".to_owned(),
+        _ => std::fs::read_to_string("/etc/os-release")
+            .ok()
+            .and_then(|text| {
+                text.lines()
+                    .find_map(|line| line.strip_prefix("PRETTY_NAME="))
+                    .map(|name| name.trim_matches('"').to_owned())
+            })
+            .unwrap_or_else(|| "Linux".to_owned()),
+    };
+    DeviceHost {
+        device_id: device_id.to_owned(),
+        os,
+        os_version,
+        arch: std::env::consts::ARCH.to_owned(),
+        hostname: local_hostname(),
+        username: env("USER")
+            .or_else(|| env("USERNAME"))
+            .unwrap_or_else(|| "unknown".to_owned()),
+        home: env("HOME")
+            .or_else(|| env("USERPROFILE"))
+            .unwrap_or_default(),
+        shell: shell.map(|path| format!("bash ({})", path.display())),
+        temp_dir: std::env::temp_dir().to_string_lossy().into_owned(),
+    }
+}
+
+/// The `device` declaration `client.capabilities` carries while the setting is on (the original's
+/// `always` declaration): the host facts, this connection's id, and the profiles set to Off.
+pub fn declaration(host: &DeviceHost, connection_id: &str, off_profiles: &[String]) -> Value {
+    json!({
+        "device_id": host.device_id,
+        "mode": "always",
+        "os": host.os,
+        "os_version": host.os_version,
+        "arch": host.arch,
+        "hostname": host.hostname,
+        "username": host.username,
+        "home": host.home,
+        "shell": host.shell.clone().unwrap_or_default(),
+        "shell_available": host.shell.is_some(),
+        "cwd": host.home,
+        "temp_dir": host.temp_dir,
+        "computer_use": false,
+        "app_version": env!("CARGO_PKG_VERSION"),
+        "connection_id": connection_id,
+        "off_profiles": off_profiles,
+    })
+}
+
+/// The declaration that withdraws this computer from the connection.
+pub fn off_declaration(device_id: &str, connection_id: &str) -> Value {
+    json!({"mode": "off", "device_id": device_id, "connection_id": connection_id})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_declaration_carries_the_host_facts_and_the_off_profiles() {
+        let host = DeviceHost {
+            device_id: new_device_id(),
+            os: "linux",
+            os_version: "Ubuntu 24.04".to_owned(),
+            arch: "x86_64".to_owned(),
+            hostname: "box".to_owned(),
+            username: "tek".to_owned(),
+            home: "/home/tek".to_owned(),
+            shell: Some("bash (/usr/bin/bash)".to_owned()),
+            temp_dir: "/tmp".to_owned(),
+        };
+        let decl = declaration(&host, "local", &["work".to_owned()]);
+        assert_eq!(decl["mode"], json!("always"));
+        assert_eq!(decl["shell_available"], json!(true));
+        assert_eq!(decl["cwd"], json!("/home/tek"));
+        assert_eq!(decl["connection_id"], json!("local"));
+        assert_eq!(decl["off_profiles"], json!(["work"]));
+        assert_eq!(decl["device_id"].as_str().map(str::len), Some(32));
+    }
+
+    #[test]
+    fn a_host_without_a_shell_says_so_and_the_withdrawal_names_the_device() {
+        let host = probe_host(&new_device_id(), None);
+        assert!(host.shell.is_none());
+        let decl = declaration(&host, "local", &[]);
+        assert_eq!(decl["shell_available"], json!(false));
+        assert_eq!(decl["shell"], json!(""));
+        let off = off_declaration("dev-1234567", "local");
+        assert_eq!(
+            off,
+            json!({"mode": "off", "device_id": "dev-1234567", "connection_id": "local"})
+        );
+    }
+
+    #[test]
+    fn device_ids_are_distinct_and_within_the_gateway_pattern() {
+        let a = new_device_id();
+        let b = new_device_id();
+        assert_ne!(a, b);
+        assert!(a.len() >= 8 && a.len() <= 64);
+        assert!(a.chars().all(|c| c.is_ascii_alphanumeric()));
+    }
 
     fn grants() -> DeviceGrants {
         DeviceGrants::new("dev-local-123")

@@ -6,7 +6,7 @@
 
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -113,7 +113,7 @@ fn pump<R: Read + Send + 'static>(mut reader: R, tail: Arc<Mutex<Tail>>) -> Join
 }
 
 /// Runs `spec` with `shell`. `cancel` set to true stops the run with [`EXIT_CANCELLED`].
-pub fn run(shell: &PathBuf, spec: ExecSpec<'_>, cancel: &AtomicBool) -> io::Result<ExecOutcome> {
+pub fn run(shell: &Path, spec: ExecSpec<'_>, cancel: &AtomicBool) -> io::Result<ExecOutcome> {
     let mut command = Command::new(shell);
     command
         .arg(if spec.login { "-lc" } else { "-c" })

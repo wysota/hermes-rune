@@ -3897,6 +3897,8 @@ pub struct State {
     /// Rune's repaint waker captured at setup; used to start the updater after preferences load.
     app_waker: Option<rune::Waker>,
     pub client: Option<GatewayClient>,
+    /// "Execution on this computer": the install id, each agent's setting, grants and consent cards.
+    pub device: Box<crate::device_execution::DeviceExecution>,
     /// Independent gateway connections keyed by profile name. The active profile's client is
     /// mirrored in `client`; additional profile entries stay alive without touching this UI.
     pub connections: ConnectionRegistry,
@@ -4945,6 +4947,9 @@ impl State {
             show_whats_new_banner: false,
             app_waker: None,
             client: None,
+            device: Box::new(crate::device_execution::DeviceExecution::from_prefs(
+                &crate::preferences::DeviceExecutionPrefs::default(),
+            )),
             connections,
             routed_notices,
             plugin_handlers: hermes_protocol::PluginRequestHandlers::new(),
@@ -5781,6 +5786,7 @@ impl State {
                 self.connect_gen += 1;
                 self.connection_key = Some(self.profile.clone());
                 self.client = Some(client);
+                self.declare_device();
             }
         }
         self.connection_instance = self
@@ -5830,6 +5836,14 @@ impl State {
     }
 
     pub fn apply_preferences(&mut self, prefs: crate::preferences::Preferences) {
+        *self.device =
+            crate::device_execution::DeviceExecution::from_prefs(&prefs.device_execution);
+        if prefs.device_execution.device_id.len() < 8 {
+            // First run: keep the new install id, so the gateway sees the same device next time.
+            self.persist_preferences();
+        }
+        // A connection made before the saved settings arrived declared the wrong id or setting.
+        self.declare_device();
         self.last_seen_version = prefs
             .last_seen_version
             .as_deref()
@@ -5972,7 +5986,8 @@ impl State {
         if self.demo {
             return;
         }
-        let prefs = self.build_preferences(true);
+        let mut prefs = self.build_preferences(true);
+        prefs.device_execution = self.device.to_prefs();
         let _ = crate::preferences::save(&prefs);
     }
 
@@ -20234,6 +20249,7 @@ impl State {
                     .info(&connection_key)
                     .map(|info| info.instance);
                 s.client = Some(client);
+                s.declare_device();
                 s.connections
                     .set_route(&connection_key, route_endpoint, target_local_http);
                 s.phase = Phase::Ready;
@@ -28588,6 +28604,8 @@ impl State {
                         self.open_server_request_clarify(id, &params);
                     } else if is_plugin_request_method(&method) {
                         self.answer_plugin_request(id, &params);
+                    } else if crate::device_execution::is_device_method(&method) {
+                        self.handle_device_request(id, &method, &params);
                     } else {
                         self.enqueue_server_request(PendingServerRequest::new(id, method, &params));
                     }
@@ -28676,6 +28694,199 @@ impl State {
             let _ = rune::task::spawn("hermes plugin request answer", move || {
                 let _ = client.respond(id, answer);
             });
+        }
+    }
+
+    /// Answers a `device.*` request (HER-296). The caller has already declined requests for another
+    /// chat, so a grant is only ever minted for the chat on screen.
+    fn handle_device_request(&mut self, id: Value, method: &str, params: &Value) {
+        use crate::device_execution as device;
+        if let Err(refusal) = self.device.grants.check_device(params) {
+            self.send_device_error(id, refusal.code(), &refusal.message());
+            return;
+        }
+        let text = |key: &str| {
+            params
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        match method {
+            "device.authorize" => {
+                let profile = device::request_profile(params);
+                let session = text("session_id");
+                if self.device.mode_for(&profile)
+                    == hermes_protocol::user_device::ConsentMode::Unset
+                {
+                    // Not asked yet: the user answers a card first, then this request is answered.
+                    self.device.park_consent(
+                        id,
+                        &profile,
+                        &session,
+                        &text("tool"),
+                        text("summary").trim(),
+                    );
+                    return;
+                }
+                let answer = self.device.authorize(&profile, &session, false);
+                self.send_device_answer(id, answer);
+            }
+            "device.exec" => self.start_device_exec(id, &text("session_id"), params),
+            "device.cancel" => {
+                let exec_id = text("exec_id");
+                let flag = self
+                    .device
+                    .running
+                    .lock()
+                    .ok()
+                    .and_then(|running| running.get(&exec_id).cloned());
+                let cancelled = match flag {
+                    Some(flag) => {
+                        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        true
+                    }
+                    None => false,
+                };
+                self.send_device_answer(id, json!({ "cancelled": cancelled }));
+            }
+            "device.release" => {
+                let released = self.device.grants.release(&text("grant"));
+                self.send_device_answer(id, json!({ "released": released }));
+            }
+            _ => self.send_device_error(id, -32601, "unsupported device request"),
+        }
+    }
+
+    /// Checks the grant and runs a `device.exec` script on a worker. The answer is sent when it
+    /// finishes; `device.cancel` can stop it before then.
+    fn start_device_exec(&mut self, id: Value, session: &str, params: &Value) {
+        use crate::device_execution as device;
+        use std::sync::atomic::AtomicBool;
+        let exec = match device::validate_exec(params) {
+            Ok(exec) => exec,
+            Err((code, message)) => {
+                self.send_device_error(id, code, &message);
+                return;
+            }
+        };
+        if let Err(refusal) =
+            self.device
+                .grants
+                .check_exec(&exec.grant, session, std::time::Instant::now())
+        {
+            self.send_device_error(id, refusal.code(), &refusal.message());
+            return;
+        }
+        let shell = match device::shell() {
+            Ok(shell) => shell,
+            Err(message) => {
+                self.send_device_error(id, 4500, message);
+                return;
+            }
+        };
+        let cancel = std::sync::Arc::new(AtomicBool::new(false));
+        if let Ok(mut running) = self.device.running.lock() {
+            running.insert(exec.exec_id.clone(), std::sync::Arc::clone(&cancel));
+        }
+        let running = std::sync::Arc::clone(&self.device.running);
+        let client = self.client.clone();
+        let _ = rune::task::spawn("hermes device exec", move || {
+            let spec = hermes_protocol::device_exec::ExecSpec {
+                command: &exec.command,
+                login: exec.login,
+                stdin: exec.stdin.as_deref(),
+                cwd: exec.cwd.as_deref(),
+                timeout: std::time::Duration::from_secs(exec.timeout_s),
+            };
+            let result = device::run_exec(&running, &exec.exec_id, &shell, spec, &cancel);
+            let Some(client) = client else {
+                return;
+            };
+            let _ = match result {
+                Ok(outcome) => client.respond(id, device::exec_result(&outcome)),
+                Err(error) => client.respond_error(id, 4500, &error.to_string()),
+            };
+        });
+    }
+
+    /// Sends a device answer over the connection. Tests have none, so the answer is kept instead.
+    fn send_device_answer(&mut self, id: Value, answer: Value) {
+        #[cfg(test)]
+        self.device.replies.push((id.clone(), answer.clone()));
+        if let Some(client) = self.client.clone() {
+            let _ = rune::task::spawn("hermes device answer", move || {
+                let _ = client.respond(id, answer);
+            });
+        }
+    }
+
+    fn send_device_error(&mut self, id: Value, code: i64, message: &str) {
+        #[cfg(test)]
+        self.device.replies.push((
+            id.clone(),
+            json!({ "error": { "code": code, "message": message } }),
+        ));
+        if let Some(client) = self.client.clone() {
+            let message = message.to_owned();
+            let _ = rune::task::spawn("hermes device refusal", move || {
+                let _ = client.respond_error(id, code, &message);
+            });
+        }
+    }
+
+    /// Declares this computer to the gateway on the open connection (HER-296). Sent again after a
+    /// setting changes. The host facts (and `sw_vers` on macOS) are gathered on a worker.
+    pub fn declare_device(&self) {
+        if self.demo {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let device_id = self.device.device_id.clone();
+        let off = self.device.off_profiles();
+        let _ = rune::task::spawn("hermes device declaration", move || {
+            let shell = crate::device_execution::shell().ok();
+            let host = hermes_protocol::user_device::probe_host(&device_id, shell.as_deref());
+            let declaration = hermes_protocol::user_device::declaration(
+                &host,
+                crate::device_execution::LOCAL_CONNECTION,
+                &off,
+            );
+            if let Err(error) =
+                client.request("client.capabilities", json!({ "device": declaration }))
+            {
+                handle.update(move |s, tx| {
+                    s.note = Some(format!(
+                        "The gateway did not accept this computer's declaration ({error})."
+                    ));
+                    tx.instant();
+                });
+            }
+        });
+    }
+
+    /// The user's answer on a consent card. Allow saves `on`, Don't allow saves `off`; then every
+    /// request waiting on that card is answered with what the saved setting now says.
+    pub fn answer_device_consent(&mut self, agent_key: &str, allowed: bool) {
+        let Some(card) = self.device.take_consent(agent_key) else {
+            return;
+        };
+        let mode = if allowed {
+            hermes_protocol::user_device::ConsentMode::On
+        } else {
+            hermes_protocol::user_device::ConsentMode::Off
+        };
+        self.device.set_mode(&card.profile, mode);
+        self.persist_preferences();
+        self.declare_device();
+        for (id, session) in card.waiting {
+            let answer = self.device.authorize(&card.profile, &session, allowed);
+            self.send_device_answer(id, answer);
         }
     }
 
@@ -29548,6 +29759,18 @@ impl State {
                 state.phase = Phase::Connecting;
                 state.host = "192.168.1.146:9119".to_owned();
                 state.title = "Connecting".to_owned();
+            }
+            "device-consent" => {
+                // A remote agent's first use of this computer: the consent card waits in its chat.
+                state.title = "Clean up the build cache".to_owned();
+                state.runtime_session = Some("device-demo".to_owned());
+                state.device.park_consent(
+                    serde_json::json!("demo-device-request"),
+                    "work",
+                    "device-demo",
+                    "terminal",
+                    "rm -rf target/debug/incremental && cargo check",
+                );
             }
             "clarify" => {
                 state.selected = Some("demo-rust".to_owned());
@@ -52422,5 +52645,144 @@ mod agent_read_tests {
     fn a_read_with_no_shown_preview_is_empty() {
         let state = State::demo_scene("empty");
         assert_eq!(state.read_active_preview(&json!({})), "");
+    }
+}
+
+#[cfg(test)]
+mod device_request_tests {
+    use super::*;
+    use hermes_protocol::user_device::ConsentMode;
+    use serde_json::json;
+
+    fn state_on(session: &str) -> State {
+        let mut state = State::demo_scene("empty");
+        state.runtime_session = Some(session.to_owned());
+        state
+    }
+
+    fn request(state: &State, session: &str, profile: &str) -> Value {
+        json!({
+            "session_id": session,
+            "device_id": state.device.device_id,
+            "profile": profile,
+            "tool": "terminal",
+            "summary": "ls -la",
+        })
+    }
+
+    fn last_reply(state: &State) -> Value {
+        state.device.replies.last().expect("an answer").1.clone()
+    }
+
+    #[test]
+    fn an_agent_not_asked_yet_gets_a_card_and_no_answer_until_the_user_decides() {
+        let mut state = state_on("s1");
+        let params = request(&state, "s1", "default");
+        state.handle_device_request(json!("r1"), "device.authorize", &params);
+        assert!(
+            state.device.replies.is_empty(),
+            "the request waits for the card"
+        );
+        assert_eq!(state.device.consents.len(), 1);
+        assert_eq!(state.device.consents[0].summary, "ls -la");
+
+        state.handle_device_request(json!("r2"), "device.authorize", &params);
+        assert_eq!(state.device.consents.len(), 1, "one card per agent");
+        assert_eq!(state.device.consents[0].waiting.len(), 2);
+    }
+
+    #[test]
+    fn allow_saves_on_and_answers_with_a_session_grant_that_exec_accepts() {
+        let mut state = state_on("s1");
+        let params = request(&state, "s1", "default");
+        state.handle_device_request(json!("r1"), "device.authorize", &params);
+        let key = crate::device_execution::agent_key("default");
+        state.answer_device_consent(&key, true);
+
+        assert_eq!(state.device.mode_for("default"), ConsentMode::On);
+        assert!(state.device.consents.is_empty());
+        let answer = last_reply(&state);
+        assert_eq!(answer["scope"], json!("session"));
+        let grant = answer["grant"].as_str().expect("grant").to_owned();
+
+        let exec = json!({
+            "session_id": "s1",
+            "device_id": state.device.device_id,
+            "exec_id": "exec-1",
+            "grant": grant,
+            "command": "true",
+        });
+        state.handle_device_request(json!("e1"), "device.exec", &exec);
+        assert!(
+            !state
+                .device
+                .replies
+                .iter()
+                .any(|(id, reply)| id == &json!("e1") && reply.get("error").is_some()),
+            "a granted exec is not refused"
+        );
+
+        let release =
+            json!({"session_id": "s1", "device_id": state.device.device_id, "grant": grant});
+        state.handle_device_request(json!("x1"), "device.release", &release);
+        assert_eq!(last_reply(&state), json!({"released": true}));
+    }
+
+    #[test]
+    fn don_t_allow_saves_off_and_answers_every_waiting_request_as_denied() {
+        let mut state = state_on("s1");
+        let params = request(&state, "s1", "default");
+        state.handle_device_request(json!("r1"), "device.authorize", &params);
+        state.handle_device_request(json!("r2"), "device.authorize", &params);
+        state.answer_device_consent(&crate::device_execution::agent_key("default"), false);
+
+        assert_eq!(state.device.mode_for("default"), ConsentMode::Off);
+        assert_eq!(state.device.replies.len(), 2);
+        for (_, reply) in &state.device.replies {
+            assert_eq!(reply["denied"], json!(true));
+            assert_eq!(reply["reason"], json!("off"));
+        }
+    }
+
+    #[test]
+    fn an_off_agent_is_refused_at_once_without_a_card() {
+        let mut state = state_on("s1");
+        state.device.set_mode("default", ConsentMode::Off);
+        let params = request(&state, "s1", "default");
+        state.handle_device_request(json!("r1"), "device.authorize", &params);
+        assert!(state.device.consents.is_empty());
+        assert_eq!(last_reply(&state)["reason"], json!("off"));
+    }
+
+    #[test]
+    fn a_request_for_another_install_is_declined_as_4404() {
+        let mut state = state_on("s1");
+        let params = json!({"session_id": "s1", "device_id": "dev-other-999"});
+        state.handle_device_request(json!("r1"), "device.authorize", &params);
+        assert_eq!(last_reply(&state)["error"]["code"], json!(4404));
+    }
+
+    #[test]
+    fn exec_without_a_grant_is_refused_as_4403() {
+        let mut state = state_on("s1");
+        let exec = json!({
+            "session_id": "s1",
+            "device_id": state.device.device_id,
+            "exec_id": "exec-9",
+            "grant": "not-a-grant",
+            "command": "ls",
+        });
+        state.handle_device_request(json!("e1"), "device.exec", &exec);
+        assert_eq!(last_reply(&state)["error"]["code"], json!(4403));
+        assert!(state.device.running.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancel_reports_whether_the_script_was_running() {
+        let mut state = state_on("s1");
+        let cancel =
+            json!({"session_id": "s1", "device_id": state.device.device_id, "exec_id": "nope"});
+        state.handle_device_request(json!("c1"), "device.cancel", &cancel);
+        assert_eq!(last_reply(&state), json!({"cancelled": false}));
     }
 }
