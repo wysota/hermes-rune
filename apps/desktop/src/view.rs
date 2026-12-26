@@ -12605,6 +12605,9 @@ fn profile_pill(state: &State, p: &Palette) -> El {
     pill
 }
 
+/// Tallest the profile list gets before it scrolls.
+const PROFILE_LIST_MAX_H: f32 = 360.0;
+
 fn profile_picker(state: &State, p: &Palette) -> El {
     let mut rows = col().key("profile-list").w_full().gap(3.0);
     if state.profiles.is_empty() {
@@ -12683,9 +12686,6 @@ fn profile_picker(state: &State, p: &Palette) -> El {
             });
         rows = rows.child(option);
     }
-    // A profile row is 69-74 px tall (the model line is optional) with 3 px between rows.
-    // Size the list for the tallest row so the last row is not cut off; longer lists scroll.
-    let list_height = ((state.profiles.len().max(1) as f32) * 77.0 - 3.0).clamp(74.0, 360.0);
     col()
         .key("profile-picker")
         .role("dialog")
@@ -12728,7 +12728,9 @@ fn profile_picker(state: &State, p: &Palette) -> El {
             col()
                 .key("profile-list-scroll")
                 .w_full()
-                .h(list_height)
+                // Hugs the measured rows (the model line is optional, so rows differ in height);
+                // longer lists stop at the cap and scroll (HER-245).
+                .max_h(PROFILE_LIST_MAX_H)
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })

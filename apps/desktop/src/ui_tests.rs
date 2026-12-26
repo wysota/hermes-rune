@@ -9014,6 +9014,65 @@ fn profile_picker_rows_fit_inside_the_list_without_clipping() {
     }
 }
 
+/// The profile list follows its rows, whether or not each row has a model line, and only scrolls
+/// once the rows pass the cap (HER-245).
+#[test]
+fn profile_list_height_follows_measured_rows() {
+    fn list_and_rows(rt: &Runtime<State>) -> (f32, Vec<f32>) {
+        let find = |key: &str| {
+            rt.elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing element `{key}`"))
+                .rect
+        };
+        let list = find("profile-list-scroll");
+        let heights = (0..rt.state.profiles.len())
+            .map(|index| find(&format!("profile-option-{index}"))[3])
+            .collect();
+        (list[3], heights)
+    }
+
+    // Mixed rows: every other profile has no provider/model line.
+    let mut mixed = State::demo_scene("profiles");
+    for (index, profile) in mixed.profiles.iter_mut().enumerate() {
+        if index % 2 == 0 {
+            profile.model = None;
+            profile.provider = None;
+        }
+    }
+    let rt = runtime_with_size(mixed, true, (1240.0, 800.0));
+    let (list_h, heights) = list_and_rows(&rt);
+    let distinct: std::collections::BTreeSet<i32> =
+        heights.iter().map(|h| h.round() as i32).collect();
+    assert!(
+        distinct.len() > 1,
+        "the scene should mix row heights: {heights:?}"
+    );
+    let rows_total: f32 = heights.iter().sum::<f32>() + 3.0 * (heights.len() - 1) as f32;
+    assert!(
+        rows_total <= 360.0 && (list_h - rows_total).abs() <= 1.0,
+        "list should hug its rows: list={list_h} rows_total={rows_total} heights={heights:?}"
+    );
+
+    // Many profiles: the list stops at the cap and the rows overflow into the scroll area.
+    let mut many = State::demo_scene("profiles");
+    let template = many.profiles[0].clone();
+    for index in 0..8 {
+        let mut extra = template.clone();
+        extra.name = format!("extra-{index}");
+        many.profiles.push(extra);
+    }
+    let rt = runtime_with_size(many, true, (1240.0, 800.0));
+    let (list_h, heights) = list_and_rows(&rt);
+    assert!(list_h <= 361.0, "list passes the cap: list_h={list_h}");
+    let rows_total: f32 = heights.iter().sum();
+    assert!(
+        rows_total > list_h,
+        "a long list must overflow and scroll: rows_total={rows_total} list_h={list_h}"
+    );
+}
+
 #[test]
 fn session_menu_stays_inside_the_window_and_flips_when_short() {
     for (size, label) in [

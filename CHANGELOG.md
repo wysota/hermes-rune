@@ -113,6 +113,8 @@ GitHub and shown inside the app are extracted from the matching version section.
   hides it. Tool calls and images are not shown in the preview.
 ### Fixed
 
+- The profile picker list is sized from its measured rows instead of a fixed height per profile, so rows
+  with and without a model line are no longer cut off or padded. Longer lists stop at a cap and scroll.
 - Clarify questions render backtick spans as code, with no literal backticks, using the same helper as
   approval cards.
 - A background profile that the supervisor reconnects without a notice now gets its current connection
