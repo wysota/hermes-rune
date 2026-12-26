@@ -12780,6 +12780,22 @@ fn profile_picker(state: &State, p: &Palette) -> El {
                     .color(p.text_faint),
             );
         }
+        if let Some(status) = state.profile_connection_status(&profile.name) {
+            let color = match status {
+                hermes_protocol::ConnectionStatus::Ready => p.success,
+                hermes_protocol::ConnectionStatus::Connecting => p.text_muted,
+                hermes_protocol::ConnectionStatus::Closed => p.text_faint,
+                hermes_protocol::ConnectionStatus::Error => p.danger,
+            };
+            info = info.child(
+                text(crate::state::profile_status_label(status))
+                    .key(format!("profile-option-{index}-status"))
+                    .w_full()
+                    .truncate()
+                    .font(SMALL)
+                    .color(color),
+            );
+        }
         let option = row()
             .key(format!("profile-option-{index}"))
             .role("button")

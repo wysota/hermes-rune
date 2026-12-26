@@ -1479,6 +1479,116 @@ fn content_has_image(content: &Value) -> bool {
     })
 }
 
+/// Picks the registry status for `profile`: the entry of the active connection when it belongs to
+/// the profile, otherwise any entry of that profile (HER-258).
+pub(crate) fn profile_status_from_registry(
+    infos: &[hermes_protocol::ConnectionInfo],
+    profile: &str,
+    active_key: Option<&str>,
+) -> Option<hermes_protocol::ConnectionStatus> {
+    infos
+        .iter()
+        .find(|info| info.profile == profile && Some(info.key.as_str()) == active_key)
+        .or_else(|| infos.iter().find(|info| info.profile == profile))
+        .map(|info| info.status)
+}
+
+/// Short label for a background connection state in the profile list (HER-258).
+pub(crate) fn profile_status_label(status: hermes_protocol::ConnectionStatus) -> &'static str {
+    use hermes_protocol::ConnectionStatus;
+    match status {
+        ConnectionStatus::Ready => "Connected",
+        ConnectionStatus::Connecting => "Connecting…",
+        ConnectionStatus::Closed => "Disconnected",
+        ConnectionStatus::Error => "Connection error",
+    }
+}
+
+#[cfg(test)]
+mod profile_connection_status_tests {
+    use super::*;
+    use hermes_protocol::{CapabilitiesResult, ConnectionInfo, ConnectionStatus};
+
+    fn info(key: &str, profile: &str, status: ConnectionStatus) -> ConnectionInfo {
+        ConnectionInfo {
+            key: key.to_owned(),
+            profile: profile.to_owned(),
+            host: "gateway.example".to_owned(),
+            origin: None,
+            local_http_available: false,
+            remote_session: false,
+            status,
+            capabilities: CapabilitiesResult::default(),
+            instance: 1,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn profile_connection_status_reads_the_background_entry_without_the_active_one() {
+        let infos = vec![
+            info("active-key", "hermes", ConnectionStatus::Ready),
+            info("bg-key", "research", ConnectionStatus::Connecting),
+        ];
+        // The research profile is not active: its own entry still answers.
+        assert_eq!(
+            profile_status_from_registry(&infos, "research", Some("active-key")),
+            Some(ConnectionStatus::Connecting)
+        );
+        // A profile without an entry has no status.
+        assert_eq!(
+            profile_status_from_registry(&infos, "programmer", Some("active-key")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_background_status_change_is_seen_without_switching_profiles() {
+        let before = vec![
+            info("active-key", "hermes", ConnectionStatus::Ready),
+            info("bg-key", "research", ConnectionStatus::Connecting),
+        ];
+        let after = vec![
+            info("active-key", "hermes", ConnectionStatus::Ready),
+            info("bg-key", "research", ConnectionStatus::Error),
+        ];
+        assert_eq!(
+            profile_status_from_registry(&before, "research", Some("active-key")),
+            Some(ConnectionStatus::Connecting)
+        );
+        assert_eq!(
+            profile_status_from_registry(&after, "research", Some("active-key")),
+            Some(ConnectionStatus::Error)
+        );
+    }
+
+    #[test]
+    fn the_active_entry_wins_when_a_profile_has_several() {
+        let infos = vec![
+            info("old-key", "research", ConnectionStatus::Closed),
+            info("new-key", "research", ConnectionStatus::Ready),
+        ];
+        assert_eq!(
+            profile_status_from_registry(&infos, "research", Some("new-key")),
+            Some(ConnectionStatus::Ready)
+        );
+    }
+
+    #[test]
+    fn every_registry_state_has_its_own_label() {
+        let labels = [
+            ConnectionStatus::Ready,
+            ConnectionStatus::Connecting,
+            ConnectionStatus::Closed,
+            ConnectionStatus::Error,
+        ]
+        .map(profile_status_label);
+        let unique: std::collections::BTreeSet<&str> = labels.iter().copied().collect();
+        assert_eq!(unique.len(), 4, "labels must differ: {labels:?}");
+        assert_eq!(profile_status_label(ConnectionStatus::Ready), "Connected");
+    }
+}
+
 /// Read-only preview of an archived session: role and text of its most recent messages, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchivedPreview {
@@ -5956,6 +6066,21 @@ impl State {
 
     /// Route for a profile: its own live entry when present, otherwise the active gateway entry
     /// (multi-profile gateways scope REST by `profile_home`/query). Never reads `State.endpoint`.
+    /// Background connection status of a profile, read from the registry, so the profile list can
+    /// show it without switching profiles (HER-258). None when the profile has no entry.
+    pub fn profile_connection_status(
+        &self,
+        profile: &str,
+    ) -> Option<hermes_protocol::ConnectionStatus> {
+        let infos: Vec<hermes_protocol::ConnectionInfo> = self
+            .connections
+            .keys()
+            .iter()
+            .filter_map(|key| self.connections.info(key))
+            .collect();
+        profile_status_from_registry(&infos, profile, self.connection_key.as_deref())
+    }
+
     fn route_for_profile(&self, profile: &str) -> Option<ConnectionRoute> {
         if let Some(route) = self.connections.route(profile) {
             return Some(route);
