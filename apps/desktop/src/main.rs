@@ -369,6 +369,9 @@ fn main() {
             ("autopredict-history", |s| {
                 *s = State::demo_scene("autopredict-history")
             }),
+            ("autopredict-suggestion", |s| {
+                *s = State::demo_scene("autopredict-suggestion")
+            }),
             ("connecting", |s| *s = State::demo_scene("connecting")),
             ("signin", |s| *s = State::demo_scene("signin")),
             ("signin-oauth", |s| *s = State::demo_scene("signin-oauth")),

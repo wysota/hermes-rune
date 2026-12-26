@@ -143,6 +143,459 @@ fn zoom_shortcuts_zoom_the_window_in_out_and_reset() {
     assert_eq!(rt.state.zoom, 1.0);
 }
 
+fn prompt_suggestion_state(text: &str) -> State {
+    let mut state = State::demo_scene("empty");
+    state.runtime_session = Some("rt-observer".to_owned());
+    state.handle_event(GatewayEvent::new(
+        "message.start",
+        Some("rt-1"),
+        json!({"turn_id": "turn-1"}),
+    ));
+    state.handle_event(GatewayEvent::new(
+        "message.complete",
+        Some("rt-1"),
+        json!({}),
+    ));
+    state.handle_event(GatewayEvent::new(
+        "prompt.suggestion",
+        Some("rt-1"),
+        json!({"text": text, "turn_id": "turn-1"}),
+    ));
+    state.runtime_session = Some("rt-1".to_owned());
+    state
+}
+
+fn prompt_suggestion_runtime(text: &str, dark: bool) -> Runtime<State> {
+    let mut state = prompt_suggestion_state(text);
+    state.appearance = Some(dark);
+    let mut rt = runtime(state, dark);
+    click(&mut rt, "composer");
+    rt.frame(1.0 / 60.0);
+    rt
+}
+
+fn composer_placeholder(rt: &Runtime<State>) -> Option<String> {
+    fn walk(value: &serde_json::Value) -> Option<String> {
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.get("key").and_then(serde_json::Value::as_str) == Some("composer") {
+                    return map
+                        .get("placeholder")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned);
+                }
+                map.values().find_map(walk)
+            }
+            serde_json::Value::Array(items) => items.iter().find_map(walk),
+            _ => None,
+        }
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(&rt.accessibility_json().to_string()).ok()?;
+    walk(&parsed)
+}
+
+fn has_hint(rt: &Runtime<State>) -> bool {
+    rt.find("composer-prompt-suggestion-hint").is_some()
+}
+
+fn rect_of(rt: &Runtime<State>, key: &str) -> [f32; 4] {
+    rt.elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some(key))
+        .unwrap_or_else(|| panic!("missing element `{key}`"))
+        .rect
+}
+
+fn rects_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+}
+
+#[test]
+fn prompt_suggestion_placeholder_hint_accepts_tab_right_and_click() {
+    for key in [Key::Tab, Key::Right] {
+        let mut rt = prompt_suggestion_runtime("Next step suggestion", true);
+        assert_eq!(
+            composer_placeholder(&rt).as_deref(),
+            Some("Next step suggestion")
+        );
+        let hint = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("composer-prompt-suggestion-hint"))
+            .expect("suggestion hint");
+        assert_eq!(hint.role, "button");
+        assert_eq!(hint.label.as_deref(), Some("Accept suggestion"));
+        assert!(!rects_overlap(hint.rect, rect_of(&rt, "composer-controls"),));
+        let entries = rt.state.timeline.entries().len();
+
+        press_key(&mut rt, key, Mods::default());
+        assert_eq!(rt.state.draft.text, "Next step suggestion");
+        assert_eq!(rt.state.draft.focus, "Next step suggestion".len());
+        assert!(rt.state.draft.focused);
+        assert_eq!(rt.state.timeline.entries().len(), entries);
+        assert!(!has_hint(&rt));
+        assert_eq!(
+            composer_placeholder(&rt).as_deref(),
+            Some("Message Hermes…")
+        );
+        assert!(rt.find("composer-history-ghost").is_none());
+
+        // The second Tab moves focus normally.
+        press_key(&mut rt, Key::Tab, Mods::default());
+        assert_eq!(rt.state.draft.text, "Next step suggestion");
+        assert!(!rt.state.draft.focused);
+
+        // Undo restores the empty draft and offers the suggestion again.
+        click(&mut rt, "composer");
+        press_key(
+            &mut rt,
+            Key::Text("z".to_owned()),
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        );
+        assert_eq!(rt.state.draft.text, "");
+        assert_eq!(
+            composer_placeholder(&rt).as_deref(),
+            Some("Next step suggestion")
+        );
+        assert!(has_hint(&rt));
+    }
+
+    // Clicking the hint accepts without stealing mousedown focus or sending.
+    let mut rt = prompt_suggestion_runtime("Clicked suggestion", true);
+    let entries = rt.state.timeline.entries().len();
+    let (hx, hy) = rt.find("composer-prompt-suggestion-hint").unwrap();
+    rt.pointer_down(hx, hy);
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.draft.focused,
+        "hint pointer-down must not steal focus"
+    );
+    rt.pointer_up(hx, hy);
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.draft.text, "Clicked suggestion");
+    assert!(rt.state.draft.focused);
+    assert_eq!(rt.state.timeline.entries().len(), entries);
+    assert!(!has_hint(&rt));
+}
+
+#[test]
+fn prompt_suggestion_escape_typing_clear_and_enter() {
+    // Typing whitespace hides it; clearing to empty brings it back.
+    let mut rt = prompt_suggestion_runtime("Next step suggestion", true);
+    press_key(&mut rt, Key::Text(" ".to_owned()), Mods::default());
+    assert_eq!(rt.state.draft.text, " ");
+    assert!(!has_hint(&rt));
+    assert_eq!(
+        composer_placeholder(&rt).as_deref(),
+        Some("Message Hermes…")
+    );
+    press_key(&mut rt, Key::Backspace, Mods::default());
+    assert_eq!(rt.state.draft.text, "");
+    assert!(has_hint(&rt));
+    assert_eq!(
+        composer_placeholder(&rt).as_deref(),
+        Some("Next step suggestion")
+    );
+
+    // Enter on the empty composer neither sends nor accepts the suggestion.
+    let entries = rt.state.timeline.entries().len();
+    press_key(&mut rt, Key::Enter, Mods::default());
+    assert_eq!(rt.state.draft.text, "");
+    assert_eq!(rt.state.timeline.entries().len(), entries);
+    assert!(has_hint(&rt));
+
+    // Escape dismisses until the next suggestion; focus stays in the composer.
+    press_key(&mut rt, Key::Escape, Mods::default());
+    assert!(rt.state.draft.focused);
+    assert!(!has_hint(&rt));
+    assert_eq!(
+        composer_placeholder(&rt).as_deref(),
+        Some("Message Hermes…")
+    );
+    rt.update(|state, tx| {
+        state.handle_event(GatewayEvent::new(
+            "prompt.suggestion",
+            Some("rt-1"),
+            json!({"text": "Fresh suggestion", "turn_id": "turn-1"}),
+        ));
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(has_hint(&rt));
+    assert_eq!(
+        composer_placeholder(&rt).as_deref(),
+        Some("Fresh suggestion")
+    );
+
+    // Without an offered suggestion Tab/Right/Escape are not captured.
+    press_key(&mut rt, Key::Escape, Mods::default());
+    assert!(!has_hint(&rt));
+    press_key(&mut rt, Key::Right, Mods::default());
+    assert_eq!(rt.state.draft.text, "");
+}
+
+#[test]
+fn prompt_suggestion_hides_for_popup_attachment_busy_blockers_and_preference() {
+    // An open completion popup owns the keys and prevents accepting the suggestion.
+    let mut rt = prompt_suggestion_runtime("Next step suggestion", true);
+    rt.update(|state, tx| {
+        state.completion.open = true;
+        state.completion.trigger = Some(crate::state::CompletionTrigger::Slash);
+        tx.instant();
+    });
+    press_key(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(rt.state.draft.text, "");
+    assert!(!rt.state.completion.open);
+    assert!(has_hint(&rt));
+
+    rt.update(|state, tx| {
+        state.completion.open = true;
+        state.completion.trigger = Some(crate::state::CompletionTrigger::At);
+        tx.instant();
+    });
+    press_key(&mut rt, Key::Right, Mods::default());
+    assert_eq!(rt.state.draft.text, "");
+    assert!(has_hint(&rt));
+
+    rt.update(|state, tx| {
+        state.completion.open = true;
+        state.completion.trigger = Some(crate::state::CompletionTrigger::At);
+        tx.instant();
+    });
+    press_key(&mut rt, Key::Escape, Mods::default());
+    assert_eq!(rt.state.draft.text, "");
+    assert!(!rt.state.completion.open);
+    assert!(has_hint(&rt));
+    assert_eq!(
+        composer_placeholder(&rt).as_deref(),
+        Some("Next step suggestion")
+    );
+
+    // Attachment, busy and blockers hide placeholder and hint immediately.
+    rt.update(|state, tx| {
+        state.add_pasted_image(include_bytes!("../../../fixtures/demo-cat.png").to_vec());
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.attachments.is_empty());
+    assert!(!has_hint(&rt));
+    assert_eq!(
+        composer_placeholder(&rt).as_deref(),
+        Some("Message Hermes…")
+    );
+    rt.update(|state, tx| {
+        state.attachments.clear();
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(has_hint(&rt));
+
+    rt.update(|state, tx| {
+        state.busy = true;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!has_hint(&rt));
+    rt.update(|state, tx| {
+        state.busy = false;
+        state.editing = Some(crate::state::EditingMessage {
+            entry_id: "entry-1".to_owned(),
+            row_id: None,
+        });
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!has_hint(&rt));
+    rt.update(|state, tx| {
+        state.editing = None;
+        state.pending_server_request = Some(crate::state::PendingServerRequest::new(
+            json!("req-1"),
+            "plugin.request".to_owned(),
+            &json!({}),
+        ));
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!has_hint(&rt));
+    rt.update(|state, tx| {
+        state.pending_server_request = None;
+        state.queue_edit = Some(crate::state::QueueEditState {
+            admission_id: "a1".to_owned(),
+            submission_id: "s1".to_owned(),
+            original_text: "queued".to_owned(),
+            draft: rune::TextEdit::new(""),
+        });
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!has_hint(&rt));
+    rt.update(|state, tx| {
+        state.queue_edit = None;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(has_hint(&rt));
+
+    // Disabling autopredict removes it and returns keys; re-enabling restores it with focus.
+    let mut rt = prompt_suggestion_runtime("Next step suggestion", true);
+    rt.update(|state, tx| {
+        state.set_composer_autopredict(false);
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!has_hint(&rt));
+    assert!(rt.state.draft.focused);
+    assert_eq!(
+        composer_placeholder(&rt).as_deref(),
+        Some("Message Hermes…")
+    );
+    rt.update(|state, tx| {
+        state.set_composer_autopredict(true);
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(has_hint(&rt));
+    assert_eq!(
+        composer_placeholder(&rt).as_deref(),
+        Some("Next step suggestion")
+    );
+    assert!(rt.state.draft.focused);
+
+    rt.update(|state, tx| {
+        state.set_composer_autopredict(false);
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    press_key(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(rt.state.draft.text, "");
+    assert!(!rt.state.draft.focused);
+}
+
+#[test]
+fn prompt_suggestion_up_history_popup_priority_ime_and_ghost_exclusion() {
+    // Up on the empty composer opens the history popup; its keys win until it closes.
+    let mut rt = prompt_suggestion_runtime("Next step suggestion", true);
+    press_key(&mut rt, Key::Up, Mods::default());
+    assert!(rt.state.completion.open);
+    assert_eq!(
+        rt.state.completion.trigger,
+        Some(crate::state::CompletionTrigger::History)
+    );
+    press_key(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.completion.open);
+    assert!(has_hint(&rt));
+    assert_eq!(
+        composer_placeholder(&rt).as_deref(),
+        Some("Next step suggestion")
+    );
+    press_key(&mut rt, Key::Escape, Mods::default());
+    assert!(!has_hint(&rt));
+
+    // Keys during an IME composition neither accept nor dismiss the suggestion.
+    let mut rt = prompt_suggestion_runtime("Next step suggestion", true);
+    rt.update(|state, tx| {
+        state
+            .draft
+            .ime(&rune::Ime::Preedit("x".to_owned(), None, Vec::new()));
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.draft.is_composing());
+    press_key(&mut rt, Key::Tab, Mods::default());
+    press_key(&mut rt, Key::Right, Mods::default());
+    assert_ne!(rt.state.draft.text, "Next step suggestion");
+    if rt.state.draft.text.is_empty() {
+        assert!(has_hint(&rt));
+    }
+
+    // A non-empty draft shows only the history ghost; clearing it brings the suggestion back.
+    let mut rt = prompt_suggestion_runtime("Next step suggestion", true);
+    rt.update(|state, tx| {
+        state.draft = rune::TextEdit::new("Explain the a");
+        state.draft.focused = true;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!has_hint(&rt));
+    assert_eq!(
+        composer_placeholder(&rt).as_deref(),
+        Some("Message Hermes…")
+    );
+    assert!(rt.find("composer-history-ghost").is_some());
+    rt.update(|state, tx| {
+        state.draft = rune::TextEdit::new("");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    click(&mut rt, "composer");
+    assert!(has_hint(&rt));
+    assert_eq!(
+        composer_placeholder(&rt).as_deref(),
+        Some("Next step suggestion")
+    );
+    assert!(rt.find("composer-history-ghost").is_none());
+}
+
+#[test]
+fn prompt_suggestion_renders_in_themes_narrow_windows_and_scene() {
+    for dark in [true, false] {
+        let rt = prompt_suggestion_runtime("Next step suggestion", dark);
+        assert_eq!(
+            composer_placeholder(&rt).as_deref(),
+            Some("Next step suggestion")
+        );
+        let hint = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("composer-prompt-suggestion-hint"))
+            .expect("hint in theme");
+        assert_eq!(hint.role, "button");
+        assert!(!rects_overlap(hint.rect, rect_of(&rt, "composer-controls")));
+        assert!(hint.rect[0] >= 0.0 && hint.rect[0] + hint.rect[2] <= 1240.0);
+        assert!(hint.rect[1] >= 0.0 && hint.rect[1] + hint.rect[3] <= 800.0);
+    }
+
+    // The hint stays whole and clear of the footer and window edge in a narrow window.
+    let mut state = prompt_suggestion_state("Next step suggestion");
+    state.appearance = Some(false);
+    let mut rt = runtime_with_size(state, false, (420.0, 560.0));
+    click(&mut rt, "composer");
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(has_hint(&rt));
+    let hint = rect_of(&rt, "composer-prompt-suggestion-hint");
+    assert!(hint[2] > 0.0 && hint[3] > 0.0);
+    assert!(hint[0] >= 0.0 && hint[0] + hint[2] <= 420.0);
+    assert!(hint[1] >= 0.0 && hint[1] + hint[3] <= 560.0);
+    assert!(!rects_overlap(hint, rect_of(&rt, "composer-controls")));
+    assert_eq!(
+        composer_placeholder(&rt).as_deref(),
+        Some("Next step suggestion")
+    );
+
+    // Very long suggestions are capped for the placeholder while still showing the hint.
+    let long = "A very long suggestion ".repeat(80);
+    let rt = prompt_suggestion_runtime(&long, true);
+    let placeholder = composer_placeholder(&rt).unwrap_or_default();
+    assert!(placeholder.ends_with('…'));
+    assert!(placeholder.chars().count() <= 401);
+    assert!(has_hint(&rt));
+
+    // The demo scene paints the suggestion and hint on its first frame.
+    let rt = runtime(State::demo_scene("autopredict-suggestion"), true);
+    assert!(has_hint(&rt));
+    assert_eq!(
+        composer_placeholder(&rt).as_deref(),
+        Some("Summarize the latest session changes and next steps")
+    );
+}
+
 #[test]
 fn history_ghost_paints_and_accepts_only_unmodified_tab_right_end() {
     for key in [Key::Tab, Key::Right, Key::End] {

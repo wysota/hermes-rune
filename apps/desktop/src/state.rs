@@ -7551,7 +7551,6 @@ impl State {
     }
 
     /// Whether a blocking prompt, edit, loading state or reconnect currently owns the composer.
-    #[allow(dead_code)]
     fn prompt_suggestion_blocked(&self) -> bool {
         self.pending_approval.is_some()
             || self.pending_clarify.is_some()
@@ -7570,7 +7569,6 @@ impl State {
 
     /// The next-message suggestion the active composer offers right now, after all visibility
     /// gates. `None` on older gateways that never send `prompt.suggestion`.
-    #[allow(dead_code)]
     pub fn active_prompt_suggestion(&self) -> Option<&str> {
         if !self.composer_autopredict
             || !(self.phase == Phase::Ready || self.demo)
@@ -7593,7 +7591,6 @@ impl State {
 
     /// Accept the currently offered next-message suggestion into the empty draft as one undo
     /// step, never sending. The track stays intact so clearing the draft can offer it again.
-    #[allow(dead_code)]
     pub fn accept_active_prompt_suggestion(&mut self) -> bool {
         let Some(text) = self.active_prompt_suggestion().map(str::to_owned) else {
             return false;
@@ -7602,12 +7599,12 @@ impl State {
             return false;
         }
         self.draft.insert(&text);
+        self.history_ghost_dismissed_rev = Some(self.draft.content_revision());
         true
     }
 
     /// Esc dismisses only the currently offered suggestion, hiding it until the next suggestion
     /// or turn resets the track.
-    #[allow(dead_code)]
     pub fn dismiss_active_prompt_suggestion(&mut self) -> bool {
         if self.active_prompt_suggestion().is_none() {
             return false;
@@ -26301,6 +26298,26 @@ impl State {
                 state.title = "Porting the Hermes UI to Rune".to_owned();
                 state.timeline = demo_timeline();
                 state.draft = TextEdit::new("Explain the approval bridge");
+            }
+            "autopredict-suggestion" => {
+                state.selected = Some("demo-rust".to_owned());
+                state.title = "Prompt suggestion demo".to_owned();
+                state.timeline = demo_timeline();
+                state.runtime_session = Some("demo-runtime".to_owned());
+                state.prompt_suggestion_tracks.insert(
+                    "demo-runtime".to_owned(),
+                    PromptSuggestionTrack {
+                        turn_id: Some("demo-turn".to_owned()),
+                        turn_done: true,
+                        text: Some(
+                            "Summarize the latest session changes and next steps".to_owned(),
+                        ),
+                        dismissed: false,
+                    },
+                );
+                state
+                    .prompt_suggestion_order
+                    .push_back("demo-runtime".to_owned());
             }
             "autopredict-history" => {
                 state.selected = Some("demo-rust".to_owned());

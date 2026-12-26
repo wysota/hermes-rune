@@ -11,6 +11,7 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Composer next-message suggestion UI: an offered `prompt.suggestion` replaces the empty composer's placeholder with the suggestion as dimmed plain text (trimmed, capped/wrapped with ellipsis for very long text) and a clickable `Tab` role=button badge (`composer-prompt-suggestion-hint`, focus-preserving on press, accepting like Tab) beside the field so it never collides with the footer keyboard hint or clips in narrow windows. Plain `Tab`/`Right` accept as one undo step without sending and keep focus (second Tab moves focus normally); `Esc` dismisses only the shown suggestion until the next one; `Enter` on an empty composer stays a no-op; typing any character (including whitespace) or clearing, attachments, busy/blockers, editing/queue-edit, loading, open completion popups and disabling Composer autopredict hide it immediately; the suggestion hides whenever a non-empty draft enables the history ghost (never both). Light/dark, narrow-window, modifier/IME, undo, click and `autopredict-suggestion` demo scene headless tests cover the flow.
 - Next-message suggestion state tracking: each profile workspace keeps bounded (64) isolated
   `PromptSuggestionTrack`s keyed by runtime session id, fed in wire order only by
   `message.start`/`message.complete`/`prompt.suggestion` with a session id and reusing the pure

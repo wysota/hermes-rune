@@ -21244,12 +21244,51 @@ fn composer_controls(state: &State, p: &Palette) -> El {
     )
 }
 
+fn prompt_suggestion_placeholder(text: &str) -> String {
+    const MAX_CHARS: usize = 400;
+    let mut chars = text.chars();
+    let mut out: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        out.push('…');
+    }
+    out
+}
+
+fn composer_suggestion_hint(p: &Palette) -> El {
+    row()
+        .key("composer-prompt-suggestion-hint")
+        .role("button")
+        .label("Accept suggestion")
+        .focusable(false)
+        .preserve_focus_on_press(true)
+        .h(24.0)
+        .px(7.0)
+        .center()
+        .radius(6.0)
+        .fill(p.accent_soft)
+        .border(1.0, p.accent)
+        .hover_fill(p.hover)
+        .press_fill(p.selected)
+        .on_press(|s: &mut State, tx: &mut rune::Tx| {
+            if s.accept_active_prompt_suggestion() {
+                tx.focus("composer", true);
+                tx.instant();
+            }
+        })
+        .child(text("Tab").font(SMALL_STRONG).color(p.accent))
+}
+
 fn composer(state: &State, p: &Palette) -> El {
     let input_enabled = (state.phase == Phase::Ready || state.demo) && !state.loading_history;
+    let prompt_suggestion = state
+        .active_prompt_suggestion()
+        .map(prompt_suggestion_placeholder);
+    let has_prompt_suggestion = prompt_suggestion.is_some();
+    let placeholder = prompt_suggestion.unwrap_or_else(|| "Message Hermes…".to_owned());
     let field = text_input(&state.draft, crate::history_ghost::COMPOSER_TEXT)
         .key("composer")
         .label("Message Hermes")
-        .placeholder("Message Hermes…", p.text_faint)
+        .placeholder(placeholder, p.text_faint)
         .color(p.text)
         .selection_color(p.selection)
         .w_full()
@@ -21324,6 +21363,22 @@ fn composer(state: &State, p: &Palette) -> El {
             } else if bare && event.key == rune::Key::Up && s.draft.text.trim().is_empty() {
                 s.open_history_completions();
                 if s.completion.open {
+                    tx.instant();
+                    return true;
+                }
+            }
+            if bare
+                && !s.completion.open
+                && !s.draft.is_composing()
+                && s.active_prompt_suggestion().is_some()
+            {
+                if matches!(event.key, rune::Key::Tab | rune::Key::Right)
+                    && s.accept_active_prompt_suggestion()
+                {
+                    tx.instant();
+                    return true;
+                }
+                if event.key == rune::Key::Escape && s.dismiss_active_prompt_suggestion() {
                     tx.instant();
                     return true;
                 }
@@ -21503,15 +21558,12 @@ fn composer(state: &State, p: &Palette) -> El {
         shell = shell.child(strip);
     }
 
+    let mut input_row = row().w_full().items_end().gap(8.0).child(composer_field);
+    if has_prompt_suggestion {
+        input_row = input_row.child(composer_suggestion_hint(p));
+    }
     shell = shell
-        .child(
-            row()
-                .w_full()
-                .items_end()
-                .gap(8.0)
-                .child(composer_field)
-                .child(action),
-        )
+        .child(input_row.child(action))
         .child(composer_controls(state, p));
 
     let mut column = col().w_full().max_w(chat_panel_max_width(state)).gap(6.0);
