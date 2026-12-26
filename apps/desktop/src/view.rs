@@ -18432,7 +18432,7 @@ fn settings_nav_meta(
         SettingsSection::Preferences => (
             "settings-nav-preferences",
             "Preferences",
-            "preferences general appearance theme light dark system agent actions preview separate inline tool",
+            "preferences general appearance theme light dark system agent actions preview separate inline tool autopredict ghost suggestion composer history",
             &glyphs::STAR,
         ),
         SettingsSection::Connection => (
@@ -19207,6 +19207,23 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                     p,
                     |s: &mut State| s.set_tool_action_preview_mode(ToolActionPreview::Inline),
                 ));
+            let composer_autopredict = row()
+                .items_center()
+                .gap(6.0)
+                .child(settings_choice_button(
+                    "settings-composer-autopredict-on",
+                    "On",
+                    state.composer_autopredict,
+                    p,
+                    |s: &mut State| s.set_composer_autopredict(true),
+                ))
+                .child(settings_choice_button(
+                    "settings-composer-autopredict-off",
+                    "Off",
+                    !state.composer_autopredict,
+                    p,
+                    |s: &mut State| s.set_composer_autopredict(false),
+                ));
             let chat_width = row()
                 .items_center()
                 .gap(6.0)
@@ -19251,6 +19268,12 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                         "New action preview",
                         "Collapsed tool groups briefly show the newest live action as a separate row or inline after the header.",
                         preview,
+                        p,
+                    ),
+                    settings_row(
+                        "Composer autopredict",
+                        "Show inline ghost-text completions from past prompts and next-message suggestions while typing.",
+                        composer_autopredict,
                         p,
                     ),
                 ],

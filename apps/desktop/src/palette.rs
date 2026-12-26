@@ -13,7 +13,7 @@ pub fn settings_section_meta(
         SettingsSection::Preferences => (
             "preferences",
             "Preferences",
-            "preferences general appearance theme light dark system agent actions preview separate inline tool",
+            "preferences general appearance theme light dark system agent actions preview separate inline tool autopredict ghost suggestion composer history",
         ),
         SettingsSection::Connection => (
             "connection",

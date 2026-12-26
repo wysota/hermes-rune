@@ -131,6 +131,9 @@ pub struct Preferences {
     pub plugins_enabled: bool,
     #[serde(default = "default_true")]
     pub usage_alerts: bool,
+    /// Inline prompt-history ghost and next-message suggestion while typing.
+    #[serde(default = "default_true")]
+    pub composer_autopredict: bool,
     #[serde(default = "default_cloud_region")]
     pub cloud_region: String,
     /// Overrides for configurable global shortcuts (action id -> canonical chord).
@@ -190,6 +193,7 @@ impl Default for Preferences {
             backup_encrypted: true,
             plugins_enabled: true,
             usage_alerts: true,
+            composer_autopredict: true,
             cloud_region: default_cloud_region(),
             keybindings: BTreeMap::new(),
             chat_width: ChatWidth::default(),
@@ -237,6 +241,7 @@ impl Preferences {
             backup_encrypted: true,
             plugins_enabled: true,
             usage_alerts: true,
+            composer_autopredict: true,
             cloud_region: default_cloud_region(),
             keybindings: BTreeMap::new(),
             chat_width: ChatWidth::default(),
@@ -369,6 +374,30 @@ mod tests {
         assert_eq!(load_from(&path), Preferences::default());
         let _ = fs::remove_dir_all(&dir);
     }
+    #[test]
+    fn composer_autopredict_defaults_true_and_roundtrips_without_history() {
+        assert!(Preferences::default().composer_autopredict);
+        let legacy: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(legacy.composer_autopredict);
+        let false_prefs = Preferences {
+            composer_autopredict: false,
+            ..Preferences::default()
+        };
+        let json = serde_json::to_string(&false_prefs).unwrap();
+        assert!(json.contains("\"composer_autopredict\":false"));
+        assert!(!json.contains("prompt"));
+        assert!(!json.contains("history"));
+        let restored: Preferences = serde_json::from_str(&json).unwrap();
+        assert!(!restored.composer_autopredict);
+        let true_prefs = Preferences {
+            composer_autopredict: true,
+            ..Preferences::default()
+        };
+        let restored: Preferences =
+            serde_json::from_str(&serde_json::to_string(&true_prefs).unwrap()).unwrap();
+        assert!(restored.composer_autopredict);
+    }
+
     #[test]
     fn chat_width_preference_roundtrips_as_safe_setting() {
         assert_eq!(ChatWidth::default(), ChatWidth::Standard);

@@ -3325,6 +3325,8 @@ fn settings_panel_is_full_size_and_exposes_appearance_connection_and_privacy_con
         "settings-theme-dark",
         "settings-action-preview-separate",
         "settings-action-preview-inline",
+        "settings-composer-autopredict-on",
+        "settings-composer-autopredict-off",
     ] {
         assert!(rt.find(key).is_some(), "missing settings control `{key}`");
     }
@@ -3367,6 +3369,51 @@ fn settings_panel_is_full_size_and_exposes_appearance_connection_and_privacy_con
     assert!(rt.find("settings-panel").is_none());
     assert!(rt.find("composer").is_some());
     assert_eq!(rt.state.settings_search.text, "");
+}
+
+#[test]
+fn settings_composer_autopredict_toggles_immediately_and_filters_search() {
+    let mut rt = runtime(State::demo_scene("settings"), true);
+    assert!(rt.state.composer_autopredict);
+    let draft_before = rt.state.draft.text.clone();
+    let history_before = rt.state.prompt_history_entries();
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("Composer autopredict"), "{rendered}");
+    assert!(
+        rendered.contains("Show inline ghost-text completions from past prompts and next-message suggestions while typing."),
+        "{rendered}"
+    );
+    click(&mut rt, "settings-composer-autopredict-off");
+    assert!(!rt.state.composer_autopredict);
+    assert_eq!(rt.state.draft.text, draft_before);
+    assert_eq!(rt.state.prompt_history_entries(), history_before);
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("Composer autopredict: Off")
+    );
+    click(&mut rt, "settings-composer-autopredict-on");
+    assert!(rt.state.composer_autopredict);
+    assert_eq!(rt.state.draft.text, draft_before);
+    assert_eq!(rt.state.prompt_history_entries(), history_before);
+    assert!(rt.find("settings-panel").is_some());
+    rt.update(|state, tx| {
+        state.settings_search = rune::TextEdit::new("ghost".to_owned());
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("settings-nav-preferences").is_some());
+    assert!(rt.find("settings-nav-connection").is_none());
+    let light = runtime(State::demo_scene("settings"), false);
+    assert!(light.find("settings-composer-autopredict-on").is_some());
+    assert!(light.find("settings-composer-autopredict-off").is_some());
 }
 
 #[test]

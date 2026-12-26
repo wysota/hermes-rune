@@ -3024,6 +3024,8 @@ pub struct State {
     pub notification_sound: bool,
     pub compact_keybindings: bool,
     pub chat_width: ChatWidth,
+    /// Shared preference for inline history ghost and next-message suggestions.
+    pub composer_autopredict: bool,
     pub locale: String,
     pub backup_encrypted: bool,
     pub plugins_enabled: bool,
@@ -4093,6 +4095,7 @@ impl State {
             notification_sound: true,
             compact_keybindings: false,
             chat_width: ChatWidth::default(),
+            composer_autopredict: true,
             locale: "system".to_owned(),
             backup_encrypted: true,
             plugins_enabled: true,
@@ -5114,6 +5117,7 @@ impl State {
         self.notification_sound = prefs.notification_sound;
         self.compact_keybindings = prefs.compact_keybindings;
         self.chat_width = prefs.chat_width;
+        self.composer_autopredict = prefs.composer_autopredict;
         self.locale = prefs.locale;
         self.backup_encrypted = prefs.backup_encrypted;
         self.plugins_enabled = prefs.plugins_enabled;
@@ -5180,6 +5184,7 @@ impl State {
         prefs.notification_sound = self.notification_sound;
         prefs.compact_keybindings = self.compact_keybindings;
         prefs.chat_width = self.chat_width;
+        prefs.composer_autopredict = self.composer_autopredict;
         prefs.locale = self.locale.clone();
         prefs.backup_encrypted = self.backup_encrypted;
         prefs.plugins_enabled = self.plugins_enabled;
@@ -7196,6 +7201,21 @@ impl State {
     pub fn set_compact_keybindings(&mut self, enabled: bool) {
         self.compact_keybindings = enabled;
         self.persist_preferences();
+    }
+
+    pub fn set_composer_autopredict(&mut self, enabled: bool) {
+        if self.composer_autopredict == enabled {
+            return;
+        }
+        self.composer_autopredict = enabled;
+        self.persist_preferences();
+        if enabled {
+            self.maybe_refresh_prompt_history(false);
+        }
+        self.note = Some(format!(
+            "Composer autopredict: {}.",
+            if enabled { "On" } else { "Off" }
+        ));
     }
 
     pub fn set_chat_width(&mut self, width: ChatWidth) {
@@ -21073,7 +21093,11 @@ impl State {
     }
 
     fn maybe_refresh_prompt_history(&mut self, force: bool) {
-        if self.demo || self.phase != Phase::Ready || self.client.is_none() || self.handle.is_none()
+        if !self.composer_autopredict
+            || self.demo
+            || self.phase != Phase::Ready
+            || self.client.is_none()
+            || self.handle.is_none()
         {
             return;
         }
@@ -37509,6 +37533,54 @@ mod tests {
         ));
     }
     #[test]
+    fn composer_autopredict_preference_applies_persists_and_gates_history_refresh() {
+        let mut state = State::demo_scene("empty");
+        assert!(state.composer_autopredict);
+        state.prompt_history = vec!["Explain the approval bridge".to_owned()];
+        state.set_composer_autopredict(false);
+        assert!(!state.composer_autopredict);
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("Composer autopredict: Off")
+        );
+        let prefs = state.build_preferences(false);
+        assert!(!prefs.composer_autopredict);
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(json.contains("\"composer_autopredict\":false"));
+        assert!(!json.contains("Explain the approval bridge"));
+        assert!(!json.contains("prompt_history"));
+        // Disabled autopredict does not start a history refresh.
+        state.phase = Phase::Ready;
+        state.composer_autopredict = false;
+        state.prompt_history_loading = false;
+        state.maybe_refresh_prompt_history(true);
+        assert!(!state.prompt_history_loading);
+        assert!(
+            !state.prompt_history_attempt_at.is_finite() || state.prompt_history_attempt_at == 0.0
+        );
+
+        state.apply_preferences(crate::preferences::Preferences {
+            composer_autopredict: true,
+            ..crate::preferences::Preferences::default()
+        });
+        assert!(state.composer_autopredict);
+        state.set_composer_autopredict(true);
+        assert!(state.build_preferences(false).composer_autopredict);
+        // Toggling the preference does not drop the in-memory draft/history.
+        assert_eq!(state.prompt_history, ["Explain the approval bridge"]);
+        state.draft = TextEdit::new("draft stays");
+        state.set_composer_autopredict(false);
+        assert_eq!(state.draft.text, "draft stays");
+        assert_eq!(state.prompt_history, ["Explain the approval bridge"]);
+        state.set_composer_autopredict(true);
+        assert_eq!(state.draft.text, "draft stays");
+        assert!(state.composer_autopredict);
+    }
+
+    #[test]
     fn chat_width_setting_persists_only_safe_preference_and_applies() {
         let mut state = State::demo_scene("empty");
         assert_eq!(state.chat_width, ChatWidth::Standard);
@@ -42153,6 +42225,50 @@ mod tests {
                 .count(),
             lists_before
         );
+
+        // Disabled autopredict stops background list refreshes; enabling it reloads stale cache.
+        handle.update(|s, tx| {
+            s.prompt_history_supported = true;
+            s.composer_autopredict = false;
+            s.prompt_history_attempt_at = unix_now() - 61.0;
+            s.maybe_refresh_prompt_history(true);
+            tx.instant();
+        });
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|req| req["method"] == "prompt.history.list")
+                .count(),
+            lists_before
+        );
+        handle.update(|s, tx| {
+            s.set_composer_autopredict(true);
+            tx.instant();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            rt.frame(1.0 / 60.0);
+            if requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|req| req["method"] == "prompt.history.list")
+                .count()
+                > lists_before
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "enable did not refresh"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
         drop(rt);
         drop(client);
         server.abort();

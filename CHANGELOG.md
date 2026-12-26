@@ -11,6 +11,15 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- **Composer autopredict** preference (default On) in Settings → Preferences → General: On/Off
+  toggle with `settings-composer-autopredict-on/off`, accessible state and settings search keywords
+  (`autopredict`, `ghost`, `suggestion`, `composer`, `history`). Old preference files default it to
+  On; it round-trips as one safe boolean without prompt/history/secret data and applies immediately
+  without closing Settings. Turning it Off suppresses autopredict layers/key capture and stops
+  background `prompt.history.list` refreshes (in-flight add updates may still settle the history),
+  while turning it On restores cached suggestions and refreshes stale history without losing the
+  draft or focus. State/mock-gateway/headless tests cover defaults, round-trip, toggling, search
+  filtering, draft/history preservation and disabled refresh; demo mode never writes real prefs.
 - Shared composer prompt history cache: `Up` on an empty draft merges newest-first clean own text
   prompts from the current chat with the in-memory per-connection/profile shared history (1000
   entries / 2000 chars / dedupe / blank and secret-shape filtering). The cache clears on
