@@ -22,8 +22,8 @@ use hermes_protocol::requests::{
     profile_describe_params, profile_description_params, profile_get_asset_params,
     profile_mcp_servers_params, profile_model_params, profile_set_asset_params,
     profile_skills_params, profile_soul_params, profile_toolsets_params, profiles_list_params,
-    prompt_cancel_params, prompt_history_list_params, prompt_receipt_params,
-    prompt_recheck_detached_hold_params, prompt_replace_queued_params,
+    prompt_cancel_params, prompt_history_add_params, prompt_history_list_params,
+    prompt_receipt_params, prompt_recheck_detached_hold_params, prompt_replace_queued_params,
     prompt_resolve_unknown_params, prompt_resume_queue_params, reasoning_mutate_params,
     reattach_session_params, rename_mutate_params, resume_session_params, rewind_mutate_params,
     rollback_diff_params, rollback_list_params, rollback_restore_params,
@@ -54,7 +54,7 @@ use hermes_protocol::{
     ModelOptionsResult, ModelProvider, Notice, OpenRequestEntry, OperationAction,
     OperationalModule, PaginatedSessions, ProfileModelPin, ProfileRow, ProfilesConfigureResult,
     ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult,
-    ProfilesSetAssetResult, PromptHistoryListResult, PromptReceiptResult,
+    ProfilesSetAssetResult, PromptHistoryAddResult, PromptHistoryListResult, PromptReceiptResult,
     PromptRecheckDetachedHoldResult, PromptSubmitResult, ProtocolError, RemoteAuthInfo,
     RollbackCheckpoint, RollbackDiffResult, RollbackListResult, RollbackRestoreResult,
     RollbackSessionDiffResult, RoutedNotice, ServerRequestCard, SessionAccountUsage,
@@ -94,6 +94,11 @@ use crate::preferences::{ChatWidth, ToolActionPreview};
 
 /// How long a newly arrived live action stays visibly previewed after its group is collapsed.
 pub const TOOL_ACTION_PREVIEW_SECS: f64 = 4.0;
+
+/// Prompt history cache limits and background refresh cadence (matches the gateway/Desktop).
+const PROMPT_HISTORY_LIMIT: usize = 1000;
+const PROMPT_HISTORY_MAX_CHARS: usize = 2000;
+const PROMPT_HISTORY_REFRESH_SECS: f64 = 60.0;
 
 /// Failed `groups.capabilities` reads are retried at this interval while the group panel is open
 /// and the socket stays open.
@@ -957,6 +962,201 @@ fn session_row_from_search_hit(hit: &SessionSearchHit) -> SessionRow {
         last_active: hit.last_active.or(hit.session_started),
         ..SessionRow::default()
     }
+}
+
+fn sanitize_prompt_history(entries: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in entries {
+        let text = raw.trim();
+        if text.is_empty()
+            || text.chars().count() > PROMPT_HISTORY_MAX_CHARS
+            || prompt_history_has_credential_shape(text)
+            || !seen.insert(text.to_owned())
+        {
+            continue;
+        }
+        out.push(text.to_owned());
+        if out.len() >= PROMPT_HISTORY_LIMIT {
+            break;
+        }
+    }
+    out
+}
+
+fn prompt_history_sensitive_key(raw: &str) -> bool {
+    let key = raw
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .to_ascii_lowercase()
+        .replace('-', "_");
+    matches!(
+        key.as_str(),
+        "token"
+            | "password"
+            | "passwd"
+            | "passphrase"
+            | "secret"
+            | "api_key"
+            | "apikey"
+            | "access_token"
+            | "refresh_token"
+            | "session_token"
+            | "auth_token"
+            | "client_secret"
+            | "authorization"
+            | "cookie"
+            | "credential"
+            | "credentials"
+            | "private_key"
+            | "secret_key"
+            | "x_api_key"
+            | "bearer"
+    ) || key.ends_with("_token")
+        || key.ends_with("_password")
+        || key.ends_with("_passwd")
+        || key.ends_with("_secret")
+        || key.ends_with("_api_key")
+        || key.ends_with("_apikey")
+        || key.ends_with("_credentials")
+}
+
+fn token_boundary_before(text: &str, index: usize) -> bool {
+    text[..index]
+        .chars()
+        .next_back()
+        .is_none_or(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+}
+
+/// Conservative client-side credential-shape check used before caching or sending
+/// `prompt.history.add`; the gateway remains the final redaction authority.
+fn prompt_history_has_credential_shape(text: &str) -> bool {
+    for token in text.split_whitespace() {
+        let token = token.trim_matches(|ch: char| {
+            matches!(
+                ch,
+                '"' | '\'' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '.' | '!'
+            )
+        });
+        if token.is_empty() {
+            continue;
+        }
+        if (token.starts_with("sk-") && token.len() >= 12)
+            || (token.starts_with("sk_live_") && token.len() >= 12)
+            || (token.starts_with("sk_test_") && token.len() >= 12)
+            || (token.starts_with("rk_live_") && token.len() >= 12)
+            || (token.starts_with("ghp_") && token.len() >= 12)
+            || (token.starts_with("gho_") && token.len() >= 12)
+            || (token.starts_with("ghu_") && token.len() >= 12)
+            || (token.starts_with("github_pat_") && token.len() >= 16)
+            || (token.starts_with("xoxb-") && token.len() >= 12)
+            || (token.starts_with("xoxp-") && token.len() >= 12)
+            || (token.starts_with("AKIA") && token.len() >= 20)
+            || (token.starts_with("AIza") && token.len() >= 30)
+            || (token.starts_with("eyJ") && token.len() >= 20 && token.matches('.').count() >= 2)
+        {
+            return true;
+        }
+        if let Some(scheme) = token.find("://") {
+            let authority = token[scheme + 3..]
+                .split(['/', '?', '#'])
+                .next()
+                .unwrap_or("");
+            if let Some(at) = authority.rfind('@') {
+                let userinfo = &authority[..at];
+                if let Some((user, password)) = userinfo.split_once(':')
+                    && !user.trim().is_empty()
+                    && !password.trim().is_empty()
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    let lower = text.to_ascii_lowercase();
+    for word in ["bearer ", "basic "] {
+        let mut search = 0usize;
+        while let Some(offset) = lower[search..].find(word) {
+            let index = search + offset;
+            if token_boundary_before(text, index) {
+                let value = text[index + word.len()..]
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .trim_matches(|ch: char| matches!(ch, '"' | '\'' | ',' | ';'));
+                if value.len() >= 8 {
+                    return true;
+                }
+            }
+            search = index + word.len();
+        }
+    }
+    let bytes = text.as_bytes();
+    let mut index = 0usize;
+    while index < bytes.len() {
+        if !token_boundary_before(text, index) {
+            index += text[index..]
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .unwrap_or(1);
+            continue;
+        }
+        let mut key_end = index;
+        for (offset, ch) in text[index..].char_indices() {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') {
+                key_end = index + offset + ch.len_utf8();
+            } else {
+                break;
+            }
+        }
+        if key_end > index {
+            let key = &text[index..key_end];
+            let lower_key = key.to_ascii_lowercase();
+            let mut cursor = key_end;
+            if matches!(text[cursor..].chars().next(), Some('"' | '\'')) {
+                cursor += text[cursor..].chars().next().unwrap().len_utf8();
+            }
+            while text[cursor..]
+                .chars()
+                .next()
+                .is_some_and(char::is_whitespace)
+            {
+                cursor += text[cursor..].chars().next().unwrap().len_utf8();
+            }
+            if matches!(text[cursor..].chars().next(), Some('=' | ':'))
+                && (prompt_history_sensitive_key(key) || lower_key.ends_with("_login"))
+            {
+                cursor += 1;
+                while text[cursor..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace)
+                {
+                    cursor += text[cursor..].chars().next().unwrap().len_utf8();
+                }
+                let value = text[cursor..]
+                    .split(|ch: char| {
+                        ch.is_whitespace() || matches!(ch, ',' | ';' | '&' | ')' | '"' | '\'')
+                    })
+                    .next()
+                    .unwrap_or("");
+                if !value.is_empty()
+                    && (prompt_history_sensitive_key(key)
+                        || value.contains(':') && value.len() >= 8)
+                {
+                    return true;
+                }
+            }
+        }
+        index += text[index..]
+            .chars()
+            .next()
+            .map(char::len_utf8)
+            .unwrap_or(1);
+    }
+    false
 }
 
 fn cursor_byte_boundary(text: &str, cursor: usize) -> usize {
@@ -2528,6 +2728,15 @@ pub struct State {
     command_catalog: Option<CommandsCatalogResult>,
     command_catalog_supported: Option<bool>,
     prompt_history: Vec<String>,
+    prompt_history_owner: String,
+    prompt_history_loaded_at: f64,
+    prompt_history_attempt_at: f64,
+    prompt_history_loading: bool,
+    prompt_history_list_seq: u64,
+    prompt_history_cache_gen: u64,
+    prompt_history_supported: bool,
+    prompt_history_sent_during_read: Vec<String>,
+    prompt_history_pending_adds: Vec<String>,
     completion_seq: u64,
     completion_debounce_seq: u64,
     /// Draft snapshot when a slash command was dispatched; slash prefill/send only overwrite an
@@ -3632,6 +3841,15 @@ impl State {
             command_catalog: None,
             command_catalog_supported: None,
             prompt_history: Vec::new(),
+            prompt_history_owner: String::new(),
+            prompt_history_loaded_at: 0.0,
+            prompt_history_attempt_at: 0.0,
+            prompt_history_loading: false,
+            prompt_history_list_seq: 0,
+            prompt_history_cache_gen: 0,
+            prompt_history_supported: true,
+            prompt_history_sent_during_read: Vec::new(),
+            prompt_history_pending_adds: Vec::new(),
             completion_seq: 0,
             completion_debounce_seq: 0,
             slash_expected_draft: String::new(),
@@ -4023,6 +4241,7 @@ impl State {
                             if let Some(client) = &s.client {
                                 client.set_profile(Some(&s.profile));
                             }
+                            s.maybe_refresh_prompt_history(false);
                             s.fetch_model_defaults(false);
                             s.refresh_sessions();
                         }
@@ -4542,6 +4761,7 @@ impl State {
         self.group_capabilities_seq = self.group_capabilities_seq.wrapping_add(1);
         self.cancel_group_room_feed_reads();
         self.profile = name.to_owned();
+        self.clear_prompt_history_cache();
         self.profile_picker_open = false;
         self.selected = None;
         self.runtime_session = None;
@@ -4752,6 +4972,7 @@ impl State {
         if let Some(client) = &self.client {
             client.set_profile(Some(&self.profile));
         }
+        self.maybe_refresh_prompt_history(false);
         self.fetch_model_defaults(false);
         self.refresh_sessions();
         self.schedule_deferred_profile_resume();
@@ -10011,6 +10232,7 @@ impl State {
                                 if let Some(client) = &s.client {
                                     client.set_profile(Some(&s.profile));
                                 }
+                                s.maybe_refresh_prompt_history(false);
                                 s.fetch_model_defaults(false);
                                 s.refresh_sessions();
                             }
@@ -10143,6 +10365,7 @@ impl State {
                             if let Some(client) = &s.client {
                                 client.set_profile(Some(&s.profile));
                             }
+                            s.maybe_refresh_prompt_history(false);
                             s.fetch_model_defaults(false);
                             s.refresh_sessions();
                         }
@@ -15751,7 +15974,7 @@ impl State {
         self.session_search_seq = self.session_search_seq.wrapping_add(1);
         self.command_catalog = None;
         self.command_catalog_supported = None;
-        self.prompt_history.clear();
+        self.clear_prompt_history_cache();
         self.runtime_session = None;
         self.execution_generation = None;
         self.session_revision = None;
@@ -16057,6 +16280,7 @@ impl State {
         // cleanup) before showing the sign-in card, so reconnect cannot resurrect stale cookies.
         self.connections.clear_retained_routes();
         self.reset_queue_state();
+        self.clear_prompt_history_cache();
         let Some(provider) = info
             .password_provider()
             .or_else(|| info.oauth_provider())
@@ -16125,6 +16349,7 @@ impl State {
         self.replay_gap_pending = false;
         self.applying_replay = false;
         self.transcript_refresh_seq = self.transcript_refresh_seq.wrapping_add(1);
+        self.clear_prompt_history_cache();
         self.own_prompt_pending = false;
         self.external_turn = false;
         self.external_turn_insert_at = None;
@@ -20257,6 +20482,7 @@ impl State {
     /// Debounced refresh after any composer edit/cursor movement. Invalidates in-flight
     /// completion responses immediately, then asks again after the debounce window.
     pub fn schedule_completion_refresh(&mut self) {
+        self.maybe_refresh_prompt_history(false);
         self.completion_seq = self.completion_seq.wrapping_add(1);
         self.completion_debounce_seq = self.completion_debounce_seq.wrapping_add(1);
         let debounce = self.completion_debounce_seq;
@@ -20457,13 +20683,13 @@ impl State {
 
     /// Open prompt-history suggestions (composer Up on an empty draft).
     pub fn open_history_completions(&mut self) {
-        if self.prompt_history.is_empty() {
+        self.maybe_refresh_prompt_history(false);
+        let entries = self.prompt_history_entries();
+        if entries.is_empty() {
             return;
         }
-        let items = self
-            .prompt_history
-            .iter()
-            .rev()
+        let items = entries
+            .into_iter()
             .map(|entry| CompletionItem {
                 text: entry.clone(),
                 display: entry.clone(),
@@ -20601,35 +20827,270 @@ impl State {
         });
     }
 
-    fn fetch_prompt_history(&mut self) {
-        if self.demo {
+    fn prompt_history_owner_key(&self) -> String {
+        format!(
+            "{}|{}|{}",
+            self.connection_key.as_deref().unwrap_or(""),
+            self.profile,
+            self.connection_instance.unwrap_or(self.connect_gen)
+        )
+    }
+
+    fn clear_prompt_history_cache(&mut self) {
+        self.prompt_history_cache_gen = self.prompt_history_cache_gen.wrapping_add(1);
+        self.prompt_history_list_seq = self.prompt_history_list_seq.wrapping_add(1);
+        self.prompt_history.clear();
+        self.prompt_history_owner.clear();
+        self.prompt_history_loaded_at = 0.0;
+        self.prompt_history_attempt_at = 0.0;
+        self.prompt_history_loading = false;
+        self.prompt_history_supported = true;
+        self.prompt_history_sent_during_read.clear();
+        self.prompt_history_pending_adds.clear();
+    }
+
+    fn ensure_prompt_history_owner(&mut self) -> String {
+        let owner = self.prompt_history_owner_key();
+        if self.prompt_history_owner != owner {
+            self.clear_prompt_history_cache();
+            self.prompt_history_owner = owner.clone();
+        }
+        owner
+    }
+
+    fn current_chat_prompt_history(&self) -> Vec<String> {
+        sanitize_prompt_history(
+            self.timeline
+                .entries()
+                .iter()
+                .rev()
+                .filter(|entry| {
+                    entry.role == hermes_protocol::EntryRole::User
+                        && entry.title.is_none()
+                        && entry.notice.is_none()
+                        && entry.attachments.is_empty()
+                        && entry.attachment_previews.is_empty()
+                        && !entry.text.trim().starts_with('/')
+                })
+                .map(|entry| entry.text.clone()),
+        )
+    }
+
+    /// Merged composer history: own clean prompts from this chat (newest first), then the shared
+    /// profile history. No network, no disk and no secret-shaped entries.
+    pub fn prompt_history_entries(&self) -> Vec<String> {
+        let mut merged = self.current_chat_prompt_history();
+        merged.extend(self.prompt_history.iter().cloned());
+        sanitize_prompt_history(merged)
+    }
+
+    fn insert_prompt_history_local(&mut self, text: &str) -> bool {
+        if text.chars().count() > PROMPT_HISTORY_MAX_CHARS {
+            return false;
+        }
+        self.prompt_history.retain(|entry| entry != text);
+        self.prompt_history.insert(0, text.to_owned());
+        self.prompt_history.truncate(PROMPT_HISTORY_LIMIT);
+        true
+    }
+
+    fn remove_prompt_history_entry(&mut self, text: &str) {
+        self.prompt_history.retain(|entry| entry != text);
+        self.prompt_history_pending_adds
+            .retain(|entry| entry != text);
+        self.prompt_history_sent_during_read
+            .retain(|entry| entry != text);
+    }
+
+    fn maybe_refresh_prompt_history(&mut self, force: bool) {
+        if self.demo || self.phase != Phase::Ready || self.client.is_none() || self.handle.is_none()
+        {
             return;
         }
-        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+        self.ensure_prompt_history_owner();
+        if !self.prompt_history_supported || self.prompt_history_loading {
+            return;
+        }
+        let now = unix_now();
+        if !force
+            && self.prompt_history_attempt_at > 0.0
+            && now - self.prompt_history_attempt_at < PROMPT_HISTORY_REFRESH_SECS
+        {
+            return;
+        }
+        self.load_prompt_history();
+    }
+
+    fn fetch_prompt_history(&mut self) {
+        self.maybe_refresh_prompt_history(true);
+    }
+
+    fn load_prompt_history(&mut self) {
+        if self.demo || self.phase != Phase::Ready || !self.prompt_history_supported {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
             return;
         };
-        let generation = self.connect_gen;
-        let _ = rune::task::spawn("hermes prompt history", move || {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let owner = self.ensure_prompt_history_owner();
+        let generation = self.prompt_history_cache_gen;
+        self.prompt_history_list_seq = self.prompt_history_list_seq.wrapping_add(1);
+        let seq = self.prompt_history_list_seq;
+        self.prompt_history_loading = true;
+        self.prompt_history_attempt_at = unix_now();
+        self.prompt_history_sent_during_read.clear();
+        let spawned = rune::task::spawn("hermes prompt history", move || {
             let result = client
                 .request("prompt.history.list", prompt_history_list_params())
                 .and_then(|value| {
                     parse_value::<PromptHistoryListResult>(value, "prompt.history.list")
                 });
             handle.update(move |s, tx| {
-                if s.connect_gen != generation {
-                    return;
+                if s.apply_prompt_history_list_result(seq, generation, &owner, result) {
+                    tx.instant();
                 }
-                if let Ok(history) = result {
-                    s.prompt_history = history
-                        .entries
-                        .into_iter()
-                        .filter(|entry| !entry.trim().is_empty())
-                        .take(64)
-                        .collect();
-                }
-                tx.instant();
             });
         });
+        if spawned.is_err() {
+            self.prompt_history_loading = false;
+        }
+    }
+
+    fn apply_prompt_history_list_result(
+        &mut self,
+        seq: u64,
+        generation: u64,
+        owner: &str,
+        result: Result<PromptHistoryListResult, ProtocolError>,
+    ) -> bool {
+        if self.prompt_history_list_seq != seq
+            || self.prompt_history_cache_gen != generation
+            || self.prompt_history_owner != owner
+            || !self.prompt_history_loading
+        {
+            return false;
+        }
+        self.prompt_history_loading = false;
+        self.prompt_history_attempt_at = unix_now();
+        match result {
+            Ok(history) => {
+                self.prompt_history_loaded_at = unix_now();
+                self.prompt_history_supported = true;
+                let mut merged = std::mem::take(&mut self.prompt_history_sent_during_read);
+                merged.extend(self.prompt_history_pending_adds.iter().cloned());
+                merged.extend(history.entries);
+                self.prompt_history = sanitize_prompt_history(merged);
+            }
+            Err(error) if error.is_method_not_found() => {
+                self.prompt_history_supported = false;
+            }
+            Err(_) => {}
+        }
+        true
+    }
+
+    /// Remember a sent ordinary prompt locally and in the owner's shared history. Credential
+    /// shapes are never cached or sent; `remembered: false`/errors roll the optimistic entry back
+    /// silently. Prompt text is never logged or persisted.
+    fn remember_prompt_history(&mut self, raw: &str) {
+        let text = raw.trim();
+        if text.is_empty() || prompt_history_has_credential_shape(text) {
+            return;
+        }
+        if self.demo {
+            let _ = self.insert_prompt_history_local(text);
+            return;
+        }
+        if self.phase != Phase::Ready {
+            return;
+        }
+        let owner = self.ensure_prompt_history_owner();
+        let cached = self.insert_prompt_history_local(text);
+        if !cached {
+            return;
+        }
+        if !self.prompt_history_supported {
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        if self.prompt_history_loading {
+            self.prompt_history_sent_during_read
+                .retain(|entry| entry != text);
+            self.prompt_history_sent_during_read
+                .insert(0, text.to_owned());
+        }
+        if !self
+            .prompt_history_pending_adds
+            .iter()
+            .any(|entry| entry == text)
+        {
+            self.prompt_history_pending_adds.insert(0, text.to_owned());
+        }
+        let generation = self.prompt_history_cache_gen;
+        let request_text = text.to_owned();
+        let rollback_text = text.to_owned();
+        let spawned = rune::task::spawn("hermes prompt history add", move || {
+            let result = client
+                .request(
+                    "prompt.history.add",
+                    prompt_history_add_params(&request_text),
+                )
+                .and_then(|value| {
+                    parse_value::<PromptHistoryAddResult>(value, "prompt.history.add")
+                });
+            handle.update(move |s, tx| {
+                if s.apply_prompt_history_add_result(generation, &owner, &rollback_text, result) {
+                    tx.instant();
+                }
+            });
+        });
+        if spawned.is_err() {
+            self.remove_prompt_history_entry(text);
+        }
+    }
+
+    fn apply_prompt_history_add_result(
+        &mut self,
+        generation: u64,
+        owner: &str,
+        text: &str,
+        result: Result<PromptHistoryAddResult, ProtocolError>,
+    ) -> bool {
+        if self.prompt_history_cache_gen != generation || self.prompt_history_owner != owner {
+            return false;
+        }
+        match result {
+            Ok(result) if result.ok && result.remembered => {
+                self.prompt_history_pending_adds
+                    .retain(|entry| entry != text);
+                if self.prompt_history_loading {
+                    // A concurrent list may have been served before this append; keep the
+                    // confirmed prompt in the merge instead of letting that read erase it.
+                    self.prompt_history_sent_during_read
+                        .retain(|entry| entry != text);
+                    self.prompt_history_sent_during_read
+                        .insert(0, text.to_owned());
+                }
+            }
+            Ok(_) => {
+                self.remove_prompt_history_entry(text);
+            }
+            Err(error) => {
+                if error.is_method_not_found() {
+                    self.prompt_history_supported = false;
+                }
+                self.remove_prompt_history_entry(text);
+            }
+        }
+        true
     }
 
     fn split_slash_command(command: &str) -> (&str, Option<&str>) {
@@ -20982,6 +21443,7 @@ impl State {
             self.error = Some(message);
             return;
         }
+        self.remember_prompt_history(&prompt);
         let attachment_names: Vec<String> = self
             .attachments
             .iter()
@@ -21119,6 +21581,7 @@ impl State {
             self.error = Some(message);
             return;
         }
+        self.remember_prompt_history(&text);
         self.draft.clear();
         self.error = None;
         if self.demo {
@@ -21178,6 +21641,7 @@ impl State {
             return;
         }
         let text = self.draft.text.trim().to_owned();
+        self.remember_prompt_history(&text);
         self.draft.clear();
         self.error = None;
         if self.demo {
@@ -25081,8 +25545,8 @@ impl State {
         state.profiles = demo_profiles();
         state.profile = "default".to_owned();
         state.prompt_history = vec![
-            "Explain the approval bridge".to_owned(),
             "Summarize today's sessions".to_owned(),
+            "Explain the approval bridge".to_owned(),
         ];
         state.model_providers = demo_model_providers();
         let default_model = ModelChoice {
@@ -40914,6 +41378,614 @@ mod tests {
         drop(rt);
         connection.join();
         server.await.expect("mock gateway");
+    }
+
+    #[test]
+    fn prompt_history_limits_normalization_and_owner_reset() {
+        let mut entries = vec![
+            "  newest  ".to_owned(),
+            "newest".to_owned(),
+            "".to_owned(),
+            "   ".to_owned(),
+            "x".repeat(2001),
+            "use sk-proj-A1b2C3d4E5F6G7H8I9J0".to_owned(),
+        ];
+        entries.extend((0..1200).map(|index| format!("prompt {index}")));
+        let clean = sanitize_prompt_history(entries);
+        assert_eq!(clean.len(), PROMPT_HISTORY_LIMIT);
+        assert_eq!(clean[0], "newest");
+        assert_eq!(clean.iter().filter(|entry| *entry == "newest").count(), 1);
+        assert!(clean.iter().all(|entry| entry.chars().count() <= 2000));
+        assert!(!clean.iter().any(|entry| entry.contains("sk-proj")));
+
+        let mut state = State::demo_scene("empty");
+        state.demo = false;
+        state.phase = Phase::Ready;
+        state.profile = "team".to_owned();
+        state.connection_key = Some("conn".to_owned());
+        state.connection_instance = Some(7);
+        let owner = state.ensure_prompt_history_owner();
+        let generation = state.prompt_history_cache_gen;
+        state.prompt_history_list_seq = 5;
+        state.prompt_history_loading = true;
+        assert!(state.apply_prompt_history_list_result(
+            5,
+            generation,
+            &owner,
+            Ok(PromptHistoryListResult {
+                entries: vec![
+                    "new".to_owned(),
+                    "old".to_owned(),
+                    "new".to_owned(),
+                    "x".repeat(2001),
+                ],
+            }),
+        ));
+        assert_eq!(state.prompt_history, ["new", "old"]);
+        assert!(!state.apply_prompt_history_list_result(
+            5,
+            generation,
+            &owner,
+            Ok(PromptHistoryListResult {
+                entries: vec!["stale".to_owned()],
+            }),
+        ));
+
+        // Normal session/new-chat changes share the same connection+profile history.
+        state.new_chat();
+        assert_eq!(state.prompt_history, ["new", "old"]);
+
+        // A different profile/connection owner resets instead of leaking old entries.
+        state.profile = "other".to_owned();
+        let other = state.ensure_prompt_history_owner();
+        assert_ne!(other, owner);
+        assert!(state.prompt_history.is_empty());
+        state.insert_prompt_history_local("other local");
+        state.prompt_history_loading = true;
+        state.prompt_history_pending_adds = vec!["other local".to_owned()];
+        state.prompt_history_sent_during_read = vec!["other local".to_owned()];
+        state.clear_prompt_history_cache();
+        assert!(state.prompt_history.is_empty());
+        assert!(state.prompt_history_owner.is_empty());
+        assert!(!state.prompt_history_loading);
+        assert!(state.prompt_history_pending_adds.is_empty());
+        assert!(state.prompt_history_sent_during_read.is_empty());
+        assert!(state.prompt_history_supported);
+    }
+
+    #[test]
+    fn prompt_history_local_fallback_priority_and_secret_filter() {
+        let mut state = State::demo_scene("empty");
+        state.timeline.add_user_message("first prompt", Some(1.0));
+        state.timeline.add_user_message("second prompt", Some(2.0));
+        state.timeline.add_user_message("second prompt", Some(3.0));
+        state.timeline.add_user_message("/help", Some(4.0));
+        state.timeline.add_user_message_with_attachments(
+            "attached prompt",
+            vec!["file.png".to_owned()],
+            vec!["".to_owned()],
+            Some(5.0),
+        );
+        state
+            .timeline
+            .add_user_message("use sk-proj-A1b2C3d4E5F6G7H8I9J0", Some(6.0));
+        state.prompt_history = vec![
+            "second prompt".to_owned(),
+            "shared prompt".to_owned(),
+            "use sk-proj-A1b2C3d4E5F6G7H8I9J0".to_owned(),
+            "y".repeat(2001),
+        ];
+        assert_eq!(
+            state.prompt_history_entries(),
+            ["second prompt", "first prompt", "shared prompt"]
+        );
+        state.open_history_completions();
+        assert_eq!(state.completion.trigger, Some(CompletionTrigger::History));
+        assert_eq!(
+            state
+                .completion
+                .items
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>(),
+            ["second prompt", "first prompt", "shared prompt"]
+        );
+        assert!(state.completion_accept_selected());
+        assert_eq!(state.draft.text, "second prompt");
+
+        // A secret-shaped prompt is neither locally cached nor sent.
+        state.prompt_history.clear();
+        state.remember_prompt_history("set api_key=abc123");
+        assert!(state.prompt_history.is_empty());
+        state.remember_prompt_history("ordinary local prompt");
+        assert_eq!(state.prompt_history, ["ordinary local prompt"]);
+    }
+
+    #[test]
+    fn prompt_history_send_queue_and_steer_hooks_remember_but_slash_does_not() {
+        let mut send = State::demo_scene("empty");
+        send.prompt_history.clear();
+        send.draft = TextEdit::new("  send this prompt  ");
+        send.send();
+        assert_eq!(send.prompt_history, ["send this prompt"]);
+        assert_eq!(send.prompt_history_entries()[0], "send this prompt");
+
+        let mut slash = State::demo_scene("empty");
+        slash.prompt_history.clear();
+        slash.draft = TextEdit::new("/help");
+        slash.send();
+        assert!(slash.prompt_history.is_empty());
+        assert!(slash.prompt_history_entries().is_empty());
+
+        let mut queue = State::demo_scene("empty");
+        queue.prompt_history.clear();
+        queue.busy = true;
+        queue.draft = TextEdit::new("queue this prompt");
+        assert!(queue.can_queue());
+        queue.queue_current();
+        assert_eq!(queue.prompt_history, ["queue this prompt"]);
+
+        let mut steer = State::demo_scene("empty");
+        steer.prompt_history.clear();
+        steer.busy = true;
+        steer.draft = TextEdit::new("steer this prompt");
+        assert!(steer.can_steer());
+        steer.steer_current();
+        assert_eq!(steer.prompt_history, ["steer this prompt"]);
+    }
+
+    #[test]
+    fn prompt_history_credential_shape_precheck_matches_gateway_examples() {
+        let with_credentials = [
+            "use sk-proj-A1b2C3d4E5F6G7H8I9J0 for the staging run",
+            "check the env file DB_PASSWORD=hunter2-not-real-9931 then restart",
+            "psql postgres://app:s3cretPass99@db.example.com:5432/app",
+            "set REGISTRY_LOGIN=deploy:Zx9qLmN4pT7v on the runner",
+            "open https://app.example.com/launch?token=Zx9qLmN4pT7vK2w8 and check",
+            "Authorization: Bearer abcdefgh12345678",
+            "password=hunter2",
+            "x-api-key: AbCdEfGh12345678",
+        ];
+        for prompt in with_credentials {
+            assert!(
+                prompt_history_has_credential_shape(prompt),
+                "should reject: {prompt}"
+            );
+        }
+        let plain = [
+            "why does the password field lose focus?",
+            "rename the token counter",
+            "set MAX_TOKENS=100 in the config",
+            "call the vendor at +15555550123 about the invoice",
+            "open https://example.com/search?q=sidebar+order&page=2",
+            "Explain the approval bridge",
+        ];
+        for prompt in plain {
+            assert!(
+                !prompt_history_has_credential_shape(prompt),
+                "should allow: {prompt}"
+            );
+        }
+    }
+
+    #[test]
+    fn prompt_history_optimistic_merge_and_rollback_edges() {
+        let mut state = State::demo_scene("empty");
+        state.demo = false;
+        state.phase = Phase::Ready;
+        state.profile = "team".to_owned();
+        state.connection_key = Some("conn".to_owned());
+        state.connection_instance = Some(7);
+        let owner = state.ensure_prompt_history_owner();
+        let generation = state.prompt_history_cache_gen;
+        state.prompt_history_list_seq = 9;
+        state.prompt_history_loading = true;
+        state.insert_prompt_history_local("sent during read");
+        state
+            .prompt_history_sent_during_read
+            .push("sent during read".to_owned());
+        state
+            .prompt_history_pending_adds
+            .push("sent during read".to_owned());
+        assert!(state.apply_prompt_history_list_result(
+            9,
+            generation,
+            &owner,
+            Ok(PromptHistoryListResult {
+                entries: vec!["fetched".to_owned(), "old".to_owned()],
+            }),
+        ));
+        assert_eq!(state.prompt_history, ["sent during read", "fetched", "old"]);
+        assert!(state.prompt_history_sent_during_read.is_empty());
+        assert_eq!(state.prompt_history_pending_adds, ["sent during read"]);
+        assert!(state.apply_prompt_history_add_result(
+            generation,
+            &owner,
+            "sent during read",
+            Ok(PromptHistoryAddResult {
+                ok: true,
+                remembered: true,
+            }),
+        ));
+        assert!(state.prompt_history_pending_adds.is_empty());
+        assert!(
+            state
+                .prompt_history
+                .contains(&"sent during read".to_owned())
+        );
+
+        // A confirmed add arriving while another list is in flight survives a read that omitted it.
+        state.prompt_history_list_seq = 10;
+        state.prompt_history_loading = true;
+        state.prompt_history_sent_during_read.clear();
+        state.insert_prompt_history_local("raced add");
+        state
+            .prompt_history_pending_adds
+            .insert(0, "raced add".to_owned());
+        assert!(state.apply_prompt_history_add_result(
+            generation,
+            &owner,
+            "raced add",
+            Ok(PromptHistoryAddResult {
+                ok: true,
+                remembered: true,
+            }),
+        ));
+        assert!(
+            state
+                .prompt_history_sent_during_read
+                .contains(&"raced add".to_owned())
+        );
+        assert!(state.apply_prompt_history_list_result(
+            10,
+            generation,
+            &owner,
+            Ok(PromptHistoryListResult {
+                entries: vec!["fetched".to_owned()],
+            }),
+        ));
+        assert_eq!(state.prompt_history, ["raced add", "fetched"]);
+
+        let fail_add =
+            |state: &mut State,
+             text: &str,
+             result: Result<PromptHistoryAddResult, ProtocolError>| {
+                state.insert_prompt_history_local(text);
+                state.prompt_history_pending_adds.insert(0, text.to_owned());
+                assert!(state.apply_prompt_history_add_result(generation, &owner, text, result));
+                assert!(!state.prompt_history.contains(&text.to_owned()), "{text}");
+                assert!(
+                    !state
+                        .prompt_history_pending_adds
+                        .iter()
+                        .any(|entry| entry == text)
+                );
+            };
+        fail_add(
+            &mut state,
+            "drop me",
+            Ok(PromptHistoryAddResult {
+                ok: true,
+                remembered: false,
+            }),
+        );
+        fail_add(&mut state, "timeout me", Err(ProtocolError::Timeout));
+        state.prompt_history_supported = true;
+        fail_add(
+            &mut state,
+            "old gateway",
+            Err(ProtocolError::rpc(-32601, "method not found", None)),
+        );
+        assert!(!state.prompt_history_supported);
+
+        // A stale generation cannot roll back the new owner's cache.
+        state.insert_prompt_history_local("keep new owner");
+        state.clear_prompt_history_cache();
+        state.insert_prompt_history_local("keep new owner");
+        assert!(!state.apply_prompt_history_add_result(
+            generation,
+            &owner,
+            "keep new owner",
+            Ok(PromptHistoryAddResult {
+                ok: true,
+                remembered: false,
+            }),
+        ));
+        assert_eq!(state.prompt_history, ["keep new owner"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn prompt_history_mock_gateway_fetches_refreshes_adds_and_rolls_back() {
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::{Arc, Mutex};
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::Message;
+
+        async fn next_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+        ) -> Value {
+            loop {
+                let message = tokio::time::timeout(Duration::from_secs(5), ws.next())
+                    .await
+                    .expect("mock gateway timed out")
+                    .expect("mock socket ended")
+                    .expect("socket error");
+                if let Message::Text(text) = message {
+                    return serde_json::from_str(text.as_str()).unwrap();
+                }
+            }
+        }
+        async fn send_json(
+            ws: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+            value: Value,
+        ) {
+            ws.send(Message::Text(value.to_string().into()))
+                .await
+                .unwrap();
+        }
+
+        let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let captured = requests.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            send_json(
+                &mut ws,
+                json!({"jsonrpc":"2.0","method":"event","params":{"type":"gateway.ready","payload":{}}}),
+            )
+            .await;
+            let caps = next_json(&mut ws).await;
+            send_json(
+                &mut ws,
+                json!({"jsonrpc":"2.0","id":caps["id"],"result":{"server_requests":[]}}),
+            )
+            .await;
+            while let Ok(Some(Ok(Message::Text(text)))) =
+                tokio::time::timeout(Duration::from_secs(5), ws.next()).await
+            {
+                let request: Value = serde_json::from_str(text.as_str()).unwrap();
+                captured.lock().unwrap().push(request.clone());
+                let method = request["method"].as_str().unwrap_or("");
+                let id = request["id"].clone();
+                match method {
+                    "prompt.history.list" => {
+                        let count = captured
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|req| req["method"] == "prompt.history.list")
+                            .count();
+                        let entries = if count == 1 {
+                            json!(["from gateway", "shared"])
+                        } else {
+                            json!(["refreshed"])
+                        };
+                        send_json(
+                            &mut ws,
+                            json!({"jsonrpc":"2.0","id":id,"result":{"entries":entries}}),
+                        )
+                        .await;
+                    }
+                    "prompt.history.add" => {
+                        let text = request["params"]["text"].as_str().unwrap_or("");
+                        if text == "old add" {
+                            send_json(
+                                &mut ws,
+                                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"method not found"}}),
+                            )
+                            .await;
+                        } else {
+                            send_json(
+                                &mut ws,
+                                json!({"jsonrpc":"2.0","id":id,"result":{"ok":true,"remembered":text != "drop me"}}),
+                            )
+                            .await;
+                        }
+                    }
+                    _ => {
+                        send_json(
+                            &mut ws,
+                            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"method not found"}}),
+                        )
+                        .await;
+                    }
+                }
+            }
+        });
+        let client = tokio::task::spawn_blocking(move || {
+            let target = hermes_protocol::resolve_remote(&format!("ws://{addr}"), None).unwrap();
+            GatewayClient::connect(target, ClientIdentity::default()).unwrap()
+        })
+        .await
+        .unwrap();
+
+        client.client.set_profile(Some("team"));
+        let mut state = State::new(Endpoint::default(), None);
+        state.phase = Phase::Ready;
+        state.profile = "team".to_owned();
+        state.connection_key = Some("conn-team".to_owned());
+        state.connection_instance = Some(7);
+        state.connect_gen = 3;
+        state.client = Some(client.client.clone());
+        let (mut rt, handle) = state_headless_runtime(state);
+        rt.frame(0.0);
+        handle.update(|s, tx| {
+            s.maybe_refresh_prompt_history(true);
+            tx.instant();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            rt.frame(1.0 / 60.0);
+            if rt.state.prompt_history == ["from gateway", "shared"] {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "list not loaded");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let requests = requests.lock().unwrap();
+            let list = requests
+                .iter()
+                .find(|req| req["method"] == "prompt.history.list")
+                .expect("list request");
+            assert_eq!(list["params"]["profile"], "team");
+            assert_eq!(list["params"].as_object().unwrap().len(), 1);
+        }
+
+        // Optimistic add is visible immediately, then kept on remembered:true.
+        handle.update(|s, tx| {
+            s.remember_prompt_history("  keep me  ");
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            rt.frame(1.0 / 60.0);
+            let requests = requests.lock().unwrap();
+            let add = requests.iter().find(|req| {
+                req["method"] == "prompt.history.add" && req["params"]["text"] == "keep me"
+            });
+            if add.is_some() && rt.state.prompt_history_pending_adds.is_empty() {
+                assert_eq!(add.unwrap()["params"]["profile"], "team");
+                assert_eq!(add.unwrap()["params"].as_object().unwrap().len(), 2);
+                break;
+            }
+            drop(requests);
+            assert!(std::time::Instant::now() < deadline, "keep add not settled");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(rt.state.prompt_history[0], "keep me");
+
+        // remembered:false rolls back silently, leaving no user-visible error.
+        handle.update(|s, tx| {
+            s.remember_prompt_history("drop me");
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            rt.frame(1.0 / 60.0);
+            if !rt.state.prompt_history.contains(&"drop me".to_owned())
+                && !rt
+                    .state
+                    .prompt_history_pending_adds
+                    .contains(&"drop me".to_owned())
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "drop not rolled back");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(rt.state.error.is_none());
+
+        // Secret-shaped prompts never enter the cache or the RPC stream.
+        handle.update(|s, tx| {
+            s.remember_prompt_history("use sk-proj-A1b2C3d4E5F6G7H8I9J0");
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        std::thread::sleep(Duration::from_millis(20));
+        rt.frame(1.0 / 60.0);
+        {
+            let requests = requests.lock().unwrap();
+            assert!(!requests.iter().any(|req| {
+                req["method"] == "prompt.history.add"
+                    && req["params"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("sk-proj"))
+            }));
+        }
+        assert!(
+            !rt.state
+                .prompt_history
+                .iter()
+                .any(|entry| entry.contains("sk-proj"))
+        );
+
+        // Refresh is throttled for 60 s, then replaces the shared cache.
+        let list_before = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|req| req["method"] == "prompt.history.list")
+            .count();
+        handle.update(|s, tx| {
+            s.prompt_history_attempt_at = unix_now() - 30.0;
+            s.maybe_refresh_prompt_history(false);
+            tx.instant();
+        });
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|req| req["method"] == "prompt.history.list")
+                .count(),
+            list_before
+        );
+        handle.update(|s, tx| {
+            s.prompt_history_attempt_at = unix_now() - 61.0;
+            s.maybe_refresh_prompt_history(false);
+            tx.instant();
+        });
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            rt.frame(1.0 / 60.0);
+            if rt.state.prompt_history == ["refreshed"] {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "refresh did not load");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        // -32601 on add rolls back and stops further background retries.
+        handle.update(|s, tx| {
+            s.remember_prompt_history("old add");
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            rt.frame(1.0 / 60.0);
+            if !rt.state.prompt_history_supported
+                && !rt.state.prompt_history.contains(&"old add".to_owned())
+            {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "old add not handled");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let lists_before = requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|req| req["method"] == "prompt.history.list")
+            .count();
+        handle.update(|s, tx| {
+            s.maybe_refresh_prompt_history(true);
+            tx.instant();
+        });
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_eq!(
+            requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|req| req["method"] == "prompt.history.list")
+                .count(),
+            lists_before
+        );
+        drop(rt);
+        drop(client);
+        server.abort();
     }
 
     #[test]

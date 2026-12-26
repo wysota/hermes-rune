@@ -11,6 +11,16 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Shared composer prompt history cache: `Up` on an empty draft merges newest-first clean own text
+  prompts from the current chat with the in-memory per-connection/profile shared history (1000
+  entries / 2000 chars / dedupe / blank and secret-shape filtering). The cache clears on
+  disconnect/profile change (not session switch), refreshes in the background at most every 60 s
+  without retry storms, and ordinary sends/queues/steers optimistically add the trimmed prompt via
+  `prompt.history.add` with the active profile; `remembered:false`, RPC errors, timeouts and
+  `-32601` roll the entry back silently while older gateways fall back to current-chat prompts.
+  State/mock-gateway/headless tests cover limits, owner reset, refresh throttling, concurrent
+  read/add merge, rollbacks, unsupported methods, local priority and credential-shape pre-checks;
+  prompt text never reaches logs or disk.
 - Protocol foundation for composer autopredict: `prompt.history.add` has a one-field `text`
   request builder plus the active-profile envelope and a tolerant `{ok, remembered}` result DTO;
   `prompt.history.list` stays `{}`. A pure Rune-free `prompt.suggestion` reducer anchors suggestions
