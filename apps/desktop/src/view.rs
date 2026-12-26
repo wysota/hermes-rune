@@ -13643,6 +13643,35 @@ fn attachment_chip(attachment: &ComposerAttachment, state: &State, p: &Palette) 
 fn project_filter_section(state: &State, p: &Palette) -> El {
     let choices = state.sidebar_project_choices();
     if choices.is_empty() {
+        // Loading and failure are shown, not hidden; an older gateway with no tree stays hidden.
+        if state.projects_tree_loading {
+            return col()
+                .key("project-filter-loading")
+                .w_full()
+                .px(12.0)
+                .pt(6.0)
+                .child(text("Loading projects…").font(SMALL).color(p.text_faint));
+        }
+        if let Some(error) = &state.projects_tree_error {
+            return col()
+                .key("project-filter-error-section")
+                .w_full()
+                .px(12.0)
+                .pt(6.0)
+                .gap(4.0)
+                .child(
+                    text(error.clone())
+                        .key("project-filter-error")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.danger),
+                )
+                .child(
+                    mini_action_button("project-filter-retry", "Retry", p)
+                        .on_press(|s: &mut State| s.retry_projects_tree()),
+                );
+        }
         return el().key("project-filter-hidden");
     }
     let selected = state.selected_sidebar_project().map(str::to_owned);
@@ -13675,6 +13704,15 @@ fn project_filter_section(state: &State, p: &Palette) -> El {
         );
     }
     let mut section = col().w_full().px(12.0).pt(6.0).gap(6.0).child(chips);
+    if state.projects_tree_loading {
+        section = section.child(
+            text("Refreshing projects…")
+                .key("project-filter-loading")
+                .w_full()
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+    }
     if selected.is_some() && state.visible_sessions().is_empty() {
         section = section.child(
             text("No sessions in this project.")

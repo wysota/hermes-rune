@@ -30,6 +30,7 @@ GitHub and shown inside the app are extracted from the matching version section.
   upload-retry/send/download-preview-cancel tests, headless composer/history/download-dialog
   tests and demo `group-room` attachment chips/preview cover the flow.
 - An archived session's preview that fails (404, network error) shows a message and leaves the active session alone. A preview whose session leaves the archive is closed, so no hidden or empty panel stays behind.
+- The project selector shows a loading row while the project tree loads, and a short error message with Retry when it fails. An older gateway without `projects.tree` keeps the selector hidden, as before.
 - Settings → Operations → Starmap has a dedicated panel from `starmap.get`: a summary, categories with counts, node and memory-card rows, and a read-only detail pane. Lists are capped with an explicit truncation note; empty, stale-selection, loading and error states are explicit, and raw JSON is no longer shown for this module.
 - Settings → Operations → Inbox has a dedicated panel: a list of delivered runs with the sender, unread and running status, time and session, plus a read-only plain-text preview of the selected item. Empty, stale-item, loading and error states are explicit, and raw JSON is no longer shown for this module.
 - A gateway WebSocket close with code 4403, 4404 or 4500 shows a readable reason ("the gateway refused this connection" and so on) with the code kept in brackets, instead of the raw close text.

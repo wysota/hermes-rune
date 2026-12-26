@@ -3380,6 +3380,11 @@ pub struct State {
     /// Project tree of the active profile for the sidebar selector. `None` when the gateway has no
     /// `projects.tree` or it failed: the selector is then hidden and the flat list is used.
     pub projects_tree: Option<hermes_protocol::ProjectsTreeResult>,
+    /// True while `projects.tree` is in flight, so the selector can show a loading state (HER-264).
+    pub projects_tree_loading: bool,
+    /// Why the tree could not load, for a short message with Retry (HER-264). `-32601` is not an
+    /// error: an older gateway simply has no project tree, and the selector stays hidden.
+    pub projects_tree_error: Option<String>,
     /// Selected sidebar project per profile id; a profile without an entry shows every session.
     pub sidebar_project_by_profile: BTreeMap<String, String>,
     projects_tree_seq: u64,
@@ -4556,6 +4561,8 @@ impl State {
             restoring_archived: None,
             archived_preview: None,
             projects_tree: None,
+            projects_tree_loading: false,
+            projects_tree_error: None,
             sidebar_project_by_profile: BTreeMap::new(),
             projects_tree_seq: 0,
             archived_preview_seq: 0,
@@ -5682,6 +5689,9 @@ impl State {
         self.sessions.clear();
         self.sessions_total = 0;
         self.projects_tree = None;
+        // An in-flight tree for the old profile is dropped by its seq check, so reset its state too.
+        self.projects_tree_loading = false;
+        self.projects_tree_error = None;
         self.auto_selected = false;
         self.loading_initial_chat = !self.demo;
         self.error = None;
@@ -22741,6 +22751,8 @@ impl State {
         let seq = self.projects_tree_seq;
         let generation = self.connect_gen;
         let profile = self.profile.clone();
+        self.projects_tree_loading = true;
+        self.projects_tree_error = None;
         let _ = rune::task::spawn("hermes projects tree", move || {
             let result = client
                 .request("projects.tree", json!({}))
@@ -22752,10 +22764,41 @@ impl State {
                 {
                     return;
                 }
-                s.projects_tree = result.ok();
+                s.settle_projects_tree(result);
                 tx.instant();
             });
         });
+    }
+
+    /// Applies one `projects.tree` result. An unsupported method (`-32601`) leaves no tree and no
+    /// error; any other failure keeps a short message for the selector's Retry (HER-264).
+    fn settle_projects_tree(
+        &mut self,
+        result: Result<hermes_protocol::ProjectsTreeResult, ProtocolError>,
+    ) {
+        self.projects_tree_loading = false;
+        match result {
+            Ok(tree) => {
+                self.projects_tree = Some(tree);
+                self.projects_tree_error = None;
+            }
+            Err(error) if error.is_method_not_found() => {
+                self.projects_tree = None;
+                self.projects_tree_error = None;
+            }
+            Err(error) => {
+                self.projects_tree = None;
+                self.projects_tree_error = Some(format!(
+                    "Could not load projects: {}",
+                    friendly_error(&error)
+                ));
+            }
+        }
+    }
+
+    /// The selector's Retry: asks for the project tree again.
+    pub fn retry_projects_tree(&mut self) {
+        self.refresh_projects_tree();
     }
 
     pub fn visible_sessions(&self) -> Vec<&SessionRow> {
@@ -29616,6 +29659,10 @@ impl State {
             state.settings_open = true;
             state.set_settings_section(SettingsSection::Operations);
             state.select_operations_module(OperationalModule::Starmap);
+        }
+        if name == "project-selector-loading" {
+            // The sidebar project selector while projects.tree is still in flight (HER-264).
+            state.projects_tree_loading = true;
         }
         if name == "operations-inbox" {
             // Settings → Operations with the Inbox module selected; the demo fixture fills it.
@@ -52198,5 +52245,52 @@ mod archived_preview_error_tests {
             state.archived_sessions.is_empty(),
             "the list shows its empty message"
         );
+    }
+}
+
+#[cfg(test)]
+mod project_selector_loading_tests {
+    use super::*;
+
+    fn tree() -> hermes_protocol::ProjectsTreeResult {
+        serde_json::from_value(json!({"projects": [{"id": "alpha", "label": "Alpha"}]}))
+            .expect("tree")
+    }
+
+    #[test]
+    fn project_selector_loading_settles_a_tree_and_clears_the_loading_flag() {
+        let mut state = State::demo_scene("empty");
+        state.projects_tree_loading = true;
+        state.settle_projects_tree(Ok(tree()));
+        assert!(!state.projects_tree_loading);
+        assert!(state.projects_tree.is_some());
+        assert!(state.projects_tree_error.is_none());
+    }
+
+    #[test]
+    fn project_selector_loading_treats_method_not_found_as_unsupported_not_as_an_error() {
+        let mut state = State::demo_scene("empty");
+        state.projects_tree_loading = true;
+        state.settle_projects_tree(Err(ProtocolError::rpc(-32601, "method not found", None)));
+        assert!(!state.projects_tree_loading);
+        assert!(state.projects_tree.is_none());
+        assert!(
+            state.projects_tree_error.is_none(),
+            "an older gateway keeps the flat list silently"
+        );
+    }
+
+    #[test]
+    fn project_selector_loading_keeps_a_short_message_for_other_failures() {
+        let mut state = State::demo_scene("empty");
+        state.projects_tree_loading = true;
+        state.settle_projects_tree(Err(ProtocolError::Transport("connection reset".to_owned())));
+        assert!(!state.projects_tree_loading);
+        assert!(state.projects_tree.is_none());
+        let message = state
+            .projects_tree_error
+            .clone()
+            .expect("the failure is kept for Retry");
+        assert!(message.starts_with("Could not load projects:"), "{message}");
     }
 }

@@ -349,6 +349,9 @@ fn main() {
             ("operations-inbox", |s| {
                 *s = State::demo_scene("operations-inbox")
             }),
+            ("project-selector-loading", |s| {
+                *s = State::demo_scene("project-selector-loading")
+            }),
             ("profiles", |s| *s = State::demo_scene("profiles")),
             ("agents", |s| *s = State::demo_scene("agents")),
             ("agent-instructions", |s| {

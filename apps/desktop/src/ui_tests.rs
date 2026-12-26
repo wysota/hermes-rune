@@ -12684,3 +12684,43 @@ fn operations_inbox_scene_opens_settings_operations_on_the_inbox_module() {
         "no raw JSON for the Inbox module"
     );
 }
+
+#[test]
+fn project_selector_loading_shows_loading_then_an_error_with_retry_then_hides() {
+    let mut state = State::demo_scene("empty");
+    state.projects_tree_loading = true;
+    let rt = runtime(state, true);
+    assert!(
+        rt.find("project-filter-loading").is_some(),
+        "loading is visible"
+    );
+    assert!(rt.find("project-filter").is_none());
+
+    let mut state = State::demo_scene("empty");
+    state.projects_tree_error = Some("Could not load projects: connection reset".to_owned());
+    let rt = runtime(state, true);
+    assert!(
+        rt.find("project-filter-error").is_some(),
+        "the failure has a message"
+    );
+    assert!(
+        rt.find("project-filter-retry").is_some(),
+        "the failure can be retried"
+    );
+    assert!(rt.find("project-filter-hidden").is_none());
+
+    let rt = runtime(State::demo_scene("empty"), true);
+    assert!(
+        rt.find("project-filter-hidden").is_some(),
+        "no tree and no error stays hidden"
+    );
+    assert!(rt.find("project-filter-loading").is_none());
+    assert!(rt.find("project-filter-error").is_none());
+}
+
+#[test]
+fn project_selector_loading_scene_shows_the_loading_row() {
+    let rt = runtime(State::demo_scene("project-selector-loading"), true);
+    assert!(rt.find("project-filter-loading").is_some());
+    assert!(rt.find("project-filter-hidden").is_none());
+}
