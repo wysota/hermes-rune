@@ -21110,13 +21110,13 @@ fn composer_controls(state: &State, p: &Palette) -> El {
 
 fn composer(state: &State, p: &Palette) -> El {
     let input_enabled = (state.phase == Phase::Ready || state.demo) && !state.loading_history;
-    let field = text_input(&state.draft, TextStyle::new(14.0, 400.0).lh(21.5))
+    let field = text_input(&state.draft, crate::history_ghost::COMPOSER_TEXT)
         .key("composer")
         .label("Message Hermes")
         .placeholder("Message Hermes…", p.text_faint)
         .color(p.text)
         .selection_color(p.selection)
-        .grow(1.0)
+        .w_full()
         .min_w(0.0)
         .min_h(44.0)
         .max_h(150.0)
@@ -21192,6 +21192,17 @@ fn composer(state: &State, p: &Palette) -> El {
                     return true;
                 }
             }
+            if bare
+                && matches!(
+                    event.key,
+                    rune::Key::Tab | rune::Key::Right | rune::Key::End
+                )
+                && let Some(suffix) = s.composer_history_ghost()
+                && s.accept_composer_history_ghost(&suffix)
+            {
+                tx.instant();
+                return true;
+            }
             s.schedule_completion_refresh();
             false
         })
@@ -21229,7 +21240,43 @@ fn composer(state: &State, p: &Palette) -> El {
                 }
                 handled
             },
+        )
+        .on_layout_tx(|s: &mut State, rect: [f32; 4], tx: &mut rune::Tx| {
+            if s.set_composer_field_size([rect[2], rect[3]]) {
+                tx.instant();
+            }
+        });
+
+    let mut composer_field = col()
+        .key("composer-field")
+        .grow(1.0)
+        .min_w(0.0)
+        .child(field);
+    if let Some(suffix) = state.composer_history_ghost() {
+        use crate::history_ghost::{COMPOSER_PAD_X, COMPOSER_PAD_Y, COMPOSER_TEXT};
+        let draft_len = state.draft.text.len();
+        let mut full = String::with_capacity(draft_len + suffix.len());
+        full.push_str(&state.draft.text);
+        full.push_str(&suffix);
+        let full_len = full.len();
+        composer_field = composer_field.child(
+            text(full)
+                .key("composer-history-ghost")
+                .font(COMPOSER_TEXT)
+                .wrap()
+                .w(state.composer_field_size[0])
+                .px(COMPOSER_PAD_X)
+                .py(COMPOSER_PAD_Y)
+                .color(p.text_faint)
+                .spans([
+                    Span::new(0, draft_len).color(Color::TRANSPARENT),
+                    Span::new(draft_len, full_len).color(p.text_faint),
+                ])
+                .absolute(0.0, 0.0)
+                .inert()
+                .a11y_hidden(),
         );
+    }
 
     let action: El = if state.busy {
         let mut actions = row().items_center().gap(6.0);
@@ -21326,7 +21373,7 @@ fn composer(state: &State, p: &Palette) -> El {
                 .w_full()
                 .items_end()
                 .gap(8.0)
-                .child(field)
+                .child(composer_field)
                 .child(action),
         )
         .child(composer_controls(state, p));

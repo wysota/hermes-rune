@@ -13,6 +13,7 @@ mod changelog;
 mod diff;
 mod group_content;
 mod group_send;
+mod history_ghost;
 mod keybindings;
 mod markdown;
 mod media;
@@ -365,6 +366,9 @@ fn main() {
             ("artifacts", |s| *s = State::demo_scene("artifacts")),
             ("streaming", |s| *s = State::demo_scene("streaming")),
             ("empty", |s| *s = State::demo_scene("empty")),
+            ("autopredict-history", |s| {
+                *s = State::demo_scene("autopredict-history")
+            }),
             ("connecting", |s| *s = State::demo_scene("connecting")),
             ("signin", |s| *s = State::demo_scene("signin")),
             ("signin-oauth", |s| *s = State::demo_scene("signin-oauth")),

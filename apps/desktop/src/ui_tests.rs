@@ -66,6 +66,20 @@ fn click(rt: &mut Runtime<State>, key: &str) {
     rt.frame(1.0 / 60.0);
 }
 
+fn press_key(rt: &mut Runtime<State>, key: Key, mods: Mods) {
+    rt.key(KeyEvent { key, mods });
+    rt.frame(1.0 / 60.0);
+}
+
+fn autopredict_runtime(dark: bool) -> Runtime<State> {
+    let mut state = State::demo_scene("autopredict-history");
+    state.appearance = Some(dark);
+    let mut rt = runtime(state, dark);
+    click(&mut rt, "composer");
+    rt.frame(1.0 / 60.0);
+    rt
+}
+
 #[test]
 fn zoom_shortcuts_zoom_the_window_in_out_and_reset() {
     let mut state = State::demo_scene("empty");
@@ -127,6 +141,294 @@ fn zoom_shortcuts_zoom_the_window_in_out_and_reset() {
     ));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.zoom, 1.0);
+}
+
+#[test]
+fn history_ghost_paints_and_accepts_only_unmodified_tab_right_end() {
+    for key in [Key::Tab, Key::Right, Key::End] {
+        let mut rt = autopredict_runtime(true);
+        let ghost = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("composer-history-ghost"))
+            .expect("history ghost is painted");
+        assert!(ghost.inert, "ghost must pass pointer/keyboard through");
+        assert_eq!(ghost.text.as_deref(), Some("Explain the approval bridge"));
+        let turns = rt.state.timeline.entries().len();
+        press_key(&mut rt, key, Mods::default());
+        assert_eq!(rt.state.draft.text, "Explain the approval bridge");
+        assert_eq!(rt.state.timeline.entries().len(), turns);
+        assert!(
+            rt.state.draft.focused,
+            "composer keeps focus after acceptance"
+        );
+        assert!(rt.find("composer-history-ghost").is_none());
+    }
+
+    // A second Tab after acceptance passes through normally and leaves the composer.
+    let mut rt = autopredict_runtime(true);
+    press_key(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(rt.state.draft.text, "Explain the approval bridge");
+    press_key(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(rt.state.draft.text, "Explain the approval bridge");
+    assert!(!rt.state.draft.focused);
+
+    // Even two Tabs before the next frame never accept twice.
+    let mut rt = autopredict_runtime(true);
+    rt.key(KeyEvent::from(Key::Tab));
+    rt.key(KeyEvent::from(Key::Tab));
+    rt.frame(1.0 / 60.0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.draft.text, "Explain the approval bridge");
+    assert!(!rt.state.draft.focused);
+}
+
+#[test]
+fn history_ghost_acceptance_is_one_undo_step() {
+    let mut rt = autopredict_runtime(true);
+    press_key(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(rt.state.draft.text, "Explain the approval bridge");
+    press_key(
+        &mut rt,
+        Key::Text("z".to_owned()),
+        Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    );
+    assert_eq!(rt.state.draft.text, "Explain the a");
+    assert!(
+        rt.find("composer-history-ghost").is_some(),
+        "undoing the accepted suffix restores the matching ghost"
+    );
+}
+
+#[test]
+fn history_ghost_ignores_modified_keys_selection_and_composition() {
+    for (key, mods) in [
+        (
+            Key::Tab,
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        ),
+        (
+            Key::Right,
+            Mods {
+                ctrl: true,
+                ..Mods::default()
+            },
+        ),
+        (
+            Key::End,
+            Mods {
+                shift: true,
+                ..Mods::default()
+            },
+        ),
+        (
+            Key::Right,
+            Mods {
+                alt: true,
+                ..Mods::default()
+            },
+        ),
+        (
+            Key::End,
+            Mods {
+                cmd: true,
+                ..Mods::default()
+            },
+        ),
+    ] {
+        let mut rt = autopredict_runtime(true);
+        press_key(&mut rt, key, mods);
+        assert_eq!(rt.state.draft.text, "Explain the a");
+    }
+
+    // Moving the caret off the end hides the ghost and keeps Tab from accepting it.
+    let mut rt = autopredict_runtime(true);
+    press_key(&mut rt, Key::Left, Mods::default());
+    assert_eq!(rt.state.draft.focus, rt.state.draft.text.len() - 1);
+    assert!(rt.find("composer-history-ghost").is_none());
+    press_key(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(rt.state.draft.text, "Explain the a");
+
+    // A non-collapsed selection hides it too.
+    let mut rt = autopredict_runtime(true);
+    rt.update(|state, tx| {
+        state.draft.set_selection(0, 5);
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("composer-history-ghost").is_none());
+    press_key(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(rt.state.draft.text, "Explain the a");
+
+    // While an IME composition is active the ghost is hidden and keys do not accept it.
+    let mut rt = autopredict_runtime(true);
+    rt.update(|state, tx| {
+        state
+            .draft
+            .ime(&rune::Ime::Preedit("x".to_owned(), None, Vec::new()));
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.state.draft.is_composing());
+    assert!(rt.find("composer-history-ghost").is_none());
+    press_key(&mut rt, Key::Right, Mods::default());
+    assert_ne!(rt.state.draft.text, "Explain the approval bridge");
+    assert!(!rt.state.draft.text.ends_with("pproval bridge"));
+}
+
+#[test]
+fn history_ghost_hides_for_popup_focus_and_preference() {
+    for trigger in [
+        crate::state::CompletionTrigger::Slash,
+        crate::state::CompletionTrigger::At,
+    ] {
+        let mut rt = autopredict_runtime(true);
+        rt.update(|state, tx| {
+            state.completion.open = true;
+            state.completion.trigger = Some(trigger);
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("composer-history-ghost").is_none());
+        press_key(&mut rt, Key::Tab, Mods::default());
+        assert_eq!(rt.state.draft.text, "Explain the a");
+    }
+
+    // Moving focus to another field hides the ghost without changing the draft.
+    let mut rt = autopredict_runtime(true);
+    press_key(
+        &mut rt,
+        Key::Text("f".to_owned()),
+        Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    );
+    assert!(rt.find("composer-history-ghost").is_none());
+    assert_eq!(rt.state.draft.text, "Explain the a");
+
+    // Disabling Composer autopredict hides it and returns Tab to focus navigation.
+    let mut rt = autopredict_runtime(true);
+    rt.update(|state, tx| {
+        state.set_composer_autopredict(false);
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("composer-history-ghost").is_none());
+    press_key(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(rt.state.draft.text, "Explain the a");
+    assert!(!rt.state.draft.focused);
+
+    // Enabling it again brings the ghost back immediately.
+    let mut rt = autopredict_runtime(true);
+    rt.update(|state, tx| {
+        state.set_composer_autopredict(false);
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("composer-history-ghost").is_none());
+    rt.update(|state, tx| {
+        state.set_composer_autopredict(true);
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("composer-history-ghost").is_some());
+}
+
+#[test]
+fn history_ghost_leaves_enter_escape_and_history_popup_alone() {
+    // Escape is not captured by the ghost: it neither accepts nor changes the draft.
+    let mut rt = autopredict_runtime(true);
+    press_key(&mut rt, Key::Escape, Mods::default());
+    assert_eq!(rt.state.draft.text, "Explain the a");
+    if rt.state.draft.focused {
+        assert!(rt.find("composer-history-ghost").is_some());
+    }
+
+    // Enter sends the typed draft only, never the ghost suffix.
+    let mut rt = autopredict_runtime(true);
+    press_key(&mut rt, Key::Enter, Mods::default());
+    assert!(rt.state.draft.text.is_empty());
+    let sent = rt
+        .state
+        .timeline
+        .entries()
+        .iter()
+        .rev()
+        .find(|entry| entry.role == hermes_protocol::EntryRole::User)
+        .expect("sent user entry");
+    assert_eq!(sent.text, "Explain the a");
+    assert!(rt.find("composer-history-ghost").is_none());
+
+    // Up on an empty composer still opens prompt-history completions.
+    let state = State::demo_scene("empty");
+    assert!(state.draft.text.is_empty());
+    let mut rt = runtime(state, true);
+    click(&mut rt, "composer");
+    press_key(&mut rt, Key::Up, Mods::default());
+    assert!(rt.state.completion.open);
+    assert_eq!(
+        rt.state.completion.trigger,
+        Some(crate::state::CompletionTrigger::History)
+    );
+    assert!(rt.find("composer-history-ghost").is_none());
+    press_key(&mut rt, Key::Escape, Mods::default());
+    assert!(!rt.state.completion.open);
+    assert!(rt.state.draft.text.is_empty());
+}
+
+#[test]
+fn history_ghost_renders_in_both_themes_and_hides_when_it_would_wrap() {
+    for dark in [true, false] {
+        let rt = autopredict_runtime(dark);
+        let ghost = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("composer-history-ghost"))
+            .expect("ghost in theme");
+        let field = rt
+            .elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some("composer"))
+            .expect("composer field");
+        assert!(ghost.inert);
+        assert!(ghost.rect[0] == field.rect[0] && ghost.rect[1] == field.rect[1]);
+        assert!((ghost.rect[2] - field.rect[2]).abs() <= 0.5);
+    }
+
+    // Attachments outside the text field do not block the plain-text ghost.
+    let mut state = State::demo_scene("autopredict-history");
+    state.add_pasted_image(include_bytes!("../../../fixtures/demo-cat.png").to_vec());
+    assert!(!state.attachments.is_empty());
+    let mut rt = runtime(state, true);
+    click(&mut rt, "composer");
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(rt.find("composer-history-ghost").is_some());
+
+    // A long suffix that wraps in a narrow window is neither painted nor accepted.
+    let mut state = State::demo_scene("autopredict-history");
+    state.appearance = Some(false);
+    let suffix = " very long continuation ".repeat(40);
+    state
+        .timeline
+        .add_user_message(&format!("Explain the a{suffix}"), None);
+    let mut rt = runtime_with_size(state, false, (420.0, 560.0));
+    click(&mut rt, "composer");
+    for _ in 0..4 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(rt.state.draft.text, "Explain the a");
+    assert!(rt.find("composer-history-ghost").is_none());
+    press_key(&mut rt, Key::Tab, Mods::default());
+    assert_eq!(rt.state.draft.text, "Explain the a");
 }
 
 #[test]

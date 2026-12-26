@@ -2803,6 +2803,10 @@ pub struct State {
     /// Streaming assistant replies reveal buffered text one source line at a time.
     stream_reveal: HashMap<String, StreamRevealState>,
     pub draft: TextEdit,
+    /// Laid-out composer text field size `[width, height]` in points for the inline history ghost.
+    pub(crate) composer_field_size: [f32; 2],
+    /// Draft content revision where an accepted history ghost stays suppressed until the draft changes.
+    history_ghost_dismissed_rev: Option<u64>,
     /// Composer autocomplete popover (`/` commands, `@` references, history).
     pub completion: ComposerCompletion,
     command_catalog: Option<CommandsCatalogResult>,
@@ -3919,6 +3923,8 @@ impl State {
             tool_action_preview: None,
             stream_reveal: HashMap::new(),
             draft: TextEdit::new(""),
+            composer_field_size: [0.0, 0.0],
+            history_ghost_dismissed_rev: None,
             completion: ComposerCompletion::default(),
             command_catalog: None,
             command_catalog_supported: None,
@@ -7216,6 +7222,63 @@ impl State {
             "Composer autopredict: {}.",
             if enabled { "On" } else { "Off" }
         ));
+    }
+
+    /// Record the composer text field's laid-out size for inline ghost layout.
+    pub(crate) fn set_composer_field_size(&mut self, size: [f32; 2]) -> bool {
+        let size = [
+            if size[0].is_finite() {
+                size[0].max(0.0)
+            } else {
+                0.0
+            },
+            if size[1].is_finite() {
+                size[1].max(0.0)
+            } else {
+                0.0
+            },
+        ];
+        if (self.composer_field_size[0] - size[0]).abs() <= 0.5
+            && (self.composer_field_size[1] - size[1]).abs() <= 0.5
+        {
+            return false;
+        }
+        self.composer_field_size = size;
+        true
+    }
+
+    /// The inline prompt-history ghost suffix that is painted and can be accepted right now.
+    pub fn composer_history_ghost(&self) -> Option<String> {
+        if !self.composer_autopredict
+            || self.history_ghost_dismissed_rev == Some(self.draft.content_revision())
+            || !(self.phase == Phase::Ready || self.demo)
+            || self.loading_history
+            || self.completion.open
+            || !self.draft.focused
+            || self.draft.is_composing()
+            || self.draft.anchor != self.draft.focus
+            || self.draft.focus != self.draft.text.len()
+        {
+            return None;
+        }
+        let [width, height] = self.composer_field_size;
+        let suffix = crate::history_ghost::suggest_from_history(
+            &self.draft.text,
+            &self.prompt_history_entries(),
+        )?;
+        crate::history_ghost::ghost_fits_on_caret_line(&self.draft.text, &suffix, width, height)
+            .then_some(suffix)
+    }
+
+    /// Accept `suffix` when it is the currently painted history ghost: append it at the end of
+    /// the draft as one undo step and hide the ghost until the draft changes again.
+    pub fn accept_composer_history_ghost(&mut self, suffix: &str) -> bool {
+        if self.composer_history_ghost().as_deref() != Some(suffix) {
+            return false;
+        }
+        self.draft.insert(suffix);
+        self.history_ghost_dismissed_rev = Some(self.draft.content_revision());
+        true
     }
 
     pub fn set_chat_width(&mut self, width: ChatWidth) {
@@ -25722,6 +25785,16 @@ impl State {
                 state.timeline = demo_timeline();
                 state.draft = TextEdit::new("Explain the approval bridge");
             }
+            "autopredict-history" => {
+                state.selected = Some("demo-rust".to_owned());
+                state.title = "Autopredict history demo".to_owned();
+                state.timeline = demo_timeline();
+                state.runtime_session = Some("demo-runtime".to_owned());
+                state.draft = TextEdit::new("Explain the a");
+                // The fixture frames the 1240x800 headless render with the composer focused.
+                state.draft.focused = true;
+                state.composer_field_size = [798.0, 44.0];
+            }
             // "demo" and any unknown scene name.
             _ => {
                 state.selected = Some("demo-rust".to_owned());
@@ -37532,6 +37605,127 @@ mod tests {
             RightSidebarTab::Agent
         ));
     }
+    #[test]
+    fn history_ghost_matches_history_and_respects_state_gates() {
+        let mut state = State::demo_scene("autopredict-history");
+        assert_eq!(
+            state.composer_history_ghost().as_deref(),
+            Some("pproval bridge")
+        );
+        assert_eq!(state.draft.text, "Explain the a");
+
+        state.draft.set_selection(0, 5);
+        assert_eq!(state.composer_history_ghost(), None);
+        state.draft.set_caret(state.draft.text.len());
+        assert_eq!(
+            state.composer_history_ghost().as_deref(),
+            Some("pproval bridge")
+        );
+
+        state.draft.focused = false;
+        assert_eq!(state.composer_history_ghost(), None);
+        state.draft.focused = true;
+
+        state.loading_history = true;
+        assert_eq!(state.composer_history_ghost(), None);
+        state.loading_history = false;
+
+        state.demo = false;
+        state.phase = Phase::Connecting;
+        assert_eq!(state.composer_history_ghost(), None);
+        state.phase = Phase::Ready;
+        assert_eq!(
+            state.composer_history_ghost().as_deref(),
+            Some("pproval bridge")
+        );
+
+        state.completion.open = true;
+        state.completion.trigger = Some(CompletionTrigger::Slash);
+        assert_eq!(state.composer_history_ghost(), None);
+        state.completion = ComposerCompletion::default();
+
+        state.set_composer_autopredict(false);
+        assert_eq!(state.composer_history_ghost(), None);
+        state.set_composer_autopredict(true);
+        assert_eq!(
+            state.composer_history_ghost().as_deref(),
+            Some("pproval bridge")
+        );
+
+        state
+            .draft
+            .ime(&rune::Ime::Preedit("x".to_owned(), None, Vec::new()));
+        assert!(state.draft.is_composing());
+        assert_eq!(state.composer_history_ghost(), None);
+        state.draft.cancel_composition();
+        assert_eq!(
+            state.composer_history_ghost().as_deref(),
+            Some("pproval bridge")
+        );
+
+        state.composer_field_size = [0.0, 0.0];
+        assert_eq!(state.composer_history_ghost(), None);
+        state.composer_field_size = [120.0, 44.0];
+        assert_eq!(state.composer_history_ghost(), None);
+        state.composer_field_size = [798.0, 44.0];
+        assert_eq!(
+            state.composer_history_ghost().as_deref(),
+            Some("pproval bridge")
+        );
+
+        // Only the exact painted suffix can be accepted; a wrong suffix leaves the draft alone.
+        assert!(!state.accept_composer_history_ghost("wrong"));
+        assert!(!state.accept_composer_history_ghost("pproval"));
+        assert_eq!(state.draft.text, "Explain the a");
+
+        // After acceptance the ghost stays hidden even when an older entry extends the text,
+        // so a second Tab falls through instead of accepting again; one undo reverts the suffix.
+        state.prompt_history = vec![
+            "Explain the approval bridge".to_owned(),
+            "Explain the approval bridge and more".to_owned(),
+        ];
+        assert_eq!(
+            state.composer_history_ghost().as_deref(),
+            Some("pproval bridge")
+        );
+        assert!(state.accept_composer_history_ghost("pproval bridge"));
+        assert_eq!(state.draft.text, "Explain the approval bridge");
+        assert_eq!(state.composer_history_ghost(), None);
+        state.draft.undo();
+        assert_eq!(state.draft.text, "Explain the a");
+        assert_eq!(
+            state.composer_history_ghost().as_deref(),
+            Some("pproval bridge")
+        );
+    }
+
+    #[test]
+    fn history_ghost_disappears_on_prompt_history_rollback_without_key() {
+        let mut state = State::demo_scene("autopredict-history");
+        let entry = "Explain the approval bridge";
+        state.ensure_prompt_history_owner();
+        state.prompt_history = vec![entry.to_owned()];
+        let owner = state.prompt_history_owner.clone();
+        let generation = state.prompt_history_cache_gen;
+        state.prompt_history_pending_adds = vec![entry.to_owned()];
+        assert_eq!(
+            state.composer_history_ghost().as_deref(),
+            Some("pproval bridge")
+        );
+        assert!(state.apply_prompt_history_add_result(
+            generation,
+            &owner,
+            entry,
+            Ok(PromptHistoryAddResult {
+                ok: true,
+                remembered: false,
+            })
+        ));
+        assert_eq!(state.composer_history_ghost(), None);
+        assert_eq!(state.prompt_history, Vec::<String>::new());
+        assert_eq!(state.prompt_history_pending_adds, Vec::<String>::new());
+    }
+
     #[test]
     fn composer_autopredict_preference_applies_persists_and_gates_history_refresh() {
         let mut state = State::demo_scene("empty");

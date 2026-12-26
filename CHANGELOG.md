@@ -11,6 +11,19 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Composer prompt-history ghost completion: while **Composer autopredict** is On, typing a
+  prefix of the last line of a clean history entry paints the remaining suffix as a dimmed ghost
+  after the caret via a mirrored invisible-draft layout, so wrapping and baselines match the
+  field; it stays hidden and inactive when the suffix would wrap or scroll, the selection is not
+  collapsed at the document end, the field is unfocused or IME-composing, a completion/history
+  popup is open, autopredict is off, or the matching entry is rolled back. Plain `Tab`, `Right`
+  and `End` accept only the painted suffix as one undo step without sending, keep focus and hide
+  the ghost immediately (a second `Tab` moves focus normally); modified keys, `Enter`, `Up` and
+  `Esc` are unchanged, and the overlay is inert/accessibility-hidden with the stable
+  `composer-history-ghost` key. Pure matching, state/undo/rollback/layout-gate, and headless
+  tests cover newest/multiline/Unicode/blank matching, all three accept keys, modifiers, second
+  Tab, selection/IME/popup/focus/preference, undo, light/dark themes, attachments and narrow
+  wrapping; the `autopredict-history` demo scene renders it.
 - **Composer autopredict** preference (default On) in Settings → Preferences → General: On/Off
   toggle with `settings-composer-autopredict-on/off`, accessible state and settings search keywords
   (`autopredict`, `ghost`, `suggestion`, `composer`, `history`). Old preference files default it to
