@@ -86,6 +86,11 @@ GitHub and shown inside the app are extracted from the matching version section.
 - A background profile that the supervisor reconnects without a notice now gets its current connection
   instance when you switch to it, and its stale "Connection lost" note is cleared once it is ready.
 
+### Changed
+
+- The Usage & billing summary cards are capped at 340 px. A card that wraps alone keeps that width instead of
+  stretching across the row, and cards do not keep growing in very wide windows. Cards on one line keep equal heights.
+
 ### Fixed
 
 - Long raw keys in the Operations and Billing & usage lists no longer run into their values; the key

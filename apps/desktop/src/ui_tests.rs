@@ -8595,11 +8595,73 @@ fn usage_billing_summary_cards_fill_row_with_equal_heights() {
                 3,
                 "wide layout should keep all cards on one line"
             );
-            let right = cards.iter().map(|c| c[0] + c[2]).fold(f32::MIN, f32::max);
+            // Three capped cards fill a row narrower than 3 * cap; wider rows keep the cap instead
+            // of stretching each card past it.
+            let cap = 340.0_f32;
+            let gaps = 2.0 * 8.0;
+            if row[2] <= 3.0 * cap + gaps {
+                let right = cards.iter().map(|c| c[0] + c[2]).fold(f32::MIN, f32::max);
+                assert!(
+                    (row[0] + row[2] - right).abs() < 2.0,
+                    "{width}: narrow wide layout should fill the row: right={right} row_right={}",
+                    row[0] + row[2]
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn billing_summary_cards_stay_capped_and_no_card_fills_a_wrapped_row() {
+    fn rect(rt: &Runtime<State>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("missing element `{key}`"))
+            .rect
+    }
+
+    const CAP: f32 = 340.0;
+    const KEYS: [&str; 3] = [
+        "usage-billing-card-tokens",
+        "usage-billing-card-cost",
+        "usage-billing-card-plan",
+    ];
+    for width in [1920.0_f32, 1024.0, 900.0] {
+        let mut state = State::demo_scene("empty");
+        state.settings_open = true;
+        state.set_settings_section(crate::state::SettingsSection::Billing);
+        state.refresh_billing_page();
+        let rt = runtime_with_size(state, true, (width, 2400.0));
+        let row = rect(&rt, "usage-billing-cards");
+        let cards: Vec<[f32; 4]> = KEYS.iter().map(|key| rect(&rt, key)).collect();
+        for (index, card) in cards.iter().enumerate() {
             assert!(
-                (row[0] + row[2] - right).abs() < 2.0,
-                "wide layout should fill the row width: right={right} row_right={}",
-                row[0] + row[2]
+                card[2] <= CAP + 1.0,
+                "{width}: card {index} exceeds the {CAP} px cap: {card:?}"
+            );
+        }
+        // A card alone on its line must not stretch to the full row (the 1024 px case).
+        let line_of_last: Vec<&[f32; 4]> = cards
+            .iter()
+            .filter(|card| (card[1] - cards[2][1]).abs() < 1.0)
+            .collect();
+        if line_of_last.len() == 1 {
+            assert!(
+                cards[2][2] < row[2] - 1.0,
+                "{width}: a lone wrapped card fills the row: card={:?} row={row:?}",
+                cards[2]
+            );
+        }
+        // Cards that share a line have equal heights, wherever they wrap.
+        let lines: Vec<&[f32; 4]> = cards
+            .iter()
+            .filter(|card| (card[1] - cards[0][1]).abs() < 1.0)
+            .collect();
+        for card in &lines {
+            assert!(
+                (card[3] - lines[0][3]).abs() < 1.0,
+                "{width}: first-line cards differ in height: {lines:?}"
             );
         }
     }

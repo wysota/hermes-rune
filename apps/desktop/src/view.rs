@@ -17555,11 +17555,15 @@ fn usage_billing_row(key: &str, label: &str, value: Option<&str>, p: &Palette) -
         )
 }
 
+/// Widest a summary card may grow. A card that wraps alone keeps this width instead of filling the row.
+const USAGE_BILLING_CARD_MAX_W: f32 = 340.0;
+
 fn usage_billing_card(key: &str, title: &str, rows: Vec<El>, p: &Palette) -> El {
     let mut card = col()
         .key(key)
         .grow(1.0)
         .min_w(200.0)
+        .max_w(USAGE_BILLING_CARD_MAX_W)
         .gap(5.0)
         .px(10.0)
         .py(9.0)
