@@ -842,6 +842,29 @@ fn sanitize_palette_recent(raw: BTreeMap<String, Vec<String>>) -> BTreeMap<Strin
     out
 }
 
+/// Brings a saved background workspace in line with the registry. The supervisor can reconnect a
+/// background entry without sending a notice, so the saved instance and the "Connection lost" note
+/// would otherwise stay stale until the next notice. Returns true when the saved instance changed.
+fn reconcile_workspace_connection(
+    workspace: &mut ProfileWorkspace,
+    registry: Option<(u64, hermes_protocol::ConnectionStatus)>,
+) -> bool {
+    let Some((instance, status)) = registry else {
+        return false;
+    };
+    let changed = workspace.connection_instance != Some(instance);
+    workspace.connection_instance = Some(instance);
+    if matches!(status, hermes_protocol::ConnectionStatus::Ready)
+        && workspace
+            .note
+            .as_deref()
+            .is_some_and(|note| note.starts_with("Connection lost"))
+    {
+        workspace.note = None;
+    }
+    changed
+}
+
 fn sanitize_pinned_sessions(raw: BTreeMap<String, Vec<String>>) -> BTreeMap<String, Vec<String>> {
     let mut out = BTreeMap::new();
     for (profile, ids) in raw {
@@ -4308,6 +4331,12 @@ impl State {
         self.error = None;
         self.note = Some(format!("Switched to {}", self.profile_label()));
         if let Some(mut saved) = self.profile_workspaces.remove(name) {
+            let registry = saved
+                .connection_key
+                .as_deref()
+                .and_then(|key| self.connections.info(key))
+                .map(|info| (info.instance, info.status));
+            reconcile_workspace_connection(&mut saved, registry);
             self.swap_profile_workspace(&mut saved);
             self.connection_instance = saved.connection_instance;
             self.settle_interrupted_file_loads_on_restore();
@@ -39950,5 +39979,59 @@ mod archived_preview_restore_tests {
         assert!(state.archived_preview.is_some());
         state.apply_archived_restore_outcome("demo-old", Ok(()));
         assert!(state.archived_preview.is_none());
+    }
+}
+
+#[cfg(test)]
+mod background_reconnect_status_tests {
+    use super::*;
+    use hermes_protocol::ConnectionStatus;
+
+    #[test]
+    fn background_workspace_follows_a_silent_reconnect() {
+        let mut workspace = ProfileWorkspace {
+            connection_instance: Some(7),
+            note: Some("Connection lost: gateway restarted".to_owned()),
+            ..ProfileWorkspace::default()
+        };
+        assert!(reconcile_workspace_connection(
+            &mut workspace,
+            Some((8, ConnectionStatus::Ready))
+        ));
+        assert_eq!(workspace.connection_instance, Some(8));
+        assert_eq!(
+            workspace.note, None,
+            "a reconnected background profile drops the stale loss note"
+        );
+    }
+
+    #[test]
+    fn background_workspace_keeps_its_note_while_still_down() {
+        let mut workspace = ProfileWorkspace {
+            connection_instance: Some(7),
+            note: Some("Connection lost: gateway restarted".to_owned()),
+            ..ProfileWorkspace::default()
+        };
+        assert!(reconcile_workspace_connection(
+            &mut workspace,
+            Some((8, ConnectionStatus::Connecting))
+        ));
+        assert_eq!(workspace.connection_instance, Some(8));
+        assert!(
+            workspace.note.is_some(),
+            "the note stays while the connection is not ready"
+        );
+    }
+
+    #[test]
+    fn background_workspace_without_registry_entry_is_unchanged() {
+        let mut workspace = ProfileWorkspace {
+            connection_instance: Some(7),
+            note: Some("Connection lost: x".to_owned()),
+            ..ProfileWorkspace::default()
+        };
+        assert!(!reconcile_workspace_connection(&mut workspace, None));
+        assert_eq!(workspace.connection_instance, Some(7));
+        assert!(workspace.note.is_some());
     }
 }

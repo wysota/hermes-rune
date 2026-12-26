@@ -36,6 +36,11 @@ GitHub and shown inside the app are extracted from the matching version section.
   hides it. Tool calls and images are not shown in the preview.
 ### Fixed
 
+- A background profile that the supervisor reconnects without a notice now gets its current connection
+  instance when you switch to it, and its stale "Connection lost" note is cleared once it is ready.
+
+### Fixed
+
 - Agent configuration sidebar now scrolls the active section tab (including Skills, Toolsets and
   MCP servers) fully into view on open and when switching sections, with scroll margin and bottom
   padding so the last row has breathing room and the CAPABILITIES heading stays visible. The
