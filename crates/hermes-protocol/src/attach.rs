@@ -177,13 +177,15 @@ impl std::fmt::Debug for GatewayTarget {
     }
 }
 
-/// Remove the query string from a URL for logs and UI. Both tokens and attach tickets live there
-/// or in the protocols header, so neither is ever displayed.
+/// Remove the query string, fragment and user info from a URL for logs and UI. Tokens and attach
+/// tickets live in the query or the protocols header, and passwords in user info; none is shown.
 pub fn redact_url(raw: &str) -> String {
     match Url::parse(raw) {
         Ok(mut parsed) => {
             parsed.set_query(None);
             parsed.set_fragment(None);
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
             parsed.to_string()
         }
         Err(_) => "<invalid url>".to_owned(),

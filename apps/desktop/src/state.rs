@@ -7096,7 +7096,27 @@ impl State {
             return false;
         }
         self.right_sidebar_width = next;
+        self.resize_terminal_tabs();
         true
+    }
+
+    /// Columns of every host terminal follow the sidebar width (HER-306).
+    fn resize_terminal_tabs(&mut self) {
+        let cols = crate::terminal_panel::cols_for_width(self.right_sidebar_width);
+        let handle = self.handle.clone();
+        let ids: Vec<u64> = self
+            .right_sidebar_tabs
+            .iter()
+            .filter_map(|tab| match tab {
+                RightSidebarTab::Terminal { id } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        for id in ids {
+            let _ =
+                self.terminal
+                    .resize(id, cols, crate::terminal_panel::OPEN_ROWS, handle.as_ref());
+        }
     }
 
     pub fn toggle_right_sidebar(&mut self) {
@@ -7810,8 +7830,9 @@ impl State {
         true
     }
 
-    /// Opens a host terminal tab for the active connection and starts it (HER-304). Nothing opens
-    /// without an active connection. Starting needs the gateway; LocalAttach reports unsupported.
+    /// Opens a host terminal tab for the active connection. It waits in the confirmation step
+    /// (host, profile, directory) and starts only after [`Self::confirm_terminal`]. Nothing opens
+    /// without an active connection.
     pub fn open_terminal_tab(&mut self) {
         let Some(connection) = self.active_connection_key() else {
             return;
@@ -7822,11 +7843,36 @@ impl State {
             profile: self.profile.clone(),
         };
         let id = self.terminal.open(route, binding, None);
+        let cols = crate::terminal_panel::cols_for_width(self.right_sidebar_width);
+        let _ = self
+            .terminal
+            .resize(id, cols, crate::terminal_panel::OPEN_ROWS, None);
+        self.terminal
+            .set_host_label(id, crate::terminal_panel::host_label(&self.endpoint));
         self.right_sidebar_tabs
             .push(RightSidebarTab::Terminal { id });
         self.right_sidebar_active = self.right_sidebar_tabs.len() - 1;
+    }
+
+    /// The user confirmed host, profile and directory: start the session.
+    pub fn confirm_terminal(&mut self, id: u64) {
         let handle = self.handle.clone();
         let _ = self.terminal.confirm(id, handle.as_ref());
+    }
+
+    /// The user declined the confirmation: the tab leaves the sidebar and nothing was sent.
+    pub fn cancel_terminal(&mut self, id: u64) {
+        if let Some(index) = self.right_sidebar_tabs.iter().position(
+            |tab| matches!(tab, RightSidebarTab::Terminal { id: tab_id } if *tab_id == id),
+        ) {
+            self.close_terminal_sidebar_tab(index, id);
+        }
+    }
+
+    /// Stop button: close the session on the server. The tab stays until it ends.
+    pub fn stop_terminal(&mut self, id: u64) {
+        let handle = self.handle.clone();
+        let _ = self.terminal.close(id, handle.as_ref());
     }
 
     /// Gives keyboard input to an open terminal tab (called when its screen is pressed).

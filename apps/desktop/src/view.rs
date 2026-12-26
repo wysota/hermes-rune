@@ -24302,6 +24302,9 @@ fn right_sidebar_terminal_view(state: &State, id: u64, p: &Palette) -> El {
                 .color(p.text_muted),
         );
     };
+    if matches!(tab.phase(), TabPhase::Confirm) {
+        return terminal_confirm_view(state, id, tab, p);
+    }
     let mut screen = col()
         .key(format!("terminal-screen-{id}"))
         .gap(0.0)
@@ -24343,6 +24346,15 @@ fn right_sidebar_terminal_view(state: &State, id: u64, p: &Palette) -> El {
     }
     if matches!(
         tab.phase(),
+        TabPhase::Open | TabPhase::Starting | TabPhase::Reconnecting { .. }
+    ) {
+        footer = footer.child(
+            mini_action_button(&format!("terminal-stop-{id}"), "Stop", p)
+                .on_press(move |s: &mut State| s.stop_terminal(id)),
+        );
+    }
+    if matches!(
+        tab.phase(),
         TabPhase::TakenOver | TabPhase::NeedsSignIn | TabPhase::Stopped(_) | TabPhase::Failed(_)
     ) {
         footer = footer.child(
@@ -24351,4 +24363,56 @@ fn right_sidebar_terminal_view(state: &State, id: u64, p: &Palette) -> El {
         );
     }
     col().key("terminal-panel").child(screen).child(footer)
+}
+
+/// Confirmation step before a host terminal starts: names the host, profile and directory, and
+/// sends nothing until the user presses Start.
+fn terminal_confirm_view(
+    state: &State,
+    id: u64,
+    tab: &crate::terminal_tabs::Tab,
+    p: &Palette,
+) -> El {
+    let host = state
+        .terminal
+        .host_label(id)
+        .unwrap_or("gateway")
+        .to_owned();
+    col()
+        .key(format!("terminal-confirm-{id}"))
+        .gap(6.0)
+        .px(10.0)
+        .py(8.0)
+        .child(
+            text("Start a host terminal?")
+                .font(BODY_STRONG)
+                .color(p.text),
+        )
+        .child(
+            text(format!("Host: {host}"))
+                .font(SMALL)
+                .color(p.text_muted),
+        )
+        .child(
+            text(format!("Profile: {}", tab.binding().profile))
+                .font(SMALL)
+                .color(p.text_muted),
+        )
+        .child(
+            text("Directory: the gateway's default for this profile")
+                .font(SMALL)
+                .color(p.text_muted),
+        )
+        .child(
+            row()
+                .gap(6.0)
+                .child(
+                    mini_action_button(&format!("terminal-confirm-start-{id}"), "Start", p)
+                        .on_press(move |s: &mut State| s.confirm_terminal(id)),
+                )
+                .child(
+                    mini_action_button(&format!("terminal-confirm-cancel-{id}"), "Cancel", p)
+                        .on_press(move |s: &mut State| s.cancel_terminal(id)),
+                ),
+        )
 }

@@ -24,7 +24,35 @@ use crate::terminal_tabs::{Tab, TabEffect, TabError, TerminalBinding, TerminalTa
 pub const OPEN_COLS: u16 = 80;
 pub const OPEN_ROWS: u16 = 24;
 
+/// Approximate advance of one monospace cell at the terminal font size, and the horizontal
+/// padding the screen adds. Columns follow the sidebar width with these numbers; the height is
+/// not tracked yet, so rows stay at `OPEN_ROWS`.
+const CELL_WIDTH_PX: f32 = 7.5;
+const SCREEN_PADDING_PX: f32 = 16.0;
+
+/// Columns that fit a sidebar of `width` points, kept within a usable range.
+pub fn cols_for_width(width: f32) -> u16 {
+    if !width.is_finite() {
+        return OPEN_COLS;
+    }
+    ((width - SCREEN_PADDING_PX) / CELL_WIDTH_PX)
+        .floor()
+        .clamp(20.0, 400.0) as u16
+}
+
+/// What the confirmation card names as the host: the gateway URL without its query or
+/// credentials, or a fixed label for the modes that have no URL.
+pub fn host_label(endpoint: &hermes_protocol::Endpoint) -> String {
+    use hermes_protocol::Endpoint;
+    match endpoint {
+        Endpoint::LocalAttach { .. } => "local gateway (attach)".to_owned(),
+        Endpoint::Remote { url, .. } => hermes_protocol::redact_url(url),
+        Endpoint::RemoteSignIn { .. } => "remote gateway (signed in)".to_owned(),
+    }
+}
+
 struct Runtime {
+    host: String,
     route: Option<ConnectionRoute>,
     session: Option<HostTerminalSession>,
     emulator: Emulator,
@@ -71,12 +99,43 @@ impl TerminalPanel {
         self.runtimes.insert(
             id,
             Runtime {
+                host: String::new(),
                 route,
                 session: None,
                 emulator: Emulator::new(usize::from(OPEN_COLS), usize::from(OPEN_ROWS)),
             },
         );
         id
+    }
+
+    /// Host name shown on the confirmation card for tab `id`.
+    pub fn set_host_label(&mut self, id: u64, label: String) {
+        if let Some(runtime) = self.runtimes.get_mut(&id) {
+            runtime.host = label;
+        }
+    }
+
+    pub fn host_label(&self, id: u64) -> Option<&str> {
+        self.runtimes.get(&id).map(|runtime| runtime.host.as_str())
+    }
+
+    /// New size for tab `id`. The emulator follows at once; the socket follows when it is open,
+    /// and a tab that has not started yet dials with the new size.
+    pub fn resize(
+        &mut self,
+        id: u64,
+        cols: u16,
+        rows: u16,
+        handle: Option<&AppHandle<State>>,
+    ) -> Result<(), TabError> {
+        let effects = self.tabs.resize(id, cols, rows)?;
+        if let Some(runtime) = self.runtimes.get_mut(&id) {
+            runtime
+                .emulator
+                .resize(usize::from(cols), usize::from(rows));
+        }
+        self.apply(effects, handle);
+        Ok(())
     }
 
     /// The user confirmed the start: dial a new session.
@@ -882,5 +941,61 @@ mod tests {
             runs[0].iter().any(|run| run.attr.reverse),
             "cursor visible at the edge"
         );
+    }
+
+    #[test]
+    fn columns_follow_the_sidebar_width_within_a_usable_range() {
+        assert_eq!(cols_for_width(f32::NAN), OPEN_COLS);
+        assert_eq!(cols_for_width(0.0), 20, "clamped to the minimum");
+        assert_eq!(cols_for_width(616.0), 80, "600 points of text plus padding");
+        assert_eq!(cols_for_width(100_000.0), 400, "clamped to the maximum");
+    }
+
+    #[test]
+    fn a_resize_before_start_updates_the_emulator_and_the_tab_size() {
+        let mut panel = TerminalPanel::default();
+        let id = panel.open(
+            None,
+            TerminalBinding {
+                connection: "remote-a".to_owned(),
+                profile: "default".to_owned(),
+            },
+            None,
+        );
+        panel.resize(id, 120, 30, None).expect("resize");
+        assert_eq!(panel.emulator(id).unwrap().size(), (120, 30));
+        assert_eq!(panel.tab(id).unwrap().size(), (120, 30));
+    }
+
+    #[test]
+    fn a_host_label_never_contains_the_query_or_credentials() {
+        let endpoint = hermes_protocol::Endpoint::Remote {
+            url: "https://user:secret@gw.example/app?token=abc".to_owned(),
+            token: None,
+            headers: Default::default(),
+        };
+        let label = host_label(&endpoint);
+        assert!(!label.contains("secret"), "{label}");
+        assert!(!label.contains("abc"), "{label}");
+    }
+
+    #[test]
+    fn a_new_tab_waits_in_confirm_until_the_user_starts_it() {
+        let mut panel = TerminalPanel::default();
+        let id = panel.open(
+            None,
+            TerminalBinding {
+                connection: "remote-a".to_owned(),
+                profile: "default".to_owned(),
+            },
+            None,
+        );
+        assert_eq!(panel.tab(id).unwrap().phase(), &TabPhase::Confirm);
+        assert!(
+            panel.runtimes.get(&id).unwrap().session.is_none(),
+            "nothing dialled yet"
+        );
+        panel.confirm(id, None).expect("confirm");
+        assert_eq!(panel.tab(id).unwrap().phase(), &TabPhase::Starting);
     }
 }
