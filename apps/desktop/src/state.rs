@@ -21568,43 +21568,65 @@ impl State {
                 {
                     return;
                 }
-                s.archived_sessions_loading = false;
-                s.archived_sessions_loading_more = false;
-                match result {
-                    Ok(page) => {
-                        let mut rows: Vec<SessionRow> = page
-                            .sessions
-                            .into_iter()
-                            .filter(SessionRow::is_archived_session)
-                            .collect();
-                        let total = page.total.max(rows.len() as i64);
-                        if append {
-                            for row in rows {
-                                if !s
-                                    .archived_sessions
-                                    .iter()
-                                    .any(|existing| existing.id == row.id)
-                                {
-                                    s.archived_sessions.push(row);
-                                }
-                            }
-                            s.archived_sessions_total = total.max(s.archived_sessions.len() as i64);
-                        } else {
-                            s.archived_sessions = std::mem::take(&mut rows);
-                            s.archived_sessions_total = total.max(s.archived_sessions.len() as i64);
-                        }
-                        s.archived_sessions_error = None;
-                    }
-                    Err(error) => {
-                        s.archived_sessions_error = Some(format!(
-                            "Could not list archived sessions: {}",
-                            friendly_error(&error)
-                        ));
-                    }
-                }
+                s.settle_archived_sessions(append, result);
                 tx.instant();
             });
         });
+    }
+
+    /// Applies one archived-session list page (or its error). Split out of the update closure so
+    /// the removal rule and error text are testable (HER-248).
+    fn settle_archived_sessions(
+        &mut self,
+        append: bool,
+        result: Result<PaginatedSessions, ProtocolError>,
+    ) {
+        self.archived_sessions_loading = false;
+        self.archived_sessions_loading_more = false;
+        match result {
+            Ok(page) => {
+                let mut rows: Vec<SessionRow> = page
+                    .sessions
+                    .into_iter()
+                    .filter(SessionRow::is_archived_session)
+                    .collect();
+                let total = page.total.max(rows.len() as i64);
+                if append {
+                    for row in rows {
+                        if !self
+                            .archived_sessions
+                            .iter()
+                            .any(|existing| existing.id == row.id)
+                        {
+                            self.archived_sessions.push(row);
+                        }
+                    }
+                    self.archived_sessions_total = total.max(self.archived_sessions.len() as i64);
+                } else {
+                    self.archived_sessions = std::mem::take(&mut rows);
+                    self.archived_sessions_total = total.max(self.archived_sessions.len() as i64);
+                }
+                self.archived_sessions_error = None;
+                // The archive no longer lists the open preview's session (deleted or restored
+                // elsewhere): close the preview so no hidden or empty panel stays behind (HER-248).
+                if !append
+                    && self.archived_preview.as_ref().is_some_and(|preview| {
+                        !self
+                            .archived_sessions
+                            .iter()
+                            .any(|row| row.id == preview.id)
+                    })
+                {
+                    self.close_archived_preview();
+                }
+            }
+            Err(error) => {
+                self.archived_sessions_error = Some(format!(
+                    "Could not list archived sessions: {}",
+                    friendly_error(&error)
+                ));
+            }
+        }
     }
 
     /// Ask for confirmation before restoring an archived session to the active chat list.
@@ -52041,5 +52063,140 @@ mod operations_starmap_tests {
         );
         state.select_operations_module(OperationalModule::Logs);
         assert_eq!(state.operations_starmap_selected, None);
+    }
+}
+
+#[cfg(test)]
+mod archived_preview_error_tests {
+    use super::*;
+
+    /// Opens a loading preview the way `open_archived_preview` does, and returns its seq.
+    fn open_loading_preview(state: &mut State, id: &str) -> u64 {
+        state.archived_preview_seq = state.archived_preview_seq.wrapping_add(1);
+        state.archived_preview = Some(ArchivedPreview {
+            id: id.to_owned(),
+            loading: true,
+            error: None,
+            messages: Vec::new(),
+            has_more: false,
+            next_cursor: None,
+            loading_older: false,
+            older_error: None,
+        });
+        state.archived_preview_seq
+    }
+
+    #[test]
+    fn archived_preview_404_and_network_errors_show_a_message_and_keep_the_active_session() {
+        let mut state = State::demo_scene("demo");
+        let selected = state.selected.clone();
+        let draft = state.draft.text.clone();
+        for error in [
+            ProtocolError::Rejected("Gateway refused the request (HTTP 404): not found".to_owned()),
+            ProtocolError::Transport(
+                "Could not reach gateway 127.0.0.1: connection refused".to_owned(),
+            ),
+        ] {
+            let seq = open_loading_preview(&mut state, "archived-1");
+            let generation = state.connect_gen;
+            state.settle_archived_preview(seq, "archived-1", generation, Err(error));
+            let preview = state
+                .archived_preview
+                .clone()
+                .expect("the preview stays open with its message");
+            assert!(!preview.loading);
+            assert!(preview.messages.is_empty());
+            let message = preview.error.expect("the failure is shown");
+            assert!(
+                message.starts_with("Could not open this archived session:"),
+                "{message}"
+            );
+            assert_eq!(state.selected, selected, "the active session is unchanged");
+            assert_eq!(state.draft.text, draft, "the draft is unchanged");
+        }
+    }
+
+    #[test]
+    fn archived_preview_ignores_a_result_for_another_session_or_a_closed_preview() {
+        let mut state = State::demo_scene("demo");
+        let seq = open_loading_preview(&mut state, "archived-1");
+        let generation = state.connect_gen;
+        state.settle_archived_preview(
+            seq,
+            "archived-2",
+            generation,
+            Err(ProtocolError::Rejected(
+                "Gateway refused the request (HTTP 404)".to_owned(),
+            )),
+        );
+        let preview = state.archived_preview.clone().expect("preview open");
+        assert!(preview.loading, "a result for another session is dropped");
+        assert!(preview.error.is_none());
+
+        state.close_archived_preview();
+        state.settle_archived_preview(
+            seq,
+            "archived-1",
+            generation,
+            Err(ProtocolError::Transport("late".to_owned())),
+        );
+        assert!(
+            state.archived_preview.is_none(),
+            "a late result never reopens a closed preview"
+        );
+    }
+
+    #[test]
+    fn archived_preview_closes_when_its_session_leaves_the_archive() {
+        let mut state = State::demo_scene("demo");
+        let first = demo_archived_sessions()
+            .into_iter()
+            .next()
+            .expect("the demo archive has a session");
+        let mut second = first.clone();
+        second.id = format!("{}-second", first.id);
+        let rows = vec![first, second];
+        let deleted = rows[0].id.clone();
+        state.archived_sessions = rows.clone();
+        open_loading_preview(&mut state, &deleted);
+        state.archived_preview.as_mut().unwrap().loading = false;
+        state.archived_preview.as_mut().unwrap().messages =
+            vec![("user".to_owned(), "still open".to_owned())];
+
+        // The refreshed archive no longer lists that session.
+        let page = PaginatedSessions {
+            sessions: rows[1..].to_vec(),
+            total: (rows.len() - 1) as i64,
+            ..PaginatedSessions::default()
+        };
+        state.settle_archived_sessions(false, Ok(page));
+        assert!(
+            state.archived_preview.is_none(),
+            "no hidden preview for a removed session"
+        );
+        assert_eq!(state.archived_sessions.len(), rows.len() - 1);
+        assert!(state.archived_sessions_error.is_none());
+    }
+
+    #[test]
+    fn archived_preview_removal_of_the_last_session_leaves_the_empty_message_and_no_preview() {
+        let mut state = State::demo_scene("demo");
+        let rows = demo_archived_sessions();
+        let only = vec![rows[0].clone()];
+        state.archived_sessions = only.clone();
+        open_loading_preview(&mut state, &only[0].id);
+        state.settle_archived_sessions(
+            false,
+            Ok(PaginatedSessions {
+                sessions: Vec::new(),
+                total: 0,
+                ..PaginatedSessions::default()
+            }),
+        );
+        assert!(state.archived_preview.is_none());
+        assert!(
+            state.archived_sessions.is_empty(),
+            "the list shows its empty message"
+        );
     }
 }
