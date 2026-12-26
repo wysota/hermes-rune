@@ -10194,3 +10194,41 @@ fn operations_card_content_stays_inside_right_and_bottom_edges() {
         }
     }
 }
+
+#[test]
+fn chat_code_block_copy_puts_exact_code_on_clipboard() {
+    let state = State::demo_scene("demo");
+    let mut rt = runtime(state, true);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    rt.frame(1.0 / 60.0);
+
+    // The demo reply's rust fence, copied verbatim: no trailing newline, no fence markers.
+    let expected = "let target = resolve_target(&Endpoint::LocalAttach { hermes_bin: None })?;\nlet mut connection = GatewayClient::connect(target, ClientIdentity::default())?;";
+    let candidates: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|element| element.key)
+        .filter(|key| {
+            key.ends_with("-copy") && !key.starts_with("approval") && !key.starts_with("copy-entry")
+        })
+        .collect();
+    assert!(
+        !candidates.is_empty(),
+        "no chat code block copy button was rendered"
+    );
+
+    let mut copied = false;
+    for key in &candidates {
+        click(&mut rt, key);
+        if clipboard.text().as_deref().map(String::as_str) == Some(expected) {
+            copied = true;
+            break;
+        }
+    }
+    assert!(
+        copied,
+        "no copy button copied the fence exactly; candidates: {candidates:?}; clipboard: {:?}",
+        clipboard.text().as_deref()
+    );
+}

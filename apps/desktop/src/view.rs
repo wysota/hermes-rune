@@ -3807,6 +3807,7 @@ fn right_sidebar_diagram_view(index: usize, source: &str, sidebar_width: f32, p:
                     "mermaid",
                     source,
                     p,
+                    false,
                 ))
         }
     };
@@ -9872,6 +9873,7 @@ fn diagram_viewer_overlay(viewer: &DiagramViewer, p: &Palette, window_w: f32, wi
                 "mermaid",
                 &viewer.source,
                 p,
+                false,
             )),
     };
     let scrim = Color {
@@ -10667,7 +10669,7 @@ fn code_block(key: &str, lang: &str, code: &str, p: &Palette, streaming: bool) -
             }
         };
     }
-    code_block_view(key, &label, code, p)
+    code_block_view(key, &label, code, p, true)
 }
 
 fn mermaid_fallback(key: &str, code: &str, error: &str, p: &Palette) -> El {
@@ -10685,11 +10687,18 @@ fn mermaid_fallback(key: &str, code: &str, error: &str, p: &Palette) -> El {
             .font(SMALL)
             .color(p.danger),
         )
-        .child(code_block_view(&format!("{key}-code"), "mermaid", code, p))
+        .child(code_block_view(
+            &format!("{key}-code"),
+            "mermaid",
+            code,
+            p,
+            false,
+        ))
 }
 
-fn code_block_view(key: &str, label: &str, code: &str, p: &Palette) -> El {
+fn code_block_view(key: &str, label: &str, code: &str, p: &Palette, copy: bool) -> El {
     let syntax = highlight_code(label, code);
+    let copy_code = code.to_owned();
     let body: El = if syntax.is_empty() {
         text(code.to_owned())
             .w_full()
@@ -10714,8 +10723,8 @@ fn code_block_view(key: &str, label: &str, code: &str, p: &Palette) -> El {
         .clip_rounded(10.0)
         .fill(p.code_bg)
         .border(1.0, p.border_soft)
-        .child(
-            row()
+        .child({
+            let mut header = row()
                 .w_full()
                 .h(30.0)
                 .items_center()
@@ -10723,10 +10732,19 @@ fn code_block_view(key: &str, label: &str, code: &str, p: &Palette) -> El {
                 .fill(p.code_header)
                 .child(
                     text(label.to_lowercase())
+                        .grow(1.0)
+                        .min_w(0.0)
                         .font(CODE_LABEL)
                         .color(p.text_faint),
-                ),
-        )
+                );
+            if copy {
+                header = header.child(
+                    entry_action_button(format!("{key}-copy"), "Copy", p)
+                        .on_press(move |_: &mut State, tx: &mut rune::Tx| tx.copy(&copy_code)),
+                );
+            }
+            header
+        })
         .child(col().w_full().px(12.0).py(10.0).child(body))
 }
 

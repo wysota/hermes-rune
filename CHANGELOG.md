@@ -11,6 +11,8 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Chat code blocks have a Copy button in their header that copies the block's exact source,
+  including streamed blocks. Mermaid source fallbacks are unchanged.
 - Gateway group chat room controls and driver pending actions: Stop keeps one `cancel_id` per
   request, runs independently from an in-flight send, fences a send that may have published with a
   fresh `cancel_id` after settlement, holds unsent words, blocks Send until the fence settles, and
