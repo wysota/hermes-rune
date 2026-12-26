@@ -150,7 +150,7 @@ pub struct HostTerminalDial {
 }
 
 impl HostTerminalDial {
-    fn new(
+    pub fn new(
         url: String,
         ticket: &str,
         headers: BTreeMap<String, String>,

@@ -14,6 +14,7 @@ pub mod error;
 pub mod groups;
 pub mod hermes_config;
 pub mod host_terminal;
+pub mod host_terminal_session;
 pub mod markers;
 pub mod model;
 mod notice;
@@ -110,6 +111,10 @@ pub use hermes_config::{
 pub use host_terminal::{
     HOST_TERMINAL_PATH, HOST_TERMINAL_SOCKET, HostTerminalDial, HostTerminalError,
     HostTerminalOptions, host_terminal_dial, host_terminal_ws_url,
+};
+pub use host_terminal_session::{
+    HostTerminalSession, HostTerminalSessionError, TerminalBytes, TerminalClose, TerminalEvent,
+    TerminalMeta, TerminalState, classify_close,
 };
 pub use model::{
     AdmissionRef, AdmissionStatus, ApprovalJob, ApprovalRequest, AttachInfo, AttachedImageResult,

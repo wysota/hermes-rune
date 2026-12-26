@@ -11,6 +11,7 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- The protocol has a host terminal socket client (`WS /api/host-terminal`): metadata, replay, raw output bytes, input, resize, detach and an acknowledged close action. A close is reported as success only after `{closed: true}` and the normal close. Close codes 4401, 4403, 4404, 4408, 4409, 4410 (process exited or expired), 1001, 1011 and 1013 map to stable outcomes.
 - Group room attachments: composers advertise **Attach files** (`groups.attachment.upload`)
   and accept picked, dropped and pasted files, queueing additions during an in-flight batch
   without dropping them. Chips show kind/name/size/status with remove and retry for a failed
