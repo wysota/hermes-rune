@@ -11,6 +11,9 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- The model picker list shows an always-visible scroll bar when the models overflow, the same bar
+  as Settings. The cut last row under the edge fade stays as the scroll cue, and the list stays inside
+  the popover frame.
 - Chat code blocks have a Copy button in their header that copies the block's exact source,
   including streamed blocks. Mermaid source fallbacks are unchanged.
 - Gateway group chat room controls and driver pending actions: Stop keeps one `cancel_id` per

@@ -10232,3 +10232,55 @@ fn chat_code_block_copy_puts_exact_code_on_clipboard() {
         clipboard.text().as_deref()
     );
 }
+
+#[test]
+fn model_picker_list_stays_inside_the_popover_and_signals_overflow_with_a_scroll_bar() {
+    fn rect_of(rt: &Runtime<State>, key: &str) -> Option<[f32; 4]> {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .map(|element| element.rect)
+    }
+
+    let mut rt = runtime(State::demo_scene("demo"), true);
+    click(&mut rt, "model-pill");
+    let picker = rect_of(&rt, "model-picker").expect("model picker");
+    let list = rect_of(&rt, "model-list-scroll").expect("model list viewport");
+    assert!(
+        list[0] >= picker[0] - 1.0
+            && list[0] + list[2] <= picker[0] + picker[2] + 1.0
+            && list[1] + list[3] <= picker[1] + picker[3] + 1.0,
+        "list {list:?} escapes picker {picker:?}"
+    );
+
+    // The demo list overflows its 330 px viewport, so the bar must be drawn and its thumb must be
+    // shorter than the track: that is the scroll signal that sits next to the cut last row.
+    let inside = |r: [f32; 4]| {
+        r[0] >= list[0]
+            && r[0] + r[2] <= list[0] + list[2] + 1.0
+            && r[1] >= list[1]
+            && r[1] + r[3] <= list[1] + list[3] + 1.0
+    };
+    let track = rt
+        .elements()
+        .into_iter()
+        .filter(|element| element.key.as_deref() == Some("scroll-bar") && inside(element.rect))
+        .map(|element| element.rect)
+        .next()
+        .expect("scroll bar on the model list");
+    let thumb = rt
+        .elements()
+        .into_iter()
+        .filter(|element| element.key.as_deref() == Some("thumb") && inside(element.rect))
+        .map(|element| element.rect)
+        .next()
+        .expect("scroll thumb on the model list");
+    assert!(
+        track[0] >= list[0] + list[2] - 16.0 && track[0] + track[2] <= list[0] + list[2] + 1.0,
+        "scroll bar {track:?} sits outside the list's right edge {list:?}"
+    );
+    assert!(
+        thumb[3] < track[3] - 1.0,
+        "thumb {thumb:?} fills the track {track:?}: the list does not signal overflow"
+    );
+}

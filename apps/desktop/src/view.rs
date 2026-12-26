@@ -6050,7 +6050,8 @@ fn model_picker(state: &State, p: &Palette) -> El {
                 })
                 .scroll_edge_fade(12.0)
                 .padding(4.0)
-                .child(list),
+                .child(list)
+                .scroll_bar_styled(avatar_scroll_bar(p)),
         )
         .child(
             row()
