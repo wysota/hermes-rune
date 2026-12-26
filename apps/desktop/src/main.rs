@@ -10,6 +10,7 @@ mod agent_avatar;
 mod agent_config;
 mod backup;
 mod changelog;
+mod diff;
 mod group_send;
 mod keybindings;
 mod markdown;
@@ -378,6 +379,7 @@ fn main() {
             ("operations-messaging", |s| {
                 *s = State::demo_scene("operations-messaging")
             }),
+            ("rollback-diff", |s| *s = State::demo_scene("rollback-diff")),
             ("screenshot", |s| *s = State::demo_scene("screenshot")),
             ("groups-capabilities", |s| {
                 *s = State::demo_scene("groups-capabilities")

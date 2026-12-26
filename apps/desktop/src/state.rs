@@ -1235,6 +1235,12 @@ enum BulkSessionAction {
 /// Per-profile UI workspace kept in memory so switching profiles does not discard session
 /// list/selection, transcript, draft, models, approval/clarify/queue/server-request cards,
 /// session panels, errors or routing metadata.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RollbackDiffRefresh {
+    Checkpoint(String),
+    Session,
+}
+
 #[derive(Default)]
 struct ProfileWorkspace {
     sessions: Vec<SessionRow>,
@@ -1302,7 +1308,12 @@ struct ProfileWorkspace {
     rollback_restore: Option<RollbackRestoreResult>,
     rollback_refresh_after_resume: bool,
     rollback_diff: Option<RollbackDiffResult>,
+    rollback_diff_hash: Option<String>,
+    rollback_diff_loading: bool,
     rollback_session_diff: Option<RollbackSessionDiffResult>,
+    rollback_session_diff_loading: bool,
+    rollback_diff_seq: u64,
+    rollback_diff_refresh_after_resume: Option<RollbackDiffRefresh>,
     rollback_error: Option<String>,
     workspace_move: Option<SessionWorkspaceMoveResult>,
     workspace_move_draft: TextEdit,
@@ -2354,7 +2365,13 @@ pub struct State {
     /// has been applied.
     rollback_refresh_after_resume: bool,
     pub rollback_diff: Option<RollbackDiffResult>,
+    /// Checkpoint hash of the current/last checkpoint diff request.
+    pub rollback_diff_hash: Option<String>,
+    pub rollback_diff_loading: bool,
     pub rollback_session_diff: Option<RollbackSessionDiffResult>,
+    pub rollback_session_diff_loading: bool,
+    rollback_diff_seq: u64,
+    rollback_diff_refresh_after_resume: Option<RollbackDiffRefresh>,
     pub rollback_error: Option<String>,
     pub workspace_move: Option<SessionWorkspaceMoveResult>,
     pub workspace_move_draft: TextEdit,
@@ -3407,7 +3424,12 @@ impl State {
             rollback_restore: None,
             rollback_refresh_after_resume: false,
             rollback_diff: None,
+            rollback_diff_hash: None,
+            rollback_diff_loading: false,
             rollback_session_diff: None,
+            rollback_session_diff_loading: false,
+            rollback_diff_seq: 0,
+            rollback_diff_refresh_after_resume: None,
             rollback_error: None,
             workspace_move: None,
             workspace_move_draft: TextEdit::new(""),
@@ -3953,8 +3975,28 @@ impl State {
         );
         std::mem::swap(&mut self.rollback_diff, &mut workspace.rollback_diff);
         std::mem::swap(
+            &mut self.rollback_diff_hash,
+            &mut workspace.rollback_diff_hash,
+        );
+        std::mem::swap(
+            &mut self.rollback_diff_loading,
+            &mut workspace.rollback_diff_loading,
+        );
+        std::mem::swap(
             &mut self.rollback_session_diff,
             &mut workspace.rollback_session_diff,
+        );
+        std::mem::swap(
+            &mut self.rollback_session_diff_loading,
+            &mut workspace.rollback_session_diff_loading,
+        );
+        std::mem::swap(
+            &mut self.rollback_diff_seq,
+            &mut workspace.rollback_diff_seq,
+        );
+        std::mem::swap(
+            &mut self.rollback_diff_refresh_after_resume,
+            &mut workspace.rollback_diff_refresh_after_resume,
         );
         std::mem::swap(&mut self.rollback_error, &mut workspace.rollback_error);
         std::mem::swap(&mut self.workspace_move, &mut workspace.workspace_move);
@@ -16502,14 +16544,17 @@ impl State {
     fn resume_active_session(&mut self) {
         if self.phase != Phase::Ready {
             self.pending_resume = false;
+            self.rollback_diff_refresh_after_resume = None;
             return;
         }
         let Some(stored) = self.selected.clone() else {
             self.pending_resume = false;
+            self.rollback_diff_refresh_after_resume = None;
             return;
         };
         let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
             self.pending_resume = false;
+            self.rollback_diff_refresh_after_resume = None;
             return;
         };
         self.pending_resume = false;
@@ -16668,11 +16713,17 @@ impl State {
         self.clear_clarify_prompts_keep_requests();
         self.server_request_submitting = false;
         self.reset_queue_state();
+        let refresh_diff_after_resume = self.rollback_diff_refresh_after_resume.take();
         self.reset_session_insights();
         let refresh_rollbacks_after_resume =
             std::mem::take(&mut self.rollback_refresh_after_resume);
         if refresh_rollbacks_after_resume {
             self.refresh_rollbacks();
+        }
+        match refresh_diff_after_resume {
+            Some(RollbackDiffRefresh::Checkpoint(hash)) => self.preview_rollback_diff(&hash),
+            Some(RollbackDiffRefresh::Session) => self.refresh_rollback_session_diff(),
+            None => {}
         }
         if let Some(pending) = snapshot_pending {
             self.apply_pending_admissions(&pending, snapshot_queue_fence, snapshot_queue_held);
@@ -20829,6 +20880,17 @@ impl State {
         });
     }
 
+    /// Drop any visible/loading checkpoint or session diff and invalidate in-flight completions.
+    fn clear_rollback_diff_views(&mut self) -> u64 {
+        self.rollback_diff_seq = self.rollback_diff_seq.wrapping_add(1);
+        self.rollback_diff = None;
+        self.rollback_diff_hash = None;
+        self.rollback_diff_loading = false;
+        self.rollback_session_diff = None;
+        self.rollback_session_diff_loading = false;
+        self.rollback_diff_seq
+    }
+
     fn reset_session_insights(&mut self) {
         self.session_usage = None;
         self.session_stats = None;
@@ -20847,8 +20909,8 @@ impl State {
         self.confirm_rollback = None;
         self.confirm_control = None;
         self.rollback_restore = None;
-        self.rollback_diff = None;
-        self.rollback_session_diff = None;
+        self.clear_rollback_diff_views();
+        self.rollback_diff_refresh_after_resume = None;
         self.rollback_error = None;
         self.workspace_move = None;
     }
@@ -21355,6 +21417,9 @@ impl State {
             Ok(restore) => {
                 let history_removed = restore.history_removed.unwrap_or(0);
                 if restore.success {
+                    let refresh_session_diff =
+                        self.rollback_session_diff.is_some() || self.rollback_session_diff_loading;
+                    let refresh_checkpoint_hash = self.rollback_diff_hash.clone();
                     self.note = Some(format!(
                         "Restored {} checkpoint {}.",
                         if file_path.is_some() {
@@ -21367,9 +21432,23 @@ impl State {
                     self.rollback_error = None;
                     self.rollback_restore = Some(restore);
                     self.rollback_refresh_after_resume = history_removed > 0;
+                    self.clear_rollback_diff_views();
+                    let pending_diff_refresh = if refresh_session_diff {
+                        Some(RollbackDiffRefresh::Session)
+                    } else {
+                        refresh_checkpoint_hash.map(RollbackDiffRefresh::Checkpoint)
+                    };
                     self.refresh_rollbacks();
                     if history_removed > 0 {
+                        self.rollback_diff_refresh_after_resume = pending_diff_refresh;
                         self.resume_active_session();
+                    } else if let Some(refresh) = pending_diff_refresh {
+                        match refresh {
+                            RollbackDiffRefresh::Checkpoint(hash) => {
+                                self.preview_rollback_diff(&hash)
+                            }
+                            RollbackDiffRefresh::Session => self.refresh_rollback_session_diff(),
+                        }
                     }
                 } else {
                     self.rollback_error = Some(format!(
@@ -21397,7 +21476,12 @@ impl State {
             self.rollback_error = Some("Choose a checkpoint hash to diff.".to_owned());
             return;
         }
+        let hash = hash.trim().to_owned();
+        let seq = self.clear_rollback_diff_views();
+        self.rollback_error = None;
         if self.demo {
+            self.rollback_diff_hash = Some(hash.clone());
+            self.rollback_diff = Some(demo_checkpoint_diff());
             self.note = Some(format!("Demo: diff for checkpoint {hash}."));
             return;
         }
@@ -21407,9 +21491,9 @@ impl State {
             return;
         };
         let generation = self.connect_gen;
-        let hash = hash.trim().to_owned();
+        self.rollback_diff_hash = Some(hash.clone());
+        self.rollback_diff_loading = true;
         let params = rollback_diff_params(&runtime, &hash);
-        self.rollback_error = None;
         let _ = rune::task::spawn("hermes rollback.diff", move || {
             let result = client
                 .request("rollback.diff", params)
@@ -21417,17 +21501,20 @@ impl State {
             handle.update(move |s, tx| {
                 if s.connect_gen != generation
                     || s.runtime_session.as_deref() != Some(runtime.as_str())
+                    || s.rollback_diff_seq != seq
                 {
                     return;
                 }
+                s.rollback_diff_loading = false;
                 match result {
                     Ok(diff) => {
                         s.rollback_diff = Some(diff);
                         s.rollback_error = None;
                     }
                     Err(error) => {
+                        s.rollback_diff = None;
                         s.rollback_error = Some(format!(
-                            "Could not diff checkpoint: {}",
+                            "Could not diff checkpoint {hash}: {}",
                             friendly_error(&error)
                         ));
                     }
@@ -21438,8 +21525,11 @@ impl State {
     }
 
     pub fn refresh_rollback_session_diff(&mut self) {
+        let seq = self.clear_rollback_diff_views();
+        self.rollback_error = None;
         if self.demo {
-            self.note = Some("Demo: no workspace diff in demo mode.".to_owned());
+            self.rollback_session_diff = Some(demo_session_diff());
+            self.note = Some("Demo: workspace diff in demo mode.".to_owned());
             return;
         }
         let Some((client, handle, runtime)) = self.session_action_context() else {
@@ -21448,7 +21538,7 @@ impl State {
             return;
         };
         let generation = self.connect_gen;
-        self.rollback_error = None;
+        self.rollback_session_diff_loading = true;
         let _ = rune::task::spawn("hermes rollback.session_diff", move || {
             let result = client
                 .request(
@@ -21461,19 +21551,28 @@ impl State {
             handle.update(move |s, tx| {
                 if s.connect_gen != generation
                     || s.runtime_session.as_deref() != Some(runtime.as_str())
+                    || s.rollback_diff_seq != seq
                 {
                     return;
                 }
+                s.rollback_session_diff_loading = false;
                 match result {
                     Ok(diff) => {
                         s.rollback_session_diff = Some(diff);
                         s.rollback_error = None;
                     }
                     Err(error) if error.is_method_not_found() => {
-                        s.rollback_session_diff = None;
+                        s.rollback_session_diff = Some(RollbackSessionDiffResult {
+                            enabled: false,
+                            error: Some(
+                                "This gateway does not provide `rollback.session_diff`.".to_owned(),
+                            ),
+                            ..RollbackSessionDiffResult::default()
+                        });
                         s.rollback_error = None;
                     }
                     Err(error) => {
+                        s.rollback_session_diff = None;
                         s.rollback_error = Some(format!(
                             "Could not load session diff: {}",
                             friendly_error(&error)
@@ -21523,6 +21622,8 @@ impl State {
                     Ok(moved) => {
                         s.note = Some(format!("Workspace moved to {}.", moved.cwd));
                         s.error = None;
+                        s.rollback_error = None;
+                        s.clear_rollback_diff_views();
                         s.workspace_move = Some(moved);
                     }
                     Err(error) => {
@@ -23822,6 +23923,26 @@ impl State {
             state.set_settings_section(SettingsSection::Operations);
             state.select_operations_module(OperationalModule::Messaging);
         }
+        if name == "rollback-diff" {
+            state.selected = Some("demo-rust".to_owned());
+            state.title = "Workspace diff demo".to_owned();
+            state.timeline = demo_timeline();
+            state.draft = TextEdit::new("Explain the approval bridge");
+            state.rollbacks = Some(RollbackListResult {
+                enabled: true,
+                checkpoints: vec![RollbackCheckpoint {
+                    hash: "abc1234def".to_owned(),
+                    timestamp: "2026-12-25T10:00:00Z".to_owned(),
+                    message: "before editing the right sidebar".to_owned(),
+                }],
+                undo_hint: None,
+            });
+            state.rollback_diff_hash = Some("abc1234def".to_owned());
+            state.rollback_diff = Some(demo_checkpoint_diff());
+            state.right_sidebar_open = true;
+            state.right_sidebar_tabs = vec![RightSidebarTab::Agent];
+            state.right_sidebar_active = 0;
+        }
         if name == "screenshot" {
             state.selected = Some("demo-rust".to_owned());
             state.title = "Screenshot attachment demo".to_owned();
@@ -26059,6 +26180,29 @@ fn demo_group_room_empty_feed(binding: &GroupRoomBinding) -> GroupRoomFeed {
         loading: false,
         error: None,
         change_events: true,
+    }
+}
+
+fn demo_checkpoint_diff() -> RollbackDiffResult {
+    RollbackDiffResult {
+        stat: " apps/desktop/src/state.rs | 5 +++--\n 1 file changed, 3 insertions(+), 2 deletions(-)"
+            .to_owned(),
+        diff: "diff --git a/apps/desktop/src/state.rs b/apps/desktop/src/state.rs\nindex 1111111..2222222 100644\n--- a/apps/desktop/src/state.rs\n+++ b/apps/desktop/src/state.rs\n@@ -1,5 +1,6 @@ fn demo() {\n fn demo() {\n-    let mode = \"before\";\n-    run_legacy();\n+    let mode = \"after\";\n+    run_native();\n+    sync_sidebar();\n }\n keep_context();\n"
+            .to_owned(),
+        rendered: None,
+    }
+}
+
+fn demo_session_diff() -> RollbackSessionDiffResult {
+    let diff = "diff --git a/apps/desktop/src/diff.rs b/apps/desktop/src/diff.rs\nindex 3333333..4444444 100644\n--- a/apps/desktop/src/diff.rs\n+++ b/apps/desktop/src/diff.rs\n@@ -1,1 +1,3 @@\n pub never = \"\";\n+// native diff viewer\n+pub const MAX: usize = 320;\ndiff --git a/docs/guide.md b/docs/guide.md\n--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -1,1 +1,1 @@\n-old sentence\n+new sentence\n";
+    RollbackSessionDiffResult {
+        enabled: true,
+        success: true,
+        stat: " 2 files changed, 3 insertions(+), 1 deletion(-)".to_owned(),
+        diff: diff.to_owned(),
+        diff_lines: diff.lines().count() as i64,
+        empty: false,
+        error: None,
     }
 }
 
@@ -32645,6 +32789,92 @@ mod tests {
         // After the gateway accepts q2, a retry must not lock either question again.
         pending.locked_qids.insert("q2".to_owned());
         assert!(pending_clarify_locks(&answers, &pending.locked_qids).is_empty());
+    }
+
+    #[test]
+    fn rollback_diff_fixtures_are_connected_and_cleared_on_session_and_restore_changes() {
+        let mut state = State::demo_scene("empty");
+        state.preview_rollback_diff(" abc123 ");
+        assert_eq!(state.rollback_diff_hash.as_deref(), Some("abc123"));
+        assert!(!state.rollback_diff_loading);
+        assert!(state.rollback_session_diff.is_none());
+        let diff = state
+            .rollback_diff
+            .as_ref()
+            .expect("checkpoint diff fixture");
+        assert!(diff.diff.contains("-    let mode = \"before\";"));
+        assert!(diff.diff.contains("+    let mode = \"after\";"));
+        assert!(state.rollback_error.is_none());
+        let seq = state.rollback_diff_seq;
+
+        state.refresh_rollback_session_diff();
+        assert!(state.rollback_diff_seq > seq);
+        assert!(state.rollback_diff.is_none());
+        assert!(state.rollback_diff_hash.is_none());
+        assert!(!state.rollback_diff_loading);
+        let session = state
+            .rollback_session_diff
+            .as_ref()
+            .expect("session diff fixture");
+        assert!(session.enabled && !session.empty);
+        assert_eq!(session.diff_lines as usize, session.diff.lines().count());
+        assert!(session.diff.contains("apps/desktop/src/diff.rs"));
+        assert!(state.rollback_error.is_none());
+
+        state.new_chat();
+        assert!(state.rollback_diff.is_none());
+        assert!(state.rollback_session_diff.is_none());
+        assert!(state.rollback_diff_hash.is_none());
+        assert!(!state.rollback_diff_loading);
+        assert!(!state.rollback_session_diff_loading);
+
+        state.preview_rollback_diff("abc123");
+        state.select_session("demo-audit");
+        assert!(state.rollback_diff.is_none());
+        assert!(state.rollback_diff_hash.is_none());
+        assert!(state.rollback_session_diff.is_none());
+
+        // A successful restore drops the stale diff and refreshes it when the old one was visible.
+        let mut restored = live_state("rt-1", 2);
+        restored.selected = Some("stored-1".to_owned());
+        restored.rollback_diff_hash = Some("abc123".to_owned());
+        restored.rollback_diff = Some(demo_checkpoint_diff());
+        restored.apply_rollback_restore_outcome(
+            "abc123",
+            None,
+            Ok(RollbackRestoreResult {
+                success: true,
+                restored_to: Some("abc123".to_owned()),
+                history_removed: Some(0),
+                ..RollbackRestoreResult::default()
+            }),
+        );
+        assert!(restored.rollback_diff.is_none());
+        assert!(restored.rollback_diff_hash.is_none());
+        assert!(
+            restored
+                .rollback_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Open a connected conversation")
+        );
+    }
+
+    #[test]
+    fn blank_rollback_diff_hash_is_rejected_without_replacing_the_visible_diff() {
+        let mut state = State::demo_scene("empty");
+        state.preview_rollback_diff("abc123");
+        state.rollback_error = None;
+        state.preview_rollback_diff("   ");
+        assert!(
+            state
+                .rollback_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Choose a checkpoint hash")
+        );
+        assert_eq!(state.rollback_diff_hash.as_deref(), Some("abc123"));
+        assert!(state.rollback_diff.is_some());
     }
 
     #[test]

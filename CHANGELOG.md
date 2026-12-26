@@ -11,6 +11,12 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Repository checkpoint and session workspace diffs in the right sidebar now use a bounded
+  unified-diff viewer: file path headers and header/hunk/added/removed/context/meta lines are
+  color-coded in dark and light themes, with per-diff file/`+`/`-` summaries, explicit
+  loading/empty/unavailable/error states (including gateways without `rollback.session_diff`),
+  line/character/320-line caps with a truncation notice, stale-view clearing on session switch,
+  workspace move and restore, post-restore refresh, and demo scene `rollback-diff`.
 - Dedicated Operations → Messaging panel for `messaging.status`: tolerant parser accepts platform/channel
   arrays or name-keyed maps and common field aliases, then renders structured cards with name,
   connected/disconnected/unknown status, mode, last activity and conversation/channel counts.

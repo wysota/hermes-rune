@@ -18,6 +18,7 @@ use rune_kit_core::{Kit, ScrollBar, ScrollBarStyle, Spinner, glyphs};
 
 use crate::agent_avatar::{self, AGENT_MASKS, AVATAR_GRID, AgentMask};
 use crate::agent_config::{self, FieldKind};
+use crate::diff::{DiffLineKind, ParsedDiff, parse_unified_diff};
 
 use crate::keybindings::KeybindingAction;
 use crate::markdown::{
@@ -2771,6 +2772,172 @@ fn right_sidebar_control_section(state: &State, p: &Palette) -> El {
     section
 }
 
+fn diff_status_card(key: &str, message: &str, color: Color, p: &Palette) -> El {
+    col()
+        .key(format!("{key}-card"))
+        .w_full()
+        .min_w(0.0)
+        .px(8.0)
+        .py(6.0)
+        .radius(8.0)
+        .fill(p.code_bg)
+        .border(1.0, p.border_soft)
+        .child(
+            text(message.to_owned())
+                .key(key)
+                .w_full()
+                .wrap()
+                .font(SMALL_REGULAR)
+                .color(color),
+        )
+}
+
+fn diff_files_view(key_prefix: &str, parsed: &ParsedDiff, p: &Palette) -> El {
+    let mut files = col()
+        .key(format!("{key_prefix}-files"))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0);
+    if let Some(note) = parsed.truncation_note() {
+        files = files.child(
+            text(note)
+                .key(format!("{key_prefix}-truncated"))
+                .w_full()
+                .wrap()
+                .font(SMALL_REGULAR)
+                .color(p.warning),
+        );
+    }
+    let mut line_index = 0usize;
+    for (file_index, file) in parsed.files.iter().enumerate() {
+        let mut card = col()
+            .key(format!("{key_prefix}-file-{file_index}"))
+            .w_full()
+            .min_w(0.0)
+            .gap(0.0)
+            .radius(7.0)
+            .clip_rounded(7.0)
+            .fill(p.code_bg)
+            .border(1.0, p.border_soft)
+            .child(
+                row()
+                    .key(format!("{key_prefix}-file-{file_index}-header"))
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .gap(6.0)
+                    .px(8.0)
+                    .py(4.0)
+                    .fill(p.code_header)
+                    .child(text("FILE".to_owned()).font(CODE_LABEL).color(p.text_faint))
+                    .child(
+                        text(file.path.clone())
+                            .key(format!("{key_prefix}-file-{file_index}-path"))
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .truncate()
+                            .font(CODE_LABEL)
+                            .color(p.text),
+                    ),
+            );
+        for line in &file.lines {
+            let (fill, color) = match line.kind {
+                DiffLineKind::FileHeader => (p.code_header, p.accent),
+                DiffLineKind::HunkHeader => (p.panel_alt, p.syn_function),
+                DiffLineKind::Added => (p.diff_add_bg, p.success),
+                DiffLineKind::Removed => (p.diff_del_bg, p.danger),
+                DiffLineKind::Context => (p.code_bg, p.text),
+                DiffLineKind::Meta => (p.code_bg, p.text_faint),
+            };
+            card = card.child(
+                text(line.text.clone())
+                    .key(format!("{key_prefix}-line-{line_index}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .wrap()
+                    .selectable(true)
+                    .selection_color(p.selection)
+                    .px(8.0)
+                    .py(1.0)
+                    .fill(fill)
+                    .font(CODE)
+                    .color(color),
+            );
+            line_index += 1;
+        }
+        files = files.child(card);
+    }
+    files
+}
+
+fn diff_panel(key_prefix: &str, title: &str, stat: &str, raw: &str, p: &Palette) -> El {
+    let parsed = parse_unified_diff(raw);
+    let summary = format!(
+        "{} file{} · +{} -{}",
+        parsed.files.len(),
+        if parsed.files.len() == 1 { "" } else { "s" },
+        parsed.added,
+        parsed.removed
+    );
+    let mut panel = col()
+        .key(format!("{key_prefix}-view"))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .px(8.0)
+        .py(6.0)
+        .radius(8.0)
+        .fill(p.code_bg)
+        .border(1.0, p.border_soft)
+        .child(
+            row()
+                .key(format!("{key_prefix}-header"))
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .gap(6.0)
+                .child(
+                    text(title.to_owned())
+                        .key(format!("{key_prefix}-title"))
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(CODE_LABEL)
+                        .color(p.text),
+                )
+                .child(
+                    text(summary)
+                        .key(format!("{key_prefix}-summary"))
+                        .font(CODE_LABEL)
+                        .color(p.text_muted),
+                ),
+        );
+    if !stat.trim().is_empty() {
+        panel = panel.child(
+            text(clip(stat, 600))
+                .key(format!("{key_prefix}-stat"))
+                .w_full()
+                .wrap()
+                .selectable(true)
+                .selection_color(p.selection)
+                .font(CODE)
+                .color(p.text_muted),
+        );
+    }
+    if parsed.is_empty() {
+        panel.child(
+            text("No textual diff lines.".to_owned())
+                .key(format!("{key_prefix}-no-lines"))
+                .w_full()
+                .wrap()
+                .font(SMALL_REGULAR)
+                .color(p.text_faint),
+        )
+    } else {
+        panel.child(diff_files_view(key_prefix, &parsed, p))
+    }
+}
+
 fn right_sidebar_rollbacks_section(state: &State, p: &Palette) -> El {
     let header = sidebar_section_header("right-sidebar-rollbacks-header", "Rollbacks", p)
         .child(
@@ -2951,92 +3118,83 @@ fn right_sidebar_rollbacks_section(state: &State, p: &Palette) -> El {
             );
         }
     }
+    if state.rollback_diff_loading {
+        let hash = state.rollback_diff_hash.as_deref().unwrap_or("checkpoint");
+        section = section.child(diff_status_card(
+            "rollback-diff-loading",
+            &format!("Loading checkpoint diff {}…", clip(hash, 16)),
+            p.text_muted,
+            p,
+        ));
+    } else if state.rollback_session_diff_loading {
+        section = section.child(diff_status_card(
+            "rollback-session-diff-loading",
+            "Loading session workspace diff…",
+            p.text_muted,
+            p,
+        ));
+    }
     if let Some(diff) = state.rollback_diff.as_ref() {
-        let mut diff_view = col()
-            .key("rollback-diff-view")
-            .w_full()
-            .min_w(0.0)
-            .gap(4.0)
-            .px(8.0)
-            .py(6.0)
-            .radius(8.0)
-            .fill(p.code_bg)
-            .border(1.0, p.border_soft);
-        if !diff.stat.trim().is_empty() {
-            diff_view = diff_view.child(
-                text(clip(&diff.stat, 1200))
-                    .w_full()
-                    .wrap()
-                    .font(CODE)
-                    .color(p.text_muted)
-                    .selectable(true),
-            );
-        }
-        let diff_text = if diff.diff.trim().is_empty() {
-            "(no diff)".to_owned()
+        let raw = if !diff.diff.trim().is_empty() {
+            diff.diff.as_str()
         } else {
-            clip(&diff.diff, 8000)
+            diff.rendered.as_deref().unwrap_or("")
         };
-        diff_view = diff_view.child(
-            text(diff_text)
-                .key("rollback-diff-text")
-                .w_full()
-                .wrap()
-                .font(CODE)
-                .color(p.text)
-                .selectable(true),
-        );
-        section = section.child(diff_view);
+        if raw.trim().is_empty() {
+            section = section.child(diff_status_card(
+                "rollback-diff-empty",
+                "No checkpoint changes.",
+                p.text_faint,
+                p,
+            ));
+        } else {
+            let title = match state.rollback_diff_hash.as_deref() {
+                Some(hash) if !hash.trim().is_empty() => {
+                    format!("Checkpoint diff {}", clip(hash, 16))
+                }
+                _ => "Checkpoint diff".to_owned(),
+            };
+            section = section.child(diff_panel("rollback-diff", &title, &diff.stat, raw, p));
+        }
     }
     if let Some(diff) = state.rollback_session_diff.as_ref() {
-        let mut diff_view = col()
-            .key("rollback-session-diff-view")
-            .w_full()
-            .min_w(0.0)
-            .gap(4.0)
-            .px(8.0)
-            .py(6.0)
-            .radius(8.0)
-            .fill(p.code_bg)
-            .border(1.0, p.border_soft)
-            .child(
-                text(if !diff.enabled {
-                    "Session diff unavailable: checkpoints are disabled.".to_owned()
-                } else if let Some(error) = diff.error.as_deref().filter(|e| !e.trim().is_empty()) {
-                    format!("Session diff failed: {}", error.trim())
-                } else if diff.empty || (diff.stat.trim().is_empty() && diff.diff.trim().is_empty())
-                {
-                    "No session workspace changes.".to_owned()
-                } else {
-                    format!("Session diff · {} lines", diff.diff_lines)
-                })
-                .w_full()
-                .wrap()
-                .font(CODE_LABEL)
-                .color(p.text_muted),
-            );
-        if !diff.stat.trim().is_empty() {
-            diff_view = diff_view.child(
-                text(clip(&diff.stat, 1200))
-                    .w_full()
-                    .wrap()
-                    .font(CODE)
-                    .color(p.text_muted)
-                    .selectable(true),
-            );
+        if !diff.enabled {
+            section = section.child(diff_status_card(
+                "rollback-session-diff-unavailable",
+                diff.error
+                    .as_deref()
+                    .filter(|error| !error.trim().is_empty())
+                    .unwrap_or("Session diff unavailable: checkpoints are disabled."),
+                p.text_muted,
+                p,
+            ));
+        } else if let Some(error) = diff
+            .error
+            .as_deref()
+            .filter(|error| !error.trim().is_empty())
+        {
+            section = section.child(diff_status_card(
+                "rollback-session-diff-error",
+                &format!("Session diff failed: {}", error.trim()),
+                p.danger,
+                p,
+            ));
+        } else if diff.empty || diff.diff.trim().is_empty() && diff.stat.trim().is_empty() {
+            section = section.child(diff_status_card(
+                "rollback-session-diff-empty",
+                "No session workspace changes.",
+                p.text_faint,
+                p,
+            ));
+        } else {
+            section = section.child(diff_panel(
+                "rollback-session-diff",
+                "Session diff",
+                &diff.stat,
+                &diff.diff,
+                p,
+            ));
         }
-        if !diff.diff.trim().is_empty() {
-            diff_view = diff_view.child(
-                text(clip(&diff.diff, 8000))
-                    .key("rollback-session-diff-text")
-                    .w_full()
-                    .wrap()
-                    .font(CODE)
-                    .color(p.text)
-                    .selectable(true),
-            );
-        }
-        section = section.child(diff_view);
     }
     if let Some(restore) = state.rollback_restore.as_ref() {
         let (message, color) = if restore.success {

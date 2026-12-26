@@ -5939,8 +5939,10 @@ fn right_sidebar_shows_subagents_controls_and_rollbacks() {
         rt.state
             .note
             .as_deref()
-            .is_some_and(|note| note.contains("no workspace diff"))
+            .is_some_and(|note| note.contains("workspace diff"))
     );
+    assert!(rt.find("rollback-session-diff-view").is_some());
+    assert!(rt.find("rollback-session-diff-line-0").is_some());
     scroll_right_sidebar_to(&mut rt, "workspace-move-submit");
     click(&mut rt, "workspace-move-submit");
     assert!(
@@ -6011,6 +6013,228 @@ fn right_sidebar_shows_subagents_controls_and_rollbacks() {
             .as_deref()
             .is_some_and(|note| note.contains("restored checkpoint"))
     );
+}
+
+#[test]
+fn rollback_diff_viewer_colors_lines_in_dark_and_light_themes() {
+    let dark_palette = crate::theme::palette(true);
+    let rt = runtime(State::demo_scene("rollback-diff"), true);
+    for key in [
+        "right-sidebar-rollbacks",
+        "rollback-diff-view",
+        "rollback-diff-header",
+        "rollback-diff-title",
+        "rollback-diff-summary",
+        "rollback-diff-stat",
+        "rollback-diff-files",
+        "rollback-diff-file-0",
+        "rollback-diff-file-0-header",
+        "rollback-diff-file-0-path",
+        "rollback-diff-line-0",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    let dark_text = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for expected in [
+        "Checkpoint diff abc1234def",
+        "1 file · +3 -2",
+        "apps/desktop/src/state.rs",
+        "+    let mode = \"after\";",
+        "-    let mode = \"before\";",
+    ] {
+        assert!(
+            dark_text.contains(expected),
+            "missing `{expected}` in: {dark_text}"
+        );
+    }
+    let by_text = |rt: &Runtime<State>, needle: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|element| {
+                element
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.contains(needle))
+            })
+            .unwrap_or_else(|| panic!("missing text `{needle}`"))
+    };
+    let added = by_text(&rt, "+    let mode = \"after\";");
+    assert_eq!(added.text_color, Some(dark_palette.success));
+    assert_eq!(added.fill, dark_palette.diff_add_bg);
+    let removed = by_text(&rt, "-    let mode = \"before\";");
+    assert_eq!(removed.text_color, Some(dark_palette.danger));
+    assert_eq!(removed.fill, dark_palette.diff_del_bg);
+    let file_header = by_text(&rt, "diff --git a/apps/desktop/src/state.rs");
+    assert_eq!(file_header.text_color, Some(dark_palette.accent));
+    assert_eq!(file_header.fill, dark_palette.code_header);
+    let hunk = by_text(&rt, "@@ -1,5 +1,6 @@");
+    assert_eq!(hunk.text_color, Some(dark_palette.syn_function));
+    assert_eq!(hunk.fill, dark_palette.panel_alt);
+
+    let light_palette = crate::theme::palette(false);
+    let mut light_state = State::demo_scene("rollback-diff");
+    light_state.appearance = Some(false);
+    let light = runtime(light_state, false);
+    let light_by_text = |needle: &str| {
+        light
+            .elements()
+            .into_iter()
+            .find(|element| {
+                element
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.contains(needle))
+            })
+            .unwrap_or_else(|| panic!("missing light text `{needle}`"))
+    };
+    let light_added = light_by_text("+    let mode = \"after\";");
+    assert_eq!(light_added.text_color, Some(light_palette.success));
+    assert_eq!(light_added.fill, light_palette.diff_add_bg);
+    assert_ne!(light_added.fill, added.fill);
+    let light_removed = light_by_text("-    let mode = \"before\";");
+    assert_eq!(light_removed.text_color, Some(light_palette.danger));
+    assert_eq!(light_removed.fill, light_palette.diff_del_bg);
+    assert_ne!(light_removed.fill, removed.fill);
+}
+
+#[test]
+fn rollback_diff_viewer_truncates_large_diffs_and_shows_explicit_states() {
+    let mut large = State::demo_scene("rollback-diff");
+    let mut raw = String::from("--- a/big.txt\n+++ b/big.txt\n@@ -1,400 +1,400 @@\n");
+    for index in 0..400 {
+        raw.push_str(&format!("+line {index}\n"));
+    }
+    large.rollback_diff =
+        Some(serde_json::from_value(json!({"stat": "big.txt | 400 +++", "diff": raw})).unwrap());
+    large.rollback_diff_hash = Some("big".to_owned());
+    let rt = runtime(large, true);
+    assert!(rt.find("rollback-diff-view").is_some());
+    let truncated = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("rollback-diff-truncated"))
+        .expect("truncation notice");
+    assert!(
+        truncated
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("first 320 lines")),
+        "{:?}",
+        truncated.text
+    );
+    assert!(rt.find("rollback-diff-line-319").is_some());
+    assert!(rt.find("rollback-diff-line-320").is_none());
+    let summary = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("rollback-diff-summary"))
+        .and_then(|element| element.text)
+        .unwrap_or_default();
+    assert!(summary.contains("+317 -0"), "{summary}");
+
+    let mut loading = State::demo_scene("rollback-diff");
+    loading.rollback_diff = None;
+    loading.rollback_diff_loading = true;
+    loading.rollback_diff_hash = Some("abc123".to_owned());
+    let loading_rt = runtime(loading, true);
+    assert!(loading_rt.find("rollback-diff-loading").is_some());
+    assert!(loading_rt.find("rollback-diff-view").is_none());
+
+    let mut session_loading = State::demo_scene("rollback-diff");
+    session_loading.rollback_diff = None;
+    session_loading.rollback_diff_hash = None;
+    session_loading.rollback_session_diff_loading = true;
+    let session_loading_rt = runtime(session_loading, true);
+    assert!(
+        session_loading_rt
+            .find("rollback-session-diff-loading")
+            .is_some()
+    );
+    assert!(
+        session_loading_rt
+            .find("rollback-session-diff-view")
+            .is_none()
+    );
+
+    let mut empty = State::demo_scene("rollback-diff");
+    empty.rollback_diff = Some(serde_json::from_value(json!({"stat": "", "diff": ""})).unwrap());
+    let empty_rt = runtime(empty, true);
+    assert!(empty_rt.find("rollback-diff-empty").is_some());
+    assert!(empty_rt.find("rollback-diff-view").is_none());
+
+    let mut session_empty = State::demo_scene("rollback-diff");
+    session_empty.rollback_diff = None;
+    session_empty.rollback_session_diff = Some(
+        serde_json::from_value(json!({"enabled": true, "empty": true, "success": true})).unwrap(),
+    );
+    let session_empty_rt = runtime(session_empty, true);
+    assert!(
+        session_empty_rt
+            .find("rollback-session-diff-empty")
+            .is_some()
+    );
+
+    let mut disabled = State::demo_scene("rollback-diff");
+    disabled.rollback_diff = None;
+    disabled.rollback_session_diff =
+        Some(serde_json::from_value(json!({"enabled": false, "success": false})).unwrap());
+    let disabled_rt = runtime(disabled, true);
+    assert!(
+        disabled_rt
+            .find("rollback-session-diff-unavailable")
+            .is_some()
+    );
+
+    let mut session_error = State::demo_scene("rollback-diff");
+    session_error.rollback_diff = None;
+    session_error.rollback_session_diff = Some(
+        serde_json::from_value(
+            json!({"enabled": true, "success": false, "error": "permission denied"}),
+        )
+        .unwrap(),
+    );
+    let error_rt = runtime(session_error, true);
+    let error_element = error_rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("rollback-session-diff-error"))
+        .expect("session diff error");
+    assert!(
+        error_element
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("Session diff failed: permission denied")),
+        "{:?}",
+        error_element.text
+    );
+
+    let mut rpc_error = State::demo_scene("rollback-diff");
+    rpc_error.rollback_diff = None;
+    rpc_error.rollback_error = Some("Could not diff checkpoint abc123: gateway refused".to_owned());
+    let rpc_error_rt = runtime(rpc_error, true);
+    let rpc_error_element = rpc_error_rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("right-sidebar-rollback-error"))
+        .expect("rollback error");
+    assert!(
+        rpc_error_element
+            .text
+            .as_deref()
+            .is_some_and(|text| text.contains("gateway refused")),
+        "{:?}",
+        rpc_error_element.text
+    );
+
+    let mut cleared = State::demo_scene("rollback-diff");
+    cleared.new_chat();
+    let cleared_rt = runtime(cleared, true);
+    assert!(cleared_rt.find("rollback-diff-view").is_none());
 }
 
 #[test]
