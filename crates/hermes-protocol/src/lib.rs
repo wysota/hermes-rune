@@ -10,6 +10,7 @@ pub mod attach;
 pub mod auth;
 pub mod client;
 pub mod cloud_auth;
+pub mod device_exec;
 pub mod error;
 pub mod groups;
 pub mod hermes_config;
@@ -28,6 +29,7 @@ pub mod server_requests;
 pub mod session_archive;
 pub mod session_pin;
 pub mod timeline;
+pub mod user_device;
 pub mod workspace_files;
 
 pub use attach::{
