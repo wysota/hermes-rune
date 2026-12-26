@@ -22081,86 +22081,90 @@ fn settings_popup(state: &State, p: &Palette) -> El {
             ];
             for action in KeybindingAction::ALL {
                 let chord = state.keybinding_chord(action);
+                let compact = state.compact_keybindings;
                 let control = if state.keybinding_editing == Some(action) {
-                    let input = text_input(
-                        &state.keybinding_draft,
-                        TextStyle::new(12.0, 400.0).lh(17.0).mono(),
-                    )
-                    .key("keybinding-draft-input")
-                    .label("New shortcut")
-                    .placeholder("Press a shortcut or type cmd+shift+k", p.text_faint)
-                    .single_line()
-                    .color(p.text)
-                    .selection_color(p.selection)
-                    .w(170.0)
-                    .h(30.0)
-                    .px(8.0)
-                    .radius(8.0)
-                    .fill(p.panel)
-                    .border(1.0, p.border_soft)
-                    .focus_border(p.accent)
-                    .on_submit(|s: &mut State, _| s.apply_keybinding_edit())
-                    .on_edit(|s: &mut State| &mut s.keybinding_draft);
                     row()
+                        .key(format!("keybinding-editor-{}", action.id()))
                         .items_center()
-                        .gap(6.0)
-                        .child(input)
-                        .child(agent_action_button(
-                            "keybinding-apply",
-                            "Save",
-                            true,
-                            p,
-                            |s| s.apply_keybinding_edit(),
-                        ))
-                        .child(agent_action_button(
-                            "keybinding-cancel",
-                            "Cancel",
-                            true,
-                            p,
-                            |s| s.cancel_keybinding_edit(),
-                        ))
-                } else {
-                    row()
-                        .items_center()
-                        .gap(6.0)
+                        .gap(10.0)
                         .child(
-                            keycaps::from_chord(
-                                p,
-                                &chord,
-                                if state.compact_keybindings {
-                                    keycaps::Size::Sm
-                                } else {
-                                    keycaps::Size::Md
-                                },
-                                keycaps::Tone::Row,
-                                state.compact_keybindings,
-                            )
-                            .key(format!("keybinding-keys-{}", action.id()))
-                            .role("group")
-                            .label(format!(
-                                "Current shortcut: {}",
-                                keycaps::labels_for_chord(&chord, state.compact_keybindings)
-                                    .join(" ")
-                            )),
+                            row()
+                                .key(format!("keybinding-remove-{}", action.id()))
+                                .role("button")
+                                .label(format!("Remove shortcut assignment for {}", action.title()))
+                                .focusable(true)
+                                .press_on_return()
+                                .h(32.0)
+                                .px(8.0)
+                                .center()
+                                .radius(7.0)
+                                .fill(Color::TRANSPARENT)
+                                .border(1.0, Color::TRANSPARENT)
+                                .hover_fill(p.danger_bg)
+                                .press_fill(p.danger_bg)
+                                .on_press(move |s: &mut State| s.remove_keybinding(action))
+                                .child(
+                                    text("Remove assignment").font(SMALL_STRONG).color(p.danger),
+                                ),
                         )
-                        .child(agent_action_button(
-                            &format!("keybinding-edit-{}", action.id()),
-                            "Rebind",
-                            true,
+                        .child(
+                            row()
+                                .key(format!("keybinding-capture-{}", action.id()))
+                                .role("status")
+                                .label("Press keys to assign a shortcut")
+                                .h(32.0)
+                                .px(12.0)
+                                .center()
+                                .radius(8.0)
+                                .fill(p.panel_alt)
+                                .border(1.0, p.border_soft)
+                                .child(text("Press keys").font(SMALL_STRONG).color(p.text)),
+                        )
+                } else {
+                    let labels = keycaps::labels_for_chord(&chord, compact);
+                    let label = if chord.trim().is_empty() {
+                        format!("Assign shortcut for {}", action.title())
+                    } else {
+                        format!("Edit {} shortcut: {}", action.title(), labels.join(" "))
+                    };
+                    let mut trigger = row()
+                        .key(format!("keybinding-keys-{}", action.id()))
+                        .role("button")
+                        .label(label)
+                        .focusable(true)
+                        .press_on_return()
+                        .items_center()
+                        .gap(6.0)
+                        .h(32.0)
+                        .px(7.0)
+                        .radius(8.0)
+                        .fill(Color::TRANSPARENT)
+                        .border(1.0, Color::TRANSPARENT)
+                        .hover_fill(p.hover)
+                        .press_fill(p.selected)
+                        .cursor(Cursor::Pointer)
+                        .on_press(move |s: &mut State| s.begin_keybinding_edit(action));
+                    if chord.trim().is_empty() {
+                        trigger =
+                            trigger.child(text("Not assigned").font(SMALL).color(p.text_faint));
+                    } else {
+                        trigger = trigger.child(keycaps::from_chord(
                             p,
-                            move |s| s.begin_keybinding_edit(action),
-                        ))
-                        .child(agent_action_button(
-                            &format!("keybinding-reset-{}", action.id()),
-                            "Reset",
-                            true,
-                            p,
-                            move |s| s.reset_keybinding(action),
-                        ))
+                            &chord,
+                            if compact {
+                                keycaps::Size::Sm
+                            } else {
+                                keycaps::Size::Md
+                            },
+                            keycaps::Tone::Row,
+                            compact,
+                        ));
+                    }
+                    trigger
                 };
                 rows.push(settings_row(
                     action.title(),
-                    "Global shortcut; conflicts with another action are rejected.",
+                    "Click the shortcut to edit it; conflicts with another action are rejected.",
                     control,
                     p,
                 ));
@@ -23022,7 +23026,13 @@ fn settings_popup(state: &State, p: &Palette) -> El {
         .h_full()
         .fill(p.bg)
         .modal(true, State::close_settings)
-        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.close_settings())
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| {
+            if s.keybinding_editing.is_some() {
+                s.cancel_keybinding_edit();
+            } else {
+                s.close_settings();
+            }
+        })
         .child(sidebar)
         .child(main)
 }

@@ -5889,7 +5889,12 @@ impl State {
         self.keybindings = crate::keybindings::default_bindings();
         for (id, raw) in &prefs.keybindings {
             if let Some(action) = KeybindingAction::from_id(id) {
-                let _ = crate::keybindings::rebind(&mut self.keybindings, action, raw);
+                if raw.trim().is_empty() {
+                    self.keybindings
+                        .insert(action.id().to_owned(), String::new());
+                } else {
+                    let _ = crate::keybindings::rebind(&mut self.keybindings, action, raw);
+                }
             }
         }
         self.keybinding_editing = None;
@@ -8488,16 +8493,23 @@ impl State {
         self.note = Some(format!("Chat panel width: {}", width.label()));
     }
 
+    /// The assigned canonical chord, or an empty string when the action is unassigned.
     pub fn keybinding_chord(&self, action: KeybindingAction) -> String {
         self.keybindings
             .get(action.id())
             .cloned()
-            .unwrap_or_else(|| action.default_chord().to_owned())
+            .unwrap_or_default()
+    }
+
+    /// The chord hint for palette items, hidden when the action has no assignment.
+    pub fn keybinding_shortcut(&self, action: KeybindingAction) -> Option<String> {
+        let chord = self.keybinding_chord(action);
+        (!chord.trim().is_empty()).then_some(chord)
     }
 
     pub fn begin_keybinding_edit(&mut self, action: KeybindingAction) {
         self.keybinding_editing = Some(action);
-        self.keybinding_draft = TextEdit::new(self.keybinding_chord(action));
+        self.keybinding_draft = TextEdit::new("");
         self.keybinding_error = None;
         self.keybinding_status = None;
     }
@@ -8508,25 +8520,46 @@ impl State {
         self.keybinding_error = None;
     }
 
-    pub fn apply_keybinding_edit(&mut self) {
-        let Some(action) = self.keybinding_editing else {
-            return;
-        };
-        match crate::keybindings::rebind(&mut self.keybindings, action, &self.keybinding_draft.text)
-        {
+    fn finish_keybinding_assignment(&mut self, action: KeybindingAction, raw: &str) -> bool {
+        match crate::keybindings::rebind(&mut self.keybindings, action, raw) {
             Ok(chord) => {
                 self.keybinding_editing = None;
                 self.keybinding_draft = TextEdit::new("");
                 self.keybinding_error = None;
                 self.keybinding_status = Some(format!("{} → {chord}", action.title()));
                 self.persist_preferences();
+                true
             }
             Err(error) => {
                 self.keybinding_error = Some(error);
+                false
             }
         }
     }
 
+    #[allow(dead_code)]
+    pub fn apply_keybinding_edit(&mut self) {
+        let Some(action) = self.keybinding_editing else {
+            return;
+        };
+        let raw = self.keybinding_draft.text.clone();
+        let _ = self.finish_keybinding_assignment(action, &raw);
+    }
+
+    /// Remove one action's assignment (the row stays available to assign a new chord later).
+    pub fn remove_keybinding(&mut self, action: KeybindingAction) {
+        self.keybindings
+            .insert(action.id().to_owned(), String::new());
+        if self.keybinding_editing == Some(action) {
+            self.keybinding_editing = None;
+            self.keybinding_draft = TextEdit::new("");
+        }
+        self.keybinding_error = None;
+        self.keybinding_status = Some(format!("{} shortcut removed.", action.title()));
+        self.persist_preferences();
+    }
+
+    #[allow(dead_code)]
     pub fn reset_keybinding(&mut self, action: KeybindingAction) {
         let default = crate::keybindings::default_bindings()
             .get(action.id())
@@ -8603,7 +8636,7 @@ impl State {
             )
             .description("Start a fresh conversation")
             .keywords(["chat", "nowy", "czat", "new"])
-            .shortcut(Some(self.keybinding_chord(KeybindingAction::NewChat)))
+            .shortcut(self.keybinding_shortcut(KeybindingAction::NewChat))
             .into_disabled_if(self.busy, "A turn is running on the current chat."),
             PaletteItem::enabled(
                 "cmd.toggle_left_sidebar",
@@ -8629,9 +8662,7 @@ impl State {
             )
             .description("Find text in the open conversation")
             .keywords(["search", "find", "transcript", "szukaj", "transkrypt"])
-            .shortcut(Some(
-                self.keybinding_chord(KeybindingAction::TranscriptSearch),
-            )),
+            .shortcut(self.keybinding_shortcut(KeybindingAction::TranscriptSearch)),
             PaletteItem::enabled(
                 "cmd.zoom_in",
                 "Zoom in",
@@ -8640,7 +8671,7 @@ impl State {
             )
             .description("Increase interface zoom")
             .keywords(["zoom", "larger", "powiększ", "widok"])
-            .shortcut(Some(self.keybinding_chord(KeybindingAction::ZoomIn))),
+            .shortcut(self.keybinding_shortcut(KeybindingAction::ZoomIn)),
             PaletteItem::enabled(
                 "cmd.zoom_out",
                 "Zoom out",
@@ -8649,7 +8680,7 @@ impl State {
             )
             .description("Decrease interface zoom")
             .keywords(["zoom", "smaller", "pomniejsz", "widok"])
-            .shortcut(Some(self.keybinding_chord(KeybindingAction::ZoomOut))),
+            .shortcut(self.keybinding_shortcut(KeybindingAction::ZoomOut)),
             PaletteItem::enabled(
                 "cmd.zoom_reset",
                 "Reset zoom",
@@ -8658,7 +8689,7 @@ impl State {
             )
             .description("Restore 100% interface zoom")
             .keywords(["zoom", "reset", "100", "widok"])
-            .shortcut(Some(self.keybinding_chord(KeybindingAction::ZoomReset))),
+            .shortcut(self.keybinding_shortcut(KeybindingAction::ZoomReset)),
             PaletteItem::enabled(
                 "cmd.toggle_theme",
                 "Toggle light/dark theme",
@@ -8703,7 +8734,7 @@ impl State {
             )
             .description("Reconnect after a dropped gateway socket")
             .keywords(["reconnect", "gateway", "connection", "połączenie", "ponów"])
-            .shortcut(Some(self.keybinding_chord(KeybindingAction::Reconnect)))
+            .shortcut(self.keybinding_shortcut(KeybindingAction::Reconnect))
             .into_disabled_if(
                 self.phase != Phase::Disconnected || self.demo,
                 "Reconnect is available only while disconnected.",
@@ -9271,16 +9302,15 @@ impl State {
     /// Live shortcut capture for the keybinding editor: records the normalized chord from a real
     /// KeyEvent into the draft instead of dispatching the shortcut.
     pub fn capture_keybinding_event(&mut self, event: &rune::KeyEvent) -> bool {
-        if self.keybinding_editing.is_none() {
+        let Some(action) = self.keybinding_editing else {
             return false;
-        }
+        };
         match crate::keybindings::chord_from_event(event) {
             Some(chord) => {
                 self.keybinding_draft = TextEdit::new(chord.clone());
                 self.keybinding_error = None;
-                self.keybinding_status = Some(format!(
-                    "Captured `{chord}`; save to apply or press another chord."
-                ));
+                // Valid chords apply immediately; a conflict keeps the capture open for another try.
+                let _ = self.finish_keybinding_assignment(action, &chord);
             }
             None => {
                 self.keybinding_draft = TextEdit::new("");
@@ -41518,8 +41548,32 @@ mod tests {
             state.keybinding_chord(KeybindingAction::ZoomIn),
             "cmd+shift+z"
         );
+        state.remove_keybinding(KeybindingAction::NewChat);
+        assert_eq!(state.keybinding_chord(KeybindingAction::NewChat), "");
+        assert_eq!(state.keybinding_shortcut(KeybindingAction::NewChat), None);
+        assert_eq!(
+            state.keybinding_action_for_event(&rune::KeyEvent {
+                key: rune::Key::Command('n'),
+                mods: rune::Mods::CMD,
+            }),
+            None
+        );
+        let prefs = state.build_preferences_for_tests();
+        assert_eq!(
+            prefs.keybindings.get("new_chat").map(String::as_str),
+            Some("")
+        );
+        let mut restored = State::demo_scene("empty");
+        restored.apply_preferences(prefs);
+        assert_eq!(restored.keybinding_chord(KeybindingAction::NewChat), "");
+        assert_eq!(
+            restored.keybinding_shortcut(KeybindingAction::NewChat),
+            None
+        );
+
         state.reset_all_keybindings();
         assert_eq!(state.keybinding_chord(KeybindingAction::ZoomIn), "cmd+=");
+        assert_eq!(state.keybinding_chord(KeybindingAction::NewChat), "cmd+n");
         assert_eq!(state.keybinding_override_count_for_tests(), 0);
     }
 
@@ -41777,31 +41831,50 @@ mod tests {
     fn keybinding_live_capture_normalizes_events_and_requires_modifier() {
         let mut state = State::demo_scene("empty");
         state.begin_keybinding_edit(KeybindingAction::NewChat);
-        assert!(state.capture_keybinding_event(&rune::KeyEvent {
-            key: rune::Key::Command('k'),
-            mods: rune::Mods::CMD | rune::Mods::SHIFT,
-        }));
-        assert_eq!(state.keybinding_draft.text, "cmd+shift+k");
-        assert!(state.keybinding_error.is_none());
-        assert!(
-            state
-                .keybinding_status
-                .as_deref()
-                .unwrap_or("")
-                .contains("Captured")
-        );
+        assert_eq!(state.keybinding_draft.text, "");
+        // A modifier-less key shows an error and keeps the capture open.
         assert!(state.capture_keybinding_event(&rune::KeyEvent {
             key: rune::Key::Text("x".to_owned()),
             mods: rune::Mods::NONE,
         }));
         assert!(state.keybinding_draft.text.is_empty());
         assert!(state.keybinding_error.is_some());
-        state.keybinding_draft = TextEdit::new("cmd+alt+k");
-        state.apply_keybinding_edit();
+        assert_eq!(state.keybinding_editing, Some(KeybindingAction::NewChat));
+        // A conflicting chord stays in capture with a readable conflict error.
+        assert!(state.capture_keybinding_event(&rune::KeyEvent {
+            key: rune::Key::Command('r'),
+            mods: rune::Mods::CMD,
+        }));
+        assert!(
+            state
+                .keybinding_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Reconnect gateway")
+        );
+        assert_eq!(state.keybinding_editing, Some(KeybindingAction::NewChat));
+        // A valid chord applies immediately, closes capture, saves and clears the error.
+        assert!(state.capture_keybinding_event(&rune::KeyEvent {
+            key: rune::Key::Command('k'),
+            mods: rune::Mods::CMD | rune::Mods::SHIFT,
+        }));
+        assert_eq!(state.keybinding_editing, None);
+        assert!(state.keybinding_error.is_none());
         assert_eq!(
             state.keybinding_chord(KeybindingAction::NewChat),
-            "cmd+alt+k"
+            "cmd+shift+k"
         );
+        assert!(
+            state
+                .keybinding_status
+                .as_deref()
+                .unwrap_or("")
+                .contains("cmd+shift+k")
+        );
+        assert!(!state.capture_keybinding_event(&rune::KeyEvent {
+            key: rune::Key::Command('z'),
+            mods: rune::Mods::CMD,
+        }));
     }
 
     #[test]

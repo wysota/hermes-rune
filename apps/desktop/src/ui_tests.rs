@@ -8491,7 +8491,11 @@ fn keycaps_show_shortcut_hints_in_composer_palette_and_settings() {
         .into_iter()
         .find(|element| element.key.as_deref() == Some("keybinding-keys-new_chat"))
         .expect("settings shortcut keycaps");
-    assert_eq!(keys.label.as_deref(), Some("Current shortcut: Ctrl N"));
+    assert_eq!(
+        keys.label.as_deref(),
+        Some("Edit New chat shortcut: Ctrl N")
+    );
+    assert_eq!(keys.role, "button");
     click(&mut rt, "settings-keybindings-compact");
     rt.frame(1.0 / 60.0);
     assert!(rt.state.compact_keybindings);
@@ -8500,7 +8504,10 @@ fn keycaps_show_shortcut_hints_in_composer_palette_and_settings() {
         .into_iter()
         .find(|element| element.key.as_deref() == Some("keybinding-keys-new_chat"))
         .expect("compact settings shortcut keycaps");
-    assert_eq!(compact.label.as_deref(), Some("Current shortcut: ⌃ N"));
+    assert_eq!(
+        compact.label.as_deref(),
+        Some("Edit New chat shortcut: ⌃ N")
+    );
     let compact_hints = rt
         .elements()
         .into_iter()
@@ -8521,51 +8528,135 @@ fn keycaps_show_shortcut_hints_in_composer_palette_and_settings() {
 }
 
 #[test]
-fn keybinding_editor_rebinds_conflicts_and_resets_from_settings() {
+fn keybinding_editor_uses_clickable_labels_and_inline_capture() {
     let mut state = State::demo_scene("empty");
     state.settings_open = true;
     state.settings_section = crate::state::SettingsSection::KeybindingsNotifications;
-    let mut rt = runtime(state, true);
+    let mut rt = runtime_with_size(state, true, (1240.0, 2200.0));
+    rt.on_key = Some(crate::on_key);
     assert!(rt.find("settings-card-keybindings").is_some());
-    assert!(
-        rt.elements()
-            .iter()
-            .any(|element| element.key.as_deref() == Some("keybinding-edit-new_chat"))
+
+    // Only the clickable shortcut label exists; Rebind/Reset/input/save buttons are gone.
+    for absent in [
+        "keybinding-edit-new_chat",
+        "keybinding-reset-new_chat",
+        "keybinding-draft-input",
+        "keybinding-apply",
+        "keybinding-cancel",
+    ] {
+        assert!(rt.find(absent).is_none(), "unexpected `{absent}`");
+    }
+    let trigger = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("keybinding-keys-new_chat"))
+        .expect("clickable shortcut label");
+    assert_eq!(trigger.role, "button");
+    assert_eq!(
+        trigger.label.as_deref(),
+        Some("Edit New chat shortcut: Ctrl N")
     );
-    click(&mut rt, "keybinding-edit-new_chat");
-    assert!(rt.find("keybinding-draft-input").is_some());
-    rt.state.keybinding_draft = rune::TextEdit::new("cmd+r");
-    rt.frame(1.0 / 60.0);
-    click(&mut rt, "keybinding-apply");
+
+    // Clicking the label replaces it with Remove assignment + Press keys inline editor.
+    click(&mut rt, "keybinding-keys-new_chat");
+    assert_eq!(
+        rt.state.keybinding_editing,
+        Some(crate::keybindings::KeybindingAction::NewChat)
+    );
+    assert!(rt.find("keybinding-keys-new_chat").is_none());
+    assert!(rt.find("keybinding-remove-new_chat").is_some());
+    assert!(rt.find("keybinding-capture-new_chat").is_some());
+    assert!(rt.find("keybinding-draft-input").is_none());
+    assert!(rt.find("keybinding-apply").is_none());
+    assert!(rt.find("keybinding-cancel").is_none());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(rendered.contains("Remove assignment"), "{rendered}");
+    assert!(rendered.contains("Press keys"), "{rendered}");
+
+    // Conflicts stay in capture and show an error; the old shortcut is untouched.
+    press_key(&mut rt, rune::Key::Command('r'), rune::Mods::CMD);
     assert!(rt.find("keybinding-error").is_some());
+    assert!(rt.find("keybinding-capture-new_chat").is_some());
     assert_eq!(
         rt.state
             .keybinding_chord(crate::keybindings::KeybindingAction::NewChat),
         "cmd+n"
     );
 
-    rt.state.keybinding_draft = rune::TextEdit::new("cmd+shift+n");
-    rt.frame(1.0 / 60.0);
-    click(&mut rt, "keybinding-apply");
+    // A valid chord assigns immediately and restores the idle label with keycaps.
+    press_key(
+        &mut rt,
+        rune::Key::Command('n'),
+        rune::Mods::CMD | rune::Mods::SHIFT,
+    );
+    assert!(rt.state.keybinding_editing.is_none());
+    assert!(rt.find("keybinding-capture-new_chat").is_none());
+    let updated = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("keybinding-keys-new_chat"))
+        .expect("updated label");
+    assert_eq!(
+        updated.label.as_deref(),
+        Some("Edit New chat shortcut: Ctrl Shift N")
+    );
     assert_eq!(
         rt.state
             .keybinding_chord(crate::keybindings::KeybindingAction::NewChat),
         "cmd+shift+n"
     );
     assert!(rt.find("keybinding-status").is_some());
-    click(&mut rt, "keybinding-reset-new_chat");
+    assert!(rt.find("keybinding-error").is_none());
+
+    // Remove assignment clears the binding, persists it, and the label stays clickable.
+    click(&mut rt, "keybinding-keys-new_chat");
+    click(&mut rt, "keybinding-remove-new_chat");
+    assert!(rt.state.keybinding_editing.is_none());
+    assert_eq!(
+        rt.state
+            .keybinding_chord(crate::keybindings::KeybindingAction::NewChat),
+        ""
+    );
+    assert_eq!(
+        rt.state
+            .keybinding_shortcut(crate::keybindings::KeybindingAction::NewChat),
+        None
+    );
+    let unbound = rt
+        .elements()
+        .into_iter()
+        .find(|element| element.key.as_deref() == Some("keybinding-keys-new_chat"))
+        .expect("unbound label");
+    assert_eq!(
+        unbound.label.as_deref(),
+        Some("Assign shortcut for New chat")
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|element| element.text.as_deref() == Some("Not assigned"))
+    );
+    assert!(
+        rt.state
+            .build_preferences_for_tests()
+            .keybindings
+            .get("new_chat")
+            .is_some_and(String::is_empty)
+    );
+    // Global reset all remains available.
+    assert!(rt.find("keybindings-reset-all").is_some());
+    click(&mut rt, "keybindings-reset-all");
     assert_eq!(
         rt.state
             .keybinding_chord(crate::keybindings::KeybindingAction::NewChat),
         "cmd+n"
     );
-    assert!(
-        rt.elements()
-            .iter()
-            .any(|element| element.key.as_deref() == Some("keybindings-reset-all"))
-    );
 }
-
 #[test]
 fn settings_backup_controls_export_an_encrypted_file() {
     let path =
@@ -8870,25 +8961,12 @@ fn keybinding_editor_captures_live_shortcuts_and_exposes_error_aria() {
     state.settings_section = crate::state::SettingsSection::KeybindingsNotifications;
     let mut rt = runtime_with_size(state, true, (1240.0, 2200.0));
     rt.on_key = Some(crate::on_key);
-    click(&mut rt, "keybinding-edit-new_chat");
+    click(&mut rt, "keybinding-keys-new_chat");
     assert_eq!(
         rt.state.keybinding_editing,
         Some(crate::keybindings::KeybindingAction::NewChat)
     );
-    rt.key(rune::KeyEvent {
-        key: rune::Key::Command('k'),
-        mods: rune::Mods::CMD | rune::Mods::SHIFT,
-    });
-    rt.frame(1.0 / 60.0);
-    assert_eq!(rt.state.keybinding_draft.text, "cmd+shift+k");
-    assert!(
-        rt.state
-            .keybinding_status
-            .as_deref()
-            .unwrap_or("")
-            .contains("Captured")
-    );
-    // A modifier-less capture shows an alert role error without dispatching actions.
+    // A modifier-less capture shows an alert-role error without dispatching actions.
     rt.key(rune::KeyEvent {
         key: rune::Key::Text("x".to_owned()),
         mods: rune::Mods::NONE,
@@ -8904,21 +8982,30 @@ fn keybinding_editor_captures_live_shortcuts_and_exposes_error_aria() {
         }),
         "missing alert-role capture error"
     );
-    rt.key(rune::KeyEvent {
-        key: rune::Key::Command('k'),
-        mods: rune::Mods::CMD | rune::Mods::ALT,
-    });
-    rt.frame(1.0 / 60.0);
-    click(&mut rt, "keybinding-apply");
+    assert!(rt.find("keybinding-capture-new_chat").is_some());
+    // Valid chord applies immediately, closes capture and keeps the label keyboard accessible.
+    press_key(
+        &mut rt,
+        rune::Key::Command('k'),
+        rune::Mods::CMD | rune::Mods::ALT,
+    );
     assert_eq!(
         rt.state
             .keybinding_chord(crate::keybindings::KeybindingAction::NewChat),
         "cmd+alt+k"
     );
-    // Cancel discards the capture without touching the saved shortcut.
-    click(&mut rt, "keybinding-edit-new_chat");
-    assert!(rt.state.keybinding_editing.is_some());
-    click(&mut rt, "keybinding-cancel");
+    assert!(rt.state.keybinding_editing.is_none());
+    assert!(rt.find("keybinding-keys-new_chat").is_some());
+    assert!(rt.find("keybinding-capture-new_chat").is_none());
+    // Escape cancels an open capture without changing the assigned chord.
+    click(&mut rt, "keybinding-keys-new_chat");
+    assert_eq!(
+        rt.state.keybinding_editing,
+        Some(crate::keybindings::KeybindingAction::NewChat),
+        "second click should open capture"
+    );
+    assert!(rt.find("keybinding-capture-new_chat").is_some());
+    press_key(&mut rt, rune::Key::Escape, rune::Mods::NONE);
     assert!(rt.state.keybinding_editing.is_none());
     assert_eq!(
         rt.state
@@ -8926,7 +9013,6 @@ fn keybinding_editor_captures_live_shortcuts_and_exposes_error_aria() {
         "cmd+alt+k"
     );
 }
-
 #[test]
 fn mermaid_style_always_fits_wide_diagrams_inside_the_panel_width() {
     let source = "flowchart LR\n    A[\"Wejście z czujnika temperatury zewnętrznej\"] --> B[\"Odczyt bieżącej temperatury i nastawy\"]\n    B --> C[\"Sprawdzenie histerezy i okna czasowego\"]\n    C --> D[\"Decyzja o załączeniu przekaźnika pieca\"]\n    D --> E[\"Zapis stanu i wysłanie zdarzenia do panelu\"]\n    E --> F[\"Kolejny tick harmonogramu po 30 sekundach\"]\n    F --> G[\"Kontrola diagnostyki i watchdog\"]";

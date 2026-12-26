@@ -11,6 +11,14 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Inline shortcut editor in Settings → Keybindings: shortcut keycap labels are clickable buttons
+  with hover/press highlighting and replace the old per-row Rebind/Reset buttons and Save/Cancel
+  input. Clicking a label swaps it inline for a red **Remove assignment** action and a rounded
+  **Press keys** capture box; the next valid chord applies immediately, conflicts and
+  modifier-less keys keep capture open with an alert, Escape cancels, and **Remove assignment**
+  persists an unassigned state rendered as clickable **Not assigned** (hidden from command-palette
+  shortcut hints). Global reset-all remains; state/UI tests cover clicks, conflicts, unassigned
+  persistence, palette hiding and Escape.
 - OpenCode-style shortcut keycaps across the app: a shared compact square keycap primitive now
   renders keyboard hints instead of raw chord strings in the composer footer (`Enter` send,
   `Shift`+`Enter` / `Ctrl`+`J` newline), command palette item shortcuts and footer navigation
