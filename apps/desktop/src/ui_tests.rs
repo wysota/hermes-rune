@@ -9516,6 +9516,232 @@ fn group_room_view_workspace_gates_header_actions_by_confirmed_methods() {
 }
 
 #[test]
+fn group_room_controls_pending_scene_shows_cards_stop_continue_and_actions() {
+    use hermes_protocol::GroupPendingActionKind;
+
+    let rt = runtime(State::demo_scene("group-room-pending"), true);
+    for key in [
+        "group-room-workspace",
+        "group-room-action-stop",
+        "group-room-action-continue",
+        "group-room-pending",
+        "group-room-pending-heading",
+        "group-pending-action-0",
+        "group-pending-action-1",
+        "group-pending-action-2",
+        "group-pending-name-0",
+        "group-pending-kind-0",
+        "group-pending-command-0",
+        "group-pending-description-0",
+        "group-pending-approve-once-0",
+        "group-pending-deny-0",
+        "group-pending-retry-1",
+        "group-pending-discard-2",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for expected in [
+        "Needs attention · 3 pending actions",
+        "Approval required",
+        "Command: cargo test --workspace",
+        "Description: Run the release check suite.",
+        "Reviewer",
+        "Retry turn",
+        "Scribe",
+        "Indeterminate turn",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "missing `{expected}` in: {rendered}"
+        );
+    }
+    let light = runtime(State::demo_scene("group-room-pending"), false);
+    assert!(light.find("group-room-pending").is_some());
+    assert!(light.find("group-pending-approve-once-0").is_some());
+
+    // Retry removes the demo pending turn and shows a result notice.
+    let mut rt = runtime(State::demo_scene("group-room-pending"), true);
+    click(&mut rt, "group-pending-retry-1");
+    assert_eq!(
+        rt.state.group_pending_notice.as_deref(),
+        Some("Retry requested.")
+    );
+    assert!(
+        !rt.state
+            .group_pending_actions()
+            .iter()
+            .any(|action| { action.kind == GroupPendingActionKind::Retry })
+    );
+    assert!(rt.find("group-pending-notice").is_some());
+    assert!(rt.find("group-pending-discard-1").is_some());
+
+    // Discard asks first, Cancel keeps the turn, Confirm removes it and logs cancellation.
+    click(&mut rt, "group-pending-discard-1");
+    assert!(rt.find("group-discard-confirm-card").is_some());
+    click(&mut rt, "group-discard-cancel");
+    assert!(rt.find("group-discard-confirm-card").is_none());
+    assert!(
+        rt.state
+            .group_pending_actions()
+            .iter()
+            .any(|action| { action.kind == GroupPendingActionKind::Discard })
+    );
+    click(&mut rt, "group-pending-discard-1");
+    click(&mut rt, "group-discard-confirm");
+    assert_eq!(
+        rt.state.group_pending_notice.as_deref(),
+        Some("Turn discarded.")
+    );
+    assert!(rt.find("group-pending-action-1").is_none());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("Turn cancelled"), "{rendered}");
+
+    // Approval choices submit the exact offered choice and remove the demo card.
+    click(&mut rt, "group-pending-approve-once-0");
+    assert_eq!(
+        rt.state.group_pending_notice.as_deref(),
+        Some("Approval submitted: Allow once.")
+    );
+    assert!(rt.state.group_pending_actions().is_empty());
+    assert!(rt.find("group-pending-action-0").is_none());
+    assert!(rt.find("group-pending-notice").is_some());
+
+    let mut deny = runtime(State::demo_scene("group-room-pending"), true);
+    click(&mut deny, "group-pending-deny-0");
+    assert_eq!(
+        deny.state.group_pending_notice.as_deref(),
+        Some("Approval submitted: Deny.")
+    );
+    assert!(deny.state.group_pending_actions().len() == 2);
+
+    // Stop cancels the demo driver, appends a Stop requested entry and shows Stopped only then.
+    let mut stop = runtime(State::demo_scene("group-room-pending"), true);
+    click(&mut stop, "group-room-action-stop");
+    assert!(stop.find("group-composer-stopped").is_some());
+    assert!(stop.find("group-stop-result").is_some());
+    assert!(stop.find("group-room-pending").is_none());
+    assert!(stop.find("group-room-action-stop").is_none());
+    let rendered = stop
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("Stop requested"), "{rendered}");
+    assert!(rendered.contains("Stopped."), "{rendered}");
+
+    // Continue resumes the bounded discussion and hides its action once the log says continued.
+    let mut cont = runtime(State::demo_scene("group-room-pending"), true);
+    let before = cont.state.group_room_continue_discussion();
+    assert_eq!(before.as_deref(), Some("discuss-release"));
+    click(&mut cont, "group-room-action-continue");
+    assert!(cont.find("group-room-action-continue").is_none());
+    assert!(cont.find("group-continue-notice").is_some());
+    assert!(cont.state.group_room_continue_discussion().is_none());
+    let rendered = cont
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("Discussion continued"), "{rendered}");
+}
+
+#[test]
+fn group_room_controls_pending_cards_respect_method_gates_opaque_details_and_errors() {
+    use hermes_protocol::GroupPendingActionKind;
+
+    // Advertised methods but opaque approval details: Refresh replaces Allow once; Deny stays safe.
+    let mut state = State::demo_scene("group-room-pending");
+    state.seed_group_capabilities_status_for_test(crate::state::GroupCapabilitiesStatus::Ready(
+        hermes_protocol::assess_group_capabilities(&json!({
+            "protocol_version": 2,
+            "driver": true,
+            "persistent_process": true,
+            "authority_gateway_id": "install:demo",
+            "features": ["room_identity", "monotonic_log"],
+            "methods": ["groups.capabilities", "groups.list", "groups.state", "groups.log", "groups.stop", "groups.retry", "groups.approve"],
+            "max_log_limit": 500
+        })),
+    ));
+    let mut feed = state.active_group_room_feed().unwrap();
+    let driver = feed
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .driver_status
+        .as_mut()
+        .unwrap();
+    let approval = driver
+        .pending_actions
+        .iter_mut()
+        .find(|action| action.kind == GroupPendingActionKind::Approval)
+        .unwrap();
+    approval.approval.as_mut().unwrap().command = None;
+    approval.approval.as_mut().unwrap().description = Some("Run something opaque".to_owned());
+    state.seed_group_room_feed_for_test(feed);
+    state.group_pending_error = Some("Gateway refused that action.".to_owned());
+    let rt = runtime(state, true);
+    assert!(rt.find("group-pending-approve-once-0").is_none());
+    assert!(rt.find("group-pending-deny-0").is_some());
+    assert!(rt.find("group-pending-refresh-0").is_some());
+    assert!(rt.find("group-pending-retry-1").is_some());
+    // Discard is not advertised, so the discard card offers neither Discard nor Retry.
+    assert!(rt.find("group-pending-discard-2").is_none());
+    assert!(rt.find("group-pending-retry-2").is_none());
+    assert!(rt.find("group-pending-error").is_some());
+
+    // Malformed method list: only safe Deny remains; Retry/Discard/Allow are hidden.
+    let mut unknown = State::demo_scene("group-room-pending");
+    unknown.seed_group_capabilities_status_for_test(crate::state::GroupCapabilitiesStatus::Ready(
+        hermes_protocol::assess_group_capabilities(&json!({
+            "protocol_version": 2,
+            "driver": true,
+            "persistent_process": true,
+            "authority_gateway_id": "install:demo",
+            "methods": "unreadable"
+        })),
+    ));
+    let rt = runtime(unknown, true);
+    assert!(rt.find("group-pending-deny-0").is_some());
+    assert!(rt.find("group-pending-approve-once-0").is_none());
+    assert!(rt.find("group-pending-retry-1").is_none());
+    assert!(rt.find("group-pending-discard-2").is_none());
+
+    // No offered choice renders neither approval button.
+    let mut no_choice = State::demo_scene("group-room-pending");
+    let mut feed = no_choice.active_group_room_feed().unwrap();
+    let approval = feed
+        .snapshot
+        .as_mut()
+        .unwrap()
+        .driver_status
+        .as_mut()
+        .unwrap()
+        .pending_actions
+        .iter_mut()
+        .find(|action| action.kind == GroupPendingActionKind::Approval)
+        .unwrap();
+    approval.approval.as_mut().unwrap().choices.clear();
+    no_choice.seed_group_room_feed_for_test(feed);
+    let rt = runtime(no_choice, true);
+    assert!(rt.find("group-pending-no-choices-0").is_some());
+    assert!(rt.find("group-pending-approve-once-0").is_none());
+    assert!(rt.find("group-pending-deny-0").is_none());
+}
+
+#[test]
 fn agent_sidebar_scrolls_active_section_into_view_with_bottom_room() {
     fn rect(rt: &Runtime<State>, key: &str) -> [f32; 4] {
         rt.elements()

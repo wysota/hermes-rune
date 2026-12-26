@@ -11,6 +11,17 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Gateway group chat room controls and driver pending actions: Stop keeps one `cancel_id` per
+  request, runs independently from an in-flight send, fences a send that may have published with a
+  fresh `cancel_id` after settlement, holds unsent words, blocks Send until the fence settles, and
+  keeps **Stop requested** until the driver confirms no work/pending actions/unfinished counts
+  before showing **Stopped**; Continue resumes a bounded discussion when `groups.continue` is
+  advertised; pending-action cards render bot avatar/name with exact identity writes for Retry,
+  confirmed Discard, and Approval (offered `once`/`deny` choices only, checkable command/plugin
+  label before Allow, Deny as safety action before method confirmation, Refresh for opaque
+  details). Readable refusal messages cover busy sessions, unreachable/outdated peers, membership
+  and method errors, action errors leave cards in place until state refresh, and the
+  `group-room-pending` demo scene plus protocol/state/headless tests cover the flows.
 - Operations → Webhooks shows the endpoints from `webhooks.list` as rows: name, inbound or outbound
   direction, enabled state, event count and last delivery. Secret fields are never read. Gateways that
   report no endpoints or no webhook list get an explicit empty state; the raw JSON stays below.

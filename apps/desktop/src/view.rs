@@ -6,8 +6,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 
 use hermes_protocol::{
-    Entry, EntryNotice, EntryRole, EntryStatus, GroupLogEvent, GroupMemberStatus, GroupRoomCycle,
-    GroupRoomMember, ProfileRow, RollbackCheckpoint, SessionRow, ToolGroup,
+    Entry, EntryNotice, EntryRole, EntryStatus, GroupApprovalChoice, GroupLogEvent,
+    GroupMemberStatus, GroupPendingAction, GroupPendingActionKind, GroupRoomCycle, GroupRoomMember,
+    ProfileRow, RollbackCheckpoint, SessionRow, ToolGroup,
 };
 use rune::{
     Align, Color, Cursor, Curve, Cx, Drag, Easing, El, FileDialogOptions, GridTrack, HasPopup,
@@ -12972,6 +12973,315 @@ fn group_room_activity_row(key: String, text_value: String, p: &Palette) -> El {
         .child(text(text_value).wrap().font(SMALL).color(p.text_faint))
 }
 
+fn group_pending_kind_label(action: &GroupPendingAction) -> &'static str {
+    match action.kind {
+        GroupPendingActionKind::Retry => "Retry turn",
+        GroupPendingActionKind::Discard => "Indeterminate turn",
+        GroupPendingActionKind::Approval => "Approval required",
+        GroupPendingActionKind::Unknown => "Pending action",
+    }
+}
+
+fn group_room_pending_section(
+    state: &State,
+    roster: &[GroupRoomMember],
+    actions: &[GroupPendingAction],
+    p: &Palette,
+) -> El {
+    let mut section = col()
+        .key("group-room-pending")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .px(10.0)
+        .py(8.0)
+        .radius(10.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .child(
+            text(format!(
+                "Needs attention · {} pending action{}",
+                actions.len(),
+                if actions.len() == 1 { "" } else { "s" }
+            ))
+            .key("group-room-pending-heading")
+            .font(SMALL_STRONG)
+            .color(p.text),
+        );
+    for (index, action) in actions.iter().take(30).enumerate() {
+        let name = group_room_name_for_id(roster, &action.member_id);
+        let initial = name
+            .chars()
+            .next()
+            .and_then(|ch| ch.to_uppercase().next())
+            .unwrap_or('B')
+            .to_string();
+        let controls = state.group_pending_action_controls(action);
+        let busy = state.group_pending_action_busy(action);
+        let kind_label = group_pending_kind_label(action);
+        let mut card = col()
+            .key(format!("group-pending-action-{index}"))
+            .w_full()
+            .min_w(0.0)
+            .gap(5.0)
+            .px(9.0)
+            .py(8.0)
+            .radius(8.0)
+            .fill(p.panel)
+            .border(
+                1.0,
+                if action.kind == GroupPendingActionKind::Approval {
+                    p.warning
+                } else {
+                    p.border_soft
+                },
+            )
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .items_center()
+                    .gap(8.0)
+                    .child(
+                        el().size(26.0, 26.0)
+                            .radius(13.0)
+                            .fill(p.panel_alt)
+                            .border(1.0, p.border_soft)
+                            .center()
+                            .child(text(initial).font(SMALL_STRONG).color(p.text_muted)),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(1.0)
+                            .child(
+                                text(name)
+                                    .key(format!("group-pending-name-{index}"))
+                                    .w_full()
+                                    .truncate()
+                                    .font(SMALL_STRONG)
+                                    .color(p.text),
+                            )
+                            .child(
+                                text(format!(
+                                    "{} · task {} · gen {}",
+                                    clip(&action.member_id, 48),
+                                    clip(&action.task_id, 64),
+                                    action.execution_generation
+                                ))
+                                .key(format!("group-pending-meta-{index}"))
+                                .w_full()
+                                .truncate()
+                                .font(CODE_LABEL)
+                                .color(p.text_faint),
+                            ),
+                    )
+                    .child(
+                        text(kind_label.to_owned())
+                            .key(format!("group-pending-kind-{index}"))
+                            .font(CODE_LABEL)
+                            .color(if action.kind == GroupPendingActionKind::Approval {
+                                p.warning
+                            } else {
+                                p.accent
+                            }),
+                    ),
+            );
+        if action.kind == GroupPendingActionKind::Approval {
+            if let Some(preview) = action.approval.as_ref() {
+                if let Some(command) = preview
+                    .command
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|command| !command.is_empty())
+                {
+                    card = card.child(
+                        text(format!("Command: {}", clip(command, 600)))
+                            .key(format!("group-pending-command-{index}"))
+                            .w_full()
+                            .wrap()
+                            .selectable(true)
+                            .selection_color(p.selection)
+                            .font(CODE)
+                            .color(p.text),
+                    );
+                }
+                if let Some(description) = preview
+                    .description
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|description| !description.is_empty())
+                {
+                    card = card.child(
+                        text(format!("Description: {}", clip(description, 600)))
+                            .key(format!("group-pending-description-{index}"))
+                            .w_full()
+                            .wrap()
+                            .font(SMALL)
+                            .color(p.text_muted),
+                    );
+                }
+                if hermes_protocol::group_approval_choices(action).is_empty() {
+                    card = card.child(
+                        text("The gateway offered no approval choices.".to_owned())
+                            .key(format!("group-pending-no-choices-{index}"))
+                            .w_full()
+                            .wrap()
+                            .font(SMALL)
+                            .color(p.text_faint),
+                    );
+                }
+            } else {
+                card = card.child(
+                    text("No checkable approval details were reported.".to_owned())
+                        .key(format!("group-pending-no-details-{index}"))
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.text_faint),
+                );
+            }
+        }
+        let mut buttons = row().w_full().flex_wrap().items_center().gap(6.0);
+        let mut any_button = false;
+        if controls.retry {
+            let action = action.clone();
+            buttons = buttons.child(agent_action_button(
+                &format!("group-pending-retry-{index}"),
+                "Retry",
+                !busy,
+                p,
+                move |s| s.retry_group_pending(&action),
+            ));
+            any_button = true;
+        }
+        if controls.discard {
+            let action = action.clone();
+            buttons = buttons.child(agent_action_button(
+                &format!("group-pending-discard-{index}"),
+                "Discard…",
+                !busy,
+                p,
+                move |s| s.request_discard_group_pending(&action),
+            ));
+            any_button = true;
+        }
+        if controls.approve_once {
+            let action = action.clone();
+            buttons = buttons.child(agent_action_button(
+                &format!("group-pending-approve-once-{index}"),
+                "Allow once",
+                !busy,
+                p,
+                move |s| s.approve_group_pending(&action, GroupApprovalChoice::Once),
+            ));
+            any_button = true;
+        }
+        if controls.deny {
+            let action = action.clone();
+            buttons = buttons.child(agent_action_button(
+                &format!("group-pending-deny-{index}"),
+                "Deny",
+                !busy,
+                p,
+                move |s| s.approve_group_pending(&action, GroupApprovalChoice::Deny),
+            ));
+            any_button = true;
+        }
+        if controls.refresh_approval || action.kind == GroupPendingActionKind::Unknown {
+            buttons = buttons.child(agent_action_button(
+                &format!("group-pending-refresh-{index}"),
+                "Refresh",
+                !busy,
+                p,
+                |s| s.refresh_group_room_feed_after_change(),
+            ));
+            any_button = true;
+        }
+        if any_button {
+            card = card.child(buttons);
+        }
+        if busy {
+            card = card.child(
+                text("Sending action…".to_owned())
+                    .key(format!("group-pending-busy-{index}"))
+                    .role("status")
+                    .font(SMALL)
+                    .color(p.accent),
+            );
+        }
+        if state.discard_confirmation_for(action) {
+            card = card.child(
+                col()
+                    .key("group-discard-confirm-card")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(5.0)
+                    .px(8.0)
+                    .py(7.0)
+                    .radius(8.0)
+                    .fill(p.danger_bg)
+                    .border(1.0, p.danger)
+                    .child(
+                        text("Discard this indeterminate turn? Side effects already made cannot be undone."
+                            .to_owned())
+                        .key("group-discard-confirm-text")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.danger),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(6.0)
+                            .child(agent_action_button(
+                                "group-discard-confirm",
+                                "Discard turn",
+                                !busy,
+                                p,
+                                |s| s.confirm_group_discard(),
+                            ))
+                            .child(agent_action_button(
+                                "group-discard-cancel",
+                                "Cancel",
+                                !busy,
+                                p,
+                                |s| s.cancel_group_discard(),
+                            )),
+                    ),
+            );
+        }
+        section = section.child(card);
+    }
+    if let Some(error) = state.group_pending_error.as_ref() {
+        section = section.child(
+            text(error.clone())
+                .key("group-pending-error")
+                .role("alert")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.danger),
+        );
+    }
+    if let Some(notice) = state.group_pending_notice.as_ref() {
+        section = section.child(
+            text(notice.clone())
+                .key("group-pending-notice")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        );
+    }
+    section
+}
+
 fn group_room_workspace(state: &State, p: &Palette) -> El {
     let binding = state
         .selected_group_room
@@ -12994,6 +13304,10 @@ fn group_room_workspace(state: &State, p: &Palette) -> El {
         .unwrap_or_default();
     let statuses = state.group_room_member_statuses();
     let driver = feed.as_ref().and_then(|feed| feed.driver_status().cloned());
+    let pending_actions = driver
+        .as_ref()
+        .map(|driver| driver.pending_actions.clone())
+        .unwrap_or_default();
     let cycle = state.group_room_cycle();
     let attention = state.group_room_attention();
     let handoffs = state.group_room_handoffs();
@@ -13025,13 +13339,30 @@ fn group_room_workspace(state: &State, p: &Palette) -> El {
         );
 
     let mut header_actions = row().items_center().gap(6.0);
-    if state.group_offers_safety_method(hermes_protocol::GROUPS_STOP) {
+    if state.group_stop_visible() {
         header_actions = header_actions.child(agent_action_button(
             "group-room-action-stop",
-            "Stop",
-            driver.is_some() && state.group_room_working(),
+            if state.group_stop_busy() {
+                "Stopping…"
+            } else {
+                "Stop"
+            },
+            state.group_stop_can_request(),
             p,
-            |_| {},
+            |s| s.request_group_stop(),
+        ));
+    }
+    if state.group_room_continue_discussion().is_some() {
+        header_actions = header_actions.child(agent_action_button(
+            "group-room-action-continue",
+            if state.group_continue_busy {
+                "Continuing…"
+            } else {
+                "Continue"
+            },
+            !state.group_continue_busy,
+            p,
+            |s| s.continue_group_room_discussion(),
         ));
     }
     if state.group_offers_method(hermes_protocol::GROUPS_RENAME) {
@@ -13182,6 +13513,86 @@ fn group_room_workspace(state: &State, p: &Palette) -> El {
                 .font(SMALL_STRONG)
                 .color(p.text_muted),
         );
+    }
+    if state.group_stop_busy() {
+        top = top.child(
+            text("Stopping…".to_owned())
+                .key("group-stop-busy")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.accent),
+        );
+    }
+    if let Some(error) = state.group_stop_error().map(str::to_owned) {
+        top = top.child(
+            text(error)
+                .key("group-stop-error")
+                .role("alert")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.danger),
+        );
+    }
+    if let Some(cancelled) = state.group_stop_cancelled() {
+        top = top.child(
+            text(format!(
+                "Stop requested · {cancelled} task{} cancelled.",
+                if cancelled == 1 { "" } else { "s" }
+            ))
+            .key("group-stop-result")
+            .role("status")
+            .w_full()
+            .wrap()
+            .font(SMALL)
+            .color(p.text_muted),
+        );
+    }
+    if state.group_continue_busy {
+        top = top.child(
+            text("Continuing discussion…".to_owned())
+                .key("group-continue-busy")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.accent),
+        );
+    }
+    if let Some(error) = state.group_continue_error.as_ref() {
+        top = top.child(
+            text(error.clone())
+                .key("group-continue-error")
+                .role("alert")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.danger),
+        );
+    }
+    if let Some(notice) = state.group_continue_notice.as_ref() {
+        top = top.child(
+            text(notice.clone())
+                .key("group-continue-notice")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        );
+    }
+    if !pending_actions.is_empty()
+        || state.group_pending_error.is_some()
+        || state.group_pending_notice.is_some()
+    {
+        top = top.child(group_room_pending_section(
+            state,
+            &roster,
+            &pending_actions,
+            p,
+        ));
     }
     if let Some(error) = feed.as_ref().and_then(|feed| feed.error.clone()) {
         top = top.child(
@@ -13523,6 +13934,13 @@ fn group_room_workspace(state: &State, p: &Palette) -> El {
                 .key("group-composer-stop-requested")
                 .font(SMALL)
                 .color(p.warning),
+        );
+    } else if state.group_room_stopped() {
+        footer = footer.child(
+            text("Stopped.".to_owned())
+                .key("group-composer-stopped")
+                .font(SMALL_STRONG)
+                .color(p.text_muted),
         );
     }
     footer = footer.child(el().grow(1.0)).child(

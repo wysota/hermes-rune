@@ -1046,6 +1046,238 @@ pub fn assess_group_capabilities(value: &Value) -> GroupCapabilitiesAssessment {
     }
 }
 
+/// Effective approval choices offered by the gateway for one exact pending approval, limited to
+/// the canonical wire values (`once`, `deny`) in offer order. Unknown/newer values are ignored.
+pub fn group_approval_choices(action: &GroupPendingAction) -> Vec<GroupApprovalChoice> {
+    let Some(preview) = action.approval.as_ref() else {
+        return Vec::new();
+    };
+    let mut choices = Vec::new();
+    for raw in &preview.choices {
+        let choice = match raw.trim() {
+            "once" => GroupApprovalChoice::Once,
+            "deny" => GroupApprovalChoice::Deny,
+            _ => continue,
+        };
+        if !choices.contains(&choice) {
+            choices.push(choice);
+        }
+    }
+    choices
+}
+
+/// Exact `request_id` for `groups.approve`. Both the action and preview fields must agree when
+/// both are present; an empty or conflicting id is not safe to send.
+pub fn group_approval_request_id(action: &GroupPendingAction) -> Option<&str> {
+    let top = action
+        .request_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let preview = action
+        .approval
+        .as_ref()
+        .and_then(|approval| approval.request_id.as_deref())
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    match (top, preview) {
+        (Some(a), Some(b)) if a != b => None,
+        (Some(a), _) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn group_pending_identity_valid(action: &GroupPendingAction) -> bool {
+    !action.member_id.trim().is_empty()
+        && !action.task_id.trim().is_empty()
+        && action.execution_generation >= 0
+}
+
+/// A real command, or the gateway's synthetic plugin approval label `<tool> (plugin approval
+/// rule)`, is required before "Allow once" can be offered. Missing/opaque descriptions stay
+/// refresh-only.
+fn group_approval_details_checkable(action: &GroupPendingAction) -> bool {
+    let Some(preview) = action.approval.as_ref() else {
+        return false;
+    };
+    if preview
+        .command
+        .as_deref()
+        .is_some_and(|command| !command.trim().is_empty())
+    {
+        return true;
+    }
+    let Some(description) = preview.description.as_deref() else {
+        return false;
+    };
+    let description = description.trim();
+    let Some(tool) = description.strip_suffix(" (plugin approval rule)") else {
+        return false;
+    };
+    let tool = tool.trim();
+    !tool.is_empty() && tool.chars().count() <= 80 && !tool.chars().any(|ch| ch.is_control())
+}
+
+fn group_member_target_kind(member: &GroupRoomMember) -> Option<&str> {
+    member
+        .target
+        .as_ref()
+        .and_then(|target| target.get("kind"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())
+}
+
+fn group_pending_discard_allowed(
+    action: &GroupPendingAction,
+    roster: &[GroupRoomMember],
+    active_profile: &str,
+) -> bool {
+    let Some(member) = roster
+        .iter()
+        .find(|member| member.member_id == action.member_id)
+    else {
+        return false;
+    };
+    match group_member_target_kind(member) {
+        Some("local") => member.profile.trim() == active_profile.trim(),
+        Some("peer") => true,
+        _ => false,
+    }
+}
+
+/// Which controls the UI may offer for one exact driver pending action. Unknown/pending method
+/// lists hide Retry/Discard/Allow; Deny remains a safety action when offered plus the method list
+/// is still unknown. Discard is limited to the active local profile (or a peer explicitly offered
+/// by the gateway); another local profile offers only Retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct GroupPendingActionControls {
+    pub retry: bool,
+    pub discard: bool,
+    pub approve_once: bool,
+    pub deny: bool,
+    pub refresh_approval: bool,
+}
+
+impl GroupPendingActionControls {
+    pub fn any(&self) -> bool {
+        self.retry || self.discard || self.approve_once || self.deny || self.refresh_approval
+    }
+}
+
+pub fn group_pending_action_controls(
+    action: &GroupPendingAction,
+    roster: &[GroupRoomMember],
+    active_profile: &str,
+    methods: &GroupMethods,
+) -> GroupPendingActionControls {
+    let mut controls = GroupPendingActionControls::default();
+    if !group_pending_identity_valid(action) {
+        return controls;
+    }
+    match action.kind {
+        GroupPendingActionKind::Retry => {
+            controls.retry = methods.offers_method(GROUPS_RETRY);
+        }
+        GroupPendingActionKind::Discard => {
+            if group_pending_discard_allowed(action, roster, active_profile) {
+                controls.discard = methods.offers_method(GROUPS_DISCARD);
+            } else {
+                controls.retry = methods.offers_method(GROUPS_RETRY);
+            }
+        }
+        GroupPendingActionKind::Approval => {
+            let request_id = group_approval_request_id(action).is_some();
+            let choices = group_approval_choices(action);
+            let offers_once = choices.contains(&GroupApprovalChoice::Once);
+            let offers_deny = choices.contains(&GroupApprovalChoice::Deny);
+            let checkable = request_id && group_approval_details_checkable(action);
+            if offers_once && checkable {
+                controls.approve_once = methods.offers_method(GROUPS_APPROVE);
+            }
+            controls.refresh_approval = offers_once && !checkable;
+            if offers_deny && request_id {
+                controls.deny = methods.offers_safety_method(GROUPS_APPROVE);
+            }
+        }
+        GroupPendingActionKind::Unknown => {}
+    }
+    controls
+}
+
+/// The discussion event a `groups.continue` call should continue, if the latest bounded activity
+/// stopped on a work limit that can be extended. A later `room.continued` clears it; message-cap
+/// stops and a zero `max_continues` budget are not continueable.
+pub fn groups_continue_discussion(
+    events: &[GroupLogEvent],
+    driver: Option<&GroupDriverStatus>,
+) -> Option<String> {
+    let max_continues = driver.and_then(|driver| driver.max_continues);
+    if max_continues.is_some_and(|max| max <= 0) {
+        return None;
+    }
+    for event in events.iter().rev() {
+        let discussion = log_payload_str(event, "discussion_event_id");
+        if discussion.is_empty() {
+            continue;
+        }
+        match event.kind.as_str() {
+            "room.activity" => {
+                if log_payload_str(event, "status") == "bounded"
+                    && log_payload_str(event, "reason_code") != "max_messages"
+                {
+                    if let Some(max) = max_continues {
+                        let used = events
+                            .iter()
+                            .filter(|event| {
+                                event.kind == "room.continued"
+                                    && log_payload_str(event, "discussion_event_id") == discussion
+                            })
+                            .count();
+                        if used >= max.max(0) as usize {
+                            return None;
+                        }
+                    }
+                    return Some(discussion.to_owned());
+                }
+                return None;
+            }
+            "room.continued" => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// True only when a structured `peer_unreachable` refusal's `data.detail` mentions an outdated
+/// peer that cannot confirm the action. The raw detail is never retained for display.
+pub fn group_error_mentions_outdated_peer(error: &ProtocolError) -> bool {
+    let ProtocolError::Rpc {
+        data: Some(data), ..
+    } = error
+    else {
+        return false;
+    };
+    let reason = data.get("reason").and_then(Value::as_str);
+    if reason != Some("peer_unreachable") {
+        return false;
+    }
+    let Some(detail) = data.get("detail").and_then(Value::as_str) else {
+        return false;
+    };
+    let detail = detail.to_ascii_lowercase();
+    [
+        "too old",
+        "outdated",
+        "unsupported version",
+        "older version",
+        "update hermes",
+    ]
+    .iter()
+    .any(|needle| detail.contains(needle))
+}
+
 /// Why a `groups.list` page sequence cannot be continued.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum GroupListPaginationError {
@@ -4170,5 +4402,202 @@ stack..."
             Some(json!({"reason": "invalid_params", "admitted": true})),
         );
         assert!(!group_send_error_proves_nothing_published(&admitted_true));
+    }
+
+    #[test]
+    fn groups_stop_continue_pending() {
+        // Stop confirmation requires no work, no pending actions and only finished task counts.
+        let done_driver = GroupDriverStatus {
+            running: false,
+            working: false,
+            blocked: false,
+            counts: HashMap::from([
+                ("settled".to_owned(), 3),
+                ("cancelled".to_owned(), 1),
+                ("failed".to_owned(), 0),
+                ("queued".to_owned(), 0),
+            ]),
+            ..GroupDriverStatus::default()
+        };
+        assert!(group_stop_confirmed(Some(&done_driver)));
+        assert!(!group_stop_confirmed(None));
+        let mut working = done_driver.clone();
+        working.working = true;
+        assert!(!group_stop_confirmed(Some(&working)));
+        let mut pending = done_driver.clone();
+        pending.pending_actions.push(GroupPendingAction::default());
+        assert!(!group_stop_confirmed(Some(&pending)));
+        let mut unfinished = done_driver.clone();
+        unfinished.counts.insert("queued".to_owned(), 1);
+        assert!(!group_stop_confirmed(Some(&unfinished)));
+        let mut active = done_driver.clone();
+        active.member_activity.push(GroupMemberActivity::default());
+        assert!(!group_stop_confirmed(Some(&active)));
+
+        let log_event = |value: Value| -> GroupLogEvent { serde_json::from_value(value).unwrap() };
+        let bounded = vec![
+            log_event(
+                json!({"seq": 1, "kind": "message.user", "payload": {"text": "go"}, "event_id": "discuss"}),
+            ),
+            log_event(
+                json!({"seq": 2, "kind": "room.activity", "payload": {"discussion_event_id": "discuss", "status": "bounded", "reason_code": "max_rounds"}}),
+            ),
+        ];
+        let driver = GroupDriverStatus {
+            max_continues: Some(2),
+            ..GroupDriverStatus::default()
+        };
+        assert_eq!(
+            groups_continue_discussion(&bounded, Some(&driver)).as_deref(),
+            Some("discuss")
+        );
+        let mut no_budget = driver.clone();
+        no_budget.max_continues = Some(0);
+        assert_eq!(groups_continue_discussion(&bounded, Some(&no_budget)), None);
+        let capped = vec![
+            bounded[0].clone(),
+            log_event(
+                json!({"seq": 2, "kind": "room.activity", "payload": {"discussion_event_id": "discuss", "status": "bounded", "reason_code": "max_messages"}}),
+            ),
+        ];
+        assert_eq!(groups_continue_discussion(&capped, Some(&driver)), None);
+        let mut continued = bounded.clone();
+        continued.push(log_event(json!({"seq": 3, "kind": "room.continued", "payload": {"discussion_event_id": "discuss"}})));
+        assert_eq!(groups_continue_discussion(&continued, Some(&driver)), None);
+        let mut re_bounded = continued.clone();
+        re_bounded.push(log_event(json!({"seq": 4, "kind": "room.activity", "payload": {"discussion_event_id": "discuss", "status": "bounded", "reason_code": "max_rounds"}})));
+        assert_eq!(
+            groups_continue_discussion(&re_bounded, Some(&driver)).as_deref(),
+            Some("discuss")
+        );
+        let mut one_budget = driver.clone();
+        one_budget.max_continues = Some(1);
+        assert_eq!(
+            groups_continue_discussion(&re_bounded, Some(&one_budget)),
+            None
+        );
+
+        let roster: Vec<GroupRoomMember> = serde_json::from_value(json!([
+            {"member_id": "local", "profile": "team", "target": {"kind": "local", "profile": "team"}},
+            {"member_id": "other", "profile": "other", "target": {"kind": "local", "profile": "other"}},
+            {"member_id": "peer", "profile": "peer", "target": {"kind": "peer", "peer_id": "p"}}
+        ]))
+        .unwrap();
+        let all = GroupMethods::All;
+        let unknown = GroupMethods::Unknown;
+        let retry_action: GroupPendingAction = serde_json::from_value(json!({
+            "kind": "retry", "member_id": "local", "task_id": "t1", "execution_generation": 2
+        }))
+        .unwrap();
+        assert!(group_pending_action_controls(&retry_action, &roster, "team", &all).retry);
+        assert!(!group_pending_action_controls(&retry_action, &roster, "team", &unknown).retry);
+
+        let discard = |member: &str| -> GroupPendingAction {
+            serde_json::from_value(json!({
+                "kind": "discard", "member_id": member, "task_id": "t2", "execution_generation": 2
+            }))
+            .unwrap()
+        };
+        let local = group_pending_action_controls(&discard("local"), &roster, "team", &all);
+        assert!(local.discard && !local.retry);
+        // Another local profile only gets Retry, never Discard.
+        let other = group_pending_action_controls(&discard("other"), &roster, "team", &all);
+        assert!(!other.discard && other.retry);
+        // A peer follows the gateway's offered action.
+        let peer = group_pending_action_controls(&discard("peer"), &roster, "team", &all);
+        assert!(peer.discard && !peer.retry);
+        let unknown_member =
+            group_pending_action_controls(&discard("missing"), &roster, "team", &all);
+        assert!(!unknown_member.discard && unknown_member.retry);
+
+        let approval_value = |approval: Value, request_id: Option<&str>| -> GroupPendingAction {
+            serde_json::from_value(json!({
+                "kind": "approval",
+                "member_id": "local",
+                "task_id": "t3",
+                "execution_generation": 3,
+                "request_id": request_id,
+                "approval": approval
+            }))
+            .unwrap()
+        };
+        let command = approval_value(
+            json!({
+                "request_id": "req-1",
+                "command": "rm -rf /tmp/x",
+                "description": "Remove scratch",
+                "choices": ["once", "deny", "future"]
+            }),
+            Some("req-1"),
+        );
+        assert_eq!(
+            group_approval_choices(&command),
+            vec![GroupApprovalChoice::Once, GroupApprovalChoice::Deny]
+        );
+        assert_eq!(group_approval_request_id(&command), Some("req-1"));
+        let controls = group_pending_action_controls(&command, &roster, "team", &all);
+        assert!(controls.approve_once && controls.deny && !controls.refresh_approval);
+        // Unknown methods leave only safe Deny; Allow waits for confirmed support.
+        let controls = group_pending_action_controls(&command, &roster, "team", &unknown);
+        assert!(!controls.approve_once && controls.deny && !controls.refresh_approval);
+        let listed_no_approve = GroupMethods::Listed(
+            ["groups.stop".to_owned(), "groups.retry".to_owned()]
+                .into_iter()
+                .collect(),
+        );
+        let controls = group_pending_action_controls(&command, &roster, "team", &listed_no_approve);
+        assert!(!controls.approve_once && !controls.deny);
+
+        let plugin_label = approval_value(
+            json!({
+                "request_id": "req-2",
+                "description": "terminal (plugin approval rule)",
+                "choices": ["once", "deny"]
+            }),
+            Some("req-2"),
+        );
+        assert!(group_pending_action_controls(&plugin_label, &roster, "team", &all).approve_once);
+        let opaque = approval_value(
+            json!({
+                "request_id": "req-3",
+                "description": "Run something opaque",
+                "choices": ["once", "deny"]
+            }),
+            Some("req-3"),
+        );
+        let controls = group_pending_action_controls(&opaque, &roster, "team", &all);
+        assert!(!controls.approve_once && controls.deny && controls.refresh_approval);
+        let mismatched = approval_value(
+            json!({
+                "request_id": "req-other",
+                "command": "cargo test",
+                "choices": ["once", "deny"]
+            }),
+            Some("req-4"),
+        );
+        assert_eq!(group_approval_request_id(&mismatched), None);
+        let controls = group_pending_action_controls(&mismatched, &roster, "team", &all);
+        assert!(!controls.approve_once && !controls.deny && controls.refresh_approval);
+        let no_choices = approval_value(
+            json!({"request_id": "req-5", "command": "cargo test"}),
+            Some("req-5"),
+        );
+        let controls = group_pending_action_controls(&no_choices, &roster, "team", &all);
+        assert!(!controls.approve_once && !controls.deny);
+
+        let peer_error = ProtocolError::rpc(
+            4001,
+            "peer_unreachable",
+            Some(
+                json!({"reason": "peer_unreachable", "detail": "peer build is too old to confirm"}),
+            ),
+        );
+        assert!(group_error_mentions_outdated_peer(&peer_error));
+        let plain_peer_error = ProtocolError::rpc(
+            4001,
+            "peer_unreachable",
+            Some(json!({"reason": "peer_unreachable", "detail": "connection refused"})),
+        );
+        assert!(!group_error_mentions_outdated_peer(&plain_peer_error));
     }
 }

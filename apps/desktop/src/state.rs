@@ -41,36 +41,44 @@ use hermes_protocol::{
     ClarifyQuestion, ClientIdentity, CloudAuthRegion, CommandsCatalogResult, CompleteSlashResult,
     CompletionItem, CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse,
     ConfigSetReceipt, ConnectionRegistry, ConnectionRoute, ContextBreakdownResult,
-    DEFAULT_LOGIN_TIMEOUT, DetachedHold, Endpoint, Entry, FileAttachResult, GROUPS_CAPABILITIES,
-    GROUPS_CREATE, GROUPS_LIST, GROUPS_LOG, GROUPS_SEND, GROUPS_STATE, GatewayClient, GatewayEvent,
-    GroupCapabilitiesAssessment, GroupDriverStatus, GroupExecutionMode, GroupListPage,
-    GroupLogEvent, GroupLogPage, GroupMemberActivity, GroupMemberStatus, GroupMethods, GroupRoom,
-    GroupRoomCycle, GroupRoomHandoff, GroupRoomMemberInput, GroupRoomResult, GroupState,
-    GroupTombstone, GroupUnavailableReason, GroupsChangedRouter, LocalGroupMemberSeed,
-    LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt, ModelOptionsResult,
-    ModelProvider, Notice, OpenRequestEntry, OperationAction, OperationalModule, PaginatedSessions,
-    ProfileModelPin, ProfileRow, ProfilesConfigureResult, ProfilesCreateResult,
-    ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
-    PromptHistoryListResult, PromptReceiptResult, PromptRecheckDetachedHoldResult,
-    PromptSubmitResult, ProtocolError, RemoteAuthInfo, RollbackCheckpoint, RollbackDiffResult,
-    RollbackListResult, RollbackRestoreResult, RollbackSessionDiffResult, RoutedNotice,
-    ServerRequestCard, SessionAccountUsage, SessionActiveItem, SessionActiveListResult,
-    SessionCompressResult, SessionControlReadResult, SessionControlResult, SessionControlSnapshot,
-    SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult, SessionExportResult,
-    SessionInfoLite, SessionInfoResult, SessionListResult, SessionMessagesResult,
-    SessionResumeResult, SessionRow, SessionSearchHit, SessionSearchResult, SessionStats,
-    SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry, SlashExecResult,
-    SubagentInterruptResult, SubagentListResult, SubagentSteerResult, SubagentTailResult,
-    SupervisionPolicy, Timeline, ToolsetEntry, assess_group_capabilities, base64_data_url,
-    build_local_group_roster, classify_group_capabilities_protocol_error, decode_data_url,
-    encode_base64, encode_path_segment, flatten_project_sessions, group_log_page_after,
-    group_log_should_reset, group_member_outcomes, group_member_status, group_room_cycle,
+    DEFAULT_LOGIN_TIMEOUT, DetachedHold, Endpoint, Entry, FileAttachResult, GROUPS_APPROVE,
+    GROUPS_CAPABILITIES, GROUPS_CONTINUE, GROUPS_CREATE, GROUPS_DISCARD, GROUPS_LIST, GROUPS_LOG,
+    GROUPS_RETRY, GROUPS_SEND, GROUPS_STATE, GROUPS_STOP, GatewayClient, GatewayEvent,
+    GroupApprovalChoice, GroupApproveResult, GroupCapabilitiesAssessment, GroupContinueResult,
+    GroupDiscardResult, GroupDriverStatus, GroupError, GroupExecutionMode, GroupListPage,
+    GroupLogEvent, GroupLogPage, GroupMemberActivity, GroupMemberStatus, GroupMethods,
+    GroupPendingAction, GroupPendingActionControls, GroupRefusalReason, GroupRetryResult,
+    GroupRoom, GroupRoomCycle, GroupRoomHandoff, GroupRoomMemberInput, GroupRoomResult, GroupState,
+    GroupStopResult, GroupTombstone, GroupUnavailableReason, GroupsChangedRouter,
+    LocalGroupMemberSeed, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
+    ModelOptionsResult, ModelProvider, Notice, OpenRequestEntry, OperationAction,
+    OperationalModule, PaginatedSessions, ProfileModelPin, ProfileRow, ProfilesConfigureResult,
+    ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult,
+    ProfilesSetAssetResult, PromptHistoryListResult, PromptReceiptResult,
+    PromptRecheckDetachedHoldResult, PromptSubmitResult, ProtocolError, RemoteAuthInfo,
+    RollbackCheckpoint, RollbackDiffResult, RollbackListResult, RollbackRestoreResult,
+    RollbackSessionDiffResult, RoutedNotice, ServerRequestCard, SessionAccountUsage,
+    SessionActiveItem, SessionActiveListResult, SessionCompressResult, SessionControlReadResult,
+    SessionControlResult, SessionControlSnapshot, SessionCorrectionResult, SessionCreateResult,
+    SessionEventsSinceResult, SessionExportResult, SessionInfoLite, SessionInfoResult,
+    SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow, SessionSearchHit,
+    SessionSearchResult, SessionStats, SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry,
+    SlashExecResult, SubagentInterruptResult, SubagentListResult, SubagentSteerResult,
+    SubagentTailResult, SupervisionPolicy, Timeline, ToolsetEntry, assess_group_capabilities,
+    base64_data_url, build_local_group_roster, classify_group_capabilities_protocol_error,
+    decode_data_url, decode_group_error, encode_base64, encode_path_segment,
+    flatten_project_sessions, group_approval_choices, group_approval_request_id,
+    group_error_mentions_outdated_peer, group_log_page_after, group_log_should_reset,
+    group_member_outcomes, group_member_status, group_pending_action_controls, group_room_cycle,
     group_room_handoffs, group_send_error_proves_nothing_published, group_send_result_confirms,
-    group_stop_confirmed, groups_capabilities_params, groups_create_params, groups_list_params,
-    groups_log_params, groups_send_params, groups_state_params, import_hermes_session_with_headers,
-    is_supported_server_request, normalize_remote_headers, oauth_session_from_tokens_with_headers,
-    probe_remote_auth_with_headers, read_gateway_media_for, request_operation, resolve_target,
-    sign_in_remote_with_provider_with_headers, start_native_login,
+    group_stop_confirmed, groups_approve_params, groups_capabilities_params,
+    groups_continue_discussion, groups_continue_params, groups_create_params,
+    groups_discard_params, groups_list_params, groups_log_params, groups_retry_params,
+    groups_send_params, groups_state_params, groups_stop_params,
+    import_hermes_session_with_headers, is_supported_server_request, normalize_remote_headers,
+    oauth_session_from_tokens_with_headers, probe_remote_auth_with_headers, read_gateway_media_for,
+    request_operation, resolve_target, sign_in_remote_with_provider_with_headers,
+    start_native_login,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -2297,6 +2305,29 @@ pub struct GroupRoomHeldWords {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupStopAction {
+    pub binding: GroupRoomBinding,
+    pub cancel_id: String,
+    pub busy: bool,
+    pub waiting_for_send: bool,
+    pub need_followup_stop: bool,
+    pub cancelled: Option<i64>,
+    pub completed: bool,
+    pub error: Option<String>,
+}
+
+/// One action started from a driver pending-action card, used to guard late results.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GroupPendingDispatch {
+    Retry,
+    Discard,
+    Approve {
+        choice: GroupApprovalChoice,
+        request_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GroupRoomReadFlight {
     token: u64,
     route: GroupCapabilitiesRoute,
@@ -2847,6 +2878,18 @@ pub struct State {
     group_send_held: Option<GroupRoomHeldWords>,
     group_send_seq: u64,
     group_send_cleanup: Option<(GroupRoomBinding, GroupSendIntent)>,
+    group_stop_action: Option<GroupStopAction>,
+    group_stop_seq: u64,
+    pub group_continue_busy: bool,
+    pub group_continue_error: Option<String>,
+    pub group_continue_notice: Option<String>,
+    group_continue_seq: u64,
+    pub confirm_group_discard: Option<GroupPendingAction>,
+    group_pending_busy: Option<GroupPendingAction>,
+    group_pending_busy_dispatch: Option<GroupPendingDispatch>,
+    pub group_pending_error: Option<String>,
+    pub group_pending_notice: Option<String>,
+    group_pending_seq: u64,
     /// Source path and matched-motion id of the image open in the full-window preview overlay.
     pub image_viewer: Option<ImageViewer>,
     pub diagram_viewer: Option<DiagramViewer>,
@@ -3862,6 +3905,18 @@ impl State {
             group_send_held: None,
             group_send_seq: 0,
             group_send_cleanup: None,
+            group_stop_action: None,
+            group_stop_seq: 0,
+            group_continue_busy: false,
+            group_continue_error: None,
+            group_continue_notice: None,
+            group_continue_seq: 0,
+            confirm_group_discard: None,
+            group_pending_busy: None,
+            group_pending_busy_dispatch: None,
+            group_pending_error: None,
+            group_pending_notice: None,
+            group_pending_seq: 0,
             image_viewer: None,
             diagram_viewer: None,
             last_event_seq: None,
@@ -11154,6 +11209,7 @@ impl State {
     #[cfg(test)]
     pub(crate) fn seed_group_room_feed_for_test(&mut self, feed: GroupRoomFeed) {
         self.group_room_feeds.insert(feed.binding.clone(), feed);
+        self.sync_group_stop_with_feed();
     }
 
     #[allow(dead_code)]
@@ -11247,6 +11303,7 @@ impl State {
             self.group_composer_draft = TextEdit::new("");
             self.group_send_thread_id = None;
             self.group_send_held = None;
+            self.reset_group_room_actions();
         }
         self.group_room_feeds
             .entry(binding.clone())
@@ -11868,6 +11925,7 @@ impl State {
         }
         if self.selected_group_room.as_ref() == Some(binding) {
             self.selected_group_room = None;
+            self.reset_group_room_actions();
         }
         true
     }
@@ -12288,6 +12346,7 @@ impl State {
             delay = group_room_poll_delay(feed);
             changed = true;
         }
+        self.sync_group_stop_with_feed();
         let queued = std::mem::take(&mut self.group_room_read_queued);
         if queued && self.group_room_feed_visible() {
             self.refresh_group_room_feed();
@@ -12361,6 +12420,7 @@ impl State {
         self.group_composer_draft = TextEdit::new("");
         self.group_send_cleanup = None;
         self.reset_group_send_state();
+        self.reset_group_room_actions();
         self.cancel_group_room_feed_reads();
     }
 
@@ -12410,6 +12470,7 @@ impl State {
 
     pub fn can_send_group_message(&self) -> bool {
         if self.group_send_busy
+            || self.group_stop_blocks_send()
             || self.group_send_journal_error.is_some()
             || !self.group_send_journal_loaded
             || !self.group_offers_method(GROUPS_SEND)
@@ -12436,6 +12497,7 @@ impl State {
 
     pub fn group_send_retry_visible(&self) -> bool {
         !self.group_send_busy
+            && !self.group_stop_blocks_send()
             && self.group_send_journal_error.is_none()
             && self.group_send_journal_loaded
             && self
@@ -12516,6 +12578,13 @@ impl State {
         let Some(binding) = self.selected_group_room.clone() else {
             return;
         };
+        if self
+            .group_stop_action
+            .as_ref()
+            .is_some_and(|action| action.binding == binding && action.completed)
+        {
+            self.group_stop_action = None;
+        }
         if self.demo {
             self.demo_send_group_message(binding);
             return;
@@ -12591,6 +12660,7 @@ impl State {
     /// Retry the retained intent with the exact same `event_id` and payload.
     pub fn retry_group_message(&mut self) {
         if self.group_send_busy
+            || self.group_stop_blocks_send()
             || self.group_send_journal_error.is_some()
             || !self.group_send_journal_loaded
             || !self.group_offers_method(GROUPS_SEND)
@@ -12722,6 +12792,7 @@ impl State {
                 "Message sent.".to_owned()
             });
             self.clear_group_composer_after_send();
+            self.on_group_send_settled(binding, true);
             self.refresh_group_room_feed_after_change();
             return true;
         }
@@ -12751,6 +12822,7 @@ impl State {
                 ),
                 Err(error) => self.set_group_send_error(error.to_string()),
             }
+            self.on_group_send_settled(binding, false);
             return true;
         }
         // Timeout, unconfirmed response or undecorated refusal: keep the exact intent for Retry.
@@ -12762,6 +12834,7 @@ impl State {
         self.set_group_send_error(
             "Message delivery could not be confirmed. Retry safely resends the same message.",
         );
+        self.on_group_send_settled(binding, true);
         true
     }
 
@@ -12799,6 +12872,863 @@ impl State {
         eventually.group_send_busy = false;
         eventually.group_send_notice = Some("Message sent.".to_owned());
         eventually.group_send_error = None;
+    }
+
+    fn reset_group_room_actions(&mut self) {
+        self.group_stop_seq = self.group_stop_seq.wrapping_add(1);
+        self.group_stop_action = None;
+        self.group_continue_seq = self.group_continue_seq.wrapping_add(1);
+        self.group_continue_busy = false;
+        self.group_continue_error = None;
+        self.group_continue_notice = None;
+        self.group_pending_seq = self.group_pending_seq.wrapping_add(1);
+        self.confirm_group_discard = None;
+        self.group_pending_busy = None;
+        self.group_pending_busy_dispatch = None;
+        self.group_pending_error = None;
+        self.group_pending_notice = None;
+    }
+
+    fn selected_group_stop_action(&self) -> Option<&GroupStopAction> {
+        let binding = self.selected_group_room.as_ref()?;
+        self.group_stop_action
+            .as_ref()
+            .filter(|action| &action.binding == binding)
+    }
+
+    pub fn group_stop_visible(&self) -> bool {
+        self.selected_group_room.is_some()
+            && self.group_offers_safety_method(GROUPS_STOP)
+            && (self.group_room_working()
+                || self.group_send_busy
+                || self
+                    .selected_group_stop_action()
+                    .is_some_and(|action| !action.completed))
+    }
+
+    pub fn group_stop_can_request(&self) -> bool {
+        if !self.group_offers_safety_method(GROUPS_STOP) {
+            return false;
+        }
+        match self.selected_group_stop_action() {
+            None => true,
+            Some(action) if action.completed => true,
+            Some(action) => !action.busy && action.error.is_some() && !action.waiting_for_send,
+        }
+    }
+
+    pub fn group_stop_busy(&self) -> bool {
+        self.selected_group_stop_action()
+            .is_some_and(|action| action.busy)
+    }
+
+    pub fn group_stop_error(&self) -> Option<&str> {
+        self.selected_group_stop_action()
+            .and_then(|action| action.error.as_deref())
+    }
+
+    pub fn group_stop_cancelled(&self) -> Option<i64> {
+        self.selected_group_stop_action()
+            .and_then(|action| action.cancelled)
+    }
+
+    pub fn group_stop_blocks_send(&self) -> bool {
+        self.selected_group_stop_action()
+            .is_some_and(|action| !action.completed)
+    }
+
+    pub fn group_room_stopped(&self) -> bool {
+        self.selected_group_stop_action()
+            .is_some_and(|action| action.completed)
+    }
+
+    fn sync_group_stop_with_feed(&mut self) {
+        let Some(binding) = self.selected_group_room.clone() else {
+            return;
+        };
+        let Some(feed) = self.active_group_room_feed() else {
+            return;
+        };
+        let confirmed = group_stop_confirmed(feed.driver_status());
+        let mut clear_action = false;
+        if let Some(action) = self.group_stop_action.as_mut() {
+            if action.binding != binding {
+                return;
+            }
+            if action.completed {
+                clear_action = !confirmed;
+            } else if !action.busy
+                && !action.waiting_for_send
+                && !action.need_followup_stop
+                && confirmed
+            {
+                action.completed = true;
+                action.error = None;
+            }
+        }
+        if clear_action {
+            self.group_stop_action = None;
+        }
+        self.sync_group_pending_with_feed();
+    }
+
+    fn sync_group_pending_with_feed(&mut self) {
+        let pending = self.group_pending_actions();
+        if self.confirm_group_discard.as_ref().is_some_and(|confirm| {
+            !pending
+                .iter()
+                .any(|action| group_pending_action_matches(action, confirm))
+        }) {
+            self.confirm_group_discard = None;
+        }
+    }
+
+    fn demo_group_stop(&mut self, binding: GroupRoomBinding, cancel_id: String) {
+        self.group_stop_seq = self.group_stop_seq.wrapping_add(1);
+        let seq = self.group_stop_seq;
+        if let Some(action) = self.group_stop_action.as_mut() {
+            action.busy = true;
+            action.waiting_for_send = false;
+        }
+        if let Some(feed) = self.group_room_feeds.get_mut(&binding) {
+            if let Some(driver) = feed
+                .snapshot
+                .as_mut()
+                .and_then(|snapshot| snapshot.driver_status.as_mut())
+            {
+                driver.running = false;
+                driver.working = false;
+                driver.blocked = false;
+                driver.member_activity.clear();
+                driver.pending_actions.clear();
+                driver.counts.clear();
+            }
+            if !feed
+                .events
+                .iter()
+                .any(|event| event.kind == "room.stop_requested")
+            {
+                let next_seq = feed.events.last().map(|event| event.seq).unwrap_or(0) + 1;
+                let event: GroupLogEvent = serde_json::from_value(json!({
+                    "seq": next_seq,
+                    "event_id": fresh_id("stop"),
+                    "room_id": binding.room_id,
+                    "kind": "room.stop_requested",
+                    "payload": {},
+                    "actor": {"kind": "user", "id": "desktop"},
+                    "created_at": unix_now()
+                }))
+                .unwrap_or_default();
+                feed.events.push(event);
+                if let Some(room) = feed.snapshot.as_mut().map(|snapshot| &mut snapshot.room) {
+                    room.latest_seq = Some(next_seq);
+                }
+            }
+        }
+        let _ =
+            self.apply_group_stop_result(&binding, &cancel_id, seq, Ok(json!({"cancelled": 0})));
+    }
+
+    fn start_group_stop_request(&mut self, binding: GroupRoomBinding, cancel_id: String) {
+        self.group_stop_seq = self.group_stop_seq.wrapping_add(1);
+        let seq = self.group_stop_seq;
+        let Some(action) = self.group_stop_action.as_mut() else {
+            return;
+        };
+        if action.binding != binding {
+            return;
+        }
+        action.cancel_id = cancel_id.clone();
+        action.busy = true;
+        action.error = None;
+        let Some(client) = self.client.clone() else {
+            if let Some(action) = self.group_stop_action.as_mut() {
+                action.busy = false;
+                action.error = Some("Open a connected conversation to stop group work.".to_owned());
+            }
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            if let Some(action) = self.group_stop_action.as_mut() {
+                action.busy = false;
+                action.error = Some(GROUP_ROOM_READ_ERROR_GENERIC.to_owned());
+            }
+            return;
+        };
+        let params = groups_stop_params(&binding.profile, &binding.room_id, Some(&cancel_id));
+        let request_binding = binding.clone();
+        let request_cancel = cancel_id.clone();
+        let spawned = rune::task::spawn("hermes groups.stop", move || {
+            let result = client.request(GROUPS_STOP, params);
+            handle.update(move |s, tx| {
+                if s.apply_group_stop_result(&request_binding, &request_cancel, seq, result) {
+                    tx.instant();
+                }
+            });
+        });
+        if spawned.is_err()
+            && let Some(action) = self.group_stop_action.as_mut()
+        {
+            action.busy = false;
+            action.error = Some("Could not send Stop to the gateway.".to_owned());
+        }
+    }
+
+    /// Request Stop with one `cancel_id` retained for the response. Runs independently from a
+    /// concurrent send; an in-flight send is fenced with a fresh `cancel_id` after it settles.
+    pub fn request_group_stop(&mut self) {
+        let Some(binding) = self.selected_group_room.clone() else {
+            return;
+        };
+        if !self.group_offers_safety_method(GROUPS_STOP) {
+            return;
+        }
+        if let Some(action) = self.selected_group_stop_action().cloned() {
+            if action.busy || action.waiting_for_send {
+                return;
+            }
+            if !action.completed {
+                if action.error.is_some() {
+                    self.start_group_stop_request(binding, action.cancel_id);
+                }
+                return;
+            }
+            // A completed stop no longer fences new work; drop it and request a fresh stop.
+            self.group_stop_action = None;
+        }
+        let cancel_id = fresh_id("cancel");
+        self.group_stop_action = Some(GroupStopAction {
+            binding: binding.clone(),
+            cancel_id: cancel_id.clone(),
+            busy: false,
+            waiting_for_send: self.group_send_busy,
+            need_followup_stop: false,
+            cancelled: None,
+            completed: false,
+            error: None,
+        });
+        if self.demo {
+            self.demo_group_stop(binding, cancel_id);
+        } else {
+            self.start_group_stop_request(binding, cancel_id);
+        }
+    }
+
+    pub(crate) fn apply_group_stop_result(
+        &mut self,
+        binding: &GroupRoomBinding,
+        cancel_id: &str,
+        seq: u64,
+        result: Result<Value, ProtocolError>,
+    ) -> bool {
+        let Some(action) = self.group_stop_action.as_ref() else {
+            return false;
+        };
+        if &action.binding != binding
+            || action.cancel_id != cancel_id
+            || self.group_stop_seq != seq
+            || !action.busy
+        {
+            return false;
+        }
+        let mut succeeded = false;
+        let mut start_followup = false;
+        match result {
+            Ok(value) => match parse_value::<GroupStopResult>(value, GROUPS_STOP) {
+                Ok(stop) => {
+                    succeeded = true;
+                    if let Some(action) = self.group_stop_action.as_mut() {
+                        action.busy = false;
+                        action.error = None;
+                        action.cancelled = Some(
+                            action
+                                .cancelled
+                                .unwrap_or(0)
+                                .saturating_add(stop.cancelled.max(0)),
+                        );
+                        if !action.waiting_for_send && action.need_followup_stop {
+                            action.need_followup_stop = false;
+                            start_followup = true;
+                        }
+                    }
+                }
+                Err(_) => {
+                    if let Some(action) = self.group_stop_action.as_mut() {
+                        action.busy = false;
+                        action.error = Some(
+                            "The gateway returned a stop result this client could not read."
+                                .to_owned(),
+                        );
+                    }
+                }
+            },
+            Err(error) => {
+                if let Some(action) = self.group_stop_action.as_mut() {
+                    action.busy = false;
+                    action.error = Some(group_action_error_message("stop", &error));
+                }
+            }
+        }
+        if start_followup {
+            let new_cancel = fresh_id("cancel");
+            if let Some(action) = self.group_stop_action.as_mut() {
+                action.cancel_id = new_cancel.clone();
+            }
+            self.start_group_stop_request(binding.clone(), new_cancel);
+        } else {
+            self.sync_group_stop_with_feed();
+        }
+        if succeeded {
+            self.refresh_group_room_feed_after_change();
+        }
+        true
+    }
+
+    fn on_group_send_settled(&mut self, binding: &GroupRoomBinding, may_have_added: bool) {
+        let Some(action) = self.group_stop_action.as_ref() else {
+            return;
+        };
+        if &action.binding != binding || !action.waiting_for_send {
+            return;
+        }
+        let mut followup_cancel = None;
+        let mut sync_only = false;
+        if let Some(action) = self.group_stop_action.as_mut() {
+            action.waiting_for_send = false;
+            if may_have_added {
+                action.need_followup_stop = true;
+            }
+            if !action.busy && action.need_followup_stop {
+                let new_cancel = fresh_id("cancel");
+                action.cancel_id = new_cancel.clone();
+                action.need_followup_stop = false;
+                followup_cancel = Some(new_cancel);
+            } else if !action.busy {
+                sync_only = true;
+            }
+        }
+        if let Some(cancel) = followup_cancel {
+            self.start_group_stop_request(binding.clone(), cancel);
+        } else if sync_only {
+            self.sync_group_stop_with_feed();
+        }
+    }
+
+    pub fn group_room_continue_discussion(&self) -> Option<String> {
+        if !self.group_offers_method(GROUPS_CONTINUE) {
+            return None;
+        }
+        let feed = self.active_group_room_feed()?;
+        groups_continue_discussion(&feed.events, feed.driver_status())
+    }
+
+    fn demo_group_continue(&mut self, binding: &GroupRoomBinding, discussion: &str) {
+        self.group_continue_busy = false;
+        self.group_continue_error = None;
+        self.group_continue_notice = Some("Discussion continued.".to_owned());
+        if let Some(feed) = self.group_room_feeds.get_mut(binding) {
+            let next_seq = feed.events.last().map(|event| event.seq).unwrap_or(0) + 1;
+            let thread_id = feed
+                .events
+                .iter()
+                .rev()
+                .find(|event| {
+                    event.kind == "room.activity"
+                        && event
+                            .payload
+                            .get("discussion_event_id")
+                            .and_then(Value::as_str)
+                            == Some(discussion)
+                })
+                .and_then(|event| event.payload.get("thread_id").and_then(Value::as_str))
+                .map(str::to_owned);
+            let mut payload = Map::new();
+            payload.insert(
+                "discussion_event_id".to_owned(),
+                Value::String(discussion.to_owned()),
+            );
+            if let Some(thread_id) = thread_id {
+                payload.insert("thread_id".to_owned(), Value::String(thread_id));
+            }
+            let event: GroupLogEvent = serde_json::from_value(json!({
+                "seq": next_seq,
+                "event_id": fresh_id("continue"),
+                "room_id": binding.room_id,
+                "kind": "room.continued",
+                "payload": Value::Object(payload),
+                "actor": {"kind": "user", "id": "desktop"},
+                "created_at": unix_now()
+            }))
+            .unwrap_or_default();
+            feed.events.push(event);
+            if let Some(room) = feed.snapshot.as_mut().map(|snapshot| &mut snapshot.room) {
+                room.latest_seq = Some(next_seq);
+            }
+        }
+    }
+
+    pub fn continue_group_room_discussion(&mut self) {
+        if self.group_continue_busy {
+            return;
+        }
+        let Some(binding) = self.selected_group_room.clone() else {
+            return;
+        };
+        let Some(discussion) = self.group_room_continue_discussion() else {
+            return;
+        };
+        self.group_continue_error = None;
+        self.group_continue_notice = None;
+        if self.demo {
+            self.demo_group_continue(&binding, &discussion);
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.group_continue_error =
+                Some("Open a connected conversation to continue the discussion.".to_owned());
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            self.group_continue_error = Some(GROUP_ROOM_READ_ERROR_GENERIC.to_owned());
+            return;
+        };
+        self.group_continue_seq = self.group_continue_seq.wrapping_add(1);
+        let seq = self.group_continue_seq;
+        self.group_continue_busy = true;
+        let params = groups_continue_params(&binding.profile, &binding.room_id, &discussion);
+        let request_binding = binding.clone();
+        let request_discussion = discussion.clone();
+        let spawned = rune::task::spawn("hermes groups.continue", move || {
+            let result = client.request(GROUPS_CONTINUE, params);
+            handle.update(move |s, tx| {
+                if s.apply_group_continue_result(&request_binding, &request_discussion, seq, result)
+                {
+                    tx.instant();
+                }
+            });
+        });
+        if spawned.is_err() {
+            self.group_continue_busy = false;
+            self.group_continue_error = Some("Could not send Continue to the gateway.".to_owned());
+        }
+    }
+
+    pub(crate) fn apply_group_continue_result(
+        &mut self,
+        binding: &GroupRoomBinding,
+        discussion: &str,
+        seq: u64,
+        result: Result<Value, ProtocolError>,
+    ) -> bool {
+        if self.group_continue_seq != seq
+            || !self.group_continue_busy
+            || self.selected_group_room.as_ref() != Some(binding)
+        {
+            return false;
+        }
+        self.group_continue_busy = false;
+        match result {
+            Ok(value) => match parse_value::<GroupContinueResult>(value, GROUPS_CONTINUE) {
+                Ok(continued) if continued.continued => {
+                    self.group_continue_error = None;
+                    self.group_continue_notice = Some("Discussion continued.".to_owned());
+                }
+                Ok(_) => {
+                    self.group_continue_notice = None;
+                    self.group_continue_error =
+                        Some("The gateway did not continue the discussion.".to_owned());
+                }
+                Err(_) => {
+                    self.group_continue_notice = None;
+                    self.group_continue_error = Some(
+                        "The gateway returned a continuation result this client could not read."
+                            .to_owned(),
+                    );
+                }
+            },
+            Err(error) => {
+                self.group_continue_notice = None;
+                self.group_continue_error = Some(format!(
+                    "Could not continue {discussion}: {}",
+                    group_action_error_message("continue", &error)
+                ));
+            }
+        }
+        self.refresh_group_room_feed_after_change();
+        true
+    }
+
+    pub fn group_pending_actions(&self) -> Vec<GroupPendingAction> {
+        self.active_group_room_feed()
+            .and_then(|feed| {
+                feed.driver_status()
+                    .map(|driver| driver.pending_actions.clone())
+            })
+            .unwrap_or_default()
+    }
+
+    fn group_pending_action_current(&self, action: &GroupPendingAction) -> bool {
+        self.group_pending_actions()
+            .iter()
+            .any(|pending| group_pending_action_matches(pending, action))
+    }
+
+    pub fn group_pending_action_controls(
+        &self,
+        action: &GroupPendingAction,
+    ) -> GroupPendingActionControls {
+        let Some(binding) = self.selected_group_room.as_ref() else {
+            return GroupPendingActionControls::default();
+        };
+        let roster = self.group_room_roster();
+        let methods = self.group_methods();
+        group_pending_action_controls(action, &roster, &binding.profile, &methods)
+    }
+
+    pub fn group_pending_action_busy(&self, action: &GroupPendingAction) -> bool {
+        self.group_pending_busy
+            .as_ref()
+            .is_some_and(|busy| group_pending_action_matches(busy, action))
+    }
+
+    pub fn discard_confirmation_for(&self, action: &GroupPendingAction) -> bool {
+        self.confirm_group_discard
+            .as_ref()
+            .is_some_and(|confirm| group_pending_action_matches(confirm, action))
+    }
+
+    pub fn request_discard_group_pending(&mut self, action: &GroupPendingAction) {
+        if self.group_pending_busy.is_some() {
+            self.group_pending_error = Some(
+                "Another pending action is still being sent; wait for it to finish.".to_owned(),
+            );
+            return;
+        }
+        if !self.group_pending_action_current(action) {
+            self.group_pending_error =
+                Some("That turn is no longer pending. Refresh the room.".to_owned());
+            return;
+        }
+        if !self.group_pending_action_controls(action).discard {
+            self.group_pending_error =
+                Some("Discarding is not available for this pending turn.".to_owned());
+            return;
+        }
+        self.group_pending_error = None;
+        self.confirm_group_discard = Some(action.clone());
+    }
+
+    pub fn cancel_group_discard(&mut self) {
+        self.confirm_group_discard = None;
+    }
+
+    pub fn confirm_group_discard(&mut self) {
+        let Some(action) = self.confirm_group_discard.take() else {
+            return;
+        };
+        self.dispatch_group_pending(action, GroupPendingDispatch::Discard);
+    }
+
+    pub fn retry_group_pending(&mut self, action: &GroupPendingAction) {
+        self.dispatch_group_pending(action.clone(), GroupPendingDispatch::Retry);
+    }
+
+    pub fn approve_group_pending(
+        &mut self,
+        action: &GroupPendingAction,
+        choice: GroupApprovalChoice,
+    ) {
+        let Some(request_id) = group_approval_request_id(action).map(str::to_owned) else {
+            self.group_pending_error = Some(
+                "This approval has no exact request id; refresh the room before allowing it."
+                    .to_owned(),
+            );
+            return;
+        };
+        self.dispatch_group_pending(
+            action.clone(),
+            GroupPendingDispatch::Approve { choice, request_id },
+        );
+    }
+
+    fn dispatch_group_pending(
+        &mut self,
+        action: GroupPendingAction,
+        dispatch: GroupPendingDispatch,
+    ) {
+        if self.group_pending_busy.is_some() {
+            self.group_pending_error = Some(
+                "Another pending action is still being sent; wait for it to finish.".to_owned(),
+            );
+            return;
+        }
+        let Some(binding) = self.selected_group_room.clone() else {
+            return;
+        };
+        if !self.group_pending_action_current(&action) {
+            self.group_pending_error =
+                Some("That pending action is no longer offered. Refresh the room.".to_owned());
+            return;
+        }
+        let controls = self.group_pending_action_controls(&action);
+        let allowed = match (&dispatch, controls) {
+            (GroupPendingDispatch::Retry, controls) => controls.retry,
+            (GroupPendingDispatch::Discard, controls) => controls.discard,
+            (
+                GroupPendingDispatch::Approve {
+                    choice: GroupApprovalChoice::Once,
+                    ..
+                },
+                controls,
+            ) => controls.approve_once,
+            (
+                GroupPendingDispatch::Approve {
+                    choice: GroupApprovalChoice::Deny,
+                    ..
+                },
+                controls,
+            ) => controls.deny,
+        };
+        if !allowed {
+            self.group_pending_error = Some(match dispatch {
+                GroupPendingDispatch::Retry => {
+                    "Retry is not available for this pending attempt.".to_owned()
+                }
+                GroupPendingDispatch::Discard => {
+                    "Discarding is not available for this pending turn.".to_owned()
+                }
+                GroupPendingDispatch::Approve {
+                    choice: GroupApprovalChoice::Deny,
+                    ..
+                } => "Deny is not offered for this approval.".to_owned(),
+                GroupPendingDispatch::Approve { .. } => {
+                    "Allow once needs checkable approval details and confirmed gateway support."
+                        .to_owned()
+                }
+            });
+            return;
+        }
+        if let GroupPendingDispatch::Approve { choice, request_id } = &dispatch {
+            if !group_approval_choices(&action).contains(choice) {
+                self.group_pending_error =
+                    Some("That approval choice is not offered by the gateway.".to_owned());
+                return;
+            }
+            if group_approval_request_id(&action) != Some(request_id.as_str()) {
+                self.group_pending_error =
+                    Some("The approval request changed; refresh the room.".to_owned());
+                return;
+            }
+        }
+        self.confirm_group_discard = None;
+        self.group_pending_error = None;
+        self.group_pending_notice = None;
+        let params = match &dispatch {
+            GroupPendingDispatch::Retry => groups_retry_params(
+                &binding.profile,
+                &binding.room_id,
+                &action.member_id,
+                &action.task_id,
+                action.execution_generation,
+            ),
+            GroupPendingDispatch::Discard => groups_discard_params(
+                &binding.profile,
+                &binding.room_id,
+                &action.member_id,
+                &action.task_id,
+                action.execution_generation,
+            ),
+            GroupPendingDispatch::Approve { choice, request_id } => groups_approve_params(
+                &binding.profile,
+                &binding.room_id,
+                &action.member_id,
+                &action.task_id,
+                action.execution_generation,
+                *choice,
+                request_id,
+            ),
+        };
+        if self.demo {
+            self.demo_group_pending_action(binding, action, dispatch);
+            return;
+        }
+        let Some(client) = self.client.clone() else {
+            self.group_pending_error =
+                Some("Open a connected conversation to resolve pending group actions.".to_owned());
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            self.group_pending_error = Some(GROUP_ROOM_READ_ERROR_GENERIC.to_owned());
+            return;
+        };
+        self.group_pending_seq = self.group_pending_seq.wrapping_add(1);
+        let seq = self.group_pending_seq;
+        self.group_pending_busy = Some(action.clone());
+        self.group_pending_busy_dispatch = Some(dispatch.clone());
+        let method = match &dispatch {
+            GroupPendingDispatch::Retry => GROUPS_RETRY,
+            GroupPendingDispatch::Discard => GROUPS_DISCARD,
+            GroupPendingDispatch::Approve { .. } => GROUPS_APPROVE,
+        };
+        let request_binding = binding.clone();
+        let request_action = action.clone();
+        let request_dispatch = dispatch.clone();
+        let spawned = rune::task::spawn("hermes group pending action", move || {
+            let result = client.request(method, params);
+            handle.update(move |s, tx| {
+                if s.apply_group_pending_result(
+                    &request_binding,
+                    &request_action,
+                    &request_dispatch,
+                    seq,
+                    result,
+                ) {
+                    tx.instant();
+                }
+            });
+        });
+        if spawned.is_err() {
+            self.group_pending_busy = None;
+            self.group_pending_busy_dispatch = None;
+            self.group_pending_error =
+                Some("Could not send the group action to the gateway.".to_owned());
+        }
+    }
+
+    fn demo_group_pending_action(
+        &mut self,
+        binding: GroupRoomBinding,
+        action: GroupPendingAction,
+        dispatch: GroupPendingDispatch,
+    ) {
+        if let Some(feed) = self.group_room_feeds.get_mut(&binding) {
+            if let Some(driver) = feed
+                .snapshot
+                .as_mut()
+                .and_then(|snapshot| snapshot.driver_status.as_mut())
+            {
+                driver
+                    .pending_actions
+                    .retain(|pending| !group_pending_action_matches(pending, &action));
+            }
+            if matches!(dispatch, GroupPendingDispatch::Discard) {
+                let next_seq = feed.events.last().map(|event| event.seq).unwrap_or(0) + 1;
+                let event: GroupLogEvent = serde_json::from_value(json!({
+                    "seq": next_seq,
+                    "event_id": fresh_id("discard"),
+                    "room_id": binding.room_id,
+                    "kind": "turn.cancelled",
+                    "payload": {
+                        "member_id": action.member_id,
+                        "task_id": action.task_id,
+                        "execution_generation": action.execution_generation
+                    },
+                    "actor": {"kind": "user", "id": "desktop"},
+                    "created_at": unix_now()
+                }))
+                .unwrap_or_default();
+                feed.events.push(event);
+                if let Some(room) = feed.snapshot.as_mut().map(|snapshot| &mut snapshot.room) {
+                    room.latest_seq = Some(next_seq);
+                }
+            }
+        }
+        self.confirm_group_discard = None;
+        self.group_pending_busy = None;
+        self.group_pending_busy_dispatch = None;
+        self.group_pending_error = None;
+        self.group_pending_notice = Some(match dispatch {
+            GroupPendingDispatch::Retry => "Retry requested.".to_owned(),
+            GroupPendingDispatch::Discard => "Turn discarded.".to_owned(),
+            GroupPendingDispatch::Approve {
+                choice: GroupApprovalChoice::Once,
+                ..
+            } => "Approval submitted: Allow once.".to_owned(),
+            GroupPendingDispatch::Approve {
+                choice: GroupApprovalChoice::Deny,
+                ..
+            } => "Approval submitted: Deny.".to_owned(),
+        });
+    }
+
+    fn apply_group_pending_result(
+        &mut self,
+        binding: &GroupRoomBinding,
+        action: &GroupPendingAction,
+        dispatch: &GroupPendingDispatch,
+        seq: u64,
+        result: Result<Value, ProtocolError>,
+    ) -> bool {
+        if self.group_pending_seq != seq
+            || self.selected_group_room.as_ref() != Some(binding)
+            || self
+                .group_pending_busy
+                .as_ref()
+                .is_none_or(|busy| !group_pending_action_matches(busy, action))
+            || self.group_pending_busy_dispatch.as_ref() != Some(dispatch)
+        {
+            return false;
+        }
+        self.group_pending_busy = None;
+        self.group_pending_busy_dispatch = None;
+        match result {
+            Ok(value) => {
+                let accepted = match dispatch {
+                    GroupPendingDispatch::Retry => {
+                        parse_value::<GroupRetryResult>(value, GROUPS_RETRY)
+                            .map(|result| result.retried)
+                    }
+                    GroupPendingDispatch::Discard => {
+                        parse_value::<GroupDiscardResult>(value, GROUPS_DISCARD)
+                            .map(|result| result.discarded)
+                    }
+                    GroupPendingDispatch::Approve { .. } => {
+                        parse_value::<GroupApproveResult>(value, GROUPS_APPROVE)
+                            .map(|result| result.approved)
+                    }
+                };
+                match accepted {
+                    Ok(true) => {
+                        self.group_pending_error = None;
+                        self.group_pending_notice = Some(match dispatch {
+                            GroupPendingDispatch::Retry => "Retry requested.".to_owned(),
+                            GroupPendingDispatch::Discard => "Turn discarded.".to_owned(),
+                            GroupPendingDispatch::Approve {
+                                choice: GroupApprovalChoice::Once,
+                                ..
+                            } => "Approval submitted: Allow once.".to_owned(),
+                            GroupPendingDispatch::Approve {
+                                choice: GroupApprovalChoice::Deny,
+                                ..
+                            } => "Approval submitted: Deny.".to_owned(),
+                        });
+                        self.refresh_group_room_feed_after_change();
+                    }
+                    Ok(false) => {
+                        self.group_pending_notice = None;
+                        self.group_pending_error =
+                            Some("The gateway did not accept that pending action.".to_owned());
+                    }
+                    Err(_) => {
+                        self.group_pending_notice = None;
+                        self.group_pending_error = Some(
+                            "The gateway returned an unreadable result for that group action."
+                                .to_owned(),
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                self.group_pending_notice = None;
+                let action_name = match dispatch {
+                    GroupPendingDispatch::Retry => "retry",
+                    GroupPendingDispatch::Discard => "discard",
+                    GroupPendingDispatch::Approve { .. } => "approve",
+                };
+                self.group_pending_error = Some(group_action_error_message(action_name, &error));
+            }
+        }
+        true
     }
 
     /// Members to attribute history to: historical `room.members_changed.previous_members`
@@ -12936,6 +13866,12 @@ impl State {
     }
 
     pub fn group_room_stop_requested(&self) -> bool {
+        if self
+            .selected_group_stop_action()
+            .is_some_and(|action| !action.completed)
+        {
+            return true;
+        }
         let Some(feed) = self.active_group_room_feed() else {
             return false;
         };
@@ -21661,7 +22597,8 @@ impl State {
         let rollback = self.confirm_rollback.take().is_some();
         let control = self.confirm_control.take().is_some();
         let branch = self.pending_branch_message.take().is_some();
-        rollback || control || branch
+        let discard = self.confirm_group_discard.take().is_some();
+        rollback || control || branch || discard
     }
 
     pub fn restore_rollback(&mut self, hash: &str, file_path: Option<&str>, all: Option<bool>) {
@@ -24352,6 +25289,7 @@ impl State {
                 | "group-room-empty"
                 | "group-room-error"
                 | "group-room-loading"
+                | "group-room-pending"
         ) {
             state.title = "Group chat workspace demo".to_owned();
             state.groups_open = true;
@@ -24371,6 +25309,38 @@ impl State {
                 let mut feed = demo_group_room_feed(&binding);
                 if name == "group-room-error" {
                     feed.error = Some(GROUP_ROOM_READ_TIMEOUT_MESSAGE.to_owned());
+                }
+                if name == "group-room-pending" {
+                    feed.events.retain(|event| event.kind != "room.continued");
+                    if let Some(room) = feed.snapshot.as_mut().map(|snapshot| &mut snapshot.room) {
+                        room.latest_seq = feed.events.last().map(|event| event.seq);
+                    }
+                    if let Some(driver) = feed
+                        .snapshot
+                        .as_mut()
+                        .and_then(|snapshot| snapshot.driver_status.as_mut())
+                    {
+                        driver
+                            .pending_actions
+                            .push(hermes_protocol::GroupPendingAction {
+                                kind: hermes_protocol::GroupPendingActionKind::Retry,
+                                member_id: "scribe".to_owned(),
+                                task_id: "task-scribe-retry".to_owned(),
+                                execution_generation: 2,
+                                request_id: None,
+                                approval: None,
+                            });
+                        driver
+                            .pending_actions
+                            .push(hermes_protocol::GroupPendingAction {
+                                kind: hermes_protocol::GroupPendingActionKind::Discard,
+                                member_id: "reviewer".to_owned(),
+                                task_id: "task-reviewer-discard".to_owned(),
+                                execution_generation: 1,
+                                request_id: None,
+                                approval: None,
+                            });
+                    }
                 }
                 feed
             };
@@ -26122,6 +27092,72 @@ fn group_room_poll_delay(feed: &GroupRoomFeed) -> Duration {
     }
 }
 
+fn group_pending_action_matches(a: &GroupPendingAction, b: &GroupPendingAction) -> bool {
+    a.kind == b.kind
+        && a.member_id == b.member_id
+        && a.task_id == b.task_id
+        && a.execution_generation == b.execution_generation
+        && a.request_id == b.request_id
+}
+
+fn group_action_error_message(action: &str, error: &ProtocolError) -> String {
+    let outdated_peer = group_error_mentions_outdated_peer(error);
+    match decode_group_error(error) {
+        GroupError::MethodUnavailable => {
+            format!("This gateway does not support the {action} action.")
+        }
+        GroupError::Refused { reason, .. } => match reason {
+            Some(GroupRefusalReason::PermissionDenied) => {
+                "The gateway denied permission for this action.".to_owned()
+            }
+            Some(GroupRefusalReason::ProfileMismatch) => {
+                "This action belongs to a different profile; refresh the room.".to_owned()
+            }
+            Some(GroupRefusalReason::RuntimeCoordinationRequired) => {
+                "The group runtime is not ready; reconnect and try again.".to_owned()
+            }
+            Some(GroupRefusalReason::RoomMembershipBusy) => {
+                "Room membership is changing; refresh the room and try again.".to_owned()
+            }
+            Some(GroupRefusalReason::SessionBusy) => {
+                "The remote session is busy; try again when that computer answers.".to_owned()
+            }
+            Some(GroupRefusalReason::PeerUnreachable) if outdated_peer => {
+                "The peer is too old to confirm this action. Update Hermes on that computer and reconnect."
+                    .to_owned()
+            }
+            Some(GroupRefusalReason::PeerUnreachable) => {
+                "Could not reach the peer. Reconnect that computer and try again.".to_owned()
+            }
+            Some(GroupRefusalReason::MemberHomeUnknown) => {
+                "The member's home gateway is unknown; refresh the room.".to_owned()
+            }
+            Some(GroupRefusalReason::RoomStopPending) => {
+                "A stop is already pending for this room; wait for it to finish.".to_owned()
+            }
+            Some(GroupRefusalReason::RoomDisbandingRetry) => {
+                "The room is disbanding; try again shortly.".to_owned()
+            }
+            Some(GroupRefusalReason::InvalidParams) => {
+                "The gateway rejected the action details; refresh the room and try again."
+                    .to_owned()
+            }
+            Some(GroupRefusalReason::PeerRevokeUnsupported) => {
+                "This gateway cannot revoke that peer grant.".to_owned()
+            }
+            Some(GroupRefusalReason::Unknown) | None => {
+                format!("The gateway refused the {action} action; refresh the room and try again.")
+            }
+        },
+        GroupError::Transport(_) => {
+            "The action could not be confirmed; refresh the room before retrying.".to_owned()
+        }
+        GroupError::Other => {
+            format!("The gateway refused the {action} action; refresh the room and try again.")
+        }
+    }
+}
+
 fn group_room_read_error(error: &ProtocolError) -> String {
     if matches!(error, ProtocolError::Timeout) {
         return GROUP_ROOM_READ_TIMEOUT_MESSAGE.to_owned();
@@ -26788,6 +27824,7 @@ fn demo_media_timeline() -> Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hermes_protocol::GroupPendingActionKind;
     use hermes_protocol::server_request_answer;
 
     #[test]
@@ -39763,6 +40800,493 @@ mod tests {
         drop(rt);
         connection.join();
         server.await.expect("mock gateway");
+    }
+
+    #[test]
+    fn group_room_controls_stop_continue_and_pending_in_demo() {
+        let mut state = State::demo_scene("group-room-pending");
+        assert!(state.group_stop_visible());
+        assert_eq!(
+            state.group_room_continue_discussion().as_deref(),
+            Some("discuss-release")
+        );
+        let actions = state.group_pending_actions();
+        assert_eq!(actions.len(), 3);
+
+        let retry = actions
+            .iter()
+            .find(|action| action.kind == GroupPendingActionKind::Retry)
+            .cloned()
+            .expect("retry action");
+        assert!(state.group_pending_action_controls(&retry).retry);
+        state.retry_group_pending(&retry);
+        assert_eq!(
+            state.group_pending_notice.as_deref(),
+            Some("Retry requested.")
+        );
+        assert!(!state.group_pending_actions().iter().any(|action| {
+            action.kind == GroupPendingActionKind::Retry && action.task_id == retry.task_id
+        }));
+
+        let discard = state
+            .group_pending_actions()
+            .into_iter()
+            .find(|action| action.kind == GroupPendingActionKind::Discard)
+            .expect("discard action");
+        let controls = state.group_pending_action_controls(&discard);
+        assert!(controls.discard && !controls.retry);
+        state.request_discard_group_pending(&discard);
+        assert!(state.confirm_group_discard.is_some());
+        assert!(state.discard_confirmation_for(&discard));
+        state.cancel_group_discard();
+        assert!(state.confirm_group_discard.is_none());
+        assert!(state.group_pending_actions().iter().any(|action| {
+            action.kind == GroupPendingActionKind::Discard && action.task_id == discard.task_id
+        }));
+        state.request_discard_group_pending(&discard);
+        state.confirm_group_discard();
+        assert!(state.confirm_group_discard.is_none());
+        assert_eq!(
+            state.group_pending_notice.as_deref(),
+            Some("Turn discarded.")
+        );
+        let binding = state.selected_group_room.clone().unwrap();
+        assert!(
+            state
+                .group_room_feeds
+                .get(&binding)
+                .unwrap()
+                .events
+                .iter()
+                .any(|event| event.kind == "turn.cancelled")
+        );
+        assert!(!state.group_pending_actions().iter().any(|action| {
+            action.kind == GroupPendingActionKind::Discard && action.task_id == discard.task_id
+        }));
+
+        let approval = state
+            .group_pending_actions()
+            .into_iter()
+            .find(|action| action.kind == GroupPendingActionKind::Approval)
+            .expect("approval action");
+        let controls = state.group_pending_action_controls(&approval);
+        assert!(controls.approve_once && controls.deny && !controls.refresh_approval);
+        state.approve_group_pending(&approval, GroupApprovalChoice::Deny);
+        assert!(
+            state
+                .group_pending_notice
+                .as_deref()
+                .unwrap_or("")
+                .contains("Deny")
+        );
+        assert!(state.group_pending_actions().is_empty());
+
+        let mut stopped = State::demo_scene("group-room-pending");
+        stopped.request_group_stop();
+        assert!(stopped.group_room_stopped());
+        assert!(!stopped.group_room_stop_requested());
+        assert_eq!(stopped.group_stop_cancelled(), Some(0));
+        assert!(stopped.group_pending_actions().is_empty());
+        assert!(!stopped.group_stop_visible());
+        let binding = stopped.selected_group_room.clone().unwrap();
+        let feed = stopped.group_room_feeds.get(&binding).unwrap();
+        assert!(
+            feed.events
+                .iter()
+                .any(|event| event.kind == "room.stop_requested")
+        );
+        assert_eq!(stopped.group_room_cycle(), Some(GroupRoomCycle::Stopped));
+
+        let mut continued = State::demo_scene("group-room-pending");
+        continued.continue_group_room_discussion();
+        assert_eq!(
+            continued.group_continue_notice.as_deref(),
+            Some("Discussion continued.")
+        );
+        assert!(continued.group_continue_error.is_none());
+        assert!(continued.group_room_continue_discussion().is_none());
+        let binding = continued.selected_group_room.clone().unwrap();
+        assert_eq!(
+            continued
+                .group_room_feeds
+                .get(&binding)
+                .unwrap()
+                .events
+                .last()
+                .map(|event| event.kind.as_str()),
+            Some("room.continued")
+        );
+    }
+
+    #[test]
+    fn group_room_controls_stop_fences_in_flight_send_and_confirmation() {
+        let mut state = State::demo_scene("group-room");
+        let binding = state.selected_group_room.clone().expect("binding");
+        state.group_composer_draft = TextEdit::new("Hello room");
+        state.group_send_busy = true;
+        state.group_stop_seq = 10;
+        state.group_stop_action = Some(GroupStopAction {
+            binding: binding.clone(),
+            cancel_id: "cancel-1".to_owned(),
+            busy: true,
+            waiting_for_send: true,
+            need_followup_stop: false,
+            cancelled: None,
+            completed: false,
+            error: None,
+        });
+        assert!(state.apply_group_stop_result(
+            &binding,
+            "cancel-1",
+            10,
+            Ok(json!({"cancelled": 0}))
+        ));
+        let action = state.group_stop_action.as_ref().unwrap();
+        assert_eq!(action.cancelled, Some(0));
+        assert!(!action.busy && action.waiting_for_send);
+        assert!(state.group_room_stop_requested());
+        assert!(state.group_stop_blocks_send());
+        assert!(state.group_stop_visible());
+        assert_eq!(state.group_stop_cancelled(), Some(0));
+
+        // The in-flight send may have added work, so settling it fences with a fresh cancel_id.
+        state.on_group_send_settled(&binding, true);
+        let action = state.group_stop_action.as_ref().unwrap();
+        assert_ne!(action.cancel_id, "cancel-1");
+        assert!(!action.waiting_for_send);
+        assert!(!action.need_followup_stop);
+        assert!(action.error.is_some(), "no live client in this test");
+        let followup = action.cancel_id.clone();
+
+        state.group_stop_seq += 1;
+        let seq = state.group_stop_seq;
+        if let Some(action) = state.group_stop_action.as_mut() {
+            action.busy = true;
+            action.error = None;
+        }
+        assert!(state.apply_group_stop_result(
+            &binding,
+            &followup,
+            seq,
+            Ok(json!({"cancelled": 2}))
+        ));
+        assert_eq!(state.group_stop_cancelled(), Some(2));
+        assert!(state.group_room_stop_requested());
+
+        // An unfinished task count or a pending action keeps Stop requested.
+        let mut feed = state.active_group_room_feed().unwrap();
+        {
+            let driver = feed
+                .snapshot
+                .as_mut()
+                .and_then(|snapshot| snapshot.driver_status.as_mut())
+                .unwrap();
+            driver.working = false;
+            driver.member_activity.clear();
+            driver.pending_actions.clear();
+            driver.counts.clear();
+            driver.counts.insert("queued".to_owned(), 1);
+        }
+        state.seed_group_room_feed_for_test(feed);
+        assert!(!state.group_room_stopped());
+        assert!(state.group_room_stop_requested());
+
+        let mut feed = state.active_group_room_feed().unwrap();
+        {
+            let driver = feed
+                .snapshot
+                .as_mut()
+                .and_then(|snapshot| snapshot.driver_status.as_mut())
+                .unwrap();
+            driver.counts.clear();
+            driver.pending_actions.push(GroupPendingAction::default());
+        }
+        state.seed_group_room_feed_for_test(feed);
+        assert!(!state.group_room_stopped());
+
+        let mut feed = state.active_group_room_feed().unwrap();
+        {
+            let driver = feed
+                .snapshot
+                .as_mut()
+                .and_then(|snapshot| snapshot.driver_status.as_mut())
+                .unwrap();
+            driver.pending_actions.clear();
+            driver.counts.insert("settled".to_owned(), 1);
+        }
+        state.seed_group_room_feed_for_test(feed);
+        assert!(state.group_room_stopped());
+        assert!(!state.group_room_stop_requested());
+        assert!(!state.group_stop_blocks_send());
+        state.group_send_busy = false;
+        assert!(state.can_send_group_message());
+        assert!(!state.group_stop_visible());
+
+        // A send proven to publish nothing needs no second stop fence.
+        let mut unchanged = State::demo_scene("group-room");
+        let binding = unchanged.selected_group_room.clone().unwrap();
+        unchanged.group_stop_seq = 5;
+        unchanged.group_stop_action = Some(GroupStopAction {
+            binding,
+            cancel_id: "cancel-a".to_owned(),
+            busy: false,
+            waiting_for_send: true,
+            need_followup_stop: false,
+            cancelled: Some(0),
+            completed: false,
+            error: None,
+        });
+        let binding = unchanged.selected_group_room.clone().unwrap();
+        unchanged.on_group_send_settled(&binding, false);
+        let action = unchanged.group_stop_action.as_ref().unwrap();
+        assert_eq!(action.cancel_id, "cancel-a");
+        assert!(!action.need_followup_stop);
+        assert!(action.error.is_none());
+    }
+
+    #[test]
+    fn group_room_controls_pending_refusals_gating_and_continue_errors() {
+        let mut state = State::demo_scene("group-room-pending");
+        let binding = state.selected_group_room.clone().unwrap();
+        let retry = state
+            .group_pending_actions()
+            .into_iter()
+            .find(|action| action.kind == GroupPendingActionKind::Retry)
+            .unwrap();
+
+        let run_error = |state: &mut State, seq: u64, error: ProtocolError| {
+            state.group_pending_seq = seq;
+            state.group_pending_busy = Some(retry.clone());
+            state.group_pending_busy_dispatch = Some(GroupPendingDispatch::Retry);
+            assert!(state.apply_group_pending_result(
+                &binding,
+                &retry,
+                &GroupPendingDispatch::Retry,
+                seq,
+                Err(error),
+            ));
+        };
+        run_error(
+            &mut state,
+            7,
+            ProtocolError::rpc(4001, "busy", Some(json!({"reason": "session_busy"}))),
+        );
+        assert!(
+            state
+                .group_pending_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("computer answers")
+        );
+        assert!(state.group_pending_notice.is_none());
+        assert!(
+            state
+                .group_pending_actions()
+                .iter()
+                .any(|action| action.kind == GroupPendingActionKind::Retry)
+        );
+        run_error(
+            &mut state,
+            8,
+            ProtocolError::rpc(
+                4001,
+                "peer",
+                Some(json!({"reason": "peer_unreachable", "detail": "connection refused"})),
+            ),
+        );
+        assert!(
+            state
+                .group_pending_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Reconnect")
+        );
+        run_error(
+            &mut state,
+            9,
+            ProtocolError::rpc(
+                4001,
+                "peer",
+                Some(json!({"reason": "peer_unreachable", "detail": "peer is too old to confirm"})),
+            ),
+        );
+        assert!(
+            state
+                .group_pending_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("too old")
+        );
+        assert!(
+            state
+                .group_pending_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Update Hermes")
+        );
+        run_error(
+            &mut state,
+            10,
+            ProtocolError::rpc(-32601, "method not found", None),
+        );
+        assert!(
+            state
+                .group_pending_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("does not support")
+        );
+        for (seq, reason, expected) in [
+            (20, "permission_denied", "denied permission"),
+            (21, "profile_mismatch", "different profile"),
+            (22, "runtime_coordination_required", "runtime is not ready"),
+            (23, "room_membership_busy", "membership is changing"),
+            (24, "member_home_unknown", "home gateway"),
+            (25, "room_stop_pending", "stop is already pending"),
+            (26, "room_disbanding_retry", "disbanding"),
+            (27, "invalid_params", "rejected the action details"),
+            (28, "future_refusal", "refused the retry action"),
+        ] {
+            run_error(
+                &mut state,
+                seq,
+                ProtocolError::rpc(4001, reason, Some(json!({"reason": reason}))),
+            );
+            let error = state.group_pending_error.as_deref().unwrap_or("");
+            assert!(error.contains(expected), "{reason}: {error}");
+        }
+        run_error(&mut state, 29, ProtocolError::Timeout);
+        assert!(
+            state
+                .group_pending_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("could not be confirmed")
+        );
+        assert!(
+            state
+                .group_pending_actions()
+                .iter()
+                .any(|action| action.kind == GroupPendingActionKind::Retry),
+            "action errors must not remove the pending card"
+        );
+
+        let mut feed = state.active_group_room_feed().unwrap();
+        let approval = feed
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .driver_status
+            .as_mut()
+            .unwrap()
+            .pending_actions
+            .iter_mut()
+            .find(|action| action.kind == GroupPendingActionKind::Approval)
+            .unwrap();
+        approval.approval.as_mut().unwrap().command = None;
+        approval.approval.as_mut().unwrap().description = Some("Run something opaque".to_owned());
+        state.seed_group_room_feed_for_test(feed);
+        let approval = state
+            .group_pending_actions()
+            .into_iter()
+            .find(|action| action.kind == GroupPendingActionKind::Approval)
+            .unwrap();
+        let controls = state.group_pending_action_controls(&approval);
+        assert!(!controls.approve_once && controls.deny && controls.refresh_approval);
+        state.approve_group_pending(&approval, GroupApprovalChoice::Once);
+        assert!(
+            state
+                .group_pending_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("Allow once needs")
+        );
+        assert!(state.group_pending_busy.is_none());
+
+        // Unknown methods hide Retry/Discard/Allow but keep safe Deny and refresh-only details.
+        let route = state.active_group_capabilities_route().unwrap();
+        state.group_capabilities.insert(
+            route.clone(),
+            GroupCapabilitiesStatus::Ready(assess_group_capabilities(&json!({
+                "protocol_version": 2, "driver": true, "methods": "bad"
+            }))),
+        );
+        let controls = state.group_pending_action_controls(&approval);
+        assert!(!controls.approve_once && controls.deny && controls.refresh_approval);
+        assert!(!state.group_pending_action_controls(&retry).retry);
+        let discard = state
+            .group_pending_actions()
+            .into_iter()
+            .find(|action| action.kind == GroupPendingActionKind::Discard)
+            .unwrap();
+        assert!(!state.group_pending_action_controls(&discard).discard);
+        assert!(state.group_room_continue_discussion().is_none());
+
+        // Restore capabilities, then remove every offered approval choice.
+        state.group_capabilities.insert(
+            route.clone(),
+            GroupCapabilitiesStatus::Ready(State::demo_group_capabilities_assessment()),
+        );
+        assert!(state.group_room_continue_discussion().is_some());
+        let mut feed = state.active_group_room_feed().unwrap();
+        let approval = feed
+            .snapshot
+            .as_mut()
+            .unwrap()
+            .driver_status
+            .as_mut()
+            .unwrap()
+            .pending_actions
+            .iter_mut()
+            .find(|action| action.kind == GroupPendingActionKind::Approval)
+            .unwrap();
+        approval.approval.as_mut().unwrap().choices.clear();
+        state.seed_group_room_feed_for_test(feed);
+        let approval = state
+            .group_pending_actions()
+            .into_iter()
+            .find(|action| action.kind == GroupPendingActionKind::Approval)
+            .unwrap();
+        let controls = state.group_pending_action_controls(&approval);
+        assert!(!controls.approve_once && !controls.deny && !controls.refresh_approval);
+        assert!(!controls.any());
+
+        let mut continued = State::demo_scene("group-room-pending");
+        let binding = continued.selected_group_room.clone().unwrap();
+        continued.group_continue_busy = true;
+        continued.group_continue_seq = 11;
+        assert!(continued.apply_group_continue_result(
+            &binding,
+            "discuss-release",
+            11,
+            Err(ProtocolError::rpc(
+                4001,
+                "bad",
+                Some(json!({"reason": "invalid_params"}))
+            ))
+        ));
+        assert!(
+            continued
+                .group_continue_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("rejected")
+        );
+        assert!(continued.group_continue_notice.is_none());
+        assert!(!continued.group_continue_busy);
+        continued.group_continue_busy = true;
+        continued.group_continue_seq = 12;
+        assert!(continued.apply_group_continue_result(
+            &binding,
+            "discuss-release",
+            12,
+            Ok(json!({"continued": true, "event": {}}))
+        ));
+        assert_eq!(
+            continued.group_continue_notice.as_deref(),
+            Some("Discussion continued.")
+        );
+        assert!(continued.group_continue_error.is_none());
     }
 
     #[test]

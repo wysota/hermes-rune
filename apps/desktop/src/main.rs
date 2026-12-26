@@ -407,6 +407,9 @@ fn main() {
             ("group-room-loading", |s| {
                 *s = State::demo_scene("group-room-loading")
             }),
+            ("group-room-pending", |s| {
+                *s = State::demo_scene("group-room-pending")
+            }),
         ],
         on_key: Some(on_key),
         ..AppSpec::new(
