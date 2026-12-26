@@ -7915,6 +7915,28 @@ impl State {
     }
 
     /// Session event from the pump thread for `tab`/`generation`.
+    /// A pointer action on tab `id`'s screen. Returns true when it was sent to the program (only
+    /// while the program has asked for mouse reports); false leaves it to the app, such as
+    /// scrolling the scrollback with the wheel.
+    pub fn terminal_mouse(
+        &mut self,
+        id: u64,
+        action: crate::terminal_panel::MouseAction,
+        x: f32,
+        y: f32,
+    ) -> bool {
+        let Some(bytes) = self.terminal.mouse_bytes(id, action, x, y) else {
+            return false;
+        };
+        let handle = self.handle.clone();
+        self.terminal.input(id, bytes, handle.as_ref())
+    }
+
+    /// The app is exiting: every live terminal socket is detached (HER-313).
+    pub fn terminal_shutdown(&mut self) {
+        self.terminal.shutdown();
+    }
+
     pub fn terminal_event(
         &mut self,
         tab: u64,

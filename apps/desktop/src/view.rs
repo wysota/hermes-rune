@@ -24356,6 +24356,42 @@ fn right_sidebar_terminal_view(state: &State, id: u64, p: &Palette) -> El {
                 s.terminal_paste(id, content.text());
                 tx.instant();
             },
+        )
+        .on_wheel(
+            move |s: &mut State, event: rune::WheelEvent, tx: &mut rune::Tx| -> bool {
+                // A vertical wheel step goes to the program when it asked for mouse reports, and
+                // is then not used to scroll the scrollback. Content moving down (dy > 0) means
+                // the user scrolled up.
+                if event.dy == 0.0 {
+                    return false;
+                }
+                let action = if event.dy > 0.0 {
+                    crate::terminal_panel::MouseAction::WheelUp
+                } else {
+                    crate::terminal_panel::MouseAction::WheelDown
+                };
+                let taken = s.terminal_mouse(id, action, event.x, event.y);
+                if taken {
+                    tx.instant();
+                }
+                taken
+            },
+        )
+        .on_drag(
+            move |s: &mut State, drag: &mut rune::Drag, tx: &mut rune::Tx| {
+                if drag.touch {
+                    return;
+                }
+                let action = match drag.phase {
+                    DragPhase::Down => crate::terminal_panel::MouseAction::Press,
+                    DragPhase::Move => crate::terminal_panel::MouseAction::Drag,
+                    DragPhase::Up if drag.cancelled => return,
+                    DragPhase::Up => crate::terminal_panel::MouseAction::Release,
+                };
+                if s.terminal_mouse(id, action, drag.x, drag.y) {
+                    tx.instant();
+                }
+            },
         );
     if let Some(emulator) = state.terminal.emulator(id) {
         // Drawn whether or not the tab has focus, but only while the session is live: a failed or

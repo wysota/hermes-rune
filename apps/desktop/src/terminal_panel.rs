@@ -29,6 +29,63 @@ pub const OPEN_ROWS: u16 = 24;
 /// not tracked yet, so rows stay at `OPEN_ROWS`.
 const CELL_WIDTH_PX: f32 = 7.5;
 const SCREEN_PADDING_PX: f32 = 16.0;
+/// Inset of the screen's first cell from its top-left corner (the screen's own padding).
+pub const SCREEN_INSET_X: f32 = 8.0;
+pub const SCREEN_INSET_Y: f32 = 6.0;
+/// Height of one rendered screen row.
+pub const ROW_HEIGHT_PX: f32 = 17.0;
+
+/// A pointer action on the terminal screen, as the program sees it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseAction {
+    /// Left button pressed.
+    Press,
+    /// Left button released.
+    Release,
+    /// Left button moved while held.
+    Drag,
+    WheelUp,
+    WheelDown,
+}
+
+/// The 1-based cell under a point in the screen's own coordinates, clamped to the screen.
+pub fn cell_at(x: f32, y: f32, cols: usize, rows: usize) -> (usize, usize) {
+    let col = ((x - SCREEN_INSET_X) / CELL_WIDTH_PX).floor().max(0.0) as usize + 1;
+    let row = ((y - SCREEN_INSET_Y) / ROW_HEIGHT_PX).floor().max(0.0) as usize + 1;
+    (col.min(cols.max(1)), row.min(rows.max(1)))
+}
+
+/// SGR (DECSET 1006) mouse report: `ESC [ < code ; col ; row M` (or `m` for a release).
+pub fn sgr_mouse_report(action: MouseAction, col: usize, row: usize) -> Vec<u8> {
+    let (code, end) = match action {
+        MouseAction::Press => (0, 'M'),
+        MouseAction::Release => (0, 'm'),
+        MouseAction::Drag => (32, 'M'),
+        MouseAction::WheelUp => (64, 'M'),
+        MouseAction::WheelDown => (65, 'M'),
+    };
+    format!("\x1b[<{code};{col};{row}{end}").into_bytes()
+}
+
+/// X10 mouse report: `ESC [ M` then the code, column and row, each offset by 32. Columns and rows
+/// past 223 cannot be encoded and are clamped.
+pub fn x10_mouse_report(action: MouseAction, col: usize, row: usize) -> Vec<u8> {
+    let code = match action {
+        MouseAction::Press => 0,
+        MouseAction::Release => 3,
+        MouseAction::Drag => 32,
+        MouseAction::WheelUp => 64,
+        MouseAction::WheelDown => 65,
+    };
+    vec![
+        0x1b,
+        b'[',
+        b'M',
+        code + 32,
+        (col.min(223) + 32) as u8,
+        (row.min(223) + 32) as u8,
+    ]
+}
 
 /// Columns that fit a sidebar of `width` points, kept within a usable range.
 pub fn cols_for_width(width: f32) -> u16 {
@@ -214,6 +271,23 @@ impl TerminalPanel {
             .map(|runtime| runtime.emulator.plain_text())
     }
 
+    /// Bytes to send for a pointer action at screen point (x, y), or None when the program has not
+    /// asked for that report (the app then handles the action itself, such as scrolling).
+    pub fn mouse_bytes(&self, id: u64, action: MouseAction, x: f32, y: f32) -> Option<Vec<u8>> {
+        let runtime = self.runtimes.get(&id)?;
+        let modes = runtime.emulator.modes();
+        if !modes.mouse_requested || (action == MouseAction::Drag && !modes.mouse_drag) {
+            return None;
+        }
+        let (cols, rows) = runtime.emulator.size();
+        let (col, row) = cell_at(x, y, cols, rows);
+        Some(if modes.mouse_sgr {
+            sgr_mouse_report(action, col, row)
+        } else {
+            x10_mouse_report(action, col, row)
+        })
+    }
+
     /// Drops a tab that can no longer continue. Returns false for live tabs.
     pub fn remove(&mut self, id: u64) -> bool {
         if !self.tabs.remove_final(id) {
@@ -230,9 +304,8 @@ impl TerminalPanel {
         self.apply(effects, handle);
     }
 
-    /// The app is exiting: detach every live socket. Not called yet: `main` exits with
-    /// `std::process::exit` and has no shutdown hook (see HER-304 notes).
-    #[allow(dead_code)]
+    /// The app is exiting: detach every live socket, so the gateway keeps each session for a later
+    /// attach instead of seeing a dropped connection. Called from the app's quit cleanup.
     pub fn shutdown(&mut self) {
         let effects = self.tabs.shutdown();
         self.apply(effects, None);
@@ -811,7 +884,7 @@ mod tests {
 
     /// A tab opened without a route stays in `Starting` after confirmation, so events can be fed
     /// in by hand and the emulator and phases checked without a gateway.
-    fn started_tab(panel: &mut TerminalPanel) -> (u64, u64) {
+    pub(super) fn started_tab(panel: &mut TerminalPanel) -> (u64, u64) {
         let id = panel.open(
             None,
             TerminalBinding {
@@ -1126,5 +1199,95 @@ mod tests {
         let json = serde_json::to_string(&crate::preferences::Preferences::default())
             .expect("preferences serialize");
         assert!(!json.contains("terminal"), "{json}");
+    }
+}
+
+#[cfg(test)]
+mod mouse_tests {
+    use super::*;
+
+    #[test]
+    fn sgr_reports_press_release_drag_and_wheel() {
+        assert_eq!(sgr_mouse_report(MouseAction::Press, 3, 2), b"\x1b[<0;3;2M");
+        assert_eq!(
+            sgr_mouse_report(MouseAction::Release, 3, 2),
+            b"\x1b[<0;3;2m"
+        );
+        assert_eq!(sgr_mouse_report(MouseAction::Drag, 4, 5), b"\x1b[<32;4;5M");
+        assert_eq!(
+            sgr_mouse_report(MouseAction::WheelUp, 1, 1),
+            b"\x1b[<64;1;1M"
+        );
+        assert_eq!(
+            sgr_mouse_report(MouseAction::WheelDown, 1, 1),
+            b"\x1b[<65;1;1M"
+        );
+    }
+
+    #[test]
+    fn x10_reports_offset_fields_and_clamp_large_positions() {
+        assert_eq!(
+            x10_mouse_report(MouseAction::Press, 3, 2),
+            vec![0x1b, b'[', b'M', 32, 35, 34]
+        );
+        assert_eq!(
+            x10_mouse_report(MouseAction::Release, 3, 2),
+            vec![0x1b, b'[', b'M', 35, 35, 34]
+        );
+        let far = x10_mouse_report(MouseAction::Press, 900, 900);
+        assert_eq!(&far[4..], &[255, 255]);
+    }
+
+    #[test]
+    fn cells_follow_the_screen_inset_and_clamp_to_the_screen() {
+        // The first cell starts after the 8 px inset; each 7.5 px is one column.
+        assert_eq!(cell_at(SCREEN_INSET_X, SCREEN_INSET_Y, 80, 24), (1, 1));
+        assert_eq!(
+            cell_at(23.0, SCREEN_INSET_Y + ROW_HEIGHT_PX * 2.0, 80, 24),
+            (3, 3)
+        );
+        assert_eq!(cell_at(-50.0, -50.0, 80, 24), (1, 1));
+        assert_eq!(cell_at(10_000.0, 10_000.0, 80, 24), (80, 24));
+    }
+
+    #[test]
+    fn the_emulator_tracks_which_mouse_reports_the_program_wants() {
+        let mut emulator = Emulator::new(10, 3);
+        assert!(!emulator.modes().mouse_requested);
+        emulator.feed(b"\x1b[?1000h");
+        assert!(emulator.modes().mouse_requested);
+        assert!(!emulator.modes().mouse_drag && !emulator.modes().mouse_sgr);
+        emulator.feed(b"\x1b[?1002h\x1b[?1006h");
+        assert!(emulator.modes().mouse_drag && emulator.modes().mouse_sgr);
+        emulator.feed(b"\x1b[?1006l");
+        assert!(!emulator.modes().mouse_sgr);
+    }
+
+    #[test]
+    fn no_report_is_sent_unless_the_program_asked_for_it() {
+        let mut panel = TerminalPanel::default();
+        let (id, generation) = super::tests::started_tab(&mut panel);
+        assert_eq!(
+            panel.mouse_bytes(id, MouseAction::WheelUp, 20.0, 20.0),
+            None,
+            "a plain screen leaves the wheel to the scrollback"
+        );
+        panel.event(
+            id,
+            generation,
+            hermes_protocol::TerminalEvent::Output(hermes_protocol::TerminalBytes::new(
+                b"\x1b[?1000h\x1b[?1006h".to_vec(),
+            )),
+            None,
+        );
+        assert_eq!(
+            panel.mouse_bytes(id, MouseAction::WheelUp, 23.0, 23.0),
+            Some(b"\x1b[<64;3;2M".to_vec())
+        );
+        assert_eq!(
+            panel.mouse_bytes(id, MouseAction::Drag, 23.0, 23.0),
+            None,
+            "drag reports need mode 1002 or 1003"
+        );
     }
 }

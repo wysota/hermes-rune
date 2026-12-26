@@ -13112,3 +13112,54 @@ fn terminal_scrollback_is_in_the_scrollable_screen_above_the_live_rows() {
     );
     assert!(rt.find(&format!("terminal-screen-{id}")).is_some());
 }
+
+/// A terminal-open runtime whose tab has received `output` (fixture events, no session).
+fn terminal_runtime_with_output(output: &str) -> (Runtime<State>, u64) {
+    let mut state = State::demo_scene("terminal-open");
+    let id = terminal_tab_id(&state);
+    let generation = state.terminal.tab(id).expect("tab").generation();
+    state.terminal.event(
+        id,
+        generation,
+        hermes_protocol::TerminalEvent::Output(hermes_protocol::TerminalBytes::new(
+            output.as_bytes().to_vec(),
+        )),
+        None,
+    );
+    (runtime(state, true), id)
+}
+
+#[test]
+fn terminal_wheel_scrolls_the_scrollback_unless_the_program_asked_for_mouse_reports() {
+    let lines: String = (0..60).map(|n| format!("line {n}\r\n")).collect();
+
+    // Without mouse mode the wheel scrolls the screen's scrollback.
+    let (mut rt, id) = terminal_runtime_with_output(&lines);
+    let key = format!("terminal-screen-{id}");
+    let (x, y) = rt.find(&key).expect("screen");
+    let bottom = rt.scroll_offset_f64(&key).expect("screen scroll offset").1;
+    rt.wheel_event(rune::WheelEvent::new(0.0, 400.0).at(x, y));
+    for _ in 0..30 {
+        rt.frame(1.0 / 120.0);
+    }
+    let scrolled = rt.scroll_offset_f64(&key).expect("screen scroll offset").1;
+    assert!(
+        scrolled < bottom - 1.0,
+        "wheel up should scroll back: bottom={bottom}, after={scrolled}"
+    );
+
+    // With mouse mode the wheel goes to the program and the scrollback stays put.
+    let (mut rt, id) = terminal_runtime_with_output(&format!("\x1b[?1000h\x1b[?1006h{lines}"));
+    let key = format!("terminal-screen-{id}");
+    let (x, y) = rt.find(&key).expect("screen");
+    let bottom = rt.scroll_offset_f64(&key).expect("screen scroll offset").1;
+    rt.wheel_event(rune::WheelEvent::new(0.0, 400.0).at(x, y));
+    for _ in 0..30 {
+        rt.frame(1.0 / 120.0);
+    }
+    let after = rt.scroll_offset_f64(&key).expect("screen scroll offset").1;
+    assert!(
+        (after - bottom).abs() < 0.5,
+        "mouse mode should keep the wheel for the program: bottom={bottom}, after={after}"
+    );
+}

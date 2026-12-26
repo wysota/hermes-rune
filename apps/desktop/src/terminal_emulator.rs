@@ -78,8 +78,13 @@ pub struct Modes {
     pub origin: bool,
     pub bracketed_paste: bool,
     pub focus_events: bool,
-    /// Mouse tracking was requested. Reports are not sent in this version.
+    /// Mouse tracking was requested (1000, 1002, 1003 or 1006). The terminal screen sends
+    /// reports while this is on.
     pub mouse_requested: bool,
+    /// Button-drag reports wanted (1002 or 1003).
+    pub mouse_drag: bool,
+    /// SGR encoding wanted (1006); otherwise the X10 byte encoding is used.
+    pub mouse_sgr: bool,
     pub alt_screen: bool,
 }
 
@@ -93,6 +98,8 @@ impl Default for Modes {
             bracketed_paste: false,
             focus_events: false,
             mouse_requested: false,
+            mouse_drag: false,
+            mouse_sgr: false,
             alt_screen: false,
         }
     }
@@ -1057,7 +1064,15 @@ impl Emulator {
                 25 => self.modes.cursor_visible = on,
                 47 | 1047 => self.switch_alt(on, false),
                 1049 => self.switch_alt(on, true),
-                1000 | 1002 | 1003 | 1006 => self.modes.mouse_requested = on,
+                1000 | 1002 | 1003 | 1006 => {
+                    self.modes.mouse_requested = on;
+                    if value == 1002 || value == 1003 {
+                        self.modes.mouse_drag = on;
+                    }
+                    if value == 1006 {
+                        self.modes.mouse_sgr = on;
+                    }
+                }
                 1004 => self.modes.focus_events = on,
                 2004 => self.modes.bracketed_paste = on,
                 _ => {}

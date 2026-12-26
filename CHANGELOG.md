@@ -10,6 +10,7 @@ GitHub and shown inside the app are extracted from the matching version section.
 ## [Unreleased]
 
 ### Added
+- The host terminal sends mouse reports when the program asks for them (left button press, release and drag, and the vertical wheel, in SGR or X10 form), and the screen scrolls its last 500 scrollback rows. Quitting the app detaches live terminal sockets first.
 
 - Inline shortcut editor in Settings → Keybindings: shortcut keycap labels are clickable buttons
   with hover/press highlighting and replace the old per-row Rebind/Reset buttons and Save/Cancel

@@ -470,7 +470,14 @@ fn main() {
     };
     spec.min_size = Some((920.0, 600.0));
 
-    let app = App::new(spec).keep_running();
+    // Quit detaches every live terminal socket first, so the gateway keeps those sessions (HER-313).
+    let app = App::new(spec).keep_running().on_quit_cleanup(
+        std::time::Duration::from_secs(2),
+        |s: &mut State, cleanup, _tx| {
+            s.terminal_shutdown();
+            cleanup.finish();
+        },
+    );
     let handle = app.handle();
     let init_handle = handle.clone();
     let init_cli = cli.clone();
