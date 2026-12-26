@@ -12569,3 +12569,16 @@ fn operations_starmap_scene_opens_settings_operations_on_the_starmap_module() {
         "no raw JSON for the Starmap module"
     );
 }
+
+#[test]
+fn operations_inbox_scene_opens_settings_operations_on_the_inbox_module() {
+    let rt = runtime(State::demo_scene("operations-inbox"), true);
+    assert!(
+        rt.find("inbox-panel").is_some(),
+        "the scene shows the Inbox panel"
+    );
+    assert!(
+        rt.find("operations-content").is_none(),
+        "no raw JSON for the Inbox module"
+    );
+}

@@ -28687,6 +28687,12 @@ impl State {
             state.set_settings_section(SettingsSection::Operations);
             state.select_operations_module(OperationalModule::Starmap);
         }
+        if name == "operations-inbox" {
+            // Settings → Operations with the Inbox module selected; the demo fixture fills it.
+            state.settings_open = true;
+            state.set_settings_section(SettingsSection::Operations);
+            state.select_operations_module(OperationalModule::Inbox);
+        }
         if name == "session-menu" {
             state.selected = Some("demo-rust".to_owned());
             state.title = "Session menu demo".to_owned();

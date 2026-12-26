@@ -346,6 +346,9 @@ fn main() {
             ("operations-starmap", |s| {
                 *s = State::demo_scene("operations-starmap")
             }),
+            ("operations-inbox", |s| {
+                *s = State::demo_scene("operations-inbox")
+            }),
             ("profiles", |s| *s = State::demo_scene("profiles")),
             ("agents", |s| *s = State::demo_scene("agents")),
             ("agent-instructions", |s| {
