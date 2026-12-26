@@ -375,6 +375,7 @@ fn main() {
             ("operations-usage-billing", |s| {
                 *s = State::demo_scene("operations-usage-billing")
             }),
+            ("clarify", |s| *s = State::demo_scene("clarify")),
             ("settings-billing", |s| {
                 *s = State::demo_scene("settings-billing")
             }),

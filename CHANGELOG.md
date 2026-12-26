@@ -83,6 +83,8 @@ GitHub and shown inside the app are extracted from the matching version section.
   hides it. Tool calls and images are not shown in the preview.
 ### Fixed
 
+- Clarify questions render backtick spans as code, with no literal backticks, using the same helper as
+  approval cards.
 - A background profile that the supervisor reconnects without a notice now gets its current connection
   instance when you switch to it, and its stale "Connection lost" note is cleared once it is ready.
 

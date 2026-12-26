@@ -10576,3 +10576,30 @@ fn billing_settings_path_renders_usage_cards_with_equal_heights() {
         );
     }
 }
+
+#[test]
+fn clarify_question_renders_backtick_spans_as_code_without_literal_backticks() {
+    let mut state = State::demo_scene("clarify");
+    state
+        .pending_clarify
+        .as_mut()
+        .expect("demo clarify")
+        .questions[0]
+        .question = "Run `cargo test` before merging?".to_owned();
+    let rt = runtime(state, true);
+    assert!(rt.find("clarify-question-0").is_some());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Run cargo test before merging?"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains('`'),
+        "literal backticks leaked: {rendered}"
+    );
+}

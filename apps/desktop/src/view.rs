@@ -10784,7 +10784,9 @@ fn media_placeholder(key: &str, name: &str, message: &str, p: &Palette, failed: 
 /// Approval texts come from the agent or gateway. Only backtick code spans are styled; the rest
 /// is shown exactly as sent, so mentions, URLs and markup never change meaning or become
 /// active targets. An unmatched backtick leaves the whole text literal.
-fn approval_inline_text(source: &str, style: TextStyle, p: &Palette, color: Color) -> El {
+/// Agent or gateway text with inline code only: backtick spans render as code; links, HTML and
+/// mentions are never created here. Used by approval and clarify cards.
+fn agent_inline_text(source: &str, style: TextStyle, p: &Palette, color: Color) -> El {
     use crate::markdown::{InlineSpan, InlineStyle};
     let segments: Vec<&str> = source.split('`').collect();
     let balanced = segments.len() % 2 == 1;
@@ -11239,7 +11241,7 @@ fn approval_card(pending: &crate::state::PendingApproval, state: &State, p: &Pal
             );
         }
         if !request.description.trim().is_empty() {
-            card = card.child(approval_inline_text(
+            card = card.child(agent_inline_text(
                 request.description.trim(),
                 BODY,
                 p,
@@ -11248,7 +11250,7 @@ fn approval_card(pending: &crate::state::PendingApproval, state: &State, p: &Pal
         }
     }
     if !request.risk.trim().is_empty() {
-        card = card.child(approval_inline_text(
+        card = card.child(agent_inline_text(
             &format!("Risk: {}", request.risk.trim()),
             SMALL,
             p,
@@ -11257,7 +11259,7 @@ fn approval_card(pending: &crate::state::PendingApproval, state: &State, p: &Pal
     }
     if !request.why.trim().is_empty() {
         card = card.child(
-            approval_inline_text(
+            agent_inline_text(
                 &format!("Why: {}", request.why.trim()),
                 SMALL,
                 p,
@@ -11585,13 +11587,13 @@ fn clarify_card(pending: &crate::state::PendingClarify, state: &State, p: &Palet
                     .color(p.text_faint),
             );
         }
-        block = block.child(
-            text(question.question.clone())
-                .w_full()
-                .wrap()
-                .font(BODY_STRONG)
-                .color(p.text),
-        );
+        // Agent text: code spans render as code, and backticks never show literally.
+        block = block.child(agent_inline_text(
+            &question.question,
+            BODY_STRONG,
+            p,
+            p.text,
+        ));
         if !question.choices.is_empty() {
             let mut choices = row().w_full().gap(8.0).flex_wrap();
             for (choice_index, choice) in question.choices.iter().enumerate() {
