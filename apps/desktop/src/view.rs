@@ -6746,40 +6746,92 @@ fn sign_in_view(sign_in: &SignInState, p: &Palette) -> El {
                 .child(oauth),
         );
 
-        let selected_region = hermes_protocol::CloudAuthRegion::parse(&sign_in.cloud_region);
-        let endpoint = selected_region.base_url(&sign_in.url);
-        card = card.child(
-            col()
-                .key("signin-cloud-region")
-                .w_full()
-                .gap(6.0)
-                .child(
-                    text(format!("Device sign-in endpoint · {endpoint}"))
-                        .w_full()
-                        .wrap()
-                        .font(SMALL)
-                        .color(p.text_faint),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .child(settings_choice_button(
-                            "signin-cloud-region-gateway",
-                            "Gateway",
-                            selected_region == hermes_protocol::CloudAuthRegion::Gateway,
-                            p,
-                            |s: &mut State| s.set_signin_cloud_region("gateway"),
-                        ))
-                        .child(settings_choice_button(
-                            "signin-cloud-region-portal",
-                            "Nous Portal",
-                            selected_region == hermes_protocol::CloudAuthRegion::NousPortal,
-                            p,
-                            |s: &mut State| s.set_signin_cloud_region("nous_portal"),
-                        )),
-                ),
+        let selected = sign_in
+            .cloud_regions
+            .iter()
+            .find(|region| region.id == sign_in.cloud_region);
+        let endpoint = selected.map_or_else(
+            || "region not in the list".to_owned(),
+            |region| region.base_url.clone(),
         );
+        // Regions that cannot mint a gateway socket ticket need a Hermes Cloud agent id.
+        let needs_agent = selected.is_some_and(|region| !region.supports_socket_ticket);
+        let mut choices = row().w_full().gap(6.0).flex_wrap();
+        for region in sign_in.cloud_regions.iter().take(CLOUD_REGION_BUTTON_LIMIT) {
+            let id = region.id.clone();
+            choices = choices.child(settings_choice_button(
+                &format!("signin-cloud-region-{}", region.id),
+                &region.label,
+                region.id == sign_in.cloud_region,
+                p,
+                move |s: &mut State| s.set_signin_cloud_region(&id),
+            ));
+        }
+        let mut region_block = col()
+            .key("signin-cloud-region")
+            .w_full()
+            .gap(6.0)
+            .child(
+                text(format!("Device sign-in endpoint · {endpoint}"))
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.text_faint),
+            )
+            .child(choices);
+        if sign_in.cloud_regions_loading {
+            region_block = region_block.child(
+                text("Loading regions from the portal…")
+                    .key("signin-cloud-regions-loading")
+                    .font(SMALL)
+                    .color(p.text_muted),
+            );
+        }
+        if let Some(error) = &sign_in.cloud_regions_error {
+            region_block = region_block.child(
+                text(error.clone())
+                    .key("signin-cloud-regions-error")
+                    .role("alert")
+                    .w_full()
+                    .wrap()
+                    .font(SMALL)
+                    .color(p.danger),
+            );
+        }
+        region_block = region_block.child(agent_action_button(
+            "signin-cloud-regions-refresh",
+            "Refresh regions",
+            !submitting && !sign_in.cloud_regions_loading,
+            p,
+            |s: &mut State| s.refresh_signin_cloud_regions(),
+        ));
+        if needs_agent {
+            region_block = region_block.child(
+                text_input(&sign_in.cloud_agent, field_style)
+                    .key("signin-cloud-agent")
+                    .label("Hermes Cloud agent")
+                    .placeholder("Agent id (needed for Portal regions)", p.text_faint)
+                    .single_line()
+                    .color(p.text)
+                    .selection_color(p.selection)
+                    .w_full()
+                    .h(36.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .radius(9.0)
+                    .fill(p.panel_alt)
+                    .border(1.0, p.border)
+                    .disabled(submitting)
+                    .on_edit(|s: &mut State| {
+                        &mut s
+                            .sign_in
+                            .as_mut()
+                            .expect("sign-in field only exists while signing in")
+                            .cloud_agent
+                    }),
+            );
+        }
+        card = card.child(region_block);
         if !submitting && sign_in.supports_native_oauth() {
             card = card.child(
                 row().w_full().gap(8.0).child(
@@ -12759,6 +12811,9 @@ fn agent_avatar_for_name(state: &State, name: &str, size: f32, p: &Palette) -> E
     let mask = agent_avatar::resolve_agent_mask(name, None);
     orb_art(state, index, false, mask, size, p).border(1.0, p.border)
 }
+
+/// Most region buttons the sign-in card shows; the rest stay in the list only.
+const CLOUD_REGION_BUTTON_LIMIT: usize = 8;
 
 fn agent_action_button(
     key: &str,

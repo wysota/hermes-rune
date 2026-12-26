@@ -367,6 +367,7 @@ fn main() {
             ("empty", |s| *s = State::demo_scene("empty")),
             ("connecting", |s| *s = State::demo_scene("connecting")),
             ("signin", |s| *s = State::demo_scene("signin")),
+            ("signin-oauth", |s| *s = State::demo_scene("signin-oauth")),
             ("disconnected", |s| *s = State::demo_scene("disconnected")),
             ("palette", |s| *s = State::demo_scene("palette")),
             ("palette-light", |s| *s = State::demo_scene("palette-light")),

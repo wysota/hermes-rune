@@ -38,47 +38,46 @@ use hermes_protocol::requests::{
 };
 use hermes_protocol::{
     AdmissionStatus, ApprovalRequest, AttachedImageResult, AuthProvider, ClarifyPrompt,
-    ClarifyQuestion, ClientIdentity, CloudAuthRegion, CommandsCatalogResult, CompleteSlashResult,
-    CompletionItem, CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse,
-    ConfigSetReceipt, ConnectionRegistry, ConnectionRoute, ContextBreakdownResult,
-    DEFAULT_LOGIN_TIMEOUT, DetachedHold, Endpoint, Entry, FileAttachResult, GROUPS_APPROVE,
-    GROUPS_CAPABILITIES, GROUPS_CONTINUE, GROUPS_CREATE, GROUPS_DISCARD, GROUPS_LIST, GROUPS_LOG,
-    GROUPS_RETRY, GROUPS_SEND, GROUPS_STATE, GROUPS_STOP, GatewayClient, GatewayEvent,
-    GroupApprovalChoice, GroupApproveResult, GroupCapabilitiesAssessment, GroupContinueResult,
-    GroupDiscardResult, GroupDriverStatus, GroupError, GroupExecutionMode, GroupListPage,
-    GroupLogEvent, GroupLogPage, GroupMemberActivity, GroupMemberStatus, GroupMethods,
-    GroupPendingAction, GroupPendingActionControls, GroupRefusalReason, GroupRetryResult,
-    GroupRoom, GroupRoomCycle, GroupRoomHandoff, GroupRoomMemberInput, GroupRoomResult, GroupState,
-    GroupStopResult, GroupTombstone, GroupUnavailableReason, GroupsChangedRouter,
-    LocalGroupMemberSeed, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
-    ModelOptionsResult, ModelProvider, Notice, OpenRequestEntry, OperationAction,
-    OperationalModule, PaginatedSessions, ProfileModelPin, ProfileRow, ProfilesConfigureResult,
-    ProfilesCreateResult, ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult,
-    ProfilesSetAssetResult, PromptHistoryAddResult, PromptHistoryListResult, PromptReceiptResult,
-    PromptRecheckDetachedHoldResult, PromptSubmitResult, ProtocolError, RemoteAuthInfo,
-    RollbackCheckpoint, RollbackDiffResult, RollbackListResult, RollbackRestoreResult,
-    RollbackSessionDiffResult, RoutedNotice, ServerRequestCard, SessionAccountUsage,
-    SessionActiveItem, SessionActiveListResult, SessionCompressResult, SessionControlReadResult,
-    SessionControlResult, SessionControlSnapshot, SessionCorrectionResult, SessionCreateResult,
-    SessionEventsSinceResult, SessionExportResult, SessionInfoLite, SessionInfoResult,
-    SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow, SessionSearchHit,
-    SessionSearchResult, SessionStats, SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry,
-    SlashExecResult, SubagentInterruptResult, SubagentListResult, SubagentSteerResult,
-    SubagentTailResult, SupervisionPolicy, Timeline, ToolsetEntry, assess_group_capabilities,
-    base64_data_url, build_local_group_roster, classify_group_capabilities_protocol_error,
-    decode_data_url, decode_group_error, encode_base64, encode_path_segment,
-    flatten_project_sessions, group_approval_choices, group_approval_request_id,
-    group_error_mentions_outdated_peer, group_log_page_after, group_log_should_reset,
-    group_member_outcomes, group_member_status, group_pending_action_controls, group_room_cycle,
-    group_room_handoffs, group_send_error_proves_nothing_published, group_send_result_confirms,
-    group_stop_confirmed, groups_approve_params, groups_capabilities_params,
-    groups_continue_discussion, groups_continue_params, groups_create_params,
-    groups_discard_params, groups_list_params, groups_log_params, groups_retry_params,
-    groups_send_params, groups_state_params, groups_stop_params,
-    import_hermes_session_with_headers, is_supported_server_request, normalize_remote_headers,
-    oauth_session_from_tokens_with_headers, probe_remote_auth_with_headers, read_gateway_media_for,
-    request_operation, resolve_target, sign_in_remote_with_provider_with_headers,
-    start_native_login,
+    ClarifyQuestion, ClientIdentity, CommandsCatalogResult, CompleteSlashResult, CompletionItem,
+    CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse, ConfigSetReceipt,
+    ConnectionRegistry, ConnectionRoute, ContextBreakdownResult, DEFAULT_LOGIN_TIMEOUT,
+    DetachedHold, Endpoint, Entry, FileAttachResult, GROUPS_APPROVE, GROUPS_CAPABILITIES,
+    GROUPS_CONTINUE, GROUPS_CREATE, GROUPS_DISCARD, GROUPS_LIST, GROUPS_LOG, GROUPS_RETRY,
+    GROUPS_SEND, GROUPS_STATE, GROUPS_STOP, GatewayClient, GatewayEvent, GroupApprovalChoice,
+    GroupApproveResult, GroupCapabilitiesAssessment, GroupContinueResult, GroupDiscardResult,
+    GroupDriverStatus, GroupError, GroupExecutionMode, GroupListPage, GroupLogEvent, GroupLogPage,
+    GroupMemberActivity, GroupMemberStatus, GroupMethods, GroupPendingAction,
+    GroupPendingActionControls, GroupRefusalReason, GroupRetryResult, GroupRoom, GroupRoomCycle,
+    GroupRoomHandoff, GroupRoomMemberInput, GroupRoomResult, GroupState, GroupStopResult,
+    GroupTombstone, GroupUnavailableReason, GroupsChangedRouter, LocalGroupMemberSeed,
+    LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt, ModelOptionsResult,
+    ModelProvider, Notice, OpenRequestEntry, OperationAction, OperationalModule, PaginatedSessions,
+    ProfileModelPin, ProfileRow, ProfilesConfigureResult, ProfilesCreateResult,
+    ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
+    PromptHistoryAddResult, PromptHistoryListResult, PromptReceiptResult, PromptRecheckDetachedHoldResult,
+    PromptSubmitResult, ProtocolError, RemoteAuthInfo, RollbackCheckpoint, RollbackDiffResult,
+    RollbackListResult, RollbackRestoreResult, RollbackSessionDiffResult, RoutedNotice,
+    ServerRequestCard, SessionAccountUsage, SessionActiveItem, SessionActiveListResult,
+    SessionCompressResult, SessionControlReadResult, SessionControlResult, SessionControlSnapshot,
+    SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult, SessionExportResult,
+    SessionInfoLite, SessionInfoResult, SessionListResult, SessionMessagesResult,
+    SessionResumeResult, SessionRow, SessionSearchHit, SessionSearchResult, SessionStats,
+    SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry, SlashExecResult,
+    SubagentInterruptResult, SubagentListResult, SubagentSteerResult, SubagentTailResult,
+    SupervisionPolicy, Timeline, ToolsetEntry, assess_group_capabilities, base64_data_url,
+    build_local_group_roster, classify_group_capabilities_protocol_error, decode_data_url,
+    decode_group_error, encode_base64, encode_path_segment, flatten_project_sessions,
+    group_approval_choices, group_approval_request_id, group_error_mentions_outdated_peer,
+    group_log_page_after, group_log_should_reset, group_member_outcomes, group_member_status,
+    group_pending_action_controls, group_room_cycle, group_room_handoffs,
+    group_send_error_proves_nothing_published, group_send_result_confirms, group_stop_confirmed,
+    groups_approve_params, groups_capabilities_params, groups_continue_discussion,
+    groups_continue_params, groups_create_params, groups_discard_params, groups_list_params,
+    groups_log_params, groups_retry_params, groups_send_params, groups_state_params,
+    groups_stop_params, import_hermes_session_with_headers, is_supported_server_request,
+    normalize_remote_headers, oauth_session_from_tokens_with_headers,
+    probe_remote_auth_with_headers, read_gateway_media_for, request_operation, resolve_target,
+    sign_in_remote_with_provider_with_headers, start_native_login,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -661,13 +660,75 @@ pub struct SignInState {
     pub oauth_cancel: Option<Arc<AtomicBool>>,
     /// Active RFC 8628 device-code login (user code + verification URL).
     pub device_login: Option<hermes_protocol::DeviceCodeResponse>,
-    /// Selected device-flow endpoint region (`gateway` or `nous_portal`).
+    /// Selected device-flow endpoint region id (`gateway`, `nous_portal` or a configured id).
     pub cloud_region: String,
+    /// Regions offered by the card: built-ins, config and the last portal discovery (HER-211).
+    pub cloud_regions: Vec<hermes_protocol::CloudRegionEndpoint>,
+    /// Regions returned by the last portal discovery, kept so sign-in can resolve them.
+    pub cloud_discovered: Vec<hermes_protocol::CloudRegionEndpoint>,
+    pub cloud_regions_loading: bool,
+    pub cloud_regions_error: Option<String>,
+    /// Hermes Cloud agent id for Portal-region token exchange. Held in memory only.
+    pub cloud_agent: TextEdit,
     /// True when this card is asking to re-authenticate an expired remote session rather than
     /// starting a fresh connection.
     pub reauth: bool,
     pub reauth_message: Option<String>,
     pub error: Option<String>,
+}
+
+/// Region list for the card: the environment/config directory (or the built-ins when that fails)
+/// with discovered rows overlaid.
+fn cloud_region_list(
+    url: &str,
+    discovered: &[hermes_protocol::CloudRegionEndpoint],
+) -> Vec<hermes_protocol::CloudRegionEndpoint> {
+    let directory = hermes_protocol::CloudRegionDirectory::from_environment(url)
+        .or_else(|_| hermes_protocol::CloudRegionDirectory::builtin(url));
+    match directory.and_then(|directory| directory.with_discovered_regions(discovered.to_vec())) {
+        Ok(directory) => directory.regions().to_vec(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Keeps a region id that is safe to store and to show: built-in aliases map to their id, any
+/// other id must be 1–64 ASCII letters, digits, `-` or `_`. Anything else falls back to `gateway`.
+pub fn safe_cloud_region_id(raw: &str) -> String {
+    let id = raw.trim().to_ascii_lowercase();
+    match id.as_str() {
+        "portal" | "nous" | "nous-portal" | "nous_portal" | "cloud" => "nous_portal".to_owned(),
+        "gateway" => "gateway".to_owned(),
+        other
+            if (1..=64).contains(&other.len())
+                && other
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') =>
+        {
+            other.to_owned()
+        }
+        _ => "gateway".to_owned(),
+    }
+}
+
+/// The agent id passed to the token mapping: `None` when the field is empty (Gateway regions do
+/// not need one), the trimmed id when it is valid, and an error message otherwise.
+fn cloud_mapping_agent(raw: &str) -> Result<Option<String>, String> {
+    let agent = raw.trim();
+    if agent.is_empty() {
+        Ok(None)
+    } else if valid_cloud_agent_id(agent) {
+        Ok(Some(agent.to_owned()))
+    } else {
+        Err("Agent id may only use letters, digits, '-', '_', '.' and ':'.".to_owned())
+    }
+}
+
+/// Hermes Cloud agent ids: 1–128 letters, digits, `-`, `_`, `.` or `:`.
+pub fn valid_cloud_agent_id(raw: &str) -> bool {
+    (1..=128).contains(&raw.len())
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':'))
 }
 
 impl SignInState {
@@ -678,6 +739,7 @@ impl SignInState {
         provider: String,
         auth_flows: Vec<String>,
     ) -> Self {
+        let cloud_regions = cloud_region_list(&url, &[]);
         Self {
             url,
             display_host,
@@ -692,10 +754,27 @@ impl SignInState {
             oauth_cancel: None,
             device_login: None,
             cloud_region: "gateway".to_owned(),
+            cloud_regions,
+            cloud_discovered: Vec::new(),
+            cloud_regions_loading: false,
+            cloud_regions_error: None,
+            cloud_agent: TextEdit::new(""),
             reauth: false,
             reauth_message: None,
             error: None,
         }
+    }
+
+    /// Rebuilds the region list from the environment and config plus the discovered rows. On
+    /// failure the list keeps its previous value and the error is shown on the card.
+    pub fn apply_cloud_region_discovery(
+        &mut self,
+        rows: Vec<hermes_protocol::CloudRegionEndpoint>,
+    ) {
+        self.cloud_discovered = rows;
+        self.cloud_regions_loading = false;
+        self.cloud_regions_error = None;
+        self.cloud_regions = cloud_region_list(&self.url, &self.cloud_discovered);
     }
 
     pub fn provider(&self) -> Option<&AuthProvider> {
@@ -5038,7 +5117,7 @@ impl State {
         self.backup_encrypted = prefs.backup_encrypted;
         self.plugins_enabled = prefs.plugins_enabled;
         self.usage_alerts = prefs.usage_alerts;
-        self.cloud_region = CloudAuthRegion::parse(&prefs.cloud_region).id().to_owned();
+        self.cloud_region = safe_cloud_region_id(&prefs.cloud_region);
         self.keybindings = crate::keybindings::default_bindings();
         for (id, raw) in &prefs.keybindings {
             if let Some(action) = KeybindingAction::from_id(id) {
@@ -8227,7 +8306,13 @@ impl State {
         {
             return;
         }
-        let id = CloudAuthRegion::parse(region).id().to_owned();
+        let mut id = safe_cloud_region_id(region);
+        // With a card open, only regions it lists can be chosen; anything else is Gateway.
+        if let Some(sign_in) = self.sign_in.as_ref()
+            && !sign_in.cloud_regions.iter().any(|known| known.id == id)
+        {
+            id = "gateway".to_owned();
+        }
         self.cloud_region = id.clone();
         if let Some(sign_in) = self.sign_in.as_mut() {
             sign_in.cloud_region = id;
@@ -17085,6 +17170,77 @@ impl State {
 
     /// Start Hermes Portal/cloud RFC 8628 device-code sign-in. Shows the user code and
     /// verification link, polls in the background and installs the resulting session in memory.
+    /// Fetches regions from the Nous Portal in the background and rebuilds the card's list. The
+    /// card keeps working with the current list while the request runs or if it fails.
+    pub fn refresh_signin_cloud_regions(&mut self) {
+        let Some(sign_in) = self.sign_in.as_ref() else {
+            return;
+        };
+        if sign_in.submitting || sign_in.cloud_regions_loading {
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            if let Some(sign_in) = self.sign_in.as_mut() {
+                sign_in.cloud_regions_error =
+                    Some("Region discovery needs the running app.".to_owned());
+            }
+            return;
+        };
+        let url = sign_in.url.clone();
+        let headers: Vec<(String, String)> = sign_in
+            .headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let portal_base = match hermes_protocol::CloudRegionDirectory::from_environment(&url)
+            .and_then(|directory| directory.resolve("nous_portal").map(|r| r.base_url.clone()))
+        {
+            Ok(base) => base,
+            Err(error) => {
+                if let Some(sign_in) = self.sign_in.as_mut() {
+                    sign_in.cloud_regions_error = Some(friendly_error(&error));
+                }
+                return;
+            }
+        };
+        if let Some(sign_in) = self.sign_in.as_mut() {
+            sign_in.cloud_regions_loading = true;
+            sign_in.cloud_regions_error = None;
+        }
+        let generation = self.connect_gen;
+        let _ = rune::task::spawn("hermes cloud region discovery", move || {
+            let result = hermes_protocol::fetch_cloud_regions_from_portal(&portal_base, headers);
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation {
+                    return;
+                }
+                let Some(sign_in) = s.sign_in.as_mut() else {
+                    return;
+                };
+                match result {
+                    Ok(rows) => {
+                        let mut discovered = sign_in.cloud_discovered.clone();
+                        for row in rows {
+                            if let Some(existing) =
+                                discovered.iter_mut().find(|region| region.id == row.id)
+                            {
+                                *existing = row;
+                            } else {
+                                discovered.push(row);
+                            }
+                        }
+                        sign_in.apply_cloud_region_discovery(discovered);
+                    }
+                    Err(error) => {
+                        sign_in.cloud_regions_loading = false;
+                        sign_in.cloud_regions_error = Some(friendly_error(&error));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
     pub fn begin_device_sign_in(&mut self) {
         let Some(sign_in) = self.sign_in.as_ref() else {
             return;
@@ -17104,7 +17260,11 @@ impl State {
         let headers = sign_in.headers.clone();
         let region_id = sign_in.cloud_region.clone();
         let provider = sign_in.provider.clone();
-        let directory = match hermes_protocol::CloudRegionDirectory::from_environment(&url) {
+        let discovered = sign_in.cloud_discovered.clone();
+        let agent_text = sign_in.cloud_agent.text.trim().to_owned();
+        let directory = match hermes_protocol::CloudRegionDirectory::from_environment(&url)
+            .and_then(|directory| directory.with_discovered_regions(discovered))
+        {
             Ok(directory) => directory,
             Err(error) => {
                 if let Some(sign_in) = self.sign_in.as_mut() {
@@ -17118,6 +17278,15 @@ impl State {
             Err(error) => {
                 if let Some(sign_in) = self.sign_in.as_mut() {
                     sign_in.error = Some(friendly_error(&error));
+                }
+                return;
+            }
+        };
+        let mapping_agent = match cloud_mapping_agent(&agent_text) {
+            Ok(agent) => agent,
+            Err(message) => {
+                if let Some(sign_in) = self.sign_in.as_mut() {
+                    sign_in.error = Some(message);
                 }
                 return;
             }
@@ -17199,7 +17368,7 @@ impl State {
                     &mapping_region,
                     &mapping_gateway_url,
                     tokens,
-                    None,
+                    mapping_agent.as_deref(),
                     headers_vec.iter().cloned(),
                 )?;
                 Ok(Arc::new(session))
@@ -43566,6 +43735,123 @@ mod session_tab_state_tests {
         assert!(
             state.session_tabs.tabs_for("default").is_empty(),
             "other profiles untouched"
+        );
+    }
+}
+
+#[cfg(test)]
+mod cloud_region_card_tests {
+    use super::*;
+
+    fn card() -> SignInState {
+        SignInState::new(
+            "https://hermes.example.test".to_owned(),
+            "hermes.example.test".to_owned(),
+            Vec::new(),
+            "nous".to_owned(),
+            Vec::new(),
+        )
+    }
+
+    fn eu_row() -> hermes_protocol::CloudRegionEndpoint {
+        hermes_protocol::CloudRegionEndpoint {
+            id: "eu-west".to_owned(),
+            label: "EU West".to_owned(),
+            base_url: "https://eu.portal.example".to_owned(),
+            client_id: "eu-client".to_owned(),
+            kind: hermes_protocol::CloudRegionKind::Portal,
+            supports_socket_ticket: false,
+        }
+    }
+
+    #[test]
+    fn region_ids_are_sanitized_before_they_are_stored_or_shown() {
+        assert_eq!(safe_cloud_region_id(" Portal "), "nous_portal");
+        assert_eq!(safe_cloud_region_id("nous-portal"), "nous_portal");
+        assert_eq!(safe_cloud_region_id("eu-west_2"), "eu-west_2");
+        assert_eq!(safe_cloud_region_id("bad id!"), "gateway");
+        assert_eq!(safe_cloud_region_id("https://evil.example"), "gateway");
+        assert_eq!(safe_cloud_region_id(""), "gateway");
+        assert_eq!(safe_cloud_region_id(&"x".repeat(65)), "gateway");
+    }
+
+    #[test]
+    fn agent_ids_accept_only_identifier_characters() {
+        assert!(valid_cloud_agent_id("agent-01.prod:eu_west"));
+        assert!(!valid_cloud_agent_id(""));
+        assert!(!valid_cloud_agent_id("agent id"));
+        assert!(!valid_cloud_agent_id("agent/../../x"));
+        assert!(!valid_cloud_agent_id("token=secret&x"));
+        assert!(!valid_cloud_agent_id(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn the_agent_field_is_optional_and_trimmed_but_never_unsafe() {
+        assert_eq!(cloud_mapping_agent("  "), Ok(None));
+        assert_eq!(
+            cloud_mapping_agent(" agent-01 "),
+            Ok(Some("agent-01".to_owned()))
+        );
+        assert!(cloud_mapping_agent("agent/../x").is_err());
+        assert!(cloud_mapping_agent("a b").is_err());
+    }
+
+    #[test]
+    fn discovered_regions_join_the_card_list_and_resolve_for_sign_in() {
+        let mut sign_in = card();
+        assert!(
+            sign_in
+                .cloud_regions
+                .iter()
+                .any(|region| region.id == "gateway")
+        );
+        assert!(
+            sign_in
+                .cloud_regions
+                .iter()
+                .any(|region| region.id == "nous_portal")
+        );
+
+        sign_in.apply_cloud_region_discovery(vec![eu_row()]);
+        assert!(
+            sign_in
+                .cloud_regions
+                .iter()
+                .any(|region| region.id == "eu-west")
+        );
+        assert_eq!(sign_in.cloud_discovered, vec![eu_row()]);
+        assert!(!sign_in.cloud_regions_loading);
+
+        // Sign-in resolves regions with the same chain as begin_device_sign_in.
+        let directory = hermes_protocol::CloudRegionDirectory::from_environment(&sign_in.url)
+            .unwrap()
+            .with_discovered_regions(sign_in.cloud_discovered.clone())
+            .unwrap();
+        assert_eq!(directory.resolve("eu-west").unwrap().label, "EU West");
+    }
+
+    #[test]
+    fn choosing_a_region_stores_only_a_safe_id() {
+        let mut state = State::demo_scene("empty");
+        state.sign_in = Some(card());
+        state.set_signin_cloud_region("Portal");
+        assert_eq!(state.cloud_region, "nous_portal");
+        assert_eq!(state.sign_in.as_ref().unwrap().cloud_region, "nous_portal");
+        state.set_signin_cloud_region("bad id!");
+        assert_eq!(state.cloud_region, "gateway");
+    }
+
+    #[test]
+    fn refresh_without_the_running_app_reports_it_and_does_not_start_loading() {
+        let mut state = State::demo_scene("empty");
+        state.sign_in = Some(card());
+        state.handle = None;
+        state.refresh_signin_cloud_regions();
+        let sign_in = state.sign_in.as_ref().unwrap();
+        assert!(!sign_in.cloud_regions_loading);
+        assert_eq!(
+            sign_in.cloud_regions_error.as_deref(),
+            Some("Region discovery needs the running app.")
         );
     }
 }

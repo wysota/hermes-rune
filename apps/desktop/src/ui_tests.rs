@@ -475,13 +475,13 @@ fn device_code_signin_card_renders_code_link_and_cancel() {
     assert!(rt.find("signin-device-url").is_some());
     assert!(rt.find("signin-cloud-region").is_some());
     assert!(rt.find("signin-cloud-region-gateway").is_some());
-    assert!(rt.find("signin-cloud-region-portal").is_some());
+    assert!(rt.find("signin-cloud-region-nous_portal").is_some());
     assert!(
         rt.elements()
             .iter()
             .any(|element| element.text.as_deref() == Some("ABCD-EFGH"))
     );
-    click(&mut rt, "signin-cloud-region-portal");
+    click(&mut rt, "signin-cloud-region-nous_portal");
     assert_eq!(rt.state.cloud_region, "nous_portal");
     assert_eq!(
         rt.state.sign_in.as_ref().unwrap().cloud_region,
@@ -10602,4 +10602,40 @@ fn clarify_question_renders_backtick_spans_as_code_without_literal_backticks() {
         !rendered.contains('`'),
         "literal backticks leaked: {rendered}"
     );
+}
+
+#[test]
+fn signin_card_lists_discovered_regions_and_asks_for_an_agent_only_for_portal_regions() {
+    let mut state = State::demo_scene("signin-oauth");
+    let row = hermes_protocol::CloudRegionEndpoint {
+        id: "eu-west".to_owned(),
+        label: "EU West".to_owned(),
+        base_url: "https://eu.portal.example".to_owned(),
+        client_id: "eu-client".to_owned(),
+        kind: hermes_protocol::CloudRegionKind::Portal,
+        supports_socket_ticket: false,
+    };
+    state
+        .sign_in
+        .as_mut()
+        .expect("sign-in card")
+        .apply_cloud_region_discovery(vec![row]);
+    let mut rt = runtime(state, true);
+    assert!(rt.find("signin-cloud-region-eu-west").is_some());
+    assert!(rt.find("signin-cloud-regions-refresh").is_some());
+    assert!(
+        rt.find("signin-cloud-agent").is_none(),
+        "gateway region needs no agent"
+    );
+
+    click(&mut rt, "signin-cloud-region-eu-west");
+    assert!(
+        rt.find("signin-cloud-agent").is_some(),
+        "Portal region asks for an agent id"
+    );
+
+    // No running app in tests: refresh reports why instead of loading silently.
+    click(&mut rt, "signin-cloud-regions-refresh");
+    assert!(rt.find("signin-cloud-regions-error").is_some());
+    assert!(rt.find("signin-cloud-regions-loading").is_none());
 }

@@ -291,6 +291,16 @@ impl CloudRegionDirectory {
         Ok(self)
     }
 
+    /// Adds regions discovered from a portal (see `fetch_cloud_regions_from_portal`). Rows replace
+    /// entries with the same id and are validated like config rows.
+    pub fn with_discovered_regions(
+        mut self,
+        rows: Vec<CloudRegionEndpoint>,
+    ) -> Result<Self, ProtocolError> {
+        self.overlay(rows)?;
+        Ok(self)
+    }
+
     pub fn regions(&self) -> &[CloudRegionEndpoint] {
         &self.regions
     }
@@ -713,4 +723,55 @@ fn default_cloud_regions_config_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".hermes")))?;
     Some(home.join("cloud-regions.json"))
+}
+
+#[cfg(test)]
+mod discovered_region_tests {
+    use super::*;
+
+    fn portal_row(id: &str, label: &str) -> CloudRegionEndpoint {
+        CloudRegionEndpoint {
+            id: id.to_owned(),
+            label: label.to_owned(),
+            base_url: "https://eu.portal.example".to_owned(),
+            client_id: "eu-client".to_owned(),
+            kind: CloudRegionKind::Portal,
+            supports_socket_ticket: false,
+        }
+    }
+
+    #[test]
+    fn discovered_regions_extend_the_builtin_directory_and_replace_same_ids() {
+        let directory = CloudRegionDirectory::builtin("https://gateway.example/hermes").unwrap();
+        let directory = directory
+            .with_discovered_regions(vec![portal_row("eu-west", "EU West")])
+            .unwrap();
+        assert_eq!(directory.resolve("eu-west").unwrap().label, "EU West");
+        assert!(directory.resolve("gateway").is_ok());
+        assert!(directory.resolve("nous_portal").is_ok());
+
+        let directory = directory
+            .with_discovered_regions(vec![portal_row("eu-west", "EU West (renamed)")])
+            .unwrap();
+        assert_eq!(
+            directory.resolve("eu-west").unwrap().label,
+            "EU West (renamed)"
+        );
+        assert_eq!(
+            directory
+                .regions()
+                .iter()
+                .filter(|region| region.id == "eu-west")
+                .count(),
+            1,
+            "same id replaces the entry"
+        );
+    }
+
+    #[test]
+    fn discovered_rows_with_duplicate_ids_are_rejected() {
+        let directory = CloudRegionDirectory::builtin("https://gateway.example/hermes").unwrap();
+        let rows = vec![portal_row("eu-west", "A"), portal_row("eu-west", "B")];
+        assert!(directory.with_discovered_regions(rows).is_err());
+    }
 }

@@ -28,6 +28,10 @@ GitHub and shown inside the app are extracted from the matching version section.
   `message.complete`, trims accepted text, resets on a new turn, supports Esc dismissal and
   composer busy/draft/attachment/blocker gating, and accepts only plain Tab/ArrowRight without a
   menu/IME/modifiers. No UI or prompt text logging is added in this step.
+- The device-code sign-in card lists every cloud region the directory knows, including configured and
+  discovered ones, instead of only Gateway and Nous Portal. **Refresh regions** loads discovered regions
+  from the portal in the background and keeps the current list on failure. Portal regions ask for a Hermes
+  Cloud agent id, held in memory only; an empty id gives the existing missing-agent message.
 - Settings → Billing & usage has a headless test with loaded data (cards on one row at 1240 and 1024 px,
   equal heights) and a `settings-billing` demo scene.
 - Group room content safety: room messages and read-only archived history render Markdown through
