@@ -10150,3 +10150,47 @@ fn operations_webhooks_panel_renders_endpoints_and_empty_state() {
     let rt = runtime(state, true);
     assert!(rt.find("webhooks-empty").is_some());
 }
+
+#[test]
+fn operations_card_content_stays_inside_right_and_bottom_edges() {
+    fn rect_of(rt: &Runtime<State>, key: &str) -> Option<[f32; 4]> {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .map(|element| element.rect)
+    }
+
+    use hermes_protocol::OperationalModule;
+    for (width, height) in [(1240.0_f32, 800.0_f32), (1024.0, 720.0)] {
+        for module in [
+            OperationalModule::Cron,
+            OperationalModule::UsageBilling,
+            OperationalModule::Logs,
+        ] {
+            let mut state = State::demo_scene("empty");
+            state.settings_open = true;
+            state.settings_section = crate::state::SettingsSection::Operations;
+            state.select_operations_module(module);
+            let rt = runtime_with_size(state, true, (width, height));
+            let card = rect_of(&rt, "settings-card-operations")
+                .unwrap_or_else(|| panic!("missing Operations card at {width}x{height}"));
+            let mut keys = vec!["operations-refresh"];
+            if module == OperationalModule::Logs {
+                keys.extend(["operations-logs-prev", "operations-logs-next"]);
+            }
+            for key in keys {
+                let Some(child) = rect_of(&rt, key) else {
+                    panic!("missing `{key}` for {module:?} at {width}x{height}");
+                };
+                assert!(
+                    child[0] + child[2] <= card[0] + card[2] + 1.0,
+                    "{key} crosses the right edge at {width}x{height} ({module:?}): child={child:?} card={card:?}"
+                );
+                assert!(
+                    child[1] + child[3] <= card[1] + card[3] + 1.0,
+                    "{key} crosses the bottom edge at {width}x{height} ({module:?}): child={child:?} card={card:?}"
+                );
+            }
+        }
+    }
+}
