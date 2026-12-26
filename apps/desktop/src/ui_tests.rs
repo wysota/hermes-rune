@@ -9502,3 +9502,26 @@ fn group_room_send_composer_states_journal_reload_retry_and_demo_delivery() {
             .contains("Message sent")
     );
 }
+
+#[test]
+fn archived_session_preview_is_read_only_and_closes_without_selecting() {
+    let state = State::demo_scene("empty");
+    let mut rt = runtime(state, true);
+    let selected_before = rt.state.selected.clone();
+    click(&mut rt, "session-archive-toggle");
+    assert!(rt.find("archived-session-preview-0").is_some());
+    click(&mut rt, "archived-session-preview-0");
+    assert!(rt.find("archived-preview-panel").is_some());
+    assert!(rt.find("archived-preview-message-0").is_some());
+    assert!(
+        rt.find("archived-preview-panel").is_some() && rt.find("archived-restore-panel").is_none(),
+        "preview and restore confirmation are separate panels"
+    );
+    assert_eq!(
+        rt.state.selected, selected_before,
+        "preview must not select the session"
+    );
+    click(&mut rt, "archived-preview-close");
+    assert!(rt.find("archived-preview-panel").is_none());
+    assert_eq!(rt.state.selected, selected_before);
+}

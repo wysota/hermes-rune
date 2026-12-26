@@ -1092,6 +1092,15 @@ fn invalid_context_reference(prompt: &str) -> Option<String> {
     None
 }
 
+/// Read-only preview of an archived session: role and text of its most recent messages, oldest first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchivedPreview {
+    pub id: String,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub messages: Vec<(String, String)>,
+}
+
 #[derive(Debug, Clone)]
 struct ActiveSessionEntry {
     runtime_id: String,
@@ -2034,6 +2043,9 @@ pub struct State {
     pub confirm_restore_session: Option<String>,
     /// Archived session currently being restored on the gateway.
     pub restoring_archived: Option<String>,
+    /// Read-only preview of one archived session. It never selects or attaches the session.
+    pub archived_preview: Option<ArchivedPreview>,
+    archived_preview_seq: u64,
     /// Sidebar multi-select mode (bulk actions operate only on the active profile's sessions).
     pub session_bulk_mode: bool,
     pub session_bulk_selected: Vec<String>,
@@ -3123,6 +3135,8 @@ impl State {
             archived_sessions_seq: 0,
             confirm_restore_session: None,
             restoring_archived: None,
+            archived_preview: None,
+            archived_preview_seq: 0,
             session_bulk_mode: false,
             session_bulk_selected: Vec::new(),
             session_bulk_busy: false,
@@ -15760,6 +15774,122 @@ impl State {
         self.request_archived_sessions(40, offset, true);
     }
 
+    /// Open the read-only preview of an archived session. The active session, its draft and the
+    /// connection are left alone; only the preview panel reads the gateway's messages.
+    pub fn open_archived_preview(&mut self, id: &str) {
+        let id = id.trim().to_owned();
+        if id.is_empty() {
+            return;
+        }
+        self.archived_preview_seq = self.archived_preview_seq.wrapping_add(1);
+        let seq = self.archived_preview_seq;
+        if self.demo {
+            self.archived_preview = Some(ArchivedPreview {
+                id,
+                loading: false,
+                error: None,
+                messages: vec![
+                    (
+                        "user".to_owned(),
+                        "Demo: question from the archived chat.".to_owned(),
+                    ),
+                    (
+                        "assistant".to_owned(),
+                        "Demo: answer from the archived chat.".to_owned(),
+                    ),
+                ],
+            });
+            return;
+        }
+        self.archived_preview = Some(ArchivedPreview {
+            id: id.clone(),
+            loading: true,
+            error: None,
+            messages: Vec::new(),
+        });
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let profile = self.profile.clone();
+        let profile_home = self
+            .profiles
+            .iter()
+            .find(|row| row.name == profile)
+            .map(|row| row.path.trim().to_owned())
+            .filter(|path| !path.is_empty());
+        let Some(route) = self.route_for_profile(&profile) else {
+            if let Some(preview) = self.archived_preview.as_mut() {
+                preview.loading = false;
+                preview.error = Some("No live connection for this profile.".to_owned());
+            }
+            return;
+        };
+        let mut path = format!(
+            "/api/sessions/{}/messages?limit=40&order=latest&include_compacted=true",
+            encode_path_segment(&id)
+        );
+        if profile != "default" {
+            path.push_str("&profile=");
+            path.push_str(&encode_path_segment(&profile));
+        }
+        let generation = self.connect_gen;
+        let _ = rune::task::spawn("hermes archived preview", move || {
+            let result = route
+                .profile_rest(profile_home.as_deref(), "GET", &path, None)
+                .and_then(|value| parse_value::<SessionMessagesResult>(value, "session.messages"));
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.archived_preview_seq != seq {
+                    return;
+                }
+                let Some(preview) = s.archived_preview.as_mut() else {
+                    return;
+                };
+                preview.loading = false;
+                match result {
+                    Ok(page) => {
+                        // The gateway returns newest first; show the last messages in order.
+                        let mut lines: Vec<(String, String)> = page
+                            .messages
+                            .iter()
+                            .filter_map(|message| {
+                                let text = message
+                                    .text
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|text| !text.is_empty())
+                                    .map(str::to_owned)
+                                    .or_else(|| {
+                                        message
+                                            .content
+                                            .as_ref()
+                                            .and_then(Value::as_str)
+                                            .map(|text| text.trim().to_owned())
+                                            .filter(|text| !text.is_empty())
+                                    })?;
+                                Some((message.role.clone(), text))
+                            })
+                            .collect();
+                        lines.reverse();
+                        preview.messages = lines;
+                        preview.error = None;
+                    }
+                    Err(error) => {
+                        preview.error = Some(format!(
+                            "Could not open this archived session: {}",
+                            friendly_error(&error)
+                        ));
+                    }
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    pub fn close_archived_preview(&mut self) {
+        self.archived_preview_seq = self.archived_preview_seq.wrapping_add(1);
+        self.archived_preview = None;
+    }
+
     fn request_archived_sessions(&mut self, limit: usize, offset: usize, append: bool) {
         if self.demo {
             return;
@@ -15916,6 +16046,14 @@ impl State {
         self.restoring_archived = None;
         match result {
             Ok(()) => {
+                // A restored row leaves the archive, so its preview has nothing left to show.
+                if self
+                    .archived_preview
+                    .as_ref()
+                    .is_some_and(|preview| preview.id == id)
+                {
+                    self.close_archived_preview();
+                }
                 let restored = self
                     .archived_sessions
                     .iter()
@@ -39465,5 +39603,57 @@ mod session_pin_race_tests {
         state.pinned_sessions.remove(&profile);
         state.import_gateway_pins(&rows);
         assert!(!state.is_session_pinned("s-1"));
+    }
+}
+
+#[cfg(test)]
+mod archived_preview_tests {
+    use super::*;
+
+    #[test]
+    fn archive_preview_opens_and_closes_without_changing_the_active_session() {
+        let mut state = State::demo_scene("empty");
+        let before_selected = state.selected.clone();
+        let before_draft = state.draft.text.clone();
+        state.draft = TextEdit::new("unsent draft".to_owned());
+        state.open_archived_preview("archived-1");
+        let preview = state.archived_preview.clone().expect("preview is open");
+        assert_eq!(preview.id, "archived-1");
+        assert!(!preview.loading);
+        assert!(!preview.messages.is_empty());
+        assert_eq!(
+            state.selected, before_selected,
+            "preview must not select a session"
+        );
+        assert_eq!(
+            state.draft.text, "unsent draft",
+            "preview must keep the draft"
+        );
+        assert_ne!(before_draft, state.draft.text);
+
+        state.close_archived_preview();
+        assert!(state.archived_preview.is_none());
+        assert_eq!(state.selected, before_selected);
+    }
+
+    #[test]
+    fn archive_preview_ignores_an_empty_id() {
+        let mut state = State::demo_scene("empty");
+        state.open_archived_preview("   ");
+        assert!(state.archived_preview.is_none());
+    }
+}
+
+#[cfg(test)]
+mod archived_preview_restore_tests {
+    use super::*;
+
+    #[test]
+    fn restoring_an_archived_session_closes_its_open_preview() {
+        let mut state = State::demo_scene("empty");
+        state.open_archived_preview("demo-old");
+        assert!(state.archived_preview.is_some());
+        state.apply_archived_restore_outcome("demo-old", Ok(()));
+        assert!(state.archived_preview.is_none());
     }
 }

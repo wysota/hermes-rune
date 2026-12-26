@@ -4216,6 +4216,13 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
                 if state.confirm_restore_session.as_deref() == Some(session.id.as_str()) {
                     list = list.child(archived_restore_panel(p));
                 }
+                if let Some(preview) = state
+                    .archived_preview
+                    .as_ref()
+                    .filter(|preview| preview.id == session.id)
+                {
+                    list = list.child(archived_preview_panel(preview, p));
+                }
             }
         }
         if state.archived_sessions_loading_more {
@@ -4480,6 +4487,13 @@ fn archived_session_row(index: usize, session: &SessionRow, state: &State, p: &P
                 ),
         )
         .child(
+            mini_action_button(&format!("archived-session-preview-{index}"), "Preview", p)
+                .on_press({
+                    let id = id.clone();
+                    move |s: &mut State| s.open_archived_preview(&id)
+                }),
+        )
+        .child(
             mini_action_button(
                 &format!("archived-session-restore-{index}"),
                 if restoring { "Restoring…" } else { "Restore" },
@@ -4487,6 +4501,78 @@ fn archived_session_row(index: usize, session: &SessionRow, state: &State, p: &P
             )
             .on_press(move |s: &mut State| s.request_restore_archived(&id)),
         )
+}
+
+/// Read-only transcript preview under an archived row. It has no composer and never selects
+/// the session; Close only hides it.
+fn archived_preview_panel(preview: &crate::state::ArchivedPreview, p: &Palette) -> El {
+    let mut body = col().w_full().gap(4.0);
+    if preview.loading {
+        body = body.child(
+            text("Loading preview…")
+                .key("archived-preview-loading")
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+    } else if let Some(error) = &preview.error {
+        body = body.child(
+            text(error.clone())
+                .key("archived-preview-error")
+                .font(SMALL)
+                .color(p.danger)
+                .w_full()
+                .wrap(),
+        );
+    } else if preview.messages.is_empty() {
+        body = body.child(
+            text("This archived session has no messages.")
+                .key("archived-preview-empty")
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+    } else {
+        for (index, (role, message)) in preview.messages.iter().enumerate() {
+            body = body.child(
+                col()
+                    .key(format!("archived-preview-message-{index}"))
+                    .w_full()
+                    .gap(1.0)
+                    .child(text(role.clone()).font(SMALL).color(p.text_faint))
+                    .child(
+                        text(message.clone())
+                            .w_full()
+                            .wrap()
+                            .font(SMALL)
+                            .color(p.text),
+                    ),
+            );
+        }
+    }
+    col()
+        .key("archived-preview-panel")
+        .w_full()
+        .gap(6.0)
+        .px(9.0)
+        .py(8.0)
+        .radius(9.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .child(
+                    text("Read-only preview")
+                        .grow(1.0)
+                        .font(SMALL)
+                        .color(p.text_muted),
+                )
+                .child(
+                    mini_action_button("archived-preview-close", "Close", p)
+                        .on_press(|s: &mut State| s.close_archived_preview()),
+                ),
+        )
+        .child(body)
 }
 
 fn archived_restore_panel(p: &Palette) -> El {

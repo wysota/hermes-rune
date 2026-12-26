@@ -25,6 +25,9 @@ GitHub and shown inside the app are extracted from the matching version section.
 - Pinning a session also sets its pin on the gateway (`PATCH /api/sessions/{id}`). Pins the gateway
   already reports are adopted on the next list refresh, so pins from another device show up. If the
   gateway refuses the change, the local pin stays and the sidebar shows why.
+- Archived sessions have a Preview action that opens a read-only view of their most recent messages
+  under the row. Preview never selects or attaches the session and does not touch the draft. Close
+  hides it. Tool calls and images are not shown in the preview.
 ### Fixed
 
 - Agent configuration sidebar now scrolls the active section tab (including Skills, Toolsets and
