@@ -4564,6 +4564,9 @@ fn sidebar(state: &State, p: &Palette, dark: bool) -> El {
         }
     }
     sidebar = sidebar.child(search_section);
+    if !state.session_archive_view {
+        sidebar = sidebar.child(project_filter_section(state, p));
+    }
     if !state.session_archive_view && state.active_group_capabilities_route().is_some() {
         sidebar = sidebar.child(sidebar_groups_section(state, p));
     }
@@ -11971,6 +11974,55 @@ fn attachment_chip(attachment: &ComposerAttachment, state: &State, p: &Palette) 
                 .on_press(move |s: &mut State| s.remove_attachment(id))
                 .child(text("×").font(SMALL_STRONG).color(p.text_muted)),
         )
+}
+
+/// Project selector above the session list. Hidden when the gateway gave no project tree. The
+/// selected project is marked with a dot; an empty project shows a message instead of a blank list.
+fn project_filter_section(state: &State, p: &Palette) -> El {
+    let choices = state.sidebar_project_choices();
+    if choices.is_empty() {
+        return el().key("project-filter-hidden");
+    }
+    let selected = state.selected_sidebar_project().map(str::to_owned);
+    let mut chips = row()
+        .key("project-filter")
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .flex_wrap()
+        .child(
+            mini_action_button(
+                "project-filter-all",
+                if selected.is_none() { "• All" } else { "All" },
+                p,
+            )
+            .on_press(|s: &mut State| s.select_sidebar_project(None)),
+        );
+    for (index, choice) in choices.iter().enumerate() {
+        let is_selected = selected.as_deref() == Some(choice.id.as_str());
+        let label = format!(
+            "{}{} · {}",
+            if is_selected { "• " } else { "" },
+            choice.label,
+            choice.sessions
+        );
+        let id = choice.id.clone();
+        chips = chips.child(
+            mini_action_button(&format!("project-filter-{index}"), &label, p)
+                .on_press(move |s: &mut State| s.select_sidebar_project(Some(&id))),
+        );
+    }
+    let mut section = col().w_full().px(12.0).pt(6.0).gap(6.0).child(chips);
+    if selected.is_some() && state.visible_sessions().is_empty() {
+        section = section.child(
+            text("No sessions in this project.")
+                .key("project-filter-empty")
+                .w_full()
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+    }
+    section
 }
 
 fn mini_action_button(key: &str, label: &str, p: &Palette) -> El {

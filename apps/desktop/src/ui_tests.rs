@@ -9834,3 +9834,45 @@ fn operations_messaging_panel_renders_platforms_empty_error_and_light_theme() {
     assert!(error.find("operations-error").is_none());
     assert!(error.find("messaging-panel").is_some());
 }
+
+#[test]
+fn sidebar_project_selector_filters_sessions_and_shows_an_empty_project() {
+    let mut state = State::demo_scene("empty");
+    let first = state.sessions[0].id.clone();
+    let total = state.sessions.len();
+    let tree: hermes_protocol::ProjectsTreeResult = serde_json::from_value(serde_json::json!({
+        "projects": [
+            {"id": "alpha", "label": "Alpha", "previewSessions": [{"id": first}]},
+            {"id": "beta", "label": "Beta", "previewSessions": []}
+        ]
+    }))
+    .expect("tree");
+    state.projects_tree = Some(tree);
+    let mut rt = runtime(state, true);
+    assert!(rt.find("project-filter").is_some());
+    assert!(rt.find("project-filter-empty").is_none());
+
+    click(&mut rt, "project-filter-0");
+    assert_eq!(rt.state.selected_sidebar_project(), Some("alpha"));
+    assert_eq!(rt.state.visible_sessions().len(), 1);
+
+    click(&mut rt, "project-filter-1");
+    assert!(
+        rt.find("project-filter-empty").is_some(),
+        "an empty project explains itself"
+    );
+
+    click(&mut rt, "project-filter-all");
+    assert_eq!(rt.state.visible_sessions().len(), total);
+    assert!(rt.find("project-filter-empty").is_none());
+}
+
+#[test]
+fn sidebar_project_selector_is_hidden_without_a_project_tree() {
+    let state = State::demo_scene("empty");
+    let rt = runtime(state, true);
+    assert!(
+        rt.find("project-filter").is_none(),
+        "older gateways keep the flat list"
+    );
+}

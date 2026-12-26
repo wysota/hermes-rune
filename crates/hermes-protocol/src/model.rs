@@ -817,6 +817,65 @@ pub fn count_tree_sessions(tree: &ProjectsTreeResult) -> usize {
     flatten_project_sessions(tree, usize::MAX).len()
 }
 
+/// Ids of every session the tree places under project `project_id`, across its preview, shelf and
+/// repository lanes. A session can appear in several places; it counts once.
+pub fn project_session_ids(
+    tree: &ProjectsTreeResult,
+    project_id: &str,
+) -> std::collections::BTreeSet<String> {
+    let mut ids = std::collections::BTreeSet::new();
+    let Some(project) = tree
+        .projects
+        .iter()
+        .find(|project| project.id == project_id)
+    else {
+        return ids;
+    };
+    let sessions = project
+        .preview_sessions
+        .iter()
+        .chain(project.shelf_sessions.iter())
+        .chain(
+            project
+                .repos
+                .iter()
+                .flat_map(|repo| repo.groups.iter())
+                .flat_map(|lane| lane.sessions.iter()),
+        );
+    for session in sessions {
+        let key = session.key();
+        if !key.is_empty() {
+            ids.insert(key.to_owned());
+        }
+    }
+    ids
+}
+
+/// One project choice for the sidebar selector: id, label and how many distinct sessions it holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectChoice {
+    pub id: String,
+    pub label: String,
+    pub sessions: usize,
+}
+
+/// Projects of the tree that have a usable id, in tree order, with their session counts.
+pub fn project_choices(tree: &ProjectsTreeResult) -> Vec<ProjectChoice> {
+    tree.projects
+        .iter()
+        .filter(|project| !project.id.trim().is_empty())
+        .map(|project| ProjectChoice {
+            id: project.id.clone(),
+            label: if project.label.trim().is_empty() {
+                project.id.clone()
+            } else {
+                project.label.trim().to_owned()
+            },
+            sessions: project_session_ids(tree, &project.id).len(),
+        })
+        .collect()
+}
+
 /// A row of the durable transcript, as returned by `session.history` / `session.resume`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct TranscriptMessage {
@@ -3218,5 +3277,51 @@ mod tests {
         assert_eq!(transcript.rows[1].display_text(), "World");
         assert_eq!(transcript.rows[2].row_kind, "compaction");
         assert_eq!(transcript.next_cursor.as_deref(), Some("c2"));
+    }
+}
+
+#[cfg(test)]
+mod project_filter_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tree() -> ProjectsTreeResult {
+        serde_json::from_value(json!({"projects": [
+            {"id": "p1", "label": "Alpha", "previewSessions": [{"id": "s1"}],
+             "shelfSessions": [{"id": "s2"}],
+             "repos": [{"id": "r", "groups": [{"id": "g", "sessions": [{"id": "s2"}, {"id": "s3"}]}]}]},
+            {"id": "p2", "label": "", "previewSessions": [{"id": "s9"}]},
+            {"id": "", "label": "no id"}
+        ]}))
+        .expect("tree")
+    }
+
+    #[test]
+    fn project_filter_ids_count_each_session_once_and_stay_in_their_project() {
+        let tree = tree();
+        let alpha: Vec<String> = project_session_ids(&tree, "p1").into_iter().collect();
+        assert_eq!(alpha, ["s1", "s2", "s3"]);
+        assert_eq!(
+            project_session_ids(&tree, "p2")
+                .into_iter()
+                .collect::<Vec<_>>(),
+            ["s9"]
+        );
+        assert!(project_session_ids(&tree, "missing").is_empty());
+    }
+
+    #[test]
+    fn project_choices_skip_projects_without_an_id_and_fall_back_to_the_id_label() {
+        let choices = project_choices(&tree());
+        assert_eq!(choices.len(), 2);
+        assert_eq!(
+            choices[0],
+            ProjectChoice {
+                id: "p1".into(),
+                label: "Alpha".into(),
+                sessions: 3
+            }
+        );
+        assert_eq!(choices[1].label, "p2");
     }
 }

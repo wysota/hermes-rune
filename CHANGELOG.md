@@ -23,6 +23,10 @@ GitHub and shown inside the app are extracted from the matching version section.
   Credentials in the raw response are redacted before storage/display, with explicit empty/loading/error
   and Refresh states; demo scene `operations-messaging` plus state and headless tests cover cards,
   redaction, alternate shapes, empty/error refresh and light/dark themes.
+- The sidebar has a project selector built from the gateway's project tree. Choosing a project shows
+  only its sessions, with a count per project and a message for an empty one. Without a project tree
+  (older gateways, or a failed request) the selector is hidden and the flat list stays. The choice is
+  kept per profile for this run only; it is not saved across restarts yet.
 - Message-level **Branch from here** now always opens a preview card with the copied-message count,
   the last copied message, and an optional branch title (trimmed; empty leaves the gateway's
   default title, over 200 characters is rejected inline). Confirmation sends the title in

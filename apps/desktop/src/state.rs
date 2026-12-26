@@ -2258,6 +2258,12 @@ pub struct State {
     pub restoring_archived: Option<String>,
     /// Read-only preview of one archived session. It never selects or attaches the session.
     pub archived_preview: Option<ArchivedPreview>,
+    /// Project tree of the active profile for the sidebar selector. `None` when the gateway has no
+    /// `projects.tree` or it failed: the selector is then hidden and the flat list is used.
+    pub projects_tree: Option<hermes_protocol::ProjectsTreeResult>,
+    /// Selected sidebar project per profile id; a profile without an entry shows every session.
+    pub sidebar_project_by_profile: BTreeMap<String, String>,
+    projects_tree_seq: u64,
     archived_preview_seq: u64,
     /// Sidebar multi-select mode (bulk actions operate only on the active profile's sessions).
     pub session_bulk_mode: bool,
@@ -3355,6 +3361,9 @@ impl State {
             confirm_restore_session: None,
             restoring_archived: None,
             archived_preview: None,
+            projects_tree: None,
+            sidebar_project_by_profile: BTreeMap::new(),
+            projects_tree_seq: 0,
             archived_preview_seq: 0,
             session_bulk_mode: false,
             session_bulk_selected: Vec::new(),
@@ -4368,6 +4377,7 @@ impl State {
         self.reset_event_replay();
         self.sessions.clear();
         self.sessions_total = 0;
+        self.projects_tree = None;
         self.auto_selected = false;
         self.loading_initial_chat = !self.demo;
         self.error = None;
@@ -4389,6 +4399,7 @@ impl State {
             self.connection_instance = None;
         }
         self.ensure_right_sidebar_agent_tab();
+        self.refresh_projects_tree();
     }
 
     fn switch_profile_state(&mut self, name: &str) {
@@ -16003,6 +16014,7 @@ impl State {
 
     fn refresh_sessions(&mut self) {
         self.request_sessions(40, 0, false);
+        self.refresh_projects_tree();
     }
 
     /// Whether the authoritative list reports more rows than are currently loaded.
@@ -17308,17 +17320,94 @@ impl State {
         ordered
     }
 
+    /// Project choices for the sidebar selector; empty when the gateway gave no project tree.
+    pub fn sidebar_project_choices(&self) -> Vec<hermes_protocol::ProjectChoice> {
+        self.projects_tree
+            .as_ref()
+            .map(hermes_protocol::project_choices)
+            .unwrap_or_default()
+    }
+
+    /// The selected project id, but only while the tree still lists that project. A stale id
+    /// (project removed, tree gone after a profile switch) shows every session again.
+    pub fn selected_sidebar_project(&self) -> Option<&str> {
+        let id = self.sidebar_project_by_profile.get(&self.profile)?.as_str();
+        let tree = self.projects_tree.as_ref()?;
+        tree.projects
+            .iter()
+            .any(|project| project.id == id)
+            .then_some(id)
+    }
+
+    /// Pick a project for the sidebar, or `None` to show every session again. Only the active
+    /// profile's choice changes; no request is sent, because the filter uses the loaded tree.
+    pub fn select_sidebar_project(&mut self, id: Option<&str>) {
+        let profile = self.profile.clone();
+        match id.map(str::trim).filter(|id| !id.is_empty()) {
+            Some(id) => {
+                self.sidebar_project_by_profile
+                    .insert(profile, id.to_owned());
+            }
+            None => {
+                self.sidebar_project_by_profile.remove(&profile);
+            }
+        }
+    }
+
+    /// Load the project tree for the active profile. Any failure clears the selector silently:
+    /// older gateways have no `projects.tree`, and the flat session list still works.
+    fn refresh_projects_tree(&mut self) {
+        if self.demo {
+            return;
+        }
+        let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            return;
+        };
+        self.projects_tree_seq = self.projects_tree_seq.wrapping_add(1);
+        let seq = self.projects_tree_seq;
+        let generation = self.connect_gen;
+        let profile = self.profile.clone();
+        let _ = rune::task::spawn("hermes projects tree", move || {
+            let result = client
+                .request("projects.tree", json!({}))
+                .and_then(|value| {
+                    parse_value::<hermes_protocol::ProjectsTreeResult>(value, "projects.tree")
+                });
+            handle.update(move |s, tx| {
+                if s.connect_gen != generation || s.projects_tree_seq != seq || s.profile != profile
+                {
+                    return;
+                }
+                s.projects_tree = result.ok();
+                tx.instant();
+            });
+        });
+    }
+
     pub fn visible_sessions(&self) -> Vec<&SessionRow> {
         let raw_query = self.session_search.text.trim();
         let query = raw_query.to_lowercase();
         // The gateway search query keeps the user's original casing; compare it exactly
         // (trimmed) while the local substring filter below stays case-insensitive.
+        let project_ids = self.selected_sidebar_project().and_then(|project| {
+            self.projects_tree
+                .as_ref()
+                .map(|tree| hermes_protocol::project_session_ids(tree, project))
+        });
+        let in_project =
+            |row: &SessionRow| project_ids.as_ref().is_none_or(|ids| ids.contains(&row.id));
         if !query.is_empty() && self.session_search_remote_query == raw_query {
-            return self.order_pinned_sessions(self.session_search_hits.iter().collect());
+            let hits: Vec<&SessionRow> = self
+                .session_search_hits
+                .iter()
+                .filter(|row| in_project(row))
+                .collect();
+            return self.order_pinned_sessions(hits);
         }
         let rows: Vec<&SessionRow> = self
             .sessions
             .iter()
+            .filter(|row| in_project(row))
             .filter(|row| {
                 query.is_empty()
                     || row.id.to_lowercase().contains(&query)
@@ -40263,5 +40352,102 @@ mod background_reconnect_status_tests {
         assert!(!reconcile_workspace_connection(&mut workspace, None));
         assert_eq!(workspace.connection_instance, Some(7));
         assert!(workspace.note.is_some());
+    }
+}
+
+#[cfg(test)]
+mod project_filter_state_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tree_with(project_id: &str, session_ids: &[&str]) -> hermes_protocol::ProjectsTreeResult {
+        let rows: Vec<Value> = session_ids.iter().map(|id| json!({"id": id})).collect();
+        serde_json::from_value(json!({"projects": [
+            {"id": project_id, "label": "Project", "previewSessions": rows}
+        ]}))
+        .expect("tree")
+    }
+
+    #[test]
+    fn selected_project_filters_the_sidebar_and_a_missing_tree_shows_everything() {
+        let mut state = State::demo_scene("empty");
+        let ids: Vec<String> = state.sessions.iter().map(|row| row.id.clone()).collect();
+        assert!(ids.len() >= 2, "demo scene has sessions to split");
+        assert!(state.sidebar_project_choices().is_empty());
+        state.select_sidebar_project(Some("p"));
+        assert_eq!(
+            state.visible_sessions().len(),
+            ids.len(),
+            "no tree means no filter"
+        );
+
+        state.projects_tree = Some(tree_with("p", &[ids[0].as_str()]));
+        assert_eq!(state.sidebar_project_choices().len(), 1);
+        assert!(state.selected_sidebar_project().is_some());
+        let visible: Vec<&str> = state
+            .visible_sessions()
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect();
+        assert_eq!(visible, [ids[0].as_str()]);
+
+        state.select_sidebar_project(None);
+        assert_eq!(state.visible_sessions().len(), ids.len());
+    }
+
+    #[test]
+    fn stale_project_selection_falls_back_to_every_session() {
+        let mut state = State::demo_scene("empty");
+        let total = state.sessions.len();
+        state.projects_tree = Some(tree_with("p", &[state.sessions[0].id.as_str()]));
+        state.select_sidebar_project(Some("gone"));
+        assert!(state.selected_sidebar_project().is_none());
+        assert_eq!(state.visible_sessions().len(), total);
+    }
+
+    #[test]
+    fn project_choice_is_remembered_per_profile_only() {
+        let mut state = State::demo_scene("empty");
+        state.profile = "work".to_owned();
+        state.projects_tree = Some(tree_with("p", &[state.sessions[0].id.as_str()]));
+        state.select_sidebar_project(Some("p"));
+        assert_eq!(state.selected_sidebar_project(), Some("p"));
+        state.profile = "home".to_owned();
+        assert!(state.selected_sidebar_project().is_none());
+        state.profile = "work".to_owned();
+        assert_eq!(state.selected_sidebar_project(), Some("p"));
+    }
+}
+
+#[cfg(test)]
+mod project_filter_search_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn project_filter_also_applies_to_remote_search_hits() {
+        let mut state = State::demo_scene("empty");
+        let inside = state.sessions[0].id.clone();
+        let outside = state.sessions[1].id.clone();
+        state.projects_tree = Some(
+            serde_json::from_value(json!({"projects": [
+                {"id": "alpha", "label": "Alpha", "previewSessions": [{"id": inside}]}
+            ]}))
+            .expect("tree"),
+        );
+        state.select_sidebar_project(Some("alpha"));
+        state.session_search.text = "anything".to_owned();
+        state.session_search_remote_query = "anything".to_owned();
+        state.session_search_hits = state.sessions.iter().take(2).cloned().collect();
+        let visible: Vec<&str> = state
+            .visible_sessions()
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect();
+        assert!(visible.contains(&inside.as_str()));
+        assert!(
+            !visible.contains(&outside.as_str()),
+            "a search hit from another project must not show"
+        );
     }
 }

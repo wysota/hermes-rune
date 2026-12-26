@@ -104,7 +104,7 @@ pub use model::{
     ModelProvider, NON_CHAT_SESSION_SOURCES, OpenRequestEntry, PaginatedSessions, ProfileModelPin,
     ProfileRow, ProfilesConfigureApplied, ProfilesConfigureResult, ProfilesCreateResult,
     ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
-    ProjectsTreeResult, PromptHistoryListResult, PromptReceiptResult,
+    ProjectChoice, ProjectsTreeResult, PromptHistoryListResult, PromptReceiptResult,
     PromptRecheckDetachedHoldResult, PromptSubmitResult, RollbackCheckpoint, RollbackDiffResult,
     RollbackListResult, RollbackRestoreResult, RollbackSessionDiffResult, SessionAccountUsage,
     SessionActivateResult, SessionActiveItem, SessionActiveListResult, SessionCompressResult,
@@ -117,7 +117,7 @@ pub use model::{
     SessionWorkspaceMoveResult, SkillEntry, SlashExecResult, StoredTranscriptResult,
     StoredTranscriptRow, SubagentInterruptResult, SubagentListResult, SubagentSnapshot,
     SubagentSteerResult, SubagentTailResult, ToolsetEntry, TranscriptMessage, UiMetaConflict,
-    count_tree_sessions, flatten_project_sessions,
+    count_tree_sessions, flatten_project_sessions, project_choices, project_session_ids,
 };
 pub use oauth::{
     CloudAuthRegion, DEFAULT_DEVICE_CLIENT_ID, DEFAULT_LOGIN_TIMEOUT, DeviceCodeResponse,
