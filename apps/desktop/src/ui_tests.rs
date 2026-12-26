@@ -7553,13 +7553,65 @@ fn branch_from_message_button_confirms_when_busy_and_dispatches() {
     assert!(rt.find("branch-entry-0").is_some());
     assert!(rt.find("branch-entry-1").is_some());
     click(&mut rt, "branch-entry-0");
-    assert!(rt.find("branch-confirm-card").is_some());
+    for key in [
+        "branch-confirm-card",
+        "branch-scope-summary",
+        "branch-scope-preview",
+        "branch-title-input",
+        "branch-title-hint",
+        "branch-confirm-yes",
+        "branch-confirm-no",
+    ] {
+        assert!(rt.find(key).is_some(), "missing `{key}`");
+    }
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Copies 1 message through this user message"),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("Last copied message: \"first question\""),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains("gateway chooses the default title"),
+        "{rendered}"
+    );
     assert!(rt.state.pending_branch_message.is_some());
     click(&mut rt, "branch-confirm-no");
     assert!(rt.find("branch-confirm-card").is_none());
     assert!(rt.state.pending_branch_message.is_none());
-    click(&mut rt, "branch-entry-0");
+
+    // A custom title is trimmed and reported with the message source on success.
+    click(&mut rt, "branch-entry-1");
     assert!(rt.find("branch-confirm-card").is_some());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Copies 2 messages through this assistant reply"),
+        "{rendered}"
+    );
+    rt.update(|s, tx| {
+        s.branch_title_draft = rune::TextEdit::new("Release notes branch");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("Custom title: 20/200"), "{rendered}");
     click(&mut rt, "branch-confirm-yes");
     assert!(rt.find("branch-confirm-card").is_none());
     assert!(
@@ -7567,10 +7619,20 @@ fn branch_from_message_button_confirms_when_busy_and_dispatches() {
             .note
             .as_deref()
             .unwrap_or("")
-            .contains("branch created locally from this message")
+            .contains("branch created locally from this message with title \"Release notes branch\" (source: assistant reply)")
+    );
+
+    // Empty title keeps the gateway default wording.
+    click(&mut rt, "branch-entry-0");
+    click(&mut rt, "branch-confirm-yes");
+    assert!(
+        !rt.state
+            .note
+            .as_deref()
+            .unwrap_or("")
+            .contains("with title")
     );
 }
-
 #[test]
 fn server_request_option_card_selects_an_option_and_submits() {
     let mut state = State::demo_scene("empty");

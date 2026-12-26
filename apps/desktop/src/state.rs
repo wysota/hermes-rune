@@ -457,6 +457,8 @@ pub struct PendingBranchMessage {
     pub entry_id: String,
     pub row_id: i64,
     pub label: String,
+    pub scope_count: usize,
+    pub scope_preview: String,
 }
 
 /// A provider/model pair selected in the picker.
@@ -2128,6 +2130,8 @@ pub struct State {
     pub session_menu_open: bool,
     /// Pending confirmation for branching from a specific message (busy turn / draft present).
     pub pending_branch_message: Option<PendingBranchMessage>,
+    pub branch_title_draft: TextEdit,
+    branch_source_label: Option<String>,
     /// True while a message-level branch RPC is in flight.
     pub branch_busy: bool,
     /// Pinned session ids per profile (safe local preference; ids only).
@@ -3163,6 +3167,8 @@ impl State {
             confirm_delete: None,
             session_menu_open: false,
             pending_branch_message: None,
+            branch_title_draft: TextEdit::new(""),
+            branch_source_label: None,
             branch_busy: false,
             pinned_sessions: BTreeMap::new(),
             settings_open: false,
@@ -3988,7 +3994,7 @@ impl State {
         self.archived_sessions_seq = self.archived_sessions_seq.wrapping_add(1);
         self.confirm_restore_session = None;
         self.restoring_archived = None;
-        self.pending_branch_message = None;
+        self.reset_branch_prompt();
         self.branch_busy = false;
         self.model_providers.clear();
         self.model_catalog_loading = false;
@@ -16436,7 +16442,7 @@ impl State {
         self.auto_reconnect = false;
         self.loading_more_sessions = false;
         self.session_menu_open = false;
-        self.pending_branch_message = None;
+        self.reset_branch_prompt();
         self.branch_busy = false;
         self.confirm_delete = None;
         self.rename_open = false;
@@ -16560,7 +16566,7 @@ impl State {
         self.reset_files_for_workspace_change();
         self.reset_screenshot_state();
         self.confirm_restore_session = None;
-        self.pending_branch_message = None;
+        self.reset_branch_prompt();
         self.branch_busy = false;
         self.loading_more_sessions = false;
         self.selected = None;
@@ -17427,13 +17433,15 @@ impl State {
         self.start_session_action(SessionAction::Branch(None));
     }
 
-    /// Branch from a durable user/assistant message. If a turn is running or the composer has
-    /// unsaved text, stage confirmation first; otherwise start immediately.
+    /// Stage a branch from a durable user/assistant message with an optional title and an
+    /// explicit scope preview. Every branch confirms first so the title/range are visible before
+    /// any gateway request is made.
     pub fn request_branch_from_message(&mut self, index: usize) {
         if self.branch_busy {
             return;
         }
-        let Some(entry) = self.timeline.entries().get(index).cloned() else {
+        let entries = self.timeline.entries();
+        let Some(entry) = entries.get(index).cloned() else {
             return;
         };
         if !matches!(
@@ -17449,30 +17457,60 @@ impl State {
             );
             return;
         };
+        let scope_entries: Vec<_> = entries
+            .iter()
+            .take(index + 1)
+            .filter(|entry| {
+                matches!(
+                    entry.role,
+                    hermes_protocol::EntryRole::User | hermes_protocol::EntryRole::Assistant
+                )
+            })
+            .collect();
+        let scope_count = scope_entries.len().max(1);
+        let scope_preview = scope_entries
+            .last()
+            .map(|entry| {
+                let compact = entry.text.split_whitespace().collect::<Vec<_>>().join(" ");
+                clip(&compact, 160)
+            })
+            .unwrap_or_default();
         self.error = None;
-        if self.busy || !self.draft.text.trim().is_empty() {
-            self.pending_branch_message = Some(PendingBranchMessage {
-                entry_id: entry.id,
-                row_id,
-                label: if entry.role == hermes_protocol::EntryRole::User {
-                    "user message"
-                } else {
-                    "assistant reply"
-                }
-                .to_owned(),
-            });
-            self.note = Some("Confirm branching from this message.".to_owned());
-            return;
+        self.branch_title_draft = TextEdit::new("");
+        self.pending_branch_message = Some(PendingBranchMessage {
+            entry_id: entry.id,
+            row_id,
+            label: if entry.role == hermes_protocol::EntryRole::User {
+                "user message"
+            } else {
+                "assistant reply"
+            }
+            .to_owned(),
+            scope_count,
+            scope_preview,
+        });
+        self.note = Some("Confirm branching from this message.".to_owned());
+    }
+
+    fn reset_branch_prompt(&mut self) {
+        self.pending_branch_message = None;
+        self.branch_title_draft = TextEdit::new("");
+        self.branch_source_label = None;
+        if self
+            .error
+            .as_deref()
+            .is_some_and(|error| error.contains("Branch title"))
+        {
+            self.error = None;
         }
-        self.start_branch_from_message(&entry.id, row_id);
     }
 
     pub fn cancel_branch_from_message(&mut self) {
-        self.pending_branch_message = None;
+        self.reset_branch_prompt();
     }
 
     pub fn confirm_branch_from_message(&mut self) {
-        let Some(pending) = self.pending_branch_message.take() else {
+        let Some(pending) = self.pending_branch_message.clone() else {
             return;
         };
         if !self
@@ -17481,29 +17519,69 @@ impl State {
             .iter()
             .any(|entry| entry.id == pending.entry_id && entry.row_id == Some(pending.row_id))
         {
+            self.pending_branch_message = None;
+            self.branch_title_draft = TextEdit::new("");
             self.error = Some("That message is no longer in this transcript.".to_owned());
             return;
         }
-        self.start_branch_from_message(&pending.entry_id, pending.row_id);
+        let title = self.branch_title_draft.text.trim().to_owned();
+        if title.chars().count() > 200 {
+            self.error = Some("Branch title must be 200 characters or fewer.".to_owned());
+            return;
+        }
+        self.pending_branch_message = None;
+        self.branch_title_draft = TextEdit::new("");
+        self.branch_source_label = Some(pending.label.clone());
+        self.start_branch_from_message(
+            &pending.entry_id,
+            pending.row_id,
+            (!title.is_empty()).then_some(title),
+        );
     }
 
-    fn start_branch_from_message(&mut self, entry_id: &str, row_id: i64) {
+    fn start_branch_from_message(&mut self, entry_id: &str, row_id: i64, title: Option<String>) {
         let _ = entry_id;
         self.pending_branch_message = None;
+        self.branch_title_draft = TextEdit::new("");
         if row_id <= 0 {
+            self.branch_source_label = None;
             self.error = Some("That message has no durable row to branch from.".to_owned());
             return;
         }
+        let title = title
+            .map(|title| title.trim().to_owned())
+            .filter(|title| !title.is_empty());
+        if title
+            .as_ref()
+            .is_some_and(|title| title.chars().count() > 200)
+        {
+            self.branch_source_label = None;
+            self.error = Some("Branch title must be 200 characters or fewer.".to_owned());
+            return;
+        }
+        let source = self
+            .branch_source_label
+            .clone()
+            .unwrap_or_else(|| "selected message".to_owned());
         if self.demo {
-            self.note = Some("Demo: branch created locally from this message.".to_owned());
+            let title_part = title
+                .as_ref()
+                .map(|title| format!(" with title \"{title}\""))
+                .unwrap_or_default();
+            self.note = Some(format!(
+                "Demo: branch created locally from this message{title_part} (source: {source})."
+            ));
             self.error = None;
+            self.branch_source_label = None;
             return;
         }
         let Some(selected) = self.selected.clone() else {
+            self.branch_source_label = None;
             self.error = Some("Open a conversation before branching from a message.".to_owned());
             return;
         };
         let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
+            self.branch_source_label = None;
             self.error = Some("Branching from a message needs a connected gateway.".to_owned());
             return;
         };
@@ -17532,7 +17610,7 @@ impl State {
                         &fence.runtime_id,
                         fence.revision,
                         fence.execution_generation,
-                        None,
+                        title.as_deref(),
                         Some(row_id),
                         &fresh_id("branch"),
                     ),
@@ -17542,6 +17620,7 @@ impl State {
             handle.update(move |s, tx| {
                 s.branch_busy = false;
                 if s.connect_gen != connect_gen || s.profile != profile_for_ui {
+                    s.branch_source_label = None;
                     tx.instant();
                     return;
                 }
@@ -17567,9 +17646,13 @@ impl State {
                     .clone()
                     .filter(|title| !title.trim().is_empty())
                     .unwrap_or_else(|| "Branched chat".to_owned());
+                let source = self.branch_source_label.take();
+                let source_part = source
+                    .map(|source| format!(" from {source}"))
+                    .unwrap_or_default();
                 self.error = None;
                 let Some(branch_id) = branch_id else {
-                    self.note = Some("Branch created.".to_owned());
+                    self.note = Some(format!("Branch created{source_part}."));
                     self.refresh_sessions();
                     return;
                 };
@@ -17592,14 +17675,15 @@ impl State {
                 }
                 if self.selected.as_deref() == Some(selected_before) {
                     self.select_session(&branch_id);
-                    self.note = Some(format!("Branch created: {branch_id}."));
+                    self.note = Some(format!("Branch created: {branch_id}{source_part}."));
                     self.refresh_sessions();
                 } else {
-                    self.note = Some(format!("Branch created: {branch_id}."));
+                    self.note = Some(format!("Branch created: {branch_id}{source_part}."));
                     self.refresh_sessions();
                 }
             }
             Err(error) => {
+                self.branch_source_label = None;
                 self.note = None;
                 self.error = Some(if is_unsupported_message_branch(&error) {
                     "This gateway does not support branching from a message; update the gateway or use Branch in the session menu.".to_owned()
@@ -17684,7 +17768,7 @@ impl State {
         self.editing = None;
         self.auto_selected = false;
         self.session_menu_open = false;
-        self.pending_branch_message = None;
+        self.reset_branch_prompt();
         self.branch_busy = false;
         self.reset_event_replay();
         self.media = crate::media::MediaStore::default();
@@ -35201,18 +35285,36 @@ mod tests {
             )
             .unwrap(),
         ]);
-        // Idle + empty composer branches immediately in demo.
+        // Every branch from a message opens the preview/title confirmation first.
         state.request_branch_from_message(0);
-        assert!(state.pending_branch_message.is_none());
+        let pending = state
+            .pending_branch_message
+            .clone()
+            .expect("pending branch");
+        assert_eq!(pending.row_id, 10);
+        assert_eq!(pending.label, "user message");
+        assert_eq!(pending.scope_count, 1);
+        assert_eq!(pending.scope_preview, "first question");
         assert!(
             state
                 .note
                 .as_deref()
                 .unwrap_or("")
-                .contains("branch created locally from this message")
+                .contains("Confirm branching")
+        );
+        state.branch_title_draft = TextEdit::new("  Custom branch  ");
+        state.confirm_branch_from_message();
+        assert!(state.pending_branch_message.is_none());
+        assert!(state.branch_title_draft.text.is_empty());
+        assert!(
+            state
+                .note
+                .as_deref()
+                .unwrap_or("")
+                .contains("branch created locally from this message with title \"Custom branch\" (source: user message)")
         );
 
-        // Busy turn requires confirmation instead of branching immediately.
+        // Empty title leaves the default choice to the gateway; scope counts through the message.
         state.busy = true;
         state.request_branch_from_message(1);
         let pending = state
@@ -35221,32 +35323,39 @@ mod tests {
             .expect("pending branch");
         assert_eq!(pending.row_id, 11);
         assert_eq!(pending.label, "assistant reply");
-        assert!(
-            state
-                .note
-                .as_deref()
-                .unwrap_or("")
-                .contains("Confirm branching")
-        );
+        assert_eq!(pending.scope_count, 2);
+        assert_eq!(pending.scope_preview, "first reply");
+        assert!(state.branch_title_draft.text.is_empty());
         state.confirm_branch_from_message();
         assert!(state.pending_branch_message.is_none());
-        assert!(
-            state
-                .note
-                .as_deref()
-                .unwrap_or("")
-                .contains("branch created locally from this message")
-        );
+        assert!(!state.note.as_deref().unwrap_or("").contains("with title"));
         state.busy = false;
 
-        // Unsaved composer text also needs confirmation; Cancel leaves the transcript unchanged.
+        // Unsaved composer text also needs confirmation; Cancel leaves transcript and title empty.
         state.draft = TextEdit::new("unsaved draft");
         state.request_branch_from_message(0);
         assert!(state.pending_branch_message.is_some());
+        state.branch_title_draft = TextEdit::new("Discard me");
         state.cancel_branch_from_message();
         assert!(state.pending_branch_message.is_none());
+        assert!(state.branch_title_draft.text.is_empty());
         state.draft.clear();
         assert_eq!(state.timeline.entries().len(), 2);
+
+        // Over-long titles are rejected without closing the preview modal.
+        state.request_branch_from_message(0);
+        state.branch_title_draft = TextEdit::new("x".repeat(201));
+        state.confirm_branch_from_message();
+        assert!(state.pending_branch_message.is_some());
+        assert!(
+            state
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("200 characters")
+        );
+        state.cancel_branch_from_message();
+        assert!(state.error.is_none());
 
         // An optimistic message without a durable row id explains why it cannot be branched.
         state.timeline.add_user_message("optimistic prompt", None);
@@ -35265,6 +35374,7 @@ mod tests {
         state.error = None;
         state.selected = Some("demo-rust".to_owned());
         state.sessions = demo_sessions();
+        state.branch_source_label = Some("user message".to_owned());
         let receipt: ModelMutationReceipt = serde_json::from_value(json!({
             "branched_session_id": "branch-1",
             "title": "Branch One",
@@ -35281,7 +35391,7 @@ mod tests {
                 .note
                 .as_deref()
                 .unwrap_or("")
-                .contains("Branch created: branch-1")
+                .contains("Branch created: branch-1 from user message")
         );
 
         // A gateway refusal leaves the original selection active and shows the error.
@@ -35323,8 +35433,10 @@ mod tests {
         state.busy = true;
         state.request_branch_from_message(0);
         assert!(state.pending_branch_message.is_some());
+        state.branch_title_draft = TextEdit::new("Drop me");
         state.new_chat();
         assert!(state.pending_branch_message.is_none());
+        assert!(state.branch_title_draft.text.is_empty());
     }
 
     #[test]

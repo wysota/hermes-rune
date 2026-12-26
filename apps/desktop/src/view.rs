@@ -6904,7 +6904,7 @@ fn transcript(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> E
                 .as_ref()
                 .filter(|pending| pending.entry_id == entry.id)
             {
-                column = column.child(branch_confirm_card(&pending.label, p));
+                column = column.child(branch_confirm_card(pending.label.as_str(), state, p));
             }
             index += 1;
         }
@@ -8277,15 +8277,21 @@ fn thought_markdown(prefix: &str, source: &str, state: &State, p: &Palette) -> E
     column
 }
 
-fn branch_confirm_card(label: &str, p: &Palette) -> El {
-    col()
+fn branch_confirm_card(label: &str, state: &State, p: &Palette) -> El {
+    let pending = state.pending_branch_message.as_ref();
+    let scope_count = pending.map(|pending| pending.scope_count).unwrap_or(1);
+    let scope_preview = pending
+        .map(|pending| pending.scope_preview.as_str())
+        .unwrap_or("");
+    let title_len = state.branch_title_draft.text.trim().chars().count();
+    let mut card = col()
         .key("branch-confirm-card")
         .w_full()
         .max_w(560.0)
         .self_center()
-        .gap(5.0)
+        .gap(6.0)
         .px(10.0)
-        .py(8.0)
+        .py(9.0)
         .radius(9.0)
         .fill(p.panel_alt)
         .border(1.0, p.border)
@@ -8297,28 +8303,112 @@ fn branch_confirm_card(label: &str, p: &Palette) -> El {
                 .color(p.text),
         )
         .child(
-            text("Creates a new chat with the transcript through this message. The original conversation stays unchanged. A turn is running or the composer has unsaved text, so confirm to branch the committed transcript.")
+            text(format!(
+                "Copies {scope_count} message{} through this {label} into a new chat. The original conversation stays unchanged.",
+                if scope_count == 1 { "" } else { "s" }
+            ))
+            .key("branch-scope-summary")
+            .w_full()
+            .wrap()
+            .font(SMALL)
+            .color(p.text_muted),
+        );
+    if !scope_preview.is_empty() {
+        card = card.child(
+            text(format!("Last copied message: \"{scope_preview}\""))
+                .key("branch-scope-preview")
                 .w_full()
                 .wrap()
-                .font(SMALL_REGULAR)
-                .color(p.text_muted),
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+    }
+    card = card
+        .child(
+            text_input(
+                &state.branch_title_draft,
+                TextStyle::new(13.0, 400.0).lh(18.0),
+            )
+            .key("branch-title-input")
+            .label("Branch title (optional)")
+            .placeholder("Leave empty for the gateway default title", p.text_faint)
+            .single_line()
+            .max_len(200)
+            .color(p.text)
+            .selection_color(p.selection)
+            .w_full()
+            .h(30.0)
+            .px(8.0)
+            .radius(7.0)
+            .fill(p.panel)
+            .border(1.0, p.border_soft)
+            .focus_border(p.accent)
+            .on_edit(|s: &mut State| &mut s.branch_title_draft)
+            .on_input_change(|s: &mut State, _tx: &mut rune::Tx| {
+                if s.error
+                    .as_deref()
+                    .is_some_and(|error| error.contains("Branch title"))
+                {
+                    s.error = None;
+                }
+            }),
         )
         .child(
-            row()
+            text(if title_len > 0 {
+                format!("Custom title: {title_len}/200 · gateway receives this title.")
+            } else {
+                "Title optional — the gateway chooses the default title when empty.".to_owned()
+            })
+            .key("branch-title-hint")
+            .w_full()
+            .wrap()
+            .font(SMALL)
+            .color(p.text_faint),
+        );
+    if let Some(error) = state
+        .error
+        .as_ref()
+        .filter(|error| error.contains("Branch title"))
+    {
+        card = card.child(
+            text(error.clone())
+                .key("branch-title-error")
+                .role("alert")
                 .w_full()
-                .flex_wrap()
-                .items_center()
-                .gap(5.0)
-                .child(
-                    mini_action_button("branch-confirm-yes", "Branch here", p)
-                        .on_press(|s: &mut State| s.confirm_branch_from_message()),
-                )
-                .child(
-                    mini_action_button("branch-confirm-no", "Cancel", p)
-                        .on_press(|s: &mut State| s.cancel_branch_from_message()),
-                ),
-        )
-        .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.cancel_branch_from_message())
+                .wrap()
+                .font(SMALL_STRONG)
+                .color(p.danger),
+        );
+    }
+    let context_warning = if state.busy || !state.draft.text.trim().is_empty() {
+        "A turn is running or the composer has unsaved text, so confirm to branch the committed transcript."
+    } else {
+        "Confirm to create the new branch through the selected message."
+    };
+    card.child(
+        text(context_warning.to_owned())
+            .key("branch-scope-context")
+            .w_full()
+            .wrap()
+            .font(SMALL_REGULAR)
+            .color(p.text_muted),
+    )
+    .child(
+        row()
+            .w_full()
+            .flex_wrap()
+            .items_center()
+            .gap(5.0)
+            .child(
+                mini_action_button("branch-confirm-yes", "Branch here", p)
+                    .on_press(|s: &mut State| s.confirm_branch_from_message()),
+            )
+            .child(
+                mini_action_button("branch-confirm-no", "Cancel", p)
+                    .on_press(|s: &mut State| s.cancel_branch_from_message()),
+            ),
+    )
+    .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.cancel_branch_from_message())
 }
 
 fn entry_action_button(key: String, label: &str, p: &Palette) -> El {

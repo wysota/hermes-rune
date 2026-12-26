@@ -9,6 +9,16 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ## [Unreleased]
 
+### Added
+
+- Message-level **Branch from here** now always opens a preview card with the copied-message count,
+  the last copied message, and an optional branch title (trimmed; empty leaves the gateway's
+  default title, over 200 characters is rejected inline). Confirmation sends the title in
+  `session.mutate {operation:"branch"}` with `through_message_id`, and success notes name the
+  source advisory plus gateway-provided child title; cancel/new-chat/session switches clear the
+  title draft. Protocol/state/headless coverage includes scope counts and previews, custom/empty
+  titles, validation, and demo/local dispatch.
+
 ### Fixed
 
 - Agent configuration sidebar now scrolls the active section tab (including Skills, Toolsets and
