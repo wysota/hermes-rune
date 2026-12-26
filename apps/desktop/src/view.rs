@@ -5630,6 +5630,7 @@ fn chat_header(state: &State, p: &Palette) -> El {
                 .gap(2.0)
                 .child(
                     text(clip(&state.title, 110))
+                        .key("chat-title")
                         .w_full()
                         .truncate()
                         .font(TITLE)
@@ -5637,6 +5638,7 @@ fn chat_header(state: &State, p: &Palette) -> El {
                 )
                 .child(
                     text(subtitle)
+                        .key("chat-subtitle")
                         .w_full()
                         .truncate()
                         .font(SMALL)

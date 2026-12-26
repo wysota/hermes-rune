@@ -8791,12 +8791,24 @@ fn right_sidebar_scenes_keep_chat_and_composer_clear_of_the_sidebar() {
     }
 
     for scene in ["files", "file-preview"] {
-        for size in [(1240.0_f32, 800.0_f32), (1024.0, 720.0)] {
-            let rt = runtime_with_size(State::demo_scene(scene), true, size);
+        for (dark, size) in [
+            (true, (1240.0_f32, 800.0_f32)),
+            (true, (1024.0, 720.0)),
+            (false, (1240.0, 800.0)),
+            (false, (1024.0, 720.0)),
+        ] {
+            // The demo scene sets its own appearance, so the light pass must set it explicitly.
+            let mut state = State::demo_scene(scene);
+            state.appearance = Some(dark);
+            let rt = runtime_with_size(state, dark, size);
             let sidebar_left = rect(&rt, "right-sidebar-shell")[0];
             let shell = rect(&rt, "composer-shell");
             let shell_right = shell[0] + shell[2];
-            let context = format!("{scene} at {size:?}");
+            let context = format!(
+                "{scene} {} at {size:?}",
+                if dark { "dark" } else { "light" }
+            );
+            assert_chat_header_clear_of_right_sidebar(&rt, sidebar_left, &context);
 
             let transcript = rect(&rt, "transcript-column");
             assert!(
@@ -8858,6 +8870,55 @@ fn right_sidebar_scenes_keep_chat_and_composer_clear_of_the_sidebar() {
                     hint.rect
                 );
             }
+        }
+    }
+}
+
+/// The chat title and subtitle stay left of the right sidebar's toggle and outside the sidebar
+/// (HER-241). They are truncated, so the check is on their boxes, not on the glyphs.
+fn assert_chat_header_clear_of_right_sidebar(
+    rt: &Runtime<State>,
+    sidebar_left: f32,
+    context: &str,
+) {
+    let rect_of = |key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{context}: missing element `{key}`"))
+            .rect
+    };
+    let toggle = rect_of("right-sidebar-toggle");
+    for key in ["chat-title", "chat-subtitle"] {
+        let r = rect_of(key);
+        assert!(
+            r[0] + r[2] <= toggle[0] + 1.0,
+            "{context}: `{key}` runs into the right sidebar toggle: {r:?} toggle={toggle:?}"
+        );
+        assert!(
+            r[0] + r[2] <= sidebar_left + 1.0,
+            "{context}: `{key}` runs under the right sidebar: {r:?} sidebar_left={sidebar_left}"
+        );
+    }
+}
+
+#[test]
+fn chat_header_title_stays_clear_of_right_sidebar_with_a_long_title() {
+    for dark in [true, false] {
+        for size in [(1240.0_f32, 800.0_f32), (1024.0, 720.0)] {
+            let mut state = State::demo_scene("files");
+            state.appearance = Some(dark);
+            state.title =
+                "A very long chat title that keeps going past any header width ".repeat(4);
+            let rt = runtime_with_size(state, dark, size);
+            let sidebar_left = rt
+                .elements()
+                .into_iter()
+                .find(|element| element.key.as_deref() == Some("right-sidebar-shell"))
+                .expect("right sidebar is open in the files scene")
+                .rect[0];
+            let context = format!("long title, dark={dark} at {size:?}");
+            assert_chat_header_clear_of_right_sidebar(&rt, sidebar_left, &context);
         }
     }
 }
