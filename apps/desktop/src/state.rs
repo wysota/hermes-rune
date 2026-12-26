@@ -2620,6 +2620,8 @@ pub struct State {
     pub sign_in: Option<SignInState>,
     // ── multi-profile / bots ────────────────────────────────────────────────────────────────
     pub profile: String,
+    /// Open session tabs per profile (HER-162). Tracks selections; panels come later.
+    pub session_tabs: crate::session_tabs::SessionTabs,
     pub profiles: Vec<ProfileRow>,
     pub profile_picker_open: bool,
     // ── session management ─────────────────────────────────────────────────────────────────
@@ -3690,6 +3692,7 @@ impl State {
             session_activate_unavailable: false,
             sign_in: None,
             profile: "default".to_owned(),
+            session_tabs: crate::session_tabs::SessionTabs::new(),
             profiles: Vec::new(),
             profile_picker_open: false,
             session_search: TextEdit::new(""),
@@ -18140,6 +18143,13 @@ impl State {
     /// snapshot. Attaching means a turn already running on the gateway streams its deltas, tool
     /// rows and completion into the transcript immediately instead of needing a session switch
     /// to reload history; the agent itself still does no model work until a prompt is sent.
+    /// Records the selected session as the active tab of the current profile. When the profile is
+    /// at its tab limit the model keeps its tabs; the selection still opens.
+    fn open_session_tab(&mut self, id: &str) {
+        let profile = self.profile.clone();
+        let _ = self.session_tabs.open(&profile, id);
+    }
+
     pub fn select_session(&mut self, id: &str) {
         if matches!(self.phase, Phase::SignInRequired | Phase::Connecting) {
             return;
@@ -18200,6 +18210,7 @@ impl State {
         self.clear_tool_action_preview();
         if self.demo {
             self.selected = Some(id.to_owned());
+            self.open_session_tab(id);
             self.title = row
                 .map(|row| row.display_title().to_owned())
                 .unwrap_or_else(|| "Session".to_owned());
@@ -18210,6 +18221,7 @@ impl State {
             return;
         };
         self.selected = Some(id.to_owned());
+        self.open_session_tab(id);
         self.runtime_session = None;
         self.execution_generation = None;
         self.replay_gap_refreshes = 0;
@@ -42457,5 +42469,31 @@ mod operations_logs_tail_tests {
         state.select_operations_module(OperationalModule::Logs);
         // Still false without a client, but the module check is what the timer relies on.
         assert!(!state.operations_logs_tail_possible());
+    }
+}
+
+#[cfg(test)]
+mod session_tab_state_tests {
+    use super::*;
+
+    #[test]
+    fn selecting_sessions_tracks_tabs_for_the_current_profile() {
+        let mut state = State::demo_scene("demo");
+        let ids: Vec<String> = state
+            .sessions
+            .iter()
+            .take(2)
+            .map(|row| row.id.clone())
+            .collect();
+        assert_eq!(ids.len(), 2, "demo has at least two sessions");
+        state.profile = "work".to_owned();
+        state.select_session(&ids[0]);
+        state.select_session(&ids[1]);
+        assert_eq!(state.session_tabs.active_for("work"), Some(ids[1].as_str()));
+        assert_eq!(state.session_tabs.tabs_for("work").len(), 2);
+        assert!(
+            state.session_tabs.tabs_for("default").is_empty(),
+            "other profiles untouched"
+        );
     }
 }

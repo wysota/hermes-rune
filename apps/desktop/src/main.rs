@@ -19,6 +19,7 @@ mod media;
 mod palette;
 mod preferences;
 mod session_source;
+mod session_tabs;
 mod state;
 mod theme;
 mod tool_content;
