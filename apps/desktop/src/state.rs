@@ -357,6 +357,11 @@ impl QueuedAdmission {
     }
 }
 
+/// Methods that the desktop answers itself from its plugin handler registry (HER-209).
+fn is_plugin_request_method(method: &str) -> bool {
+    matches!(method, "plugin.request" | "plugin")
+}
+
 fn queue_status_rank(status: &str) -> u8 {
     match status {
         "queued" => 0,
@@ -2923,6 +2928,8 @@ pub struct State {
     profile_workspaces: HashMap<String, ProfileWorkspace>,
     /// Registry-routed notice stream shared by every profile connection.
     routed_notices: Option<std::sync::mpsc::Receiver<RoutedNotice>>,
+    /// Desktop handlers for `plugin.request`, keyed by plugin and request name (HER-209).
+    plugin_handlers: hermes_protocol::PluginRequestHandlers,
     /// Connection status changes published by the registry's supervisors (HER-258).
     connection_status_changes:
         Option<std::sync::mpsc::Receiver<hermes_protocol::ConnectionStatusChange>>,
@@ -4483,6 +4490,7 @@ impl State {
             client: None,
             connections,
             routed_notices,
+            plugin_handlers: hermes_protocol::PluginRequestHandlers::new(),
             connection_status_changes,
             connection_instance: None,
             suppress_side_effects: false,
@@ -24722,6 +24730,12 @@ impl State {
                 );
                 continue;
             }
+            if is_plugin_request_method(&method) {
+                // Still pending on the gateway: answer it from the handler registry, never a card.
+                seen.push(id.clone());
+                self.answer_plugin_request(Value::String(id), &entry.params);
+                continue;
+            }
             if method == "approval" {
                 seen.push(id.clone());
                 if approval_card_present {
@@ -25360,6 +25374,8 @@ impl State {
                         );
                     } else if method == "clarify" {
                         self.open_server_request_clarify(id, &params);
+                    } else if is_plugin_request_method(&method) {
+                        self.answer_plugin_request(id, &params);
                     } else {
                         self.enqueue_server_request(PendingServerRequest::new(id, method, &params));
                     }
@@ -25436,6 +25452,18 @@ impl State {
         } else {
             self.pending_clarifies.push_back(pending);
             self.note = Some("A new clarify question is waiting behind the open one.".to_owned());
+        }
+    }
+
+    /// Answers a `plugin.request` from the registered desktop handlers (HER-209). The gateway waits
+    /// for this answer, so it is always sent; a request with no handler gets `{ok: false, error}` and
+    /// no card. Handlers run on the UI thread, so they must stay quick.
+    fn answer_plugin_request(&mut self, id: Value, params: &Value) {
+        let answer = self.plugin_handlers.answer(params);
+        if let Some(client) = self.client.clone() {
+            let _ = rune::task::spawn("hermes plugin request answer", move || {
+                let _ = client.respond(id, answer);
+            });
         }
     }
 
@@ -45326,5 +45354,56 @@ mod connection_status_stream_tests {
         assert_eq!(state.note, note);
         assert_eq!(state.error, error);
         assert_eq!(state.timeline.entries().len(), entries);
+    }
+}
+
+#[cfg(test)]
+mod plugin_request_tests {
+    use super::*;
+
+    fn plugin_notice(name: &str) -> Notice {
+        Notice::ServerRequest {
+            id: json!("req-plugin-1"),
+            method: "plugin.request".to_owned(),
+            params: json!({"plugin": "weather", "name": name, "payload": {"city": "Gdańsk"}}),
+        }
+    }
+
+    #[test]
+    fn plugin_requests_never_open_a_card_or_queue_for_a_human() {
+        let mut state = State::demo_scene("empty");
+        state.handle_notice(plugin_notice("forecast"));
+        assert!(state.pending_server_request.is_none());
+        assert!(state.queued_server_requests.is_empty());
+    }
+
+    #[test]
+    fn a_registered_handler_answers_its_own_request_only() {
+        let mut state = State::demo_scene("empty");
+        assert!(state.plugin_handlers.register(
+            "weather",
+            "forecast",
+            Box::new(|payload| Ok(json!({"city": payload["city"]}))),
+        ));
+        let params =
+            json!({"plugin": "weather", "name": "forecast", "payload": {"city": "Gdańsk"}});
+        assert_eq!(
+            state.plugin_handlers.answer(&params),
+            json!({"ok": true, "value": {"city": "Gdańsk"}})
+        );
+        let other = json!({"plugin": "weather", "name": "alerts", "payload": {}});
+        assert_eq!(state.plugin_handlers.answer(&other)["ok"], json!(false));
+
+        state.handle_notice(plugin_notice("forecast"));
+        assert!(state.pending_server_request.is_none());
+        assert!(state.queued_server_requests.is_empty());
+    }
+
+    #[test]
+    fn plugin_method_detection_covers_both_wire_names_and_nothing_else() {
+        assert!(is_plugin_request_method("plugin.request"));
+        assert!(is_plugin_request_method("plugin"));
+        assert!(!is_plugin_request_method("device.exec"));
+        assert!(!is_plugin_request_method("pluginx"));
     }
 }

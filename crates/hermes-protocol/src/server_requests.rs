@@ -542,8 +542,28 @@ mod tests {
         ] {
             assert!(is_supported_server_request(method), "missing {method}");
         }
-        assert!(!is_supported_server_request("device.exec"));
         assert!(!is_supported_server_request("future.unknown"));
+    }
+
+    #[test]
+    fn device_terminal_and_preview_requests_stay_refused_until_implemented() {
+        // The gateway asks the desktop for these (HER-209). The desktop has no grant UI or
+        // terminal/preview readers yet, so they must keep getting method-not-found, never a card.
+        for method in [
+            "device.authorize",
+            "device.exec",
+            "device.cancel",
+            "device.release",
+            "terminal.read",
+            "preview.read",
+            "preview.act",
+            "window.read",
+        ] {
+            assert!(
+                !is_supported_server_request(method),
+                "{method} must stay refused"
+            );
+        }
     }
 
     #[test]

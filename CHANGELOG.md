@@ -143,6 +143,9 @@ GitHub and shown inside the app are extracted from the matching version section.
   hides it. Tool calls and images are not shown in the preview.
 ### Fixed
 
+- `plugin.request` is answered from the desktop's handler registry for its plugin and request name. A request with no
+  handler, or a malformed one, gets `{ok: false, error}` and no card, so nobody is asked to type a plugin answer. Device,
+  terminal and preview requests stay refused until their desktop side exists.
 - Background connection changes (drop, reconnect attempt, reconnect failure, recovery) reach the UI through a status
   stream from the connection registry, so the profile list updates without a profile switch. A recovered background
   profile also drops its stale "Connection lost" note.

@@ -18,6 +18,7 @@ pub mod model;
 mod notice;
 pub mod oauth;
 pub mod operations;
+pub mod plugin_requests;
 pub mod prompt_suggestion;
 pub mod registry;
 pub mod requests;
@@ -139,6 +140,7 @@ pub use operations::{
     operation_action_params, operation_actions, operational_module, operational_modules,
     request_operation, request_operation_with_timeout, validate_operation_method,
 };
+pub use plugin_requests::{PluginHandler, PluginRequestHandlers};
 pub use prompt_suggestion::{
     EMPTY_PROMPT_SUGGESTION, PROMPT_SUGGESTION_FRAME_TYPES, PromptSuggestionComposerContext,
     PromptSuggestionKeyEvent, PromptSuggestionTrack, accepts_prompt_suggestion,
