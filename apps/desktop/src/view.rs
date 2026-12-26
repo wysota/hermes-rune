@@ -24125,12 +24125,24 @@ fn terminal_status_label(tab: &crate::terminal_tabs::Tab) -> String {
 }
 
 /// Foreground colour for a run. Background colours are not drawn in this version.
-fn terminal_run_color(attr: &crate::terminal_emulator::Attr, p: &Palette) -> Color {
-    let fg = if attr.reverse { attr.bg } else { attr.fg };
-    match crate::terminal_panel::rgb_of(fg) {
-        Some((r, g, b)) => rune::hex(&format!("#{r:02x}{g:02x}{b:02x}")).unwrap_or(p.text),
-        None => p.text,
-    }
+fn terminal_run_paint(
+    attr: &crate::terminal_emulator::Attr,
+    p: &Palette,
+) -> (Color, Option<Color>) {
+    let paint = crate::terminal_panel::run_paint(attr);
+    let to_color =
+        |(r, g, b): (u8, u8, u8)| rune::hex(&format!("#{r:02x}{g:02x}{b:02x}")).unwrap_or(p.text);
+    // Default colours: normal text is drawn on the panel, reversed text is drawn on the text
+    // colour, so a reversed cell (the cursor) shows as a block.
+    let (default_fg, default_bg) = if paint.reversed {
+        (p.panel, Some(p.text))
+    } else {
+        (p.text, None)
+    };
+    (
+        paint.fg.map(to_color).unwrap_or(default_fg),
+        paint.bg.map(to_color).or(default_bg),
+    )
 }
 
 /// Host terminal tab: the emulator screen as styled rows, a status line and reconnect.
@@ -24143,7 +24155,6 @@ fn right_sidebar_terminal_view(state: &State, id: u64, p: &Palette) -> El {
                 .color(p.text_muted),
         );
     };
-    let focused = state.terminal.focused() == Some(id);
     let mut screen = col()
         .key(format!("terminal-screen-{id}"))
         .gap(0.0)
@@ -24152,15 +24163,20 @@ fn right_sidebar_terminal_view(state: &State, id: u64, p: &Palette) -> El {
         .fill(p.panel)
         .on_press(move |s: &mut State| s.focus_terminal(id));
     if let Some(emulator) = state.terminal.emulator(id) {
-        let cursor = (focused && emulator.modes().cursor_visible).then(|| emulator.cursor());
+        // Drawn whether or not the tab has focus, so a visible terminal always shows the cursor.
+        let cursor = emulator.modes().cursor_visible.then(|| emulator.cursor());
         for (y, runs) in crate::terminal_panel::screen_runs(emulator, cursor)
             .into_iter()
             .enumerate()
         {
             let mut line = row().key(format!("terminal-row-{id}-{y}")).h(17.0);
             for run in runs {
-                let color = terminal_run_color(&run.attr, p);
-                line = line.child(text(run.text).font(CODE).color(color));
+                let (fg, bg) = terminal_run_paint(&run.attr, p);
+                let label = text(run.text).font(CODE).color(fg);
+                line = line.child(match bg {
+                    Some(bg) => row().fill(bg).child(label),
+                    None => label,
+                });
             }
             screen = screen.child(line);
         }

@@ -528,6 +528,28 @@ pub fn rgb_of(color: TermColor) -> Option<(u8, u8, u8)> {
     }
 }
 
+/// RGB of a run's colours after reverse video. `None` means the default colour; the view
+/// substitutes palette colours for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunPaint {
+    pub fg: Option<(u8, u8, u8)>,
+    pub bg: Option<(u8, u8, u8)>,
+    pub reversed: bool,
+}
+
+pub fn run_paint(attr: &Attr) -> RunPaint {
+    let (fg, bg) = if attr.reverse {
+        (attr.bg, attr.fg)
+    } else {
+        (attr.fg, attr.bg)
+    };
+    RunPaint {
+        fg: rgb_of(fg),
+        bg: rgb_of(bg),
+        reversed: attr.reverse,
+    }
+}
+
 /// One styled run of text on a terminal row: consecutive cells with the same attributes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Run {
@@ -543,10 +565,14 @@ pub fn screen_runs(emulator: &Emulator, cursor: Option<(usize, usize)>) -> Vec<V
         .iter()
         .enumerate()
         .map(|(y, row)| {
+            // A cursor parked past the last column (after a full row) is drawn on that column.
+            let cursor_x = cursor
+                .filter(|(_, cy)| *cy == y)
+                .map(|(cx, _)| cx.min(row.len().saturating_sub(1)));
             let mut runs: Vec<Run> = Vec::new();
             for (x, cell) in row.iter().enumerate() {
                 let mut attr = cell.attr;
-                if cursor == Some((x, y)) {
+                if cursor_x == Some(x) {
                     attr.reverse = !attr.reverse;
                 }
                 match runs.last_mut() {
@@ -829,5 +855,32 @@ mod tests {
             .find(|run| run.attr.fg == TermColor::Indexed(1))
             .expect("a red run");
         assert_eq!(red.text, "cd");
+    }
+
+    #[test]
+    fn a_reversed_blank_cursor_cell_has_a_visible_paint() {
+        let mut emulator = Emulator::new(3, 1);
+        emulator.feed(b"a");
+        let runs = screen_runs(&emulator, Some((1, 0)));
+        let cursor_run = runs[0]
+            .iter()
+            .find(|run| run.attr.reverse)
+            .expect("cursor run");
+        assert_eq!(cursor_run.text, " ");
+        let paint = run_paint(&cursor_run.attr);
+        assert!(paint.reversed);
+        // Default colours are both None, so the view must paint the swapped pair itself.
+        assert_eq!((paint.fg, paint.bg), (None, None));
+    }
+
+    #[test]
+    fn a_cursor_parked_past_the_last_column_is_drawn_on_the_last_column() {
+        let mut emulator = Emulator::new(3, 1);
+        emulator.feed(b"abc");
+        let runs = screen_runs(&emulator, Some((3, 0)));
+        assert!(
+            runs[0].iter().any(|run| run.attr.reverse),
+            "cursor visible at the edge"
+        );
     }
 }
