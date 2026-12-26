@@ -116,6 +116,8 @@ pub struct Tab {
     notice: Option<String>,
     last_reconnected: bool,
     last_truncated: bool,
+    /// Started from a saved terminal id (relaunch). An expired id falls back to a new shell once.
+    resumed: bool,
 }
 
 impl Tab {
@@ -150,6 +152,21 @@ impl Tab {
 
     pub fn has_terminal_id(&self) -> bool {
         self.terminal_id.is_some()
+    }
+
+    /// The gateway's terminal id, for the saved-tabs file only. Never shown or logged.
+    pub(crate) fn saved_terminal_id(&self) -> Option<&str> {
+        self.terminal_id.as_ref().map(|id| id.0.as_str())
+    }
+
+    /// Live tabs keep their id in the saved file (a tab that ended is never saved).
+    pub(crate) fn is_live_for_save(&self) -> bool {
+        self.terminal_id.is_some() && !is_final(&self.phase)
+    }
+
+    /// Whether the last session was a reattach of an existing shell (the server replays it).
+    pub fn last_reconnected(&self) -> bool {
+        self.last_reconnected
     }
 }
 
@@ -266,6 +283,7 @@ impl TerminalTabs {
             notice: None,
             last_reconnected: false,
             last_truncated: false,
+            resumed: false,
         });
         id
     }
@@ -282,19 +300,34 @@ impl TerminalTabs {
         Ok(())
     }
 
+    /// Restores a tab from the saved-tabs file: dials again with the saved terminal id, so the
+    /// gateway resumes the same shell. Like the original client, it does not wait for Confirm.
+    pub fn restore(
+        &mut self,
+        binding: TerminalBinding,
+        cols: u16,
+        rows: u16,
+        terminal_id: String,
+    ) -> (u64, Vec<TabEffect>) {
+        let id = self.open(binding, cols, rows, None);
+        let tab = self.tab_mut(id).expect("tab was just opened");
+        tab.terminal_id = Some(TerminalId(terminal_id));
+        tab.resumed = true;
+        let options = HostTerminalOptions {
+            attach: tab.terminal_id.as_ref().map(|id| id.0.clone()),
+            ..fresh_options(tab)
+        };
+        let effects = start_dial(tab, options);
+        (id, effects)
+    }
+
     /// The user confirmed host, profile and start directory: start a new session.
     pub fn confirm(&mut self, id: u64) -> Result<Vec<TabEffect>, TabError> {
         let tab = self.tab_mut(id)?;
         if tab.phase != TabPhase::Confirm && !matches!(tab.phase, TabPhase::Failed(_)) {
             return Err(TabError::WrongPhase);
         }
-        let options = HostTerminalOptions {
-            cols: tab.cols,
-            rows: tab.rows,
-            cwd: tab.cwd.clone(),
-            profile: Some(tab.binding.profile.clone()),
-            ..HostTerminalOptions::default()
-        };
+        let options = fresh_options(tab);
         Ok(start_dial(tab, options))
     }
 
@@ -337,6 +370,7 @@ impl TerminalTabs {
         match event {
             TerminalEvent::Meta(meta) => {
                 tab.terminal_id = Some(TerminalId(meta.terminal_id));
+                tab.resumed = false;
                 tab.last_reconnected = meta.reconnected;
                 tab.last_truncated = meta.truncated;
                 if meta.truncated {
@@ -549,6 +583,16 @@ fn dial_options(tab: &Tab) -> HostTerminalOptions {
     }
 }
 
+fn fresh_options(tab: &Tab) -> HostTerminalOptions {
+    HostTerminalOptions {
+        cols: tab.cols,
+        rows: tab.rows,
+        cwd: tab.cwd.clone(),
+        profile: Some(tab.binding.profile.clone()),
+        ..HostTerminalOptions::default()
+    }
+}
+
 fn start_dial(tab: &mut Tab, options: HostTerminalOptions) -> Vec<TabEffect> {
     tab.generation += 1;
     tab.phase = TabPhase::Starting;
@@ -636,6 +680,14 @@ fn handle_closed(tab: &mut Tab, kind: TerminalClose) -> Vec<TabEffect> {
             Vec::new()
         }
         TerminalClose::ExpiredOrRemoved => {
+            if tab.resumed {
+                // The saved shell is gone: start a new one, as the original client does.
+                tab.resumed = false;
+                tab.terminal_id = None;
+                tab.notice = Some("The saved shell expired; started a new one.".to_owned());
+                let options = fresh_options(tab);
+                return start_dial(tab, options);
+            }
             tab.phase = TabPhase::Expired;
             Vec::new()
         }
@@ -1137,5 +1189,75 @@ mod tests {
         assert!(!debug.contains("t-1"), "{debug}");
         assert!(!debug.contains("secret-output"), "{debug}");
         assert!(debug.contains("<set>"));
+    }
+
+    #[test]
+    fn a_restored_tab_dials_with_the_saved_terminal_id_without_confirmation() {
+        let mut tabs = TerminalTabs::new();
+        let (id, effects) = tabs.restore(binding(), 80, 24, "term-7".to_owned());
+        match effects.as_slice() {
+            [TabEffect::Dial { options, .. }] => {
+                assert_eq!(options.attach.as_deref(), Some("term-7"));
+            }
+            other => panic!("expected one Dial, got {other:?}"),
+        }
+        let tab = tabs.tab(id).expect("tab");
+        assert_eq!(tab.phase(), &TabPhase::Starting);
+        assert!(tab.is_live_for_save());
+        assert_eq!(tab.saved_terminal_id(), Some("term-7"));
+    }
+
+    #[test]
+    fn an_expired_saved_shell_starts_a_new_one_once_then_stops() {
+        let mut tabs = TerminalTabs::new();
+        let (id, effects) = tabs.restore(binding(), 80, 24, "old-shell".to_owned());
+        let TabEffect::Dial { generation, .. } = effects[0] else {
+            panic!("dial expected")
+        };
+        let effects = tabs.event(
+            id,
+            generation,
+            TerminalEvent::Closed(TerminalClose::ExpiredOrRemoved),
+        );
+        let [
+            TabEffect::Dial {
+                options,
+                generation,
+                ..
+            },
+        ] = effects.as_slice()
+        else {
+            panic!("a fresh dial expected, got {effects:?}")
+        };
+        assert_eq!(options.attach, None, "the fresh shell does not reattach");
+        let tab = tabs.tab(id).expect("tab");
+        assert_eq!(tab.saved_terminal_id(), None);
+        assert!(tab.notice().unwrap_or_default().contains("expired"));
+
+        // The fresh start also expiring is a real end: no loop.
+        let effects = tabs.event(
+            id,
+            *generation,
+            TerminalEvent::Closed(TerminalClose::ExpiredOrRemoved),
+        );
+        assert!(effects.is_empty());
+        assert_eq!(tabs.tab(id).expect("tab").phase(), &TabPhase::Expired);
+    }
+
+    #[test]
+    fn a_reattached_session_clears_the_resume_fallback() {
+        let mut tabs = TerminalTabs::new();
+        let (id, effects) = tabs.restore(binding(), 80, 24, "term-9".to_owned());
+        let TabEffect::Dial { generation, .. } = effects[0] else {
+            panic!("dial expected")
+        };
+        tabs.event(id, generation, meta("term-9", true, false));
+        let effects = tabs.event(
+            id,
+            generation,
+            TerminalEvent::Closed(TerminalClose::ExpiredOrRemoved),
+        );
+        assert!(effects.is_empty(), "after a live reattach, expiry is final");
+        assert_eq!(tabs.tab(id).expect("tab").phase(), &TabPhase::Expired);
     }
 }

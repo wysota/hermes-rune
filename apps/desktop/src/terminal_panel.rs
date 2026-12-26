@@ -113,6 +113,9 @@ struct Runtime {
     route: Option<ConnectionRoute>,
     session: Option<HostTerminalSession>,
     emulator: Emulator,
+    /// Saved output from before a relaunch. Shown before a fresh shell's replay; dropped when the
+    /// gateway reattaches the old shell, since the server replays that shell's own history.
+    pending_revive: Option<String>,
 }
 
 /// Every host terminal tab with its live runtime.
@@ -146,9 +149,61 @@ impl TerminalPanel {
                 route,
                 session: None,
                 emulator: Emulator::new(usize::from(OPEN_COLS), usize::from(OPEN_ROWS)),
+                pending_revive: None,
             },
         );
         id
+    }
+
+    /// Restores a saved tab (relaunch): dials again with the saved terminal id. `revive` is the
+    /// saved output, shown if the gateway starts a fresh shell instead of reattaching.
+    pub fn restore(
+        &mut self,
+        route: Option<ConnectionRoute>,
+        binding: TerminalBinding,
+        terminal_id: String,
+        revive: String,
+        handle: Option<&AppHandle<State>>,
+    ) -> u64 {
+        let (id, effects) = self
+            .tabs
+            .restore(binding, OPEN_COLS, OPEN_ROWS, terminal_id);
+        self.runtimes.insert(
+            id,
+            Runtime {
+                host: String::new(),
+                route,
+                session: None,
+                emulator: Emulator::new(usize::from(OPEN_COLS), usize::from(OPEN_ROWS)),
+                pending_revive: (!revive.is_empty()).then_some(revive),
+            },
+        );
+        self.apply(effects, handle);
+        id
+    }
+
+    /// The tabs to save: every tab that holds a gateway terminal id and has not ended, with the
+    /// tail of its output. A tab that is still waiting for its saved output keeps that text.
+    pub fn snapshot(&self) -> Vec<crate::terminal_store::StoredTab> {
+        self.tabs
+            .tabs()
+            .iter()
+            .filter(|tab| tab.is_live_for_save())
+            .filter_map(|tab| {
+                let terminal_id = tab.saved_terminal_id()?.to_owned();
+                let runtime = self.runtimes.get(&tab.id())?;
+                let revive_text = match &runtime.pending_revive {
+                    Some(text) => text.clone(),
+                    None => crate::terminal_store::revive_text(&history_lines(&runtime.emulator)),
+                };
+                Some(crate::terminal_store::StoredTab {
+                    connection: tab.binding().connection.clone(),
+                    profile: tab.binding().profile.clone(),
+                    terminal_id,
+                    revive_text,
+                })
+            })
+            .collect()
     }
 
     /// Host name shown on the confirmation card for tab `id`.
@@ -450,9 +505,16 @@ impl TerminalPanel {
                     if let Some(runtime) = self.runtimes.get_mut(&tab) {
                         if clear_screen {
                             runtime.emulator.reset();
+                            runtime.pending_revive = None;
                         }
                         // Recorded queries are not answered again during replay.
                         runtime.emulator.set_replies_enabled(false);
+                        if let Some(saved) = runtime.pending_revive.take() {
+                            // A fresh shell: show the saved output first, then a line break so
+                            // the new shell starts below it.
+                            runtime.emulator.feed(saved.as_bytes());
+                            runtime.emulator.feed(b"\r\n");
+                        }
                         runtime.emulator.feed(bytes.as_bytes());
                     }
                 }
@@ -735,6 +797,23 @@ pub struct Run {
 /// Most scrollback rows drawn above the screen. The emulator keeps more, but laying out every
 /// row each frame would cost too much; the oldest drawn rows are the ones left out.
 pub const SCROLLBACK_RENDER_ROWS: usize = 500;
+
+/// Every line of the emulator's scrollback and screen, as plain text, oldest first.
+fn history_lines(emulator: &Emulator) -> Vec<String> {
+    emulator
+        .scrollback()
+        .iter()
+        .map(|row| row.as_slice())
+        .chain(emulator.screen_rows().iter().map(|row| row.as_slice()))
+        .map(|row| {
+            row.iter()
+                .map(|cell| cell.ch)
+                .collect::<String>()
+                .trim_end()
+                .to_owned()
+        })
+        .collect()
+}
 
 /// Rows of styled runs for the visible screen. When `cursor` is given, that cell is drawn
 /// reversed so the caret is visible.
@@ -1289,5 +1368,85 @@ mod mouse_tests {
             None,
             "drag reports need mode 1002 or 1003"
         );
+    }
+}
+
+#[cfg(test)]
+mod restore_tests {
+    use super::*;
+    use crate::terminal_tabs::TabEffect;
+    use hermes_protocol::TerminalBytes;
+
+    fn binding() -> TerminalBinding {
+        TerminalBinding {
+            connection: "local".to_owned(),
+            profile: "default".to_owned(),
+        }
+    }
+
+    #[test]
+    fn saved_output_is_shown_before_a_fresh_shell_replays() {
+        let mut panel = TerminalPanel::default();
+        let id = panel.restore(
+            None,
+            binding(),
+            "term-3".to_owned(),
+            "saved line".to_owned(),
+            None,
+        );
+        // Route is None, so the dial fails visibly; the replay for the same generation still lands.
+        panel.apply(
+            vec![TabEffect::Replay {
+                tab: id,
+                generation: 1,
+                clear_screen: false,
+                bytes: TerminalBytes::new(b"fresh".to_vec()),
+            }],
+            None,
+        );
+        let text = panel.screen_text(id).expect("screen");
+        let first = text.lines().next().unwrap_or_default();
+        assert_eq!(first, "saved line");
+        assert_eq!(text.lines().nth(1).unwrap_or_default(), "fresh");
+    }
+
+    #[test]
+    fn a_reattached_shell_drops_the_saved_output() {
+        let mut panel = TerminalPanel::default();
+        let id = panel.restore(
+            None,
+            binding(),
+            "term-3".to_owned(),
+            "saved line".to_owned(),
+            None,
+        );
+        panel.apply(
+            vec![TabEffect::Replay {
+                tab: id,
+                generation: 1,
+                clear_screen: true,
+                bytes: TerminalBytes::new(b"server history".to_vec()),
+            }],
+            None,
+        );
+        let text = panel.screen_text(id).expect("screen");
+        assert!(!text.contains("saved line"), "{text:?}");
+        assert!(text.contains("server history"));
+    }
+
+    #[test]
+    fn the_snapshot_holds_only_live_tabs_with_their_id_and_tail() {
+        let mut panel = TerminalPanel::default();
+        let _ = panel.restore(
+            None,
+            binding(),
+            "term-4".to_owned(),
+            "tail".to_owned(),
+            None,
+        );
+        let saved = panel.snapshot();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(saved[0].terminal_id, "term-4");
+        assert_eq!(saved[0].revive_text, "tail");
     }
 }

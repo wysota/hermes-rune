@@ -261,7 +261,14 @@ impl Preferences {
 
 /// User config path: `$HERMES_RUNE_CONFIG_DIR/preferences.json`, else
 /// `$XDG_CONFIG_HOME/hermes-rune/preferences.json`, else `$HOME/.config/hermes-rune/preferences.json`.
+/// User preferences path (`preferences.json` in the user config directory).
 pub fn default_path() -> Option<PathBuf> {
+    config_file("preferences.json")
+}
+
+/// A file in the user config directory: `$HERMES_RUNE_CONFIG_DIR/<name>`, else
+/// `$XDG_CONFIG_HOME/hermes-rune/<name>`, else `$HOME/.config/hermes-rune/<name>`.
+pub fn config_file(name: &str) -> Option<PathBuf> {
     #[cfg(test)]
     {
         // Tests must never overwrite the developer's real preferences. Every unit test
@@ -269,7 +276,7 @@ pub fn default_path() -> Option<PathBuf> {
         Some(
             std::env::temp_dir()
                 .join(format!("hermes-rune-test-config-{}", std::process::id()))
-                .join("preferences.json"),
+                .join(name),
         )
     }
     #[cfg(not(test))]
@@ -277,16 +284,12 @@ pub fn default_path() -> Option<PathBuf> {
         if let Some(dir) = std::env::var_os("HERMES_RUNE_CONFIG_DIR")
             && !dir.is_empty()
         {
-            return Some(PathBuf::from(dir).join("preferences.json"));
+            return Some(PathBuf::from(dir).join(name));
         }
         if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME")
             && !xdg.is_empty()
         {
-            return Some(
-                PathBuf::from(xdg)
-                    .join("hermes-rune")
-                    .join("preferences.json"),
-            );
+            return Some(PathBuf::from(xdg).join("hermes-rune").join(name));
         }
         std::env::var_os("HOME")
             .filter(|home| !home.is_empty())
@@ -294,7 +297,7 @@ pub fn default_path() -> Option<PathBuf> {
                 PathBuf::from(home)
                     .join(".config")
                     .join("hermes-rune")
-                    .join("preferences.json")
+                    .join(name)
             })
     }
 }

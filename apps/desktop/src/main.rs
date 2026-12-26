@@ -27,6 +27,7 @@ mod session_tabs;
 mod state;
 mod terminal_emulator;
 mod terminal_panel;
+mod terminal_store;
 mod terminal_tabs;
 mod theme;
 mod tool_content;

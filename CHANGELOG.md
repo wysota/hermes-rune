@@ -10,6 +10,7 @@ GitHub and shown inside the app are extracted from the matching version section.
 ## [Unreleased]
 
 ### Added
+- Host terminal tabs survive a relaunch: the gateway terminal id and the last 200 lines of output are saved in `terminals.json` in the Rune config directory, each tab reattaches to its shell, and an expired shell is replaced by a new one under the saved output (HER-322).
 - The host terminal sends mouse reports when the program asks for them (left button press, release and drag, and the vertical wheel, in SGR or X10 form), and the screen scrolls its last 500 scrollback rows. Quitting the app detaches live terminal sockets first.
 
 - Inline shortcut editor in Settings → Keybindings: shortcut keycap labels are clickable buttons

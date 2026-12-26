@@ -7924,7 +7924,56 @@ impl State {
 
     /// The app is exiting: every live terminal socket is detached (HER-313).
     pub fn terminal_shutdown(&mut self) {
+        // Save before the detach: the saved output is read from the live emulators.
+        self.save_terminals();
         self.terminal.shutdown();
+    }
+
+    /// Opens the tabs saved by the last run and dials each with its saved terminal id (HER-322).
+    fn restore_terminals(&mut self) {
+        let Some(path) = crate::terminal_store::default_path() else {
+            return;
+        };
+        let stored = crate::terminal_store::load(&path);
+        let handle = self.handle.clone();
+        for tab in stored.tabs {
+            let route = self.connections.route(&tab.connection);
+            let binding = crate::terminal_tabs::TerminalBinding {
+                connection: tab.connection,
+                profile: tab.profile,
+            };
+            let id = self.terminal.restore(
+                route,
+                binding,
+                tab.terminal_id,
+                tab.revive_text,
+                handle.as_ref(),
+            );
+            let cols = crate::terminal_panel::cols_for_width(self.right_sidebar_width);
+            let _ = self
+                .terminal
+                .resize(id, cols, crate::terminal_panel::OPEN_ROWS, None);
+            self.terminal
+                .set_host_label(id, crate::terminal_panel::host_label(&self.endpoint));
+            self.right_sidebar_tabs
+                .push(RightSidebarTab::Terminal { id });
+        }
+    }
+
+    /// Writes the live tabs to the saved-tabs file. Failures are silent: nothing is shown or
+    /// logged, since the file may hold a terminal id.
+    fn save_terminals(&self) {
+        if self.demo {
+            return;
+        }
+        let Some(path) = crate::terminal_store::default_path() else {
+            return;
+        };
+        let stored = crate::terminal_store::StoredTerminals {
+            version: 0,
+            tabs: self.terminal.snapshot(),
+        };
+        let _ = crate::terminal_store::save(&path, &stored);
     }
 
     pub fn terminal_event(
@@ -7935,7 +7984,15 @@ impl State {
         tx: &mut rune::Tx,
     ) {
         let handle = self.handle.clone();
+        // A new terminal id (metadata) or a tab that ended changes what is saved.
+        let saves = matches!(
+            event,
+            hermes_protocol::TerminalEvent::Meta(_) | hermes_protocol::TerminalEvent::Closed(_)
+        );
         self.terminal.event(tab, generation, event, handle.as_ref());
+        if saves {
+            self.save_terminals();
+        }
         tx.instant();
     }
 
@@ -19099,6 +19156,7 @@ impl State {
         if self.demo || self.phase == Phase::Ready {
             return;
         }
+        self.restore_terminals();
         let Some(handle) = self.handle.clone() else {
             self.start_connect();
             return;
