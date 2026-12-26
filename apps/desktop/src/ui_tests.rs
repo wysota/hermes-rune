@@ -9876,3 +9876,28 @@ fn sidebar_project_selector_is_hidden_without_a_project_tree() {
         "older gateways keep the flat list"
     );
 }
+
+#[test]
+fn operations_capabilities_panel_renders_fields_features_and_empty_state() {
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.set_settings_section(crate::state::SettingsSection::Operations);
+    state.select_operations_module(hermes_protocol::OperationalModule::Capabilities);
+    state.operations_data = Some(serde_json::json!({
+        "version": "0.9.1",
+        "features": {"sessions.pin": true, "exports": false}
+    }));
+    let rt = runtime(state, true);
+    assert!(rt.find("capabilities-panel").is_some());
+    assert!(rt.find("capabilities-feature-0").is_some());
+    assert!(rt.find("capabilities-feature-1").is_some());
+    assert!(rt.find("capabilities-features-empty").is_none());
+
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.set_settings_section(crate::state::SettingsSection::Operations);
+    state.select_operations_module(hermes_protocol::OperationalModule::Capabilities);
+    state.operations_data = Some(serde_json::json!({"version": "0.9.1"}));
+    let rt = runtime(state, true);
+    assert!(rt.find("capabilities-features-empty").is_some());
+}

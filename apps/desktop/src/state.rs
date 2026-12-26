@@ -1643,6 +1643,87 @@ pub struct OperationsMessagingPlatform {
     pub channels: Option<u64>,
 }
 
+/// One feature row in the Operations → Capabilities panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationsCapabilityFeature {
+    pub name: String,
+    /// `None` when the gateway lists the feature without saying whether it is supported.
+    pub supported: Option<bool>,
+}
+
+/// Structured view of `runtime.describe`: version, protocol and status, plus the feature matrix.
+/// Only the known scalar fields and feature flags are read; other payload values are not shown.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct OperationsCapabilities {
+    pub version: Option<String>,
+    pub protocol: Option<String>,
+    pub status: Option<String>,
+    pub gateway: Option<String>,
+    pub features: Vec<OperationsCapabilityFeature>,
+}
+
+const CAPABILITY_FEATURE_LIMIT: usize = 64;
+
+fn capability_flag(value: &Value) -> Option<bool> {
+    value
+        .as_bool()
+        .or_else(|| value.get("supported").and_then(Value::as_bool))
+        .or_else(|| value.get("enabled").and_then(Value::as_bool))
+        .or_else(|| value.get("available").and_then(Value::as_bool))
+}
+
+/// Parse `runtime.describe` tolerantly. Features may be a name-keyed map, an array of names, or
+/// an array of `{name, supported}` objects; `server_requests` names are listed as supported.
+pub fn parse_operations_capabilities(data: &Value) -> OperationsCapabilities {
+    let mut out = OperationsCapabilities {
+        version: messaging_text(data, &["version", "gateway_version", "hermes_version"]),
+        protocol: messaging_text(data, &["protocol", "protocol_version"]),
+        status: messaging_text(data, &["status", "state"]),
+        gateway: messaging_text(data, &["gateway", "gateway_name", "name"]),
+        features: Vec::new(),
+    };
+    let mut push = |name: String, supported: Option<bool>| {
+        let name = clip(name.trim(), 80);
+        if !name.is_empty() && out.features.len() < CAPABILITY_FEATURE_LIMIT {
+            out.features
+                .push(OperationsCapabilityFeature { name, supported });
+        }
+    };
+    for key in ["features", "capabilities", "supported"] {
+        match data.get(key) {
+            Some(Value::Object(map)) => {
+                for (name, value) in map {
+                    push(name.clone(), capability_flag(value).or(value.as_bool()));
+                }
+            }
+            Some(Value::Array(items)) => {
+                for item in items {
+                    match item {
+                        Value::String(name) => push(name.clone(), Some(true)),
+                        Value::Object(_) => {
+                            if let Some(name) =
+                                messaging_text(item, &["name", "id", "method", "feature"])
+                            {
+                                push(name, capability_flag(item));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(Value::Array(requests)) = data.get("server_requests") {
+        for request in requests {
+            if let Some(name) = request.as_str() {
+                push(format!("server request: {name}"), Some(true));
+            }
+        }
+    }
+    out
+}
+
 fn messaging_text(value: &Value, keys: &[&str]) -> Option<String> {
     for key in keys {
         if let Some(found) = value.get(*key).and_then(log_scalar_text) {
@@ -5092,6 +5173,14 @@ impl State {
     }
 
     /// Structured messaging platform/channel cards for the current module response.
+    /// Structured runtime capabilities for the Operations → Capabilities panel.
+    pub fn operations_capabilities(&self) -> OperationsCapabilities {
+        self.operations_data
+            .as_ref()
+            .map(parse_operations_capabilities)
+            .unwrap_or_default()
+    }
+
     pub fn operations_messaging_platforms(&self) -> Vec<OperationsMessagingPlatform> {
         self.operations_data
             .as_ref()
@@ -40449,5 +40538,71 @@ mod project_filter_search_tests {
             !visible.contains(&outside.as_str()),
             "a search hit from another project must not show"
         );
+    }
+}
+
+#[cfg(test)]
+mod operations_capabilities_tests {
+    use super::*;
+
+    #[test]
+    fn capabilities_parse_all_feature_shapes_and_never_show_unknown_payload_values() {
+        let mut payload = json!({
+            "version": "0.9.1",
+            "protocol": 2,
+            "status": "ready",
+            "gateway": "local",
+            "api_key": "secret-capabilities-key",
+            "features": {"sessions.pin": true, "exports": {"supported": false}, "beta": "maybe"},
+            "capabilities": [{"name": "branch", "supported": true}, "tail", {"id": "no-flag"}, 7],
+            "server_requests": ["approval", "clarify"]
+        });
+        super::redact_operation_value(&mut payload);
+        let caps = parse_operations_capabilities(&payload);
+        assert_eq!(caps.version.as_deref(), Some("0.9.1"));
+        assert_eq!(caps.protocol.as_deref(), Some("2"));
+        assert_eq!(caps.status.as_deref(), Some("ready"));
+        assert_eq!(caps.gateway.as_deref(), Some("local"));
+        let by_name = |name: &str| {
+            caps.features
+                .iter()
+                .find(|f| f.name == name)
+                .map(|f| f.supported)
+        };
+        assert_eq!(by_name("sessions.pin"), Some(Some(true)));
+        assert_eq!(by_name("exports"), Some(Some(false)));
+        assert_eq!(by_name("beta"), Some(None));
+        assert_eq!(by_name("branch"), Some(Some(true)));
+        assert_eq!(by_name("tail"), Some(Some(true)));
+        assert_eq!(by_name("no-flag"), Some(None));
+        assert_eq!(by_name("server request: approval"), Some(Some(true)));
+        assert!(!payload.to_string().contains("secret-capabilities-key"));
+        assert!(
+            caps.features.iter().all(|f| !f.name.contains("secret")),
+            "unknown scalar fields are not feature rows"
+        );
+    }
+
+    #[test]
+    fn capabilities_feature_list_is_capped_and_empty_payload_is_empty() {
+        let many: Vec<Value> = (0..200)
+            .map(|index| json!(format!("feature-{index}")))
+            .collect();
+        let caps = parse_operations_capabilities(&json!({"features": many}));
+        assert_eq!(caps.features.len(), CAPABILITY_FEATURE_LIMIT);
+        assert_eq!(
+            parse_operations_capabilities(&json!(null)),
+            OperationsCapabilities::default()
+        );
+    }
+
+    #[test]
+    fn capabilities_panel_state_reads_the_selected_module_data() {
+        let mut state = State::demo_scene("empty");
+        state.select_operations_module(OperationalModule::Capabilities);
+        state.operations_data = Some(json!({"version": "1.0", "features": ["x"]}));
+        let caps = state.operations_capabilities();
+        assert_eq!(caps.version.as_deref(), Some("1.0"));
+        assert_eq!(caps.features.len(), 1);
     }
 }

@@ -11,6 +11,9 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Operations → Capabilities shows `runtime.describe` as a structured panel: version, protocol, status
+  and gateway, then the feature matrix marked supported, unsupported or not reported. Only those fields
+  and feature flags are shown; other payload values stay hidden. The raw JSON stays below as before.
 - Repository checkpoint and session workspace diffs in the right sidebar now use a bounded
   unified-diff viewer: file path headers and header/hunk/added/removed/context/meta lines are
   color-coded in dark and light themes, with per-diff file/`+`/`-` summaries, explicit

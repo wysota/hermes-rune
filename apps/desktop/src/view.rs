@@ -16988,6 +16988,72 @@ fn log_level_color(level: &str, p: &Palette) -> Color {
     }
 }
 
+/// Structured `runtime.describe` view: version, protocol and status, then the feature matrix with
+/// supported / unsupported / unreported marks. Values are shown only for those fields.
+fn operations_capabilities_panel(state: &State, p: &Palette) -> El {
+    let caps = state.operations_capabilities();
+    let summary = [
+        ("Version", caps.version.as_deref()),
+        ("Protocol", caps.protocol.as_deref()),
+        ("Status", caps.status.as_deref()),
+        ("Gateway", caps.gateway.as_deref()),
+    ];
+    let mut panel = col()
+        .key("capabilities-panel")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .px(12.0)
+        .py(10.0)
+        .radius(10.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft);
+    for (index, (label, value)) in summary.iter().enumerate() {
+        panel = panel.child(
+            text(format!("{label}: {}", value.unwrap_or("not reported")))
+                .key(format!("capabilities-field-{index}"))
+                .font(SMALL)
+                .color(if value.is_some() {
+                    p.text
+                } else {
+                    p.text_faint
+                }),
+        );
+    }
+    if caps.features.is_empty() {
+        return panel.child(
+            text("No feature matrix reported by this gateway.")
+                .key("capabilities-features-empty")
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+    }
+    for (index, feature) in caps.features.iter().enumerate() {
+        let (mark, color) = match feature.supported {
+            Some(true) => ("supported", p.success),
+            Some(false) => ("unsupported", p.text_faint),
+            None => ("not reported", p.text_faint),
+        };
+        panel = panel.child(
+            row()
+                .key(format!("capabilities-feature-{index}"))
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(feature.name.clone())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(SMALL)
+                        .color(p.text),
+                )
+                .child(text(mark).font(SMALL).color(color)),
+        );
+    }
+    panel
+}
+
 fn operations_messaging_panel(state: &State, p: &Palette) -> El {
     let platforms = state.operations_messaging_platforms();
     let mut panel = col()
@@ -19491,6 +19557,9 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 }
                 if state.operations_module == hermes_protocol::OperationalModule::Messaging {
                     body = body.child(operations_messaging_panel(state, p));
+                }
+                if state.operations_module == hermes_protocol::OperationalModule::Capabilities {
+                    body = body.child(operations_capabilities_panel(state, p));
                 }
                 let rendered =
                     serde_json::to_string_pretty(data).unwrap_or_else(|_| data.to_string());
