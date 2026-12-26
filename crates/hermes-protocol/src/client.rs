@@ -559,6 +559,7 @@ fn apply_profile(method: &str, params: Value, profile: Option<&str>) -> Value {
             | "slash.exec"
             | "command.dispatch"
             | "prompt.history.list"
+            | "prompt.history.add"
     );
     if !accepts_profile {
         return params;
@@ -1000,6 +1001,18 @@ mod tests {
                 Some("karolina")
             ),
             json!({"session_id": "rt", "command": "/help", "profile": "karolina"})
+        );
+        assert_eq!(
+            apply_profile("prompt.history.list", json!({}), Some("karolina")),
+            json!({"profile": "karolina"})
+        );
+        assert_eq!(
+            apply_profile(
+                "prompt.history.add",
+                json!({"text": "run the tests"}),
+                Some("karolina")
+            ),
+            json!({"text": "run the tests", "profile": "karolina"})
         );
         assert_eq!(
             apply_profile("prompt.history.list", json!({}), Some("karolina")),

@@ -948,6 +948,12 @@ pub fn prompt_history_list_params() -> Value {
     json!({})
 }
 
+/// `prompt.history.add` request params: exactly the prompt text. The client envelope adds the
+/// active profile just like `prompt.history.list`; no null/default fields are sent.
+pub fn prompt_history_add_params(text: &str) -> Value {
+    json!({"text": text})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1027,6 +1033,16 @@ mod tests {
             json!({"name": "model", "arg": "--provider anthropic", "session_id": "rt-1"})
         );
         assert_eq!(prompt_history_list_params(), json!({}));
+        assert_eq!(
+            prompt_history_add_params("  run the tests\n"),
+            json!({"text": "  run the tests\n"})
+        );
+        assert_eq!(
+            prompt_history_add_params("run the tests")
+                .as_object()
+                .map(|object| object.keys().cloned().collect::<Vec<_>>()),
+            Some(vec!["text".to_owned()])
+        );
     }
 
     #[test]

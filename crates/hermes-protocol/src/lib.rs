@@ -18,6 +18,7 @@ pub mod model;
 mod notice;
 pub mod oauth;
 pub mod operations;
+pub mod prompt_suggestion;
 pub mod registry;
 pub mod requests;
 pub mod server_requests;
@@ -106,20 +107,21 @@ pub use model::{
     ModelProvider, NON_CHAT_SESSION_SOURCES, OpenRequestEntry, PaginatedSessions, ProfileModelPin,
     ProfileRow, ProfilesConfigureApplied, ProfilesConfigureResult, ProfilesCreateResult,
     ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
-    ProjectChoice, ProjectsTreeResult, PromptHistoryListResult, PromptReceiptResult,
-    PromptRecheckDetachedHoldResult, PromptSubmitResult, RollbackCheckpoint, RollbackDiffResult,
-    RollbackListResult, RollbackRestoreResult, RollbackSessionDiffResult, SessionAccountUsage,
-    SessionActivateResult, SessionActiveItem, SessionActiveListResult, SessionCompressResult,
-    SessionControlDispatch, SessionControlGoal, SessionControlGoalContract, SessionControlGoalGate,
-    SessionControlHeartbeat, SessionControlLoop, SessionControlReadResult, SessionControlResult,
-    SessionControlSnapshot, SessionCorrectionResult, SessionCreateResult, SessionDetachResult,
-    SessionEventsSinceResult, SessionExportResult, SessionHistoryResult, SessionInfoLite,
-    SessionInfoResult, SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow,
-    SessionSearchHit, SessionSearchResult, SessionStats, SessionUsageResult,
-    SessionWorkspaceMoveResult, SkillEntry, SlashExecResult, StoredTranscriptResult,
-    StoredTranscriptRow, SubagentInterruptResult, SubagentListResult, SubagentSnapshot,
-    SubagentSteerResult, SubagentTailResult, ToolsetEntry, TranscriptMessage, UiMetaConflict,
-    count_tree_sessions, flatten_project_sessions, project_choices, project_session_ids,
+    ProjectChoice, ProjectsTreeResult, PromptHistoryAddResult, PromptHistoryListResult,
+    PromptReceiptResult, PromptRecheckDetachedHoldResult, PromptSubmitResult, RollbackCheckpoint,
+    RollbackDiffResult, RollbackListResult, RollbackRestoreResult, RollbackSessionDiffResult,
+    SessionAccountUsage, SessionActivateResult, SessionActiveItem, SessionActiveListResult,
+    SessionCompressResult, SessionControlDispatch, SessionControlGoal, SessionControlGoalContract,
+    SessionControlGoalGate, SessionControlHeartbeat, SessionControlLoop, SessionControlReadResult,
+    SessionControlResult, SessionControlSnapshot, SessionCorrectionResult, SessionCreateResult,
+    SessionDetachResult, SessionEventsSinceResult, SessionExportResult, SessionHistoryResult,
+    SessionInfoLite, SessionInfoResult, SessionListResult, SessionMessagesResult,
+    SessionResumeResult, SessionRow, SessionSearchHit, SessionSearchResult, SessionStats,
+    SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry, SlashExecResult,
+    StoredTranscriptResult, StoredTranscriptRow, SubagentInterruptResult, SubagentListResult,
+    SubagentSnapshot, SubagentSteerResult, SubagentTailResult, ToolsetEntry, TranscriptMessage,
+    UiMetaConflict, count_tree_sessions, flatten_project_sessions, project_choices,
+    project_session_ids,
 };
 pub use oauth::{
     CloudAuthRegion, DEFAULT_DEVICE_CLIENT_ID, DEFAULT_LOGIN_TIMEOUT, DeviceCodeResponse,
@@ -137,6 +139,12 @@ pub use operations::{
     operation_action_params, operation_actions, operational_module, operational_modules,
     request_operation, request_operation_with_timeout, validate_operation_method,
 };
+pub use prompt_suggestion::{
+    EMPTY_PROMPT_SUGGESTION, PROMPT_SUGGESTION_FRAME_TYPES, PromptSuggestionComposerContext,
+    PromptSuggestionKeyEvent, PromptSuggestionTrack, accepts_prompt_suggestion,
+    dismiss_prompt_suggestion, offered_prompt_suggestion, track_prompt_suggestion,
+    track_prompt_suggestion_event,
+};
 pub use registry::{
     ConnectionInfo, ConnectionRegistry, ConnectionRoute, ConnectionStatus, RoutedNotice,
     SupervisionPolicy,
@@ -151,11 +159,11 @@ pub use requests::{
     fresh_id, image_attach_bytes_params, interrupt_params, model_mutate_confirm_params,
     model_mutate_params, model_options_params, profile_description_params,
     profile_mcp_servers_params, profile_skills_params, profile_toolsets_params,
-    profiles_list_params, prompt_cancel_params, prompt_history_list_params, prompt_receipt_params,
-    prompt_recheck_detached_hold_params, prompt_replace_queued_params,
-    prompt_resolve_unknown_params, prompt_resume_queue_params, reasoning_mutate_params,
-    reattach_session_params, rename_mutate_params, resume_session_params, rewind_mutate_params,
-    rollback_diff_params, rollback_list_params, rollback_restore_params,
+    profiles_list_params, prompt_cancel_params, prompt_history_add_params,
+    prompt_history_list_params, prompt_receipt_params, prompt_recheck_detached_hold_params,
+    prompt_replace_queued_params, prompt_resolve_unknown_params, prompt_resume_queue_params,
+    reasoning_mutate_params, reattach_session_params, rename_mutate_params, resume_session_params,
+    rewind_mutate_params, rollback_diff_params, rollback_list_params, rollback_restore_params,
     rollback_session_diff_params, scoped_params, session_account_usage_params,
     session_activate_params, session_active_list_params, session_context_breakdown_params,
     session_control_args, session_control_params, session_control_read_params,

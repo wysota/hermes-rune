@@ -2039,6 +2039,16 @@ pub struct PromptHistoryListResult {
     pub entries: Vec<String>,
 }
 
+/// `prompt.history.add` result: `remembered: false` means the gateway dropped the prompt (blank,
+/// repeated or credential-shaped) and the sender must not cache it for completion.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct PromptHistoryAddResult {
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub remembered: bool,
+}
+
 pub fn string_list(values: &[&str]) -> Vec<String> {
     values.iter().map(|value| (*value).to_owned()).collect()
 }
@@ -3212,6 +3222,20 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(history.entries.len(), 2);
+        let history = PromptHistoryAddResult::default();
+        assert!(!history.ok && !history.remembered);
+        let added: PromptHistoryAddResult = serde_json::from_value(json!({
+            "ok": true, "remembered": true, "future_field": {"ignored": 1}
+        }))
+        .unwrap();
+        assert!(added.ok && added.remembered);
+        let dropped: PromptHistoryAddResult = serde_json::from_value(json!({
+            "ok": true, "remembered": false
+        }))
+        .unwrap();
+        assert!(dropped.ok && !dropped.remembered);
+        let minimal: PromptHistoryAddResult = serde_json::from_value(json!({})).unwrap();
+        assert!(!minimal.ok && !minimal.remembered);
     }
 
     #[test]

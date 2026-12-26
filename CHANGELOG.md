@@ -11,6 +11,13 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Protocol foundation for composer autopredict: `prompt.history.add` has a one-field `text`
+  request builder plus the active-profile envelope and a tolerant `{ok, remembered}` result DTO;
+  `prompt.history.list` stays `{}`. A pure Rune-free `prompt.suggestion` reducer anchors suggestions
+  to the newest non-empty `message.start` turn id, accepts only non-blank text after that turn's
+  `message.complete`, trims accepted text, resets on a new turn, supports Esc dismissal and
+  composer busy/draft/attachment/blocker gating, and accepts only plain Tab/ArrowRight without a
+  menu/IME/modifiers. No UI or prompt text logging is added in this step.
 - Settings → Billing & usage has a headless test with loaded data (cards on one row at 1240 and 1024 px,
   equal heights) and a `settings-billing` demo scene.
 - Group room content safety: room messages and read-only archived history render Markdown through
