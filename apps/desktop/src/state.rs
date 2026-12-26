@@ -64,21 +64,21 @@ use hermes_protocol::{
     SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow, SessionSearchHit,
     SessionSearchResult, SessionStats, SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry,
     SlashExecResult, SubagentInterruptResult, SubagentListResult, SubagentSteerResult,
-    SubagentTailResult, SupervisionPolicy, Timeline, ToolsetEntry, assess_group_capabilities,
-    base64_data_url, build_local_group_roster, classify_group_capabilities_protocol_error,
-    decode_data_url, decode_group_error, encode_base64, encode_path_segment,
-    flatten_project_sessions, group_approval_choices, group_approval_request_id,
-    group_error_mentions_outdated_peer, group_log_page_after, group_log_should_reset,
-    group_member_outcomes, group_member_status, group_pending_action_controls, group_room_cycle,
-    group_room_handoffs, group_send_error_proves_nothing_published, group_send_result_confirms,
-    group_stop_confirmed, groups_approve_params, groups_capabilities_params,
-    groups_continue_discussion, groups_continue_params, groups_create_params,
-    groups_discard_params, groups_list_params, groups_log_params, groups_retry_params,
-    groups_send_params, groups_state_params, groups_stop_params,
-    import_hermes_session_with_headers, is_supported_server_request, normalize_remote_headers,
-    oauth_session_from_tokens_with_headers, probe_remote_auth_with_headers, read_gateway_media_for,
-    request_operation, resolve_target, sign_in_remote_with_provider_with_headers,
-    start_native_login,
+    SubagentTailResult, SupervisionPolicy, Timeline, ToolsetEntry, TranscriptMessage,
+    assess_group_capabilities, base64_data_url, build_local_group_roster,
+    classify_group_capabilities_protocol_error, decode_data_url, decode_group_error, encode_base64,
+    encode_path_segment, flatten_project_sessions, group_approval_choices,
+    group_approval_request_id, group_error_mentions_outdated_peer, group_log_page_after,
+    group_log_should_reset, group_member_outcomes, group_member_status,
+    group_pending_action_controls, group_room_cycle, group_room_handoffs,
+    group_send_error_proves_nothing_published, group_send_result_confirms, group_stop_confirmed,
+    groups_approve_params, groups_capabilities_params, groups_continue_discussion,
+    groups_continue_params, groups_create_params, groups_discard_params, groups_list_params,
+    groups_log_params, groups_retry_params, groups_send_params, groups_state_params,
+    groups_stop_params, import_hermes_session_with_headers, is_supported_server_request,
+    normalize_remote_headers, oauth_session_from_tokens_with_headers,
+    probe_remote_auth_with_headers, read_gateway_media_for, request_operation, resolve_target,
+    sign_in_remote_with_provider_with_headers, start_native_login,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -1408,6 +1408,77 @@ fn invalid_context_reference(prompt: &str) -> Option<String> {
     None
 }
 
+/// REST path of one archived-session transcript page, newest first. `before` is the cursor of the
+/// page to continue from (HER-249).
+fn archived_messages_path(id: &str, profile: &str, before: Option<&str>) -> String {
+    let mut path = format!(
+        "/api/sessions/{}/messages?limit=40&order=latest&include_compacted=true",
+        encode_path_segment(id)
+    );
+    if let Some(cursor) = before {
+        path.push_str("&before_cursor=");
+        path.push_str(&encode_path_segment(cursor));
+    }
+    if profile != "default" {
+        path.push_str("&profile=");
+        path.push_str(&encode_path_segment(profile));
+    }
+    path
+}
+
+/// Preview rows of one page, oldest first. Tool calls and images without text get a short
+/// placeholder instead of disappearing (HER-249).
+fn archived_page_lines(messages: &[TranscriptMessage]) -> Vec<(String, String)> {
+    let mut lines: Vec<(String, String)> =
+        messages.iter().filter_map(archived_message_line).collect();
+    lines.reverse();
+    lines
+}
+
+fn archived_message_line(message: &TranscriptMessage) -> Option<(String, String)> {
+    let text = message
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            message
+                .content
+                .as_ref()
+                .and_then(Value::as_str)
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty())
+        });
+    if let Some(text) = text {
+        return Some((message.role.clone(), text));
+    }
+    if message.content.as_ref().is_some_and(content_has_image) {
+        return Some((message.role.clone(), "[image]".to_owned()));
+    }
+    if message.role == "tool" || message.tool_call_id.is_some() || message.name.is_some() {
+        let name = message
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("tool");
+        return Some(("tool".to_owned(), format!("[tool call: {name}]")));
+    }
+    None
+}
+
+fn content_has_image(content: &Value) -> bool {
+    content.as_array().is_some_and(|parts| {
+        parts.iter().any(|part| {
+            matches!(
+                part.get("type").and_then(Value::as_str),
+                Some("image" | "image_url" | "input_image")
+            )
+        })
+    })
+}
+
 /// Read-only preview of an archived session: role and text of its most recent messages, oldest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchivedPreview {
@@ -1415,6 +1486,13 @@ pub struct ArchivedPreview {
     pub loading: bool,
     pub error: Option<String>,
     pub messages: Vec<(String, String)>,
+    /// More older rows exist; `next_cursor` is the `before_cursor` for the next page (HER-249).
+    pub has_more: bool,
+    pub next_cursor: Option<String>,
+    /// A request for older rows is in flight.
+    pub loading_older: bool,
+    /// Why the last "load older" request failed. Rows already shown stay visible.
+    pub older_error: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -17785,6 +17863,10 @@ impl State {
                 id,
                 loading: false,
                 error: None,
+                has_more: false,
+                next_cursor: None,
+                loading_older: false,
+                older_error: None,
                 messages: vec![
                     (
                         "user".to_owned(),
@@ -17803,6 +17885,10 @@ impl State {
             loading: true,
             error: None,
             messages: Vec::new(),
+            has_more: false,
+            next_cursor: None,
+            loading_older: false,
+            older_error: None,
         });
         let Some(handle) = self.handle.clone() else {
             return;
@@ -17821,65 +17907,136 @@ impl State {
             }
             return;
         };
-        let mut path = format!(
-            "/api/sessions/{}/messages?limit=40&order=latest&include_compacted=true",
-            encode_path_segment(&id)
-        );
-        if profile != "default" {
-            path.push_str("&profile=");
-            path.push_str(&encode_path_segment(&profile));
-        }
+        let path = archived_messages_path(&id, &profile, None);
         let generation = self.connect_gen;
         let _ = rune::task::spawn("hermes archived preview", move || {
             let result = route
                 .profile_rest(profile_home.as_deref(), "GET", &path, None)
                 .and_then(|value| parse_value::<SessionMessagesResult>(value, "session.messages"));
             handle.update(move |s, tx| {
-                if s.connect_gen != generation || s.archived_preview_seq != seq {
-                    return;
-                }
-                let Some(preview) = s.archived_preview.as_mut() else {
-                    return;
-                };
-                preview.loading = false;
-                match result {
-                    Ok(page) => {
-                        // The gateway returns newest first; show the last messages in order.
-                        let mut lines: Vec<(String, String)> = page
-                            .messages
-                            .iter()
-                            .filter_map(|message| {
-                                let text = message
-                                    .text
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|text| !text.is_empty())
-                                    .map(str::to_owned)
-                                    .or_else(|| {
-                                        message
-                                            .content
-                                            .as_ref()
-                                            .and_then(Value::as_str)
-                                            .map(|text| text.trim().to_owned())
-                                            .filter(|text| !text.is_empty())
-                                    })?;
-                                Some((message.role.clone(), text))
-                            })
-                            .collect();
-                        lines.reverse();
-                        preview.messages = lines;
-                        preview.error = None;
-                    }
-                    Err(error) => {
-                        preview.error = Some(format!(
-                            "Could not open this archived session: {}",
-                            friendly_error(&error)
-                        ));
-                    }
-                }
+                s.settle_archived_preview(seq, &id, generation, result);
                 tx.instant();
             });
         });
+    }
+
+    /// Fetches the next older page of the open archived preview. The active session, its draft and
+    /// the connection are left alone; a result for a closed or reopened preview is dropped (HER-249).
+    pub fn load_older_archived_preview(&mut self) {
+        let Some(preview) = self.archived_preview.as_ref() else {
+            return;
+        };
+        if preview.loading || preview.loading_older || !preview.has_more {
+            return;
+        }
+        let Some(cursor) = preview.next_cursor.clone() else {
+            return;
+        };
+        let id = preview.id.clone();
+        if self.demo {
+            return;
+        }
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let profile = self.profile.clone();
+        let profile_home = self
+            .profiles
+            .iter()
+            .find(|row| row.name == profile)
+            .map(|row| row.path.trim().to_owned())
+            .filter(|path| !path.is_empty());
+        let Some(route) = self.route_for_profile(&profile) else {
+            if let Some(preview) = self.archived_preview.as_mut() {
+                preview.older_error = Some("No live connection for this profile.".to_owned());
+            }
+            return;
+        };
+        if let Some(preview) = self.archived_preview.as_mut() {
+            preview.loading_older = true;
+            preview.older_error = None;
+        }
+        let path = archived_messages_path(&id, &profile, Some(&cursor));
+        let seq = self.archived_preview_seq;
+        let generation = self.connect_gen;
+        let _ = rune::task::spawn("hermes archived preview older", move || {
+            let result = route
+                .profile_rest(profile_home.as_deref(), "GET", &path, None)
+                .and_then(|value| parse_value::<SessionMessagesResult>(value, "session.messages"));
+            handle.update(move |s, tx| {
+                s.settle_older_archived_page(seq, &id, generation, result);
+                tx.instant();
+            });
+        });
+    }
+
+    /// Settles the first page of an archived preview. Results from an older connection, a closed
+    /// preview or another session are dropped.
+    fn settle_archived_preview(
+        &mut self,
+        seq: u64,
+        id: &str,
+        generation: u64,
+        result: Result<SessionMessagesResult, ProtocolError>,
+    ) {
+        if self.connect_gen != generation || self.archived_preview_seq != seq {
+            return;
+        }
+        let Some(preview) = self.archived_preview.as_mut() else {
+            return;
+        };
+        if preview.id != id {
+            return;
+        }
+        preview.loading = false;
+        match result {
+            Ok(page) => {
+                preview.has_more = page.pagination.as_ref().is_some_and(|p| p.has_more);
+                preview.next_cursor = page.pagination.and_then(|p| p.next_cursor);
+                preview.messages = archived_page_lines(&page.messages);
+                preview.error = None;
+            }
+            Err(error) => {
+                preview.error = Some(format!(
+                    "Could not open this archived session: {}",
+                    friendly_error(&error)
+                ));
+            }
+        }
+    }
+
+    /// Prepends an older page to the open archived preview; the newer rows keep their order.
+    fn settle_older_archived_page(
+        &mut self,
+        seq: u64,
+        id: &str,
+        generation: u64,
+        result: Result<SessionMessagesResult, ProtocolError>,
+    ) {
+        if self.connect_gen != generation || self.archived_preview_seq != seq {
+            return;
+        }
+        let Some(preview) = self.archived_preview.as_mut() else {
+            return;
+        };
+        if preview.id != id {
+            return;
+        }
+        preview.loading_older = false;
+        match result {
+            Ok(page) => {
+                let older = archived_page_lines(&page.messages);
+                preview.messages.splice(0..0, older);
+                preview.has_more = page.pagination.as_ref().is_some_and(|p| p.has_more);
+                preview.next_cursor = page.pagination.and_then(|p| p.next_cursor);
+            }
+            Err(error) => {
+                preview.older_error = Some(format!(
+                    "Could not load older messages: {}",
+                    friendly_error(&error)
+                ));
+            }
+        }
     }
 
     pub fn close_archived_preview(&mut self) {
@@ -44242,5 +44399,141 @@ mod cloud_region_card_tests {
             sign_in.cloud_regions_error.as_deref(),
             Some("Region discovery needs the running app.")
         );
+    }
+}
+
+#[cfg(test)]
+mod archived_preview_pages_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn page(value: Value) -> SessionMessagesResult {
+        serde_json::from_value(value).expect("transcript page")
+    }
+
+    fn preview(id: &str, messages: Vec<(String, String)>) -> ArchivedPreview {
+        ArchivedPreview {
+            id: id.to_owned(),
+            loading: false,
+            error: None,
+            messages,
+            has_more: true,
+            next_cursor: Some("cursor-1".to_owned()),
+            loading_older: true,
+            older_error: None,
+        }
+    }
+
+    #[test]
+    fn tool_and_image_rows_get_placeholders_instead_of_disappearing() {
+        // The gateway sends newest first; the preview shows oldest first.
+        let result = page(json!({"messages": [
+            {"role": "user", "text": "look at this"},
+            {"role": "assistant", "content": [{"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}]},
+            {"role": "tool", "name": "read_file", "content": null},
+            {"role": "assistant", "content": "   "}
+        ]}));
+        assert_eq!(
+            archived_page_lines(&result.messages),
+            vec![
+                ("tool".to_owned(), "[tool call: read_file]".to_owned()),
+                ("assistant".to_owned(), "[image]".to_owned()),
+                ("user".to_owned(), "look at this".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_older_page_is_prepended_and_the_active_session_is_untouched() {
+        let mut state = State::demo_scene("empty");
+        state.selected = Some("active-session".to_owned());
+        state.draft = TextEdit::new("keep me".to_owned());
+        state.archived_preview = Some(preview(
+            "old",
+            vec![("user".to_owned(), "newer".to_owned())],
+        ));
+        let seq = state.archived_preview_seq;
+        let generation = state.connect_gen;
+
+        state.settle_older_archived_page(
+            seq,
+            "old",
+            generation,
+            Ok(page(json!({
+                "data": [{"role": "user", "text": "older"}],
+                "pagination": {"has_more": false, "next_cursor": null}
+            }))),
+        );
+
+        let shown = state.archived_preview.clone().expect("preview stays open");
+        assert_eq!(
+            shown.messages,
+            vec![
+                ("user".to_owned(), "older".to_owned()),
+                ("user".to_owned(), "newer".to_owned()),
+            ]
+        );
+        assert!(!shown.has_more && shown.next_cursor.is_none());
+        assert!(!shown.loading_older);
+        assert_eq!(state.selected.as_deref(), Some("active-session"));
+        assert_eq!(state.draft.text, "keep me");
+    }
+
+    #[test]
+    fn stale_other_or_failed_older_pages_leave_the_rows_alone() {
+        let mut state = State::demo_scene("empty");
+        state.archived_preview = Some(preview("old", vec![("user".to_owned(), "kept".to_owned())]));
+        let seq = state.archived_preview_seq;
+        let generation = state.connect_gen;
+        let ok = || Ok(page(json!({"messages": [{"role": "user", "text": "x"}]})));
+
+        // Another session's page is dropped.
+        state.settle_older_archived_page(seq, "other", generation, ok());
+        assert_eq!(state.archived_preview.as_ref().unwrap().messages.len(), 1);
+
+        // A page from a closed preview is dropped.
+        state.close_archived_preview();
+        state.archived_preview = Some(preview("old", vec![("user".to_owned(), "kept".to_owned())]));
+        state.settle_older_archived_page(seq, "old", generation, ok());
+        assert_eq!(state.archived_preview.as_ref().unwrap().messages.len(), 1);
+
+        // A failure keeps the rows and says why; the load-older control stays available.
+        let seq = state.archived_preview_seq;
+        state.settle_older_archived_page(
+            seq,
+            "old",
+            generation,
+            Err(ProtocolError::Transport("connection reset".to_owned())),
+        );
+        let shown = state.archived_preview.clone().unwrap();
+        assert_eq!(shown.messages, vec![("user".to_owned(), "kept".to_owned())]);
+        assert!(shown.has_more && !shown.loading_older);
+        assert!(shown.older_error.is_some());
+        assert!(
+            shown.error.is_none(),
+            "the first-page error slot is not used"
+        );
+    }
+
+    #[test]
+    fn older_pages_use_the_cursor_and_keep_the_profile_and_encoding() {
+        assert_eq!(
+            archived_messages_path("s/1", "default", None),
+            "/api/sessions/s%2F1/messages?limit=40&order=latest&include_compacted=true"
+        );
+        assert_eq!(
+            archived_messages_path("s", "work", Some("a b=")),
+            "/api/sessions/s/messages?limit=40&order=latest&include_compacted=true&before_cursor=a%20b%3D&profile=work"
+        );
+    }
+
+    #[test]
+    fn demo_previews_never_request_older_pages() {
+        let mut state = State::demo_scene("empty");
+        state.archived_preview = Some(preview("demo-old", Vec::new()));
+        state.archived_preview.as_mut().unwrap().loading_older = false;
+        state.load_older_archived_preview();
+        let shown = state.archived_preview.unwrap();
+        assert!(!shown.loading_older && shown.older_error.is_none());
     }
 }

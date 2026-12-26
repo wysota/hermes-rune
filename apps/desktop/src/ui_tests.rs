@@ -10631,6 +10631,40 @@ fn group_room_send_composer_states_journal_reload_retry_and_demo_delivery() {
 }
 
 #[test]
+fn archived_preview_offers_older_messages_only_when_the_gateway_has_more() {
+    let state_with = |has_more: bool, older_error: Option<&str>| {
+        let mut state = State::demo_scene("empty");
+        state.archived_preview = Some(crate::state::ArchivedPreview {
+            id: "demo-old".to_owned(),
+            loading: false,
+            error: None,
+            messages: vec![("user".to_owned(), "older question".to_owned())],
+            has_more,
+            next_cursor: has_more.then(|| "cursor-1".to_owned()),
+            loading_older: false,
+            older_error: older_error.map(str::to_owned),
+        });
+        state
+    };
+
+    let mut rt = runtime(state_with(false, None), true);
+    click(&mut rt, "session-archive-toggle");
+    assert!(rt.find("archived-preview-panel").is_some());
+    assert!(
+        rt.find("archived-preview-load-older").is_none(),
+        "a finished transcript offers no older page"
+    );
+
+    let mut rt = runtime(
+        state_with(true, Some("Could not load older messages: offline")),
+        true,
+    );
+    click(&mut rt, "session-archive-toggle");
+    assert!(rt.find("archived-preview-load-older").is_some());
+    assert!(rt.find("archived-preview-older-error").is_some());
+}
+
+#[test]
 fn archived_session_preview_is_read_only_and_closes_without_selecting() {
     let state = State::demo_scene("empty");
     let mut rt = runtime(state, true);

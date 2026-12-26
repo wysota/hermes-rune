@@ -951,8 +951,23 @@ pub struct SessionHistoryResult {
 pub struct SessionMessagesResult {
     #[serde(default)]
     pub session_id: String,
-    #[serde(default)]
+    /// Page rows. The list key is `messages` on the desktop contract and `data` in the list envelope
+    /// that the REST route returns for `order=latest` pages (HER-249); both are read.
+    #[serde(default, alias = "data")]
     pub messages: Vec<TranscriptMessage>,
+    /// Paging metadata for `order=latest` pages: pass `next_cursor` back as `before_cursor` for the
+    /// next older page while `has_more` is true.
+    #[serde(default)]
+    pub pagination: Option<TranscriptPagination>,
+}
+
+/// Cursor metadata of a transcript page (`pagination` in the REST envelope).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+pub struct TranscriptPagination {
+    #[serde(default)]
+    pub has_more: bool,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -3347,5 +3362,37 @@ mod project_filter_tests {
             }
         );
         assert_eq!(choices[1].label, "p2");
+    }
+}
+
+#[cfg(test)]
+mod transcript_page_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn transcript_page_reads_the_list_envelope_and_its_cursor() {
+        let page: SessionMessagesResult = serde_json::from_value(json!({
+            "object": "list",
+            "session_id": "s-1",
+            "data": [{"role": "assistant", "content": "hi"}],
+            "pagination": {"has_more": true, "next_cursor": "abc%3D"}
+        }))
+        .expect("envelope page");
+        assert_eq!(page.messages.len(), 1);
+        assert_eq!(
+            page.pagination,
+            Some(TranscriptPagination {
+                has_more: true,
+                next_cursor: Some("abc%3D".to_owned()),
+            })
+        );
+
+        // The older `messages` key and pages without paging metadata still parse.
+        let plain: SessionMessagesResult =
+            serde_json::from_value(json!({"messages": [{"role": "user", "text": "q"}]}))
+                .expect("plain page");
+        assert_eq!(plain.messages.len(), 1);
+        assert!(plain.pagination.is_none());
     }
 }

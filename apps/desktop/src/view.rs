@@ -4714,6 +4714,29 @@ fn archived_preview_panel(preview: &crate::state::ArchivedPreview, p: &Palette) 
                     )),
             );
         }
+        if preview.loading_older {
+            body = body.child(
+                text("Loading older messages…")
+                    .key("archived-preview-loading-older")
+                    .font(SMALL)
+                    .color(p.text_faint),
+            );
+        } else if preview.has_more {
+            body = body.child(
+                mini_action_button("archived-preview-load-older", "Load older messages", p)
+                    .on_press(|s: &mut State| s.load_older_archived_preview()),
+            );
+        }
+        if let Some(error) = &preview.older_error {
+            body = body.child(
+                text(error.clone())
+                    .key("archived-preview-older-error")
+                    .font(SMALL)
+                    .color(p.danger)
+                    .w_full()
+                    .wrap(),
+            );
+        }
     }
     col()
         .key("archived-preview-panel")
