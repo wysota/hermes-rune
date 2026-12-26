@@ -1698,6 +1698,40 @@ pub enum FilePreviewStatus {
 }
 
 /// One open read-only file preview owned by the active profile workspace.
+/// Whether a `.html` file preview shows its source text or the static rendering (HER-173).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HtmlPreviewView {
+    #[default]
+    Source,
+    Rendered,
+}
+
+/// A rendered HTML page, shared with the view. Its `Debug` output stays short on purpose.
+#[derive(Clone)]
+pub struct HtmlPreviewImage(rune::Pixels);
+
+impl HtmlPreviewImage {
+    pub fn pixels(&self) -> &rune::Pixels {
+        &self.0
+    }
+}
+
+impl std::fmt::Debug for HtmlPreviewImage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HtmlPreviewImage")
+    }
+}
+
+/// The off-thread HTML rendering of one preview load (HER-173).
+#[derive(Debug, Clone, Default)]
+pub enum HtmlRender {
+    #[default]
+    Idle,
+    Rendering,
+    Ready(HtmlPreviewImage),
+    Failed(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct FilePreviewState {
     pub id: u64,
@@ -1706,6 +1740,8 @@ pub struct FilePreviewState {
     pub display_path: String,
     pub status: FilePreviewStatus,
     pub seq: u64,
+    pub html_view: HtmlPreviewView,
+    pub html_render: HtmlRender,
 }
 
 /// Right-sidebar project file browser state (active profile/session scoped).
@@ -6873,6 +6909,8 @@ impl State {
             display_path,
             status: FilePreviewStatus::Loading,
             seq: 0,
+            html_view: HtmlPreviewView::default(),
+            html_render: HtmlRender::default(),
         });
         self.right_sidebar_tabs.push(RightSidebarTab::FilePreview {
             id,
@@ -6987,6 +7025,8 @@ impl State {
                         friendly_error(&error)
                     )),
                 };
+                preview.html_render = HtmlRender::Idle;
+                s.ensure_html_render(id);
                 tx.instant();
             });
         });
@@ -7021,6 +7061,125 @@ impl State {
                 FilePreviewStatus::Error(format!("Could not read file: {}", friendly_error(&error)))
             }
         };
+        preview.html_render = HtmlRender::Idle;
+        self.ensure_html_render(id);
+    }
+
+    /// Whether a file preview is a readable `.html`/`.htm` text file.
+    fn is_html_preview(preview: &FilePreviewState) -> bool {
+        let FilePreviewStatus::Ready(file) = &preview.status else {
+            return false;
+        };
+        if file.binary {
+            return false;
+        }
+        let by_name =
+            preview.relative_path.rsplit('.').next().is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm")
+            });
+        file.language.eq_ignore_ascii_case("html") || by_name
+    }
+
+    /// The HTML view state of a preview, or None when the preview is not HTML.
+    pub fn file_preview_html(&self, id: u64) -> Option<(HtmlPreviewView, HtmlRender)> {
+        let preview = self.file_preview_by_id(id)?;
+        Self::is_html_preview(preview).then(|| (preview.html_view, preview.html_render.clone()))
+    }
+
+    /// Switches an HTML preview between its source and static rendering (HER-173). Rendering starts
+    /// off the UI thread the first time the rendered view is shown for a load.
+    pub fn set_html_view(&mut self, id: u64, view: HtmlPreviewView) {
+        if let Some(preview) = self
+            .files
+            .previews
+            .iter_mut()
+            .find(|preview| preview.id == id)
+        {
+            preview.html_view = view;
+        }
+        if view == HtmlPreviewView::Rendered {
+            self.ensure_html_render(id);
+        }
+    }
+
+    /// Starts the static render of an HTML preview that is shown as rendered and not rendered yet.
+    /// The work runs on a background task; the result returns through `handle.update` and is dropped
+    /// when the preview was reloaded in the meantime (its `seq` moved on). Without a UI handle (tests)
+    /// it renders inline.
+    fn ensure_html_render(&mut self, id: u64) {
+        let Some(preview) = self
+            .files
+            .previews
+            .iter_mut()
+            .find(|preview| preview.id == id)
+        else {
+            return;
+        };
+        if preview.html_view != HtmlPreviewView::Rendered || !Self::is_html_preview(preview) {
+            return;
+        }
+        if !matches!(preview.html_render, HtmlRender::Idle) {
+            return;
+        }
+        let FilePreviewStatus::Ready(file) = &preview.status else {
+            return;
+        };
+        let seq = preview.seq;
+        if file.truncated {
+            preview.html_render = HtmlRender::Failed(
+                "This HTML file is too large for a full preview, so it is not rendered. Use Source.".to_owned(),
+            );
+            return;
+        }
+        let text = file.text.clone();
+        preview.html_render = HtmlRender::Rendering;
+        let Some(handle) = self.handle.clone() else {
+            let result = crate::html_preview::render_static_html(
+                &text,
+                crate::html_preview::PREVIEW_WIDTH,
+                crate::html_preview::PREVIEW_HEIGHT,
+            );
+            self.apply_html_render(id, seq, result);
+            return;
+        };
+        let _ = rune::task::spawn("hermes html preview", move || {
+            let result = crate::html_preview::render_static_html(
+                &text,
+                crate::html_preview::PREVIEW_WIDTH,
+                crate::html_preview::PREVIEW_HEIGHT,
+            );
+            handle.update(move |s, tx| {
+                if s.apply_html_render(id, seq, result) {
+                    tx.instant();
+                }
+            });
+        });
+    }
+
+    /// Stores a render result for the load it was started for. Returns false for a stale result.
+    fn apply_html_render(
+        &mut self,
+        id: u64,
+        seq: u64,
+        result: Result<crate::html_preview::RenderedPage, String>,
+    ) -> bool {
+        let Some(preview) = self
+            .files
+            .previews
+            .iter_mut()
+            .find(|preview| preview.id == id && preview.seq == seq)
+        else {
+            return false;
+        };
+        preview.html_render = match result {
+            Ok(page) => HtmlRender::Ready(HtmlPreviewImage(rune::Pixels::from_rgba(
+                page.width,
+                page.height,
+                page.rgba,
+            ))),
+            Err(error) => HtmlRender::Failed(error),
+        };
+        true
     }
 
     fn load_workspace_directory(&mut self) {
@@ -49177,5 +49336,95 @@ mod external_link_tests {
         drop(handle);
         drop(conn);
         server.await.expect("mock gateway task");
+    }
+}
+
+#[cfg(test)]
+mod html_preview_state_tests {
+    use super::*;
+
+    fn html_preview(id: u64, text: &str, truncated: bool) -> FilePreviewState {
+        FilePreviewState {
+            id,
+            root: String::new(),
+            relative_path: "page.html".to_owned(),
+            display_path: "page.html".to_owned(),
+            status: FilePreviewStatus::Ready(hermes_protocol::WorkspaceFilePreview {
+                language: "html".to_owned(),
+                text: text.to_owned(),
+                byte_size: text.len() as u64,
+                truncated,
+                ..Default::default()
+            }),
+            seq: 1,
+            html_view: HtmlPreviewView::Source,
+            html_render: HtmlRender::Idle,
+        }
+    }
+
+    const PAGE: &str = r#"<body style="margin:0"><div style="background:#ff0000;width:50px;height:30px"></div></body>"#;
+
+    fn render_of(state: &State, id: u64) -> HtmlRender {
+        state.file_preview_html(id).expect("html preview").1
+    }
+
+    #[test]
+    fn rendered_view_renders_inline_without_a_ui_handle_and_source_keeps_the_result() {
+        let mut state = State::demo_scene("empty");
+        state.files.previews.push(html_preview(900, PAGE, false));
+        assert!(matches!(render_of(&state, 900), HtmlRender::Idle));
+
+        state.set_html_view(900, HtmlPreviewView::Rendered);
+        assert!(matches!(render_of(&state, 900), HtmlRender::Ready(_)));
+
+        state.set_html_view(900, HtmlPreviewView::Source);
+        assert_eq!(
+            state.file_preview_html(900).expect("html").0,
+            HtmlPreviewView::Source
+        );
+        assert!(
+            matches!(render_of(&state, 900), HtmlRender::Ready(_)),
+            "source keeps the render"
+        );
+    }
+
+    #[test]
+    fn a_truncated_html_file_is_refused_with_a_clear_reason() {
+        let mut state = State::demo_scene("empty");
+        state.files.previews.push(html_preview(901, PAGE, true));
+        state.set_html_view(901, HtmlPreviewView::Rendered);
+        match render_of(&state, 901) {
+            HtmlRender::Failed(error) => assert!(error.contains("too large"), "{error}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_render_for_an_older_load_is_dropped() {
+        let mut state = State::demo_scene("empty");
+        state.files.previews.push(html_preview(902, PAGE, false));
+        let page = crate::html_preview::render_static_html(PAGE, 40, 40).expect("render");
+        assert!(
+            !state.apply_html_render(902, 0, Ok(page.clone())),
+            "seq 0 is stale"
+        );
+        assert!(matches!(render_of(&state, 902), HtmlRender::Idle));
+        assert!(state.apply_html_render(902, 1, Ok(page)));
+        assert!(matches!(render_of(&state, 902), HtmlRender::Ready(_)));
+    }
+
+    #[test]
+    fn only_html_files_have_the_rendered_option() {
+        let mut state = State::demo_scene("empty");
+        let mut markdown = html_preview(903, "# hi", false);
+        markdown.relative_path = "notes.md".to_owned();
+        if let FilePreviewStatus::Ready(file) = &mut markdown.status {
+            file.language = "markdown".to_owned();
+        }
+        state.files.previews.push(markdown);
+        assert!(state.file_preview_html(903).is_none());
+        state.set_html_view(903, HtmlPreviewView::Rendered);
+        let preview = state.files.previews.iter().find(|p| p.id == 903).unwrap();
+        assert!(matches!(preview.html_render, HtmlRender::Idle));
     }
 }

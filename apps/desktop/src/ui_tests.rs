@@ -12106,3 +12106,44 @@ fn no_external_link_card_without_a_pending_link() {
     let rt = runtime(State::demo_scene("empty"), true);
     assert!(rt.find("external-link-confirm-card").is_none());
 }
+
+#[test]
+fn html_file_preview_switches_between_source_and_static_rendering() {
+    // The demo file-preview scene opens one preview tab; make it an HTML file.
+    let mut state = State::demo_scene("file-preview");
+    let preview = state.files.previews.first_mut().expect("demo file preview");
+    preview.relative_path = "page.html".to_owned();
+    preview.display_path = "page.html".to_owned();
+    preview.status = crate::state::FilePreviewStatus::Ready(hermes_protocol::WorkspaceFilePreview {
+        language: "html".to_owned(),
+        text: r#"<body style="margin:0"><div style="background:#ff0000;width:50px;height:30px"></div></body>"#.to_owned(),
+        byte_size: 96,
+        ..Default::default()
+    });
+    preview.html_view = Default::default();
+    preview.html_render = Default::default();
+    let mut rt = runtime(state, true);
+    assert!(
+        rt.find("file-preview-html-rendered").is_some(),
+        "the toggle is shown for html"
+    );
+    assert!(
+        rt.find("html-preview-rendered").is_none(),
+        "source is the default"
+    );
+
+    click(&mut rt, "file-preview-html-rendered");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.find("html-preview-rendered").is_some(),
+        "the rendered page replaces the source"
+    );
+    assert!(
+        rt.find("html-preview-note").is_some(),
+        "the static-preview note is shown"
+    );
+
+    click(&mut rt, "file-preview-html-source");
+    rt.frame(1.0 / 60.0);
+    assert!(rt.find("html-preview-rendered").is_none());
+}

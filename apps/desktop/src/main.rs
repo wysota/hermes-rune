@@ -14,6 +14,7 @@ mod diff;
 mod group_content;
 mod group_send;
 mod history_ghost;
+mod html_preview;
 mod keybindings;
 mod markdown;
 mod media;

@@ -22,6 +22,13 @@ reqwest.workspace = true
 ring = "0.17"
 url = { workspace = true }
 hermes-protocol = { path = "../../crates/hermes-protocol" }
+# HTML preview (HER-173): Blitz parses, styles and lays out static HTML; no JavaScript, no network.
+blitz-html = "=0.3.0-beta.8"
+blitz-dom = "=0.3.0-beta.8"
+blitz-paint = "=0.3.0-beta.8"
+blitz-traits = "=0.3.0-beta.8"
+anyrender = "=0.16.0"
+anyrender_vello_cpu = "=0.20.0"
 
 [dev-dependencies]
 futures-util.workspace = true

@@ -2604,6 +2604,24 @@ fn right_sidebar_file_preview_view(state: &State, id: u64, name: &str, p: &Palet
             move |s| s.retry_file_preview(id),
         ));
     }
+    if let Some((view, _)) = state.file_preview_html(id) {
+        use crate::state::HtmlPreviewView;
+        actions = actions
+            .child(agent_action_button(
+                "file-preview-html-source",
+                "Source",
+                view != HtmlPreviewView::Source,
+                p,
+                move |s| s.set_html_view(id, HtmlPreviewView::Source),
+            ))
+            .child(agent_action_button(
+                "file-preview-html-rendered",
+                "Rendered",
+                view != HtmlPreviewView::Rendered,
+                p,
+                move |s| s.set_html_view(id, HtmlPreviewView::Rendered),
+            ));
+    }
     actions = actions
         .child(preview_copy_button(
             "file-preview-copy-content",
@@ -2693,7 +2711,10 @@ fn right_sidebar_file_preview_view(state: &State, id: u64, name: &str, p: &Palet
                         .color(p.warning),
                     );
                 }
-                if file.text.is_empty() {
+                let html = state.file_preview_html(id);
+                if let Some((crate::state::HtmlPreviewView::Rendered, render)) = html {
+                    body = body.child(html_rendered_view(&render, p));
+                } else if file.text.is_empty() {
                     body = body.child(
                         text("File is empty.".to_owned())
                             .key("file-preview-empty")
@@ -2709,6 +2730,49 @@ fn right_sidebar_file_preview_view(state: &State, id: u64, name: &str, p: &Palet
         }
     }
     body
+}
+
+/// The static HTML rendering of a preview (HER-173). The note says what the render does not do.
+fn html_rendered_view(render: &crate::state::HtmlRender, p: &Palette) -> El {
+    use crate::state::HtmlRender;
+    let note =
+        text("Static preview: scripts do not run, and links and images are not loaded.".to_owned())
+            .key("html-preview-note")
+            .w_full()
+            .wrap()
+            .font(SMALL_REGULAR)
+            .color(p.text_faint);
+    let content = match render {
+        HtmlRender::Ready(image) => el()
+            .key("html-preview-rendered")
+            .w_full()
+            .h(480.0)
+            .radius(8.0)
+            .clip_rounded(8.0)
+            .pixels_fit(image.pixels(), SurfaceFit::Fit)
+            .role("img")
+            .label("HTML page preview"),
+        HtmlRender::Failed(error) => text(error.clone())
+            .key("html-preview-error")
+            .role("alert")
+            .w_full()
+            .wrap()
+            .font(SMALL)
+            .color(p.danger),
+        HtmlRender::Idle | HtmlRender::Rendering => text("Rendering preview…".to_owned())
+            .key("html-preview-rendering")
+            .w_full()
+            .wrap()
+            .font(SMALL)
+            .color(p.text_muted),
+    };
+    col()
+        .key("html-preview")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(note)
+        .child(content)
 }
 
 fn right_sidebar_agent_view(state: &State, p: &Palette) -> El {
