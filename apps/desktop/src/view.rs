@@ -24292,6 +24292,12 @@ fn terminal_status_label(tab: &crate::terminal_tabs::Tab) -> String {
     }
 }
 
+/// Height of the terminal screen: the visible rows plus the screen's vertical padding. Scrollback
+/// scrolls inside this box.
+fn terminal_screen_height() -> f32 {
+    crate::terminal_panel::OPEN_ROWS as f32 * 17.0 + 12.0
+}
+
 /// Foreground colour for a run. Background colours are not drawn in this version.
 fn terminal_run_paint(
     attr: &crate::terminal_emulator::Attr,
@@ -24332,6 +24338,8 @@ fn right_sidebar_terminal_view(state: &State, id: u64, p: &Palette) -> El {
         .px(8.0)
         .py(6.0)
         .fill(p.panel)
+        .h(terminal_screen_height())
+        .scroll(ScrollSpec { stick_bottom: true })
         .focusable(true)
         .label("Terminal screen")
         .on_key(
@@ -24354,7 +24362,7 @@ fn right_sidebar_terminal_view(state: &State, id: u64, p: &Palette) -> El {
         // stopped tab shows its last screen without a caret.
         let live = matches!(tab.phase(), TabPhase::Open);
         let cursor = (live && emulator.modes().cursor_visible).then(|| emulator.cursor());
-        for (y, runs) in crate::terminal_panel::screen_runs(emulator, cursor)
+        for (y, runs) in crate::terminal_panel::view_rows(emulator, cursor)
             .into_iter()
             .enumerate()
         {

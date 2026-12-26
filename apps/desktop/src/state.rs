@@ -5787,6 +5787,7 @@ impl State {
             } else if let Some(client) = self.connections.client(&self.profile) {
                 // The target profile already owns a live connection. Switch to it and bump the
                 // generation so notices still bridged from the previous profile are ignored.
+                self.terminal_connection_removed(&key);
                 self.connections.remove(&key);
                 self.connections.set_auto_reconnect(&self.profile, false);
                 self.connect_gen += 1;
@@ -7899,6 +7900,12 @@ impl State {
             Some(bytes) => self.terminal.input(id, bytes, handle.as_ref()),
             None => false,
         }
+    }
+
+    /// A connection left the registry: its terminal tabs stop and detach (HER-309).
+    fn terminal_connection_removed(&mut self, key: &str) {
+        let handle = self.handle.clone();
+        self.terminal.connection_removed(key, handle.as_ref());
     }
 
     /// The user asked for a new socket after a stop that needs them (reattach or retry).
@@ -19864,6 +19871,7 @@ impl State {
             .or_else(|| self.connections.endpoint_for(&self.profile));
         self.invalidate_active_group_capabilities();
         if let Some(key) = self.connection_key.take() {
+            self.terminal_connection_removed(&key);
             self.connections.remove(&key);
         }
         self.client = None;

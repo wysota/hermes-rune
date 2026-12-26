@@ -13080,3 +13080,35 @@ fn terminal_screen_and_status_have_accessible_labels() {
         "the screen is announced as a terminal"
     );
 }
+
+#[test]
+fn terminal_scrollback_is_in_the_scrollable_screen_above_the_live_rows() {
+    let mut state = State::demo_scene("terminal-open");
+    let id = terminal_tab_id(&state);
+    let generation = state.terminal.tab(id).expect("tab").generation();
+    let output: String = (0..40).map(|n| format!("history {n}\r\n")).collect();
+    state.terminal.event(
+        id,
+        generation,
+        hermes_protocol::TerminalEvent::Output(hermes_protocol::TerminalBytes::new(
+            output.into_bytes(),
+        )),
+        None,
+    );
+    let history = state
+        .terminal
+        .emulator(id)
+        .expect("emulator")
+        .scrollback()
+        .len();
+    assert!(history >= 16, "lines scrolled off: {history}");
+    let rt = runtime(state, true);
+    let oldest = format!("terminal-row-{id}-0");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|element| element.key.as_deref() == Some(oldest.as_str())),
+        "the oldest drawn row is in the screen's scroll content"
+    );
+    assert!(rt.find(&format!("terminal-screen-{id}")).is_some());
+}

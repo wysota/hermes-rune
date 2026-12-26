@@ -17,7 +17,7 @@ use hermes_protocol::{
 use rune::{AppHandle, Key, KeyEvent, Tx};
 
 use crate::state::State;
-use crate::terminal_emulator::{Attr, Color as TermColor, Emulator};
+use crate::terminal_emulator::{Attr, Cell, Color as TermColor, Emulator};
 use crate::terminal_tabs::{Tab, TabEffect, TabError, TerminalBinding, TerminalTabs};
 
 /// Size used when a terminal opens. Resizing from the view is not wired yet.
@@ -225,7 +225,6 @@ impl TerminalPanel {
 
     /// The connection `key` was removed: its tabs stop and detach. Other tabs are untouched.
     /// Not called yet: the app has no connection-removal hook (see HER-304 notes).
-    #[allow(dead_code)]
     pub fn connection_removed(&mut self, key: &str, handle: Option<&AppHandle<State>>) {
         let effects = self.tabs.connection_removed(key);
         self.apply(effects, handle);
@@ -660,6 +659,10 @@ pub struct Run {
     pub attr: Attr,
 }
 
+/// Most scrollback rows drawn above the screen. The emulator keeps more, but laying out every
+/// row each frame would cost too much; the oldest drawn rows are the ones left out.
+pub const SCROLLBACK_RENDER_ROWS: usize = 500;
+
 /// Rows of styled runs for the visible screen. When `cursor` is given, that cell is drawn
 /// reversed so the caret is visible.
 pub fn screen_runs(emulator: &Emulator, cursor: Option<(usize, usize)>) -> Vec<Vec<Run>> {
@@ -672,23 +675,40 @@ pub fn screen_runs(emulator: &Emulator, cursor: Option<(usize, usize)>) -> Vec<V
             let cursor_x = cursor
                 .filter(|(_, cy)| *cy == y)
                 .map(|(cx, _)| cx.min(row.len().saturating_sub(1)));
-            let mut runs: Vec<Run> = Vec::new();
-            for (x, cell) in row.iter().enumerate() {
-                let mut attr = cell.attr;
-                if cursor_x == Some(x) {
-                    attr.reverse = !attr.reverse;
-                }
-                match runs.last_mut() {
-                    Some(run) if run.attr == attr => run.text.push(cell.ch),
-                    _ => runs.push(Run {
-                        text: cell.ch.to_string(),
-                        attr,
-                    }),
-                }
-            }
-            runs
+            row_runs(row, cursor_x)
         })
         .collect()
+}
+
+/// Rows for the whole scrollable view: the most recent scrollback rows, then the live screen.
+pub fn view_rows(emulator: &Emulator, cursor: Option<(usize, usize)>) -> Vec<Vec<Run>> {
+    let history = emulator.scrollback();
+    let skip = history.len().saturating_sub(SCROLLBACK_RENDER_ROWS);
+    let mut rows: Vec<Vec<Run>> = history
+        .iter()
+        .skip(skip)
+        .map(|row| row_runs(row, None))
+        .collect();
+    rows.extend(screen_runs(emulator, cursor));
+    rows
+}
+
+fn row_runs(row: &[Cell], cursor_x: Option<usize>) -> Vec<Run> {
+    let mut runs: Vec<Run> = Vec::new();
+    for (x, cell) in row.iter().enumerate() {
+        let mut attr = cell.attr;
+        if cursor_x == Some(x) {
+            attr.reverse = !attr.reverse;
+        }
+        match runs.last_mut() {
+            Some(run) if run.attr == attr => run.text.push(cell.ch),
+            _ => runs.push(Run {
+                text: cell.ch.to_string(),
+                attr,
+            }),
+        }
+    }
+    runs
 }
 
 #[cfg(test)]
@@ -1065,5 +1085,46 @@ mod tests {
             panel.tab(id).unwrap().phase(),
             TabPhase::Failed(_)
         ));
+    }
+
+    #[test]
+    fn view_rows_put_recent_scrollback_above_the_screen() {
+        let mut emulator = Emulator::new(10, 3);
+        let text: String = (0..6).map(|n| format!("l{n}\r\n")).collect();
+        emulator.feed(text.as_bytes());
+        let rows = view_rows(&emulator, None);
+        let history = emulator.scrollback().len();
+        assert!(history > 0, "lines scrolled off the screen");
+        assert_eq!(rows.len(), history + 3);
+        let first: String = rows[0].iter().map(|run| run.text.as_str()).collect();
+        assert_eq!(first.trim_end(), "l0");
+    }
+
+    #[test]
+    fn view_rows_cap_the_drawn_scrollback() {
+        let mut emulator = Emulator::new(10, 3);
+        let text: String = (0..700).map(|n| format!("n{n}\r\n")).collect();
+        emulator.feed(text.as_bytes());
+        assert!(emulator.scrollback().len() > SCROLLBACK_RENDER_ROWS);
+        assert_eq!(view_rows(&emulator, None).len(), SCROLLBACK_RENDER_ROWS + 3);
+    }
+
+    #[test]
+    fn the_terminal_id_never_shows_in_debug_output() {
+        let mut panel = TerminalPanel::default();
+        let (id, generation) = started_tab(&mut panel);
+        panel.event(id, generation, TerminalEvent::Meta(
+            serde_json::from_str::<TerminalMeta>(r#"{"terminalId":"secret-7","reconnected":false,"truncated":false,"retentionSeconds":60}"#)
+                .expect("meta"),
+        ), None);
+        let debug = format!("{:?}", panel.tab(id));
+        assert!(!debug.contains("secret-7"), "{debug}");
+    }
+
+    #[test]
+    fn preferences_hold_no_terminal_state() {
+        let json = serde_json::to_string(&crate::preferences::Preferences::default())
+            .expect("preferences serialize");
+        assert!(!json.contains("terminal"), "{json}");
     }
 }
