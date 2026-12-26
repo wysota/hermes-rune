@@ -29,6 +29,7 @@ GitHub and shown inside the app are extracted from the matching version section.
   validation/base64/magic/name/limit helpers and `groups_attachments` tests, state mock-gateway
   upload-retry/send/download-preview-cancel tests, headless composer/history/download-dialog
   tests and demo `group-room` attachment chips/preview cover the flow.
+- The protocol resolves the gateway host terminal target (`WS /api/host-terminal`) and mints a one-use `host-terminal` ticket for remote and signed-in gateways. Local attach and gateways without the path report an explicit unsupported state; there is no local shell fallback. Tickets travel only in the WebSocket subprotocol.
 - An archived session's preview that fails (404, network error) shows a message and leaves the active session alone. A preview whose session leaves the archive is closed, so no hidden or empty panel stays behind.
 - The project selector shows a loading row while the project tree loads, and a short error message with Retry when it fails. An older gateway without `projects.tree` keeps the selector hidden, as before.
 - Settings → Operations → Starmap has a dedicated panel from `starmap.get`: a summary, categories with counts, node and memory-card rows, and a read-only detail pane. Lists are capped with an explicit truncation note; empty, stale-selection, loading and error states are explicit, and raw JSON is no longer shown for this module.

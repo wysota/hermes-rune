@@ -38,6 +38,9 @@ pub enum ProtocolError {
     },
     #[error("invalid gateway frame: {0}")]
     InvalidFrame(String),
+    /// Host terminal (`WS /api/host-terminal`) target or ticket could not be resolved.
+    #[error("{0}")]
+    HostTerminal(crate::host_terminal::HostTerminalError),
 }
 
 impl ProtocolError {

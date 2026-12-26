@@ -1529,6 +1529,7 @@ fn safe_error(error: &ProtocolError) -> String {
         ProtocolError::Rejected(_) => "gateway rejected the connection".to_owned(),
         ProtocolError::Rpc { code, .. } => format!("gateway error {code}"),
         ProtocolError::InvalidFrame(_) => "invalid gateway response".to_owned(),
+        ProtocolError::HostTerminal(_) => "host terminal unavailable".to_owned(),
         ProtocolError::ConfirmationRequired { .. } => {
             "connection response requires confirmation".to_owned()
         }

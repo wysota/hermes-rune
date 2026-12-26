@@ -13,6 +13,7 @@ pub mod cloud_auth;
 pub mod error;
 pub mod groups;
 pub mod hermes_config;
+pub mod host_terminal;
 pub mod markers;
 pub mod model;
 mod notice;
@@ -105,6 +106,10 @@ pub use groups::{
 pub use hermes_config::{
     HermesLaunchTarget, RegistryImport, RegistryImportedConnection, default_registry_path,
     load_hermes_launch_target, load_launch_target_from, load_registry_connections,
+};
+pub use host_terminal::{
+    HOST_TERMINAL_PATH, HOST_TERMINAL_SOCKET, HostTerminalDial, HostTerminalError,
+    HostTerminalOptions, host_terminal_dial, host_terminal_ws_url,
 };
 pub use model::{
     AdmissionRef, AdmissionStatus, ApprovalJob, ApprovalRequest, AttachInfo, AttachedImageResult,

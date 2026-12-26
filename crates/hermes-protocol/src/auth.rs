@@ -786,6 +786,26 @@ impl RemoteSession {
         Err(auth_expired())
     }
 
+    /// One-use `host-terminal` ticket from `POST /api/webapp/socket-ticket?socket=host-terminal`,
+    /// with the same single in-memory re-sign-in as other calls. Blocking.
+    pub(crate) fn host_terminal_ticket(&self) -> Result<String, ProtocolError> {
+        self.prepare_auth()?;
+        for attempt in 0..2 {
+            let (client, rejected_access_token) = self.current_client_and_access_token();
+            match request_host_terminal_ticket(&client, &self.base_url, None) {
+                Ok(ticket) => return Ok(ticket),
+                Err(HttpFailure::Auth) if attempt == 0 && self.can_retry_auth() => {
+                    self.reauthenticate(rejected_access_token.as_deref())?;
+                }
+                Err(HttpFailure::Auth) => {
+                    return Err(crate::host_terminal::HostTerminalError::SignIn.into());
+                }
+                Err(HttpFailure::Other(error)) => return Err(error),
+            }
+        }
+        Err(crate::host_terminal::HostTerminalError::SignIn.into())
+    }
+
     fn target_from_ticket(&self, ticket: &str) -> Result<GatewayTarget, ProtocolError> {
         let mut ws_url = Url::parse(&format!("{}/api/ws", self.base_url)).map_err(|error| {
             ProtocolError::Config(format!(
@@ -871,6 +891,74 @@ fn request_ticket(
         )));
     }
     Ok(ticket.to_owned())
+}
+
+/// Host-terminal ticket request. Maps every refusal to a stable `HostTerminalError`; the response
+/// body is never kept, so an error cannot echo a secret. A remote token is sent only as the
+/// `X-Hermes-Session-Token` header.
+fn request_host_terminal_ticket(
+    client: &reqwest::blocking::Client,
+    base_url: &str,
+    session_token: Option<&str>,
+) -> Result<String, HttpFailure> {
+    use crate::host_terminal::{HOST_TERMINAL_SOCKET, HostTerminalError};
+
+    let url = format!("{base_url}/api/webapp/socket-ticket?socket={HOST_TERMINAL_SOCKET}");
+    let mut request = client
+        .post(&url)
+        .header(reqwest::header::ACCEPT, "application/json");
+    if let Some(token) = session_token {
+        request = request.header("X-Hermes-Session-Token", token);
+    }
+    let response = request
+        .send()
+        .map_err(|_| HttpFailure::Other(HostTerminalError::Transport.into()))?;
+    let status = response.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        return Err(match code {
+            // No such socket ticket path: an older gateway or a surface without host-terminal.
+            404 | 405 => HttpFailure::Other(HostTerminalError::Unsupported.into()),
+            300..=399 | 401 | 403 => HttpFailure::Auth,
+            408 | 429 | 500..=599 => HttpFailure::Other(HostTerminalError::Retryable.into()),
+            _ => HttpFailure::Other(HostTerminalError::Refused(code).into()),
+        });
+    }
+    let body: TicketBody = response
+        .json()
+        .map_err(|_| HttpFailure::Other(HostTerminalError::Protocol.into()))?;
+    let ticket = body.ticket.trim();
+    if ticket.is_empty() {
+        return Err(HttpFailure::Other(HostTerminalError::Protocol.into()));
+    }
+    Ok(ticket.to_owned())
+}
+
+/// Mints a host-terminal ticket for a remote gateway with an optional session token. Blocking.
+pub(crate) fn mint_remote_host_terminal_ticket(
+    url: &str,
+    token: Option<&str>,
+    headers: BTreeMap<String, String>,
+) -> Result<String, ProtocolError> {
+    let (_parsed, base_url, _display_host) = http_base(url)?;
+    let client = http_client_with_jar_auth_headers(
+        None,
+        None,
+        if headers.is_empty() {
+            None
+        } else {
+            Some(&headers)
+        },
+    )?;
+    request_host_terminal_ticket(
+        &client,
+        &base_url,
+        token.map(str::trim).filter(|value| !value.is_empty()),
+    )
+    .map_err(|failure| match failure {
+        HttpFailure::Auth => crate::host_terminal::HostTerminalError::SignIn.into(),
+        HttpFailure::Other(error) => error,
+    })
 }
 
 /// Normalise an HTTP(S) or WS(S) remote URL into the HTTP(S) base used for auth calls: no query,
