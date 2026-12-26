@@ -1724,6 +1724,112 @@ pub fn parse_operations_capabilities(data: &Value) -> OperationsCapabilities {
     out
 }
 
+/// One endpoint row in the Operations → Webhooks panel.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationsWebhookEndpoint {
+    pub name: String,
+    /// `inbound`, `outbound`, or empty when the gateway did not say.
+    pub direction: String,
+    /// `None` when the gateway reports no recognizable enabled/active state.
+    pub enabled: Option<bool>,
+    pub events: Option<u64>,
+    pub last_delivery: Option<String>,
+}
+
+const WEBHOOK_ENDPOINT_LIMIT: usize = 64;
+
+fn webhook_direction(item: &Value) -> String {
+    // Exact words only: `mode: "single"` must not read as inbound, and a route's `deliver` target
+    // is where an inbound webhook sends its reply, so it does not make the endpoint outbound.
+    let text = messaging_text(item, &["direction", "kind", "type"]).unwrap_or_default();
+    let tokens: Vec<String> = text
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|token| !token.is_empty())
+        .map(str::to_owned)
+        .collect();
+    let has = |words: &[&str]| tokens.iter().any(|token| words.contains(&token.as_str()));
+    if has(&["out", "outbound", "outgoing", "deliver"]) {
+        "outbound".to_owned()
+    } else if has(&["in", "inbound", "incoming", "receive"]) {
+        "inbound".to_owned()
+    } else {
+        String::new()
+    }
+}
+
+fn webhook_enabled(item: &Value) -> Option<bool> {
+    for key in ["enabled", "active", "connected"] {
+        if let Some(flag) = item.get(key).and_then(Value::as_bool) {
+            return Some(flag);
+        }
+    }
+    let status = messaging_text(item, &["status", "state"])?.to_ascii_lowercase();
+    let has = |word: &str| {
+        status
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|t| t == word)
+    };
+    if has("disabled") || has("paused") || has("error") || has("failed") {
+        Some(false)
+    } else if has("enabled") || has("active") || has("ok") || has("ready") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+/// Parse a webhook endpoint list tolerantly. Accepts a top-level array, or an array or name-keyed
+/// map under `webhooks`, `endpoints`, `subscriptions` or `routes`. Secret fields are never read.
+pub fn parse_operations_webhooks(data: &Value) -> Vec<OperationsWebhookEndpoint> {
+    let source = ["webhooks", "endpoints", "subscriptions", "routes"]
+        .iter()
+        .find_map(|key| data.get(*key))
+        .unwrap_or(data);
+    let mut rows: Vec<OperationsWebhookEndpoint> = Vec::new();
+    let mut push = |name: Option<String>, item: &Value| {
+        let Some(name) = name else {
+            return;
+        };
+        if rows.len() < WEBHOOK_ENDPOINT_LIMIT {
+            rows.push(OperationsWebhookEndpoint {
+                name,
+                direction: webhook_direction(item),
+                enabled: webhook_enabled(item),
+                events: messaging_count(item, &["events", "event_count", "event_types"]),
+                last_delivery: messaging_text(
+                    item,
+                    &[
+                        "last_delivery",
+                        "last_delivery_at",
+                        "last_event_at",
+                        "last_seen_at",
+                    ],
+                ),
+            });
+        }
+    };
+    match source {
+        Value::Array(items) => {
+            for item in items {
+                let name = messaging_text(item, &["name", "route", "id", "path"]);
+                push(name, item);
+            }
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                if item.is_object() {
+                    let name = messaging_text(item, &["name", "route", "id", "path"])
+                        .or_else(|| Some(clip(key, 120)));
+                    push(name, item);
+                }
+            }
+        }
+        _ => {}
+    }
+    rows
+}
+
 fn messaging_text(value: &Value, keys: &[&str]) -> Option<String> {
     for key in keys {
         if let Some(found) = value.get(*key).and_then(log_scalar_text) {
@@ -5178,6 +5284,14 @@ impl State {
         self.operations_data
             .as_ref()
             .map(parse_operations_capabilities)
+            .unwrap_or_default()
+    }
+
+    /// Endpoint rows for the Operations → Webhooks panel.
+    pub fn operations_webhook_endpoints(&self) -> Vec<OperationsWebhookEndpoint> {
+        self.operations_data
+            .as_ref()
+            .map(parse_operations_webhooks)
             .unwrap_or_default()
     }
 
@@ -40604,5 +40718,61 @@ mod operations_capabilities_tests {
         let caps = state.operations_capabilities();
         assert_eq!(caps.version.as_deref(), Some("1.0"));
         assert_eq!(caps.features.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod operations_webhooks_tests {
+    use super::*;
+
+    #[test]
+    fn webhooks_parse_list_and_map_shapes_without_reading_secrets() {
+        let list = parse_operations_webhooks(&json!({"webhooks": [
+            {"name": "github-push", "direction": "inbound", "enabled": true,
+             "events": ["push", "ping"], "last_delivery": "2026-12-26 09:00", "secret": "whsec-leak-1"},
+            {"route": "notify", "kind": "deliver", "status": "disabled", "event_count": "3"},
+            {"route": "reply-target", "direction": "inbound", "deliver": "slack", "mode": "single"},
+            {"status": "ok"}
+        ]}));
+        assert_eq!(list.len(), 3, "rows without any name are skipped");
+        assert_eq!(list[2].name, "reply-target");
+        assert_eq!(
+            list[2].direction, "inbound",
+            "a deliver target does not make it outbound"
+        );
+        assert_eq!(list[0].name, "github-push");
+        assert_eq!(list[0].direction, "inbound");
+        assert_eq!(list[0].enabled, Some(true));
+        assert_eq!(list[0].events, Some(2));
+        assert_eq!(list[0].last_delivery.as_deref(), Some("2026-12-26 09:00"));
+        assert_eq!(list[1].name, "notify");
+        assert_eq!(list[1].direction, "outbound");
+        assert_eq!(list[1].enabled, Some(false));
+        assert_eq!(list[1].events, Some(3));
+        assert!(!format!("{list:?}").contains("whsec-leak-1"));
+
+        let map = parse_operations_webhooks(&json!({"endpoints": {
+            "alerts": {"direction": "outbound", "status": "active"},
+            "broken": 7
+        }}));
+        assert_eq!(map.len(), 1);
+        assert_eq!(map[0].name, "alerts");
+        assert_eq!(map[0].enabled, Some(true));
+
+        let bare = parse_operations_webhooks(&json!([{"name": "plain"}]));
+        assert_eq!(bare[0].direction, "");
+        assert_eq!(bare[0].enabled, None);
+        assert!(parse_operations_webhooks(&json!(null)).is_empty());
+    }
+
+    #[test]
+    fn webhook_endpoints_are_capped() {
+        let many: Vec<Value> = (0..100)
+            .map(|index| json!({"name": format!("hook-{index}")}))
+            .collect();
+        assert_eq!(
+            parse_operations_webhooks(&json!(many)).len(),
+            WEBHOOK_ENDPOINT_LIMIT
+        );
     }
 }

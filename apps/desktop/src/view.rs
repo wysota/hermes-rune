@@ -16988,6 +16988,84 @@ fn log_level_color(level: &str, p: &Palette) -> Color {
     }
 }
 
+/// Webhook endpoints as rows: name, direction, enabled state, event count and last delivery.
+/// Secret fields never reach this panel, and the raw JSON below stays as the fallback.
+fn operations_webhooks_panel(state: &State, p: &Palette) -> El {
+    let endpoints = state.operations_webhook_endpoints();
+    let mut panel = col()
+        .key("webhooks-panel")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .px(12.0)
+        .py(10.0)
+        .radius(10.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .child(
+            text(format!("Webhooks · {} endpoint(s)", endpoints.len()))
+                .key("webhooks-summary")
+                .font(SMALL_STRONG)
+                .color(p.text),
+        );
+    if endpoints.is_empty() {
+        return panel.child(
+            text("No webhook endpoints reported by this gateway.")
+                .key("webhooks-empty")
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+    }
+    for (index, endpoint) in endpoints.iter().enumerate() {
+        let direction = match endpoint.direction.as_str() {
+            "" => "direction not reported",
+            other => other,
+        };
+        let (status, color) = match endpoint.enabled {
+            Some(true) => ("enabled", p.success),
+            Some(false) => ("disabled", p.text_faint),
+            None => ("status not reported", p.text_faint),
+        };
+        let mut detail = vec![direction.to_owned()];
+        if let Some(events) = endpoint.events {
+            detail.push(format!("{events} event(s)"));
+        }
+        if let Some(last) = &endpoint.last_delivery {
+            detail.push(format!("last {last}"));
+        }
+        panel = panel.child(
+            col()
+                .key(format!("webhook-endpoint-{index}"))
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .gap(8.0)
+                        .child(
+                            text(endpoint.name.clone())
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .truncate()
+                                .font(SMALL_STRONG)
+                                .color(p.text),
+                        )
+                        .child(text(status).font(SMALL).color(color)),
+                )
+                .child(
+                    text(detail.join(" · "))
+                        .w_full()
+                        .truncate()
+                        .font(SMALL)
+                        .color(p.text_faint),
+                ),
+        );
+    }
+    panel
+}
+
 /// Structured `runtime.describe` view: version, protocol and status, then the feature matrix with
 /// supported / unsupported / unreported marks. Values are shown only for those fields.
 fn operations_capabilities_panel(state: &State, p: &Palette) -> El {
@@ -19560,6 +19638,9 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 }
                 if state.operations_module == hermes_protocol::OperationalModule::Capabilities {
                     body = body.child(operations_capabilities_panel(state, p));
+                }
+                if state.operations_module == hermes_protocol::OperationalModule::Webhooks {
+                    body = body.child(operations_webhooks_panel(state, p));
                 }
                 let rendered =
                     serde_json::to_string_pretty(data).unwrap_or_else(|_| data.to_string());

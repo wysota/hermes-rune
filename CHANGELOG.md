@@ -11,6 +11,9 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Operations → Webhooks shows the endpoints from `webhooks.list` as rows: name, inbound or outbound
+  direction, enabled state, event count and last delivery. Secret fields are never read. Gateways that
+  report no endpoints or no webhook list get an explicit empty state; the raw JSON stays below.
 - Operations → Capabilities shows `runtime.describe` as a structured panel: version, protocol, status
   and gateway, then the feature matrix marked supported, unsupported or not reported. Only those fields
   and feature flags are shown; other payload values stay hidden. The raw JSON stays below as before.

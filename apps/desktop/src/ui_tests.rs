@@ -9901,3 +9901,26 @@ fn operations_capabilities_panel_renders_fields_features_and_empty_state() {
     let rt = runtime(state, true);
     assert!(rt.find("capabilities-features-empty").is_some());
 }
+
+#[test]
+fn operations_webhooks_panel_renders_endpoints_and_empty_state() {
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.set_settings_section(crate::state::SettingsSection::Operations);
+    state.select_operations_module(hermes_protocol::OperationalModule::Webhooks);
+    state.operations_data = Some(serde_json::json!({"webhooks": [
+        {"name": "github-push", "direction": "inbound", "enabled": true}
+    ]}));
+    let rt = runtime(state, true);
+    assert!(rt.find("webhooks-panel").is_some());
+    assert!(rt.find("webhook-endpoint-0").is_some());
+    assert!(rt.find("webhooks-empty").is_none());
+
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.set_settings_section(crate::state::SettingsSection::Operations);
+    state.select_operations_module(hermes_protocol::OperationalModule::Webhooks);
+    state.operations_data = Some(serde_json::json!({"webhooks": []}));
+    let rt = runtime(state, true);
+    assert!(rt.find("webhooks-empty").is_some());
+}
