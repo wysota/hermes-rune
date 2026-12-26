@@ -2288,6 +2288,29 @@ mod tests {
             offset = span.end;
         }
     }
+    /// Decision for HER-243: a `@file:` / `@folder:` chip shows its value without a leading `./`, and
+    /// the mention keeps the value the agent sent. `@url:` is a link that shows the URL as sent.
+    #[test]
+    fn reference_chips_keep_the_sent_value_in_the_mention_id() {
+        let file = parse_inline("open @file:secret.txt now");
+        let mention = file.mentions.first().expect("file mention");
+        assert_eq!(
+            (mention.kind.as_str(), mention.id.as_str()),
+            ("file", "secret.txt")
+        );
+        assert_eq!(mention.label, "secret.txt");
+        assert_eq!(file.text, "open secret.txt now");
+
+        let dotted = parse_inline("@file:./src/lib.rs");
+        assert_eq!(dotted.mentions[0].id, "./src/lib.rs");
+        assert_eq!(dotted.mentions[0].label, "src/lib.rs");
+
+        // `@url:` is a link, not a mention, and its visible text is the full URL.
+        let url = parse_inline("@url:https://example.test/a?b=1");
+        assert_eq!(url.links[0].target, "https://example.test/a?b=1");
+        assert_eq!(url.text, "https://example.test/a?b=1");
+    }
+
     #[test]
     fn references_canonical_directives_and_skills_become_mentions() {
         let inline = parse_inline(
