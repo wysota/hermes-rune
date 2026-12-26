@@ -8466,6 +8466,14 @@ fn keycaps_show_shortcut_hints_in_composer_palette_and_settings() {
         "{:?}",
         shortcut.label
     );
+    let scroll = rect_of(&rt, "palette-results-scroll");
+    let shortcut_right = shortcut.rect[0] + shortcut.rect[2];
+    assert!(
+        shortcut_right <= scroll[0] + scroll[2] - 14.0,
+        "palette shortcut must keep a right margin from the scrollbar: shortcut={:?} scroll={:?}",
+        shortcut.rect,
+        scroll
+    );
     let footer = rt
         .elements()
         .into_iter()

@@ -1811,8 +1811,13 @@ fn command_palette_overlay(state: &State, p: &Palette) -> El {
                 })
                 .scroll_edge_fade(12.0)
                 .padding(2.0)
+                .pr(14.0)
                 .child(list)
-                .scroll_bar_styled(avatar_scroll_bar(p)),
+                .scroll_bar_styled(
+                    avatar_scroll_bar(p)
+                        .track(Color::TRANSPARENT)
+                        .track_hover(Color::TRANSPARENT),
+                ),
         )
         .child(
             row()
