@@ -28681,6 +28681,12 @@ impl State {
             state.draft = TextEdit::new("Explain the approval bridge");
             state.settings_open = true;
         }
+        if name == "operations-starmap" {
+            // Settings → Operations with the Starmap module selected; the demo fixture fills it.
+            state.settings_open = true;
+            state.set_settings_section(SettingsSection::Operations);
+            state.select_operations_module(OperationalModule::Starmap);
+        }
         if name == "session-menu" {
             state.selected = Some("demo-rust".to_owned());
             state.title = "Session menu demo".to_owned();

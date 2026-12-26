@@ -12556,3 +12556,16 @@ fn operations_starmap_demo_fixture_is_redacted_and_renders_without_a_gateway() {
         "fixture secrets never reach the screen"
     );
 }
+
+#[test]
+fn operations_starmap_scene_opens_settings_operations_on_the_starmap_module() {
+    let rt = runtime(State::demo_scene("operations-starmap"), true);
+    assert!(
+        rt.find("starmap-panel").is_some(),
+        "the scene shows the Starmap panel"
+    );
+    assert!(
+        rt.find("operations-content").is_none(),
+        "no raw JSON for the Starmap module"
+    );
+}

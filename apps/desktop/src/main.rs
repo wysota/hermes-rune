@@ -343,6 +343,9 @@ fn main() {
             ("model-options", |s| *s = State::demo_scene("model-options")),
             ("settings", |s| *s = State::demo_scene("settings")),
             ("session-menu", |s| *s = State::demo_scene("session-menu")),
+            ("operations-starmap", |s| {
+                *s = State::demo_scene("operations-starmap")
+            }),
             ("profiles", |s| *s = State::demo_scene("profiles")),
             ("agents", |s| *s = State::demo_scene("agents")),
             ("agent-instructions", |s| {
