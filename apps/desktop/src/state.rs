@@ -18929,20 +18929,30 @@ impl State {
         let _ = rune::task::spawn("hermes session pin", move || {
             let result = route.profile_rest(profile_home.as_deref(), "PATCH", &path, Some(&body));
             handle.update(move |s, tx| {
-                // Clear before the staleness check, so a reconnect cannot leave the id stuck.
-                s.pin_pushes_pending.remove(&id);
-                if s.connect_gen != generation || s.profile != profile {
-                    return;
-                }
-                if let Err(error) = result {
-                    s.error = Some(format!(
-                        "Pin kept on this device; the gateway did not save it: {}",
-                        friendly_error(&error)
-                    ));
-                }
+                s.apply_pin_push_result(&id, &profile, generation, result.err());
                 tx.instant();
             });
         });
+    }
+
+    /// Settles a pin push that came back from the gateway. The local pin is never changed here: a
+    /// refused or failed push only leaves a banner that says the pin is kept on this device. Results
+    /// from an older connection or profile are dropped.
+    fn apply_pin_push_result(
+        &mut self,
+        id: &str,
+        profile: &str,
+        generation: u64,
+        failure: Option<ProtocolError>,
+    ) {
+        // Clear before the staleness check, so a reconnect cannot leave the id stuck.
+        self.pin_pushes_pending.remove(id);
+        if self.connect_gen != generation || self.profile != profile {
+            return;
+        }
+        if let Some(error) = failure {
+            self.error = Some(pin_push_failure_message(&error));
+        }
     }
 
     /// Adopt pins the gateway already reports on `rows` for the active profile. Pins found this way
@@ -27234,6 +27244,14 @@ fn is_unsupported_message_branch(error: &ProtocolError) -> bool {
         }
         _ => false,
     }
+}
+
+/// Banner text for a pin the gateway did not save (HER-246).
+fn pin_push_failure_message(error: &ProtocolError) -> String {
+    format!(
+        "Pin kept on this device; the gateway did not save it: {}",
+        friendly_error(error)
+    )
 }
 
 pub(crate) fn friendly_error(error: &ProtocolError) -> String {
@@ -43603,6 +43621,66 @@ mod at_source_tests {
                 .is_some_and(|error| error.contains("@git:12"))
         );
         assert!(!state.busy, "a refused prompt must not start a turn");
+    }
+}
+
+#[cfg(test)]
+#[cfg(test)]
+mod session_pin_failure_tests {
+    use super::*;
+
+    #[test]
+    fn refused_or_failed_pin_push_keeps_the_local_pin_and_explains_why() {
+        let mut state = State::demo_scene("empty");
+        let profile = state.profile.clone();
+        let generation = state.connect_gen;
+        state
+            .pinned_sessions
+            .insert(profile.clone(), vec!["s-1".to_owned()]);
+        state.pin_pushes_pending.insert("s-1".to_owned());
+
+        let refused = ProtocolError::Rejected("HTTP 404 from the gateway".to_owned());
+        state.apply_pin_push_result("s-1", &profile, generation, Some(refused.clone()));
+        assert!(
+            !state.pin_pushes_pending.contains("s-1"),
+            "pending is cleared"
+        );
+        assert!(state.is_session_pinned("s-1"), "the local pin stays");
+        let banner = state.error.clone().expect("banner");
+        assert!(banner.starts_with("Pin kept on this device"), "{banner}");
+        assert!(banner.contains(&friendly_error(&refused)), "{banner}");
+
+        state.error = None;
+        let network = ProtocolError::Transport("connection refused".to_owned());
+        state.apply_pin_push_result("s-1", &profile, generation, Some(network.clone()));
+        assert!(state.is_session_pinned("s-1"));
+        assert!(
+            state
+                .error
+                .as_deref()
+                .is_some_and(|banner| banner.contains(&friendly_error(&network))),
+            "network failures explain themselves too"
+        );
+    }
+
+    #[test]
+    fn a_successful_or_stale_pin_push_leaves_the_banner_alone() {
+        let mut state = State::demo_scene("empty");
+        let profile = state.profile.clone();
+        let generation = state.connect_gen;
+        state
+            .pinned_sessions
+            .insert(profile.clone(), vec!["s-2".to_owned()]);
+        state.apply_pin_push_result("s-2", &profile, generation, None);
+        assert!(state.error.is_none());
+
+        let stale = ProtocolError::Transport("late reply".to_owned());
+        state.apply_pin_push_result("s-2", &profile, generation.wrapping_add(1), Some(stale));
+        assert!(
+            state.error.is_none(),
+            "a result from an older connection is dropped"
+        );
+        assert!(state.is_session_pinned("s-2"));
     }
 }
 
