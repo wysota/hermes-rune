@@ -22,6 +22,9 @@ GitHub and shown inside the app are extracted from the matching version section.
   and `@git:N` (last N commits with patches). A `@git:` count outside 1 to 10 is refused before
   sending, and the draft is kept. Other `@` sources are not added: the gateway contract has no
   clipboard or artifact reference.
+- Pinning a session also sets its pin on the gateway (`PATCH /api/sessions/{id}`). Pins the gateway
+  already reports are adopted on the next list refresh, so pins from another device show up. If the
+  gateway refuses the change, the local pin stays and the sidebar shows why.
 ### Fixed
 
 - Agent configuration sidebar now scrolls the active section tab (including Skills, Toolsets and

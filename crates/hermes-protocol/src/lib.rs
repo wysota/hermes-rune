@@ -22,6 +22,7 @@ pub mod registry;
 pub mod requests;
 pub mod server_requests;
 pub mod session_archive;
+pub mod session_pin;
 pub mod timeline;
 pub mod workspace_files;
 
@@ -171,6 +172,7 @@ pub use session_archive::{
     RestoreSnapshot, archived_session_list_path, parse_restore_snapshot,
     restore_session_patch_body, restore_session_patch_path, restore_session_snapshot_path,
 };
+pub use session_pin::{session_pin_patch_body, session_pin_patch_path};
 pub use timeline::{Entry, EntryNotice, EntryRole, EntryStatus, Timeline, ToolGroup};
 pub use workspace_files::{
     MAX_WORKSPACE_ENTRIES, MAX_WORKSPACE_PREVIEW_BYTES, WorkspaceEntry, WorkspaceFilePreview,

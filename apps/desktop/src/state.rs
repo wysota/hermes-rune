@@ -2188,6 +2188,9 @@ pub struct State {
     pub branch_busy: bool,
     /// Pinned session ids per profile (safe local preference; ids only).
     pub pinned_sessions: BTreeMap<String, Vec<String>>,
+    /// Session ids whose pin change is still being sent to the gateway. A list refresh must not
+    /// re-adopt the gateway's stale flag for these ids.
+    pub pin_pushes_pending: std::collections::BTreeSet<String>,
     pub settings_open: bool,
     pub settings_section: SettingsSection,
     pub settings_search: TextEdit,
@@ -3223,6 +3226,7 @@ impl State {
             branch_source_label: None,
             branch_busy: false,
             pinned_sessions: BTreeMap::new(),
+            pin_pushes_pending: std::collections::BTreeSet::new(),
             settings_open: false,
             settings_section: SettingsSection::default(),
             settings_search: TextEdit::new(""),
@@ -16059,6 +16063,7 @@ impl State {
                 s.loading_more_sessions = false;
                 match result {
                     Ok((rows, total)) => {
+                        s.import_gateway_pins(&rows);
                         if append {
                             for row in rows {
                                 if !s.sessions.iter().any(|existing| existing.id == row.id) {
@@ -16734,6 +16739,7 @@ impl State {
             }
         }
         self.persist_preferences();
+        self.push_session_pin(id, pinned);
         self.note = Some(
             if pinned {
                 "Session pinned."
@@ -16743,6 +16749,67 @@ impl State {
             .to_owned(),
         );
         self.error = None;
+    }
+
+    /// Best-effort: mirror a pin change to the gateway's durable session flag. The local preference
+    /// stays in force when the gateway refuses (an older gateway, or offline); the refusal is shown.
+    fn push_session_pin(&mut self, id: &str, pinned: bool) {
+        if self.demo {
+            return;
+        }
+        let profile = self.profile.clone();
+        let (Some(handle), Some(route)) = (self.handle.clone(), self.route_for_profile(&profile))
+        else {
+            return;
+        };
+        let profile_home = self
+            .profiles
+            .iter()
+            .find(|row| row.name == profile)
+            .map(|row| row.path.trim().to_owned())
+            .filter(|path| !path.is_empty());
+        let path = hermes_protocol::session_pin_patch_path(id);
+        let body = hermes_protocol::session_pin_patch_body(pinned);
+        let generation = self.connect_gen;
+        let id = id.to_owned();
+        self.pin_pushes_pending.insert(id.clone());
+        let _ = rune::task::spawn("hermes session pin", move || {
+            let result = route.profile_rest(profile_home.as_deref(), "PATCH", &path, Some(&body));
+            handle.update(move |s, tx| {
+                // Clear before the staleness check, so a reconnect cannot leave the id stuck.
+                s.pin_pushes_pending.remove(&id);
+                if s.connect_gen != generation || s.profile != profile {
+                    return;
+                }
+                if let Err(error) = result {
+                    s.error = Some(format!(
+                        "Pin kept on this device; the gateway did not save it: {}",
+                        friendly_error(&error)
+                    ));
+                }
+                tx.instant();
+            });
+        });
+    }
+
+    /// Adopt pins the gateway already reports on `rows` for the active profile. Pins found this way
+    /// are appended after the local order, so the existing order stays put.
+    fn import_gateway_pins(&mut self, rows: &[SessionRow]) {
+        let profile = self.profile.clone();
+        let mut changed = false;
+        for row in rows
+            .iter()
+            .filter(|row| row.pinned && !self.pin_pushes_pending.contains(&row.id))
+        {
+            let entry = self.pinned_sessions.entry(profile.clone()).or_default();
+            if !entry.iter().any(|existing| existing == &row.id) {
+                entry.push(row.id.clone());
+                changed = true;
+            }
+        }
+        if changed {
+            self.persist_preferences();
+        }
     }
 
     /// Reorder one pinned session within the active profile (`delta` -1 = up, +1 = down).
@@ -39338,5 +39405,65 @@ mod at_source_tests {
                 .is_some_and(|error| error.contains("@git:12"))
         );
         assert!(!state.busy, "a refused prompt must not start a turn");
+    }
+}
+
+#[cfg(test)]
+mod session_pin_sync_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn gateway_pinned_sessions_are_adopted_after_local_pins() {
+        let mut state = State::demo_scene("empty");
+        let profile = state.profile.clone();
+        state
+            .pinned_sessions
+            .insert(profile.clone(), vec!["local-a".to_owned()]);
+        let rows: Vec<SessionRow> = serde_json::from_value(json!([
+            {"id": "local-a", "pinned": true},
+            {"id": "gateway-b", "pinned": true},
+            {"id": "plain-c", "pinned": false}
+        ]))
+        .expect("session rows");
+        state.import_gateway_pins(&rows);
+        assert_eq!(
+            state.pinned_sessions.get(&profile).map(Vec::as_slice),
+            Some(["local-a".to_owned(), "gateway-b".to_owned()].as_slice())
+        );
+        assert!(!state.is_session_pinned("plain-c"));
+    }
+
+    #[test]
+    fn demo_pinned_changes_stay_local_and_never_start_a_request() {
+        let mut state = State::demo_scene("empty");
+        state.push_session_pin("any-id", true);
+        assert!(
+            state.error.is_none(),
+            "demo pins must not report gateway errors"
+        );
+    }
+}
+
+#[cfg(test)]
+mod session_pin_race_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn stale_gateway_pinned_flag_does_not_undo_an_unpin_being_sent() {
+        let mut state = State::demo_scene("empty");
+        let profile = state.profile.clone();
+        state
+            .pinned_sessions
+            .insert(profile.clone(), vec!["s-1".to_owned()]);
+        state.pin_pushes_pending.insert("s-1".to_owned());
+        let rows: Vec<SessionRow> =
+            serde_json::from_value(json!([{"id": "s-1", "pinned": true}])).expect("rows");
+        state.import_gateway_pins(&rows);
+        state.pinned_sessions.get_mut(&profile).unwrap().clear();
+        state.pinned_sessions.remove(&profile);
+        state.import_gateway_pins(&rows);
+        assert!(!state.is_session_pinned("s-1"));
     }
 }
