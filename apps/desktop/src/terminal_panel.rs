@@ -138,6 +138,11 @@ impl TerminalPanel {
         Ok(())
     }
 
+    /// Headless scenes only: starts a tab without a dial so fixture events can be fed.
+    pub fn fixture_start(&mut self, id: u64) -> Result<(), TabError> {
+        self.tabs.fixture_start(id)
+    }
+
     /// The user confirmed the start: dial a new session.
     pub fn confirm(&mut self, id: u64, handle: Option<&AppHandle<State>>) -> Result<(), TabError> {
         let effects = self.tabs.confirm(id)?;
@@ -269,6 +274,14 @@ impl TerminalPanel {
                     // Replacing the session drops the previous socket (a detach).
                     runtime.session = None;
                     let Some(route) = runtime.route.clone() else {
+                        // The connection is gone from the registry: the start fails visibly.
+                        queue.extend(self.tabs.event(
+                            tab,
+                            generation,
+                            TerminalEvent::Error(HostTerminalSessionError::Dial(
+                                "the connection is not available".to_owned(),
+                            )),
+                        ));
                         continue;
                     };
                     match HostTerminalSession::start(options, move |opts| {
@@ -995,7 +1008,11 @@ mod tests {
             panel.runtimes.get(&id).unwrap().session.is_none(),
             "nothing dialled yet"
         );
+        // Without a route there is no connection to dial: the start fails visibly, not silently.
         panel.confirm(id, None).expect("confirm");
-        assert_eq!(panel.tab(id).unwrap().phase(), &TabPhase::Starting);
+        assert!(matches!(
+            panel.tab(id).unwrap().phase(),
+            TabPhase::Failed(_)
+        ));
     }
 }

@@ -7838,6 +7838,15 @@ impl State {
             return;
         };
         let route = self.connections.route(&connection);
+        self.open_terminal_for(connection, route);
+    }
+
+    /// Adds a terminal tab bound to `connection`. The route is the registry entry, if any.
+    fn open_terminal_for(
+        &mut self,
+        connection: String,
+        route: Option<hermes_protocol::ConnectionRoute>,
+    ) {
         let binding = crate::terminal_tabs::TerminalBinding {
             connection,
             profile: self.profile.clone(),
@@ -29609,6 +29618,75 @@ impl State {
 
     // ── Demo scenes (no network) ────────────────────────────────────────────────────────────
 
+    /// Headless host terminal fixtures (HER-307). They drive the same panel and controller as a
+    /// live gateway, with no network: the events are fed in by hand.
+    fn demo_terminal_scene(&mut self, name: &str) {
+        self.right_sidebar_open = true;
+        self.open_terminal_for("demo".to_owned(), None);
+        let Some(id) = self.right_sidebar_tabs.iter().find_map(|tab| match tab {
+            RightSidebarTab::Terminal { id } => Some(*id),
+            _ => None,
+        }) else {
+            return;
+        };
+        match name {
+            "terminal-confirm" => {}
+            // No connection in the fixture: the start fails visibly and nothing is sent.
+            "terminal-unavailable" => self.confirm_terminal(id),
+            _ => {
+                let _ = self.terminal.fixture_start(id);
+                let generation = self.terminal.tab(id).map_or(0, |tab| tab.generation());
+                let meta: hermes_protocol::TerminalMeta = serde_json::from_str(&format!(
+                    "{{\"terminalId\":\"demo-{id}\",\"shell\":\"bash\",\"cwd\":\"/home/demo\",\"reconnected\":false,\"truncated\":false,\"retentionSeconds\":60}}"
+                ))
+                .expect("demo meta");
+                let feed = |state: &mut Self, event: hermes_protocol::TerminalEvent| {
+                    state.terminal.event(id, generation, event, None);
+                };
+                feed(self, hermes_protocol::TerminalEvent::Meta(meta));
+                feed(
+                    self,
+                    hermes_protocol::TerminalEvent::Replay(hermes_protocol::TerminalBytes::new(
+                        Vec::new(),
+                    )),
+                );
+                feed(
+                    self,
+                    hermes_protocol::TerminalEvent::State(hermes_protocol::TerminalState::Open),
+                );
+                if name == "terminal-open" || name == "terminal-ended" {
+                    let output = "\x1b[32mdemo@gateway\x1b[0m:\x1b[34m~\x1b[0m$ ls\r\n\x1b[34mdocs\x1b[0m  README.md\r\n\x1b[31merror:\x1b[0m nothing to do\r\n\x1b[32mdemo@gateway\x1b[0m:\x1b[34m~\x1b[0m$ ";
+                    feed(
+                        self,
+                        hermes_protocol::TerminalEvent::Output(
+                            hermes_protocol::TerminalBytes::new(output.as_bytes().to_vec()),
+                        ),
+                    );
+                }
+                match name {
+                    "terminal-ended" => {
+                        feed(self, hermes_protocol::TerminalEvent::Exit);
+                        feed(
+                            self,
+                            hermes_protocol::TerminalEvent::Closed(
+                                hermes_protocol::TerminalClose::ProcessExited,
+                            ),
+                        );
+                    }
+                    "terminal-stopped" => {
+                        feed(
+                            self,
+                            hermes_protocol::TerminalEvent::Closed(
+                                hermes_protocol::TerminalClose::Disabled,
+                            ),
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     pub fn demo_scene(name: &str) -> Self {
         let mut state = Self::new(Endpoint::default(), None);
         state.demo = true;
@@ -29852,6 +29930,9 @@ impl State {
             state.settings_open = true;
             state.set_settings_section(SettingsSection::Operations);
             state.select_operations_module(OperationalModule::Inbox);
+        }
+        if name.starts_with("terminal-") {
+            state.demo_terminal_scene(name);
         }
         if name == "session-menu" {
             state.selected = Some("demo-rust".to_owned());

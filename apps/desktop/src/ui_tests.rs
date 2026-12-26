@@ -12923,3 +12923,93 @@ fn project_selector_loading_scene_shows_the_loading_row() {
     assert!(rt.find("project-filter-loading").is_some());
     assert!(rt.find("project-filter-hidden").is_none());
 }
+
+/// Id of the single terminal tab in a scene.
+fn terminal_tab_id(state: &State) -> u64 {
+    state
+        .right_sidebar_tabs()
+        .iter()
+        .find_map(|tab| match tab {
+            crate::state::RightSidebarTab::Terminal { id } => Some(*id),
+            _ => None,
+        })
+        .expect("the scene opened a terminal tab")
+}
+
+#[test]
+fn terminal_confirm_scene_offers_start_and_cancel_before_anything_runs() {
+    let state = State::demo_scene("terminal-confirm");
+    let id = terminal_tab_id(&state);
+    assert_eq!(
+        state.terminal.tab(id).expect("tab").phase(),
+        &crate::terminal_tabs::TabPhase::Confirm
+    );
+    assert!(state.terminal.emulator(id).is_some());
+    let rt = runtime(state, true);
+    assert!(rt.find(&format!("terminal-confirm-{id}")).is_some());
+    assert!(rt.find(&format!("terminal-confirm-start-{id}")).is_some());
+    assert!(rt.find(&format!("terminal-confirm-cancel-{id}")).is_some());
+    assert!(
+        rt.find(&format!("terminal-screen-{id}")).is_none(),
+        "no screen before the user starts the session"
+    );
+}
+
+#[test]
+fn terminal_open_scene_shows_the_live_screen_and_a_visible_cursor() {
+    let state = State::demo_scene("terminal-open");
+    let id = terminal_tab_id(&state);
+    let emulator = state.terminal.emulator(id).expect("emulator");
+    let (_, cursor_y) = emulator.cursor();
+    let runs = crate::terminal_panel::screen_runs(emulator, Some(emulator.cursor()));
+    assert!(
+        runs[cursor_y].iter().any(|run| run.attr.reverse),
+        "the cursor cell is drawn reversed on its row"
+    );
+    let rt = runtime(state, true);
+    assert!(rt.find(&format!("terminal-screen-{id}")).is_some());
+    assert!(rt.find(&format!("terminal-stop-{id}")).is_some());
+    assert!(rt.find(&format!("terminal-reconnect-{id}")).is_none());
+}
+
+#[test]
+fn terminal_unavailable_scene_fails_without_a_caret_and_can_be_retried() {
+    let state = State::demo_scene("terminal-unavailable");
+    let id = terminal_tab_id(&state);
+    assert!(matches!(
+        state.terminal.tab(id).expect("tab").phase(),
+        crate::terminal_tabs::TabPhase::Failed(_)
+    ));
+    let rt = runtime(state, true);
+    assert!(rt.find(&format!("terminal-reconnect-{id}")).is_some());
+    assert!(rt.find(&format!("terminal-stop-{id}")).is_none());
+}
+
+#[test]
+fn terminal_stopped_scene_names_the_reason_and_offers_no_reconnect() {
+    let state = State::demo_scene("terminal-stopped");
+    let id = terminal_tab_id(&state);
+    assert!(matches!(
+        state.terminal.tab(id).expect("tab").phase(),
+        crate::terminal_tabs::TabPhase::Stopped(crate::terminal_tabs::StopReason::Disabled)
+    ));
+    let rt = runtime(state, true);
+    assert!(
+        rt.find(&format!("terminal-reconnect-{id}")).is_none(),
+        "a disabled gateway cannot be reconnected to"
+    );
+    assert!(rt.find(&format!("terminal-status-{id}")).is_some());
+}
+
+#[test]
+fn terminal_ended_scene_reports_the_shell_exit() {
+    let state = State::demo_scene("terminal-ended");
+    let id = terminal_tab_id(&state);
+    assert!(matches!(
+        state.terminal.tab(id).expect("tab").phase(),
+        crate::terminal_tabs::TabPhase::Closed(crate::terminal_tabs::TabEnd::ProcessExited)
+    ));
+    let rt = runtime(state, true);
+    assert!(rt.find(&format!("terminal-status-{id}")).is_some());
+    assert!(rt.find(&format!("terminal-stop-{id}")).is_none());
+}

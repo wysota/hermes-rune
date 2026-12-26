@@ -360,6 +360,19 @@ fn main() {
             ("project-selector-loading", |s| {
                 *s = State::demo_scene("project-selector-loading")
             }),
+            ("terminal-confirm", |s| {
+                *s = State::demo_scene("terminal-confirm")
+            }),
+            ("terminal-open", |s| *s = State::demo_scene("terminal-open")),
+            ("terminal-unavailable", |s| {
+                *s = State::demo_scene("terminal-unavailable")
+            }),
+            ("terminal-stopped", |s| {
+                *s = State::demo_scene("terminal-stopped")
+            }),
+            ("terminal-ended", |s| {
+                *s = State::demo_scene("terminal-ended")
+            }),
             ("profiles", |s| *s = State::demo_scene("profiles")),
             ("agents", |s| *s = State::demo_scene("agents")),
             ("agent-instructions", |s| {

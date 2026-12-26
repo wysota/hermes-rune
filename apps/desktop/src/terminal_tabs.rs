@@ -270,6 +270,18 @@ impl TerminalTabs {
         id
     }
 
+    /// Fixture seam for headless scenes: moves a `Confirm` tab to `Starting` without dialling, so
+    /// a scene can feed the events a gateway would send. The app never calls it.
+    pub fn fixture_start(&mut self, id: u64) -> Result<(), TabError> {
+        let tab = self.tab_mut(id)?;
+        if tab.phase != TabPhase::Confirm {
+            return Err(TabError::WrongPhase);
+        }
+        tab.generation += 1;
+        tab.phase = TabPhase::Starting;
+        Ok(())
+    }
+
     /// The user confirmed host, profile and start directory: start a new session.
     pub fn confirm(&mut self, id: u64) -> Result<Vec<TabEffect>, TabError> {
         let tab = self.tab_mut(id)?;

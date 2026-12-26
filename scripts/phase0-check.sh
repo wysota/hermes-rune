@@ -50,6 +50,11 @@ mkdir -p target/phase0
 "$CARGO" run -q -p hermes-rune -- --scene empty --snap target/phase0/empty.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene signin --snap target/phase0/signin.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene light --snap target/phase0/light.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene terminal-confirm --snap target/phase0/terminal-confirm.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene terminal-open --snap target/phase0/terminal-open.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene terminal-unavailable --snap target/phase0/terminal-unavailable.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene terminal-stopped --snap target/phase0/terminal-stopped.png --size 1240x800
+"$CARGO" run -q -p hermes-rune -- --scene terminal-ended --snap target/phase0/terminal-ended.png --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene demo --tree target/phase0/tree.json --size 1240x800
 "$CARGO" run -q -p hermes-rune -- --scene empty --script fixtures/type-and-send.json \
   --frames 40 --every 10 --strip target/phase0/interaction-strip.png --size 1240x800

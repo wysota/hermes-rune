@@ -24254,17 +24254,30 @@ fn relative_time(timestamp: f64) -> String {
 
 /// Label for a terminal tab's phase, shown under its screen.
 fn terminal_status_label(tab: &crate::terminal_tabs::Tab) -> String {
-    use crate::terminal_tabs::TabPhase;
+    use crate::terminal_tabs::{StopReason, TabEnd, TabPhase};
     match tab.phase() {
         TabPhase::Confirm => "Waiting to start".to_owned(),
         TabPhase::Starting => "Starting".to_owned(),
         TabPhase::Open => "Connected".to_owned(),
         TabPhase::Reconnecting { attempt } => format!("Reconnecting (attempt {attempt})"),
         TabPhase::Closing => "Closing".to_owned(),
-        TabPhase::Closed(_) => "Closed. Close the tab to remove it.".to_owned(),
+        TabPhase::Closed(TabEnd::Normal) => "Closed. Close the tab to remove it.".to_owned(),
+        TabPhase::Closed(TabEnd::Detached) => {
+            "Detached. The gateway keeps the session for a while.".to_owned()
+        }
+        TabPhase::Closed(TabEnd::ProcessExited) => "The shell exited.".to_owned(),
         TabPhase::TakenOver => "Another view took this terminal".to_owned(),
         TabPhase::NeedsSignIn => "Sign in to the gateway to continue".to_owned(),
-        TabPhase::Stopped(_) => "Stopped".to_owned(),
+        TabPhase::Stopped(StopReason::Forbidden) => "Access denied by the gateway.".to_owned(),
+        TabPhase::Stopped(StopReason::Disabled) => {
+            "The host terminal is disabled on this gateway.".to_owned()
+        }
+        TabPhase::Stopped(StopReason::PeerNotAllowed) => {
+            "This client may not use the host terminal.".to_owned()
+        }
+        TabPhase::Stopped(StopReason::CapacityFull) => {
+            "The gateway has no free terminal slots.".to_owned()
+        }
         TabPhase::Expired => "Session expired".to_owned(),
         TabPhase::Unavailable(_) => "Unavailable: the connection was removed".to_owned(),
         TabPhase::Failed(message) => message.clone(),
@@ -24313,8 +24326,10 @@ fn right_sidebar_terminal_view(state: &State, id: u64, p: &Palette) -> El {
         .fill(p.panel)
         .on_press(move |s: &mut State| s.focus_terminal(id));
     if let Some(emulator) = state.terminal.emulator(id) {
-        // Drawn whether or not the tab has focus, so a visible terminal always shows the cursor.
-        let cursor = emulator.modes().cursor_visible.then(|| emulator.cursor());
+        // Drawn whether or not the tab has focus, but only while the session is live: a failed or
+        // stopped tab shows its last screen without a caret.
+        let live = matches!(tab.phase(), TabPhase::Open);
+        let cursor = (live && emulator.modes().cursor_visible).then(|| emulator.cursor());
         for (y, runs) in crate::terminal_panel::screen_runs(emulator, cursor)
             .into_iter()
             .enumerate()
@@ -24339,10 +24354,16 @@ fn right_sidebar_terminal_view(state: &State, id: u64, p: &Palette) -> El {
         .child(
             text(terminal_status_label(tab))
                 .font(SMALL)
-                .color(p.text_muted),
+                .color(p.text_muted)
+                .wrap(),
         );
     if let Some(notice) = tab.notice() {
-        footer = footer.child(text(notice.to_owned()).font(SMALL).color(p.text_muted));
+        footer = footer.child(
+            text(notice.to_owned())
+                .font(SMALL)
+                .color(p.text_muted)
+                .wrap(),
+        );
     }
     if matches!(
         tab.phase(),
@@ -24355,7 +24376,7 @@ fn right_sidebar_terminal_view(state: &State, id: u64, p: &Palette) -> El {
     }
     if matches!(
         tab.phase(),
-        TabPhase::TakenOver | TabPhase::NeedsSignIn | TabPhase::Stopped(_) | TabPhase::Failed(_)
+        TabPhase::TakenOver | TabPhase::NeedsSignIn | TabPhase::Failed(_)
     ) {
         footer = footer.child(
             mini_action_button(&format!("terminal-reconnect-{id}"), "Reconnect", p)
