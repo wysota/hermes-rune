@@ -3,7 +3,7 @@
 //! Every blocking RPC runs on a `rune::task::spawn` worker and lands back through
 //! `AppHandle::update`. State is only mutated on the UI thread.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1850,6 +1850,7 @@ struct ProfileWorkspace {
     rollback_diff: Option<RollbackDiffResult>,
     rollback_diff_hash: Option<String>,
     rollback_diff_lines: usize,
+    rollback_diff_collapsed: BTreeSet<usize>,
     rollback_diff_loading: bool,
     rollback_session_diff: Option<RollbackSessionDiffResult>,
     rollback_session_diff_loading: bool,
@@ -3230,6 +3231,8 @@ pub struct State {
     pub rollback_diff_hash: Option<String>,
     /// Line budget of the checkpoint diff; "Show more" raises it, a new diff resets it (HER-269).
     pub rollback_diff_lines: usize,
+    /// Indexes of checkpoint-diff files the user collapsed (HER-270). Reset with each new diff.
+    pub rollback_diff_collapsed: BTreeSet<usize>,
     pub rollback_diff_loading: bool,
     pub rollback_session_diff: Option<RollbackSessionDiffResult>,
     pub rollback_session_diff_loading: bool,
@@ -4333,6 +4336,7 @@ impl State {
             rollback_diff: None,
             rollback_diff_hash: None,
             rollback_diff_lines: crate::diff::DIFF_MAX_RENDER_LINES,
+            rollback_diff_collapsed: BTreeSet::new(),
             rollback_diff_loading: false,
             rollback_session_diff: None,
             rollback_session_diff_loading: false,
@@ -4915,6 +4919,10 @@ impl State {
         std::mem::swap(
             &mut self.rollback_diff_lines,
             &mut workspace.rollback_diff_lines,
+        );
+        std::mem::swap(
+            &mut self.rollback_diff_collapsed,
+            &mut workspace.rollback_diff_collapsed,
         );
         std::mem::swap(
             &mut self.rollback_diff_loading,
@@ -25300,6 +25308,13 @@ impl State {
         });
     }
 
+    /// Collapse or expand one file card of the checkpoint diff (HER-270).
+    pub fn toggle_rollback_diff_file(&mut self, index: usize) {
+        if !self.rollback_diff_collapsed.remove(&index) {
+            self.rollback_diff_collapsed.insert(index);
+        }
+    }
+
     /// "Show more" in the checkpoint diff: one more batch of lines, capped at the safety limit (HER-269).
     pub fn show_more_rollback_diff(&mut self) {
         self.rollback_diff_lines = crate::diff::next_line_limit(self.rollback_diff_lines);
@@ -25311,6 +25326,7 @@ impl State {
         self.rollback_diff = None;
         self.rollback_diff_hash = None;
         self.rollback_diff_lines = crate::diff::DIFF_MAX_RENDER_LINES;
+        self.rollback_diff_collapsed.clear();
         self.rollback_diff_loading = false;
         self.rollback_session_diff = None;
         self.rollback_session_diff_loading = false;
@@ -25936,6 +25952,7 @@ impl State {
         if self.demo {
             self.rollback_diff_hash = Some(hash.clone());
             self.rollback_diff_lines = crate::diff::DIFF_MAX_RENDER_LINES;
+            self.rollback_diff_collapsed.clear();
             self.rollback_diff = Some(demo_checkpoint_diff());
             self.note = Some(format!("Demo: diff for checkpoint {hash}."));
             return;
@@ -25948,6 +25965,7 @@ impl State {
         let generation = self.connect_gen;
         self.rollback_diff_hash = Some(hash.clone());
         self.rollback_diff_lines = crate::diff::DIFF_MAX_RENDER_LINES;
+        self.rollback_diff_collapsed.clear();
         self.rollback_diff_loading = true;
         let params = rollback_diff_params(&runtime, &hash);
         let _ = rune::task::spawn("hermes rollback.diff", move || {
@@ -49469,6 +49487,31 @@ mod rollback_diff_budget_tests {
         assert_eq!(
             state.rollback_diff_lines, DIFF_MAX_RENDER_LINES,
             "a new diff or a session change starts from the first batch"
+        );
+    }
+}
+
+#[cfg(test)]
+mod rollback_diff_collapse_tests {
+    use super::*;
+
+    #[test]
+    fn toggling_a_file_flips_it_and_a_cleared_diff_expands_everything_again() {
+        let mut state = State::demo_scene("empty");
+        assert!(
+            state.rollback_diff_collapsed.is_empty(),
+            "files start expanded"
+        );
+        state.toggle_rollback_diff_file(1);
+        assert!(state.rollback_diff_collapsed.contains(&1));
+        state.toggle_rollback_diff_file(1);
+        assert!(!state.rollback_diff_collapsed.contains(&1));
+
+        state.toggle_rollback_diff_file(0);
+        state.clear_rollback_diff_views();
+        assert!(
+            state.rollback_diff_collapsed.is_empty(),
+            "a new or cleared diff must not keep old file indexes collapsed"
         );
     }
 }

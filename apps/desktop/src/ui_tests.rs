@@ -12195,3 +12195,58 @@ fn rollback_diff_copies_the_full_text_and_shows_more_lines_in_batches() {
         "Copy diff copies the whole diff, not just the visible batch"
     );
 }
+
+#[test]
+fn rollback_diff_files_show_counts_collapse_and_keep_their_row_keys_in_both_themes() {
+    let raw = concat!(
+        "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,2 +1,3 @@\n",
+        " keep\n-old\n+new one\n+new two\n",
+        "diff --git a/b.txt b/b.txt\n--- a/b.txt\n+++ b/b.txt\n@@ -1 +1 @@\n",
+        "-b old\n+b new\n",
+    );
+    for dark in [true, false] {
+        let mut state = State::demo_scene("rollback-diff");
+        state.appearance = Some(dark);
+        state.rollback_diff = Some(hermes_protocol::RollbackDiffResult {
+            stat: "2 files changed".to_owned(),
+            diff: raw.to_owned(),
+            rendered: None,
+        });
+        let mut rt = runtime(state, dark);
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.find("rollback-diff-file-0-header").is_some());
+        assert_eq!(element_text(&rt, "rollback-diff-file-0-added"), "+2");
+        assert_eq!(element_text(&rt, "rollback-diff-file-0-removed"), "-1");
+        assert_eq!(element_text(&rt, "rollback-diff-file-1-added"), "+1");
+        assert_eq!(element_text(&rt, "rollback-diff-file-1-removed"), "-1");
+        assert!(
+            rt.find("rollback-diff-line-4").is_some(),
+            "file 0 rows are shown when expanded"
+        );
+
+        scroll_right_sidebar_to(&mut rt, "rollback-diff-file-0-header");
+        click(&mut rt, "rollback-diff-file-0-header");
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find("rollback-diff-line-4").is_none(),
+            "collapsed file hides its rows"
+        );
+        assert!(
+            rt.find("rollback-diff-line-8").is_some(),
+            "the other file keeps its rows and keys"
+        );
+        assert_eq!(
+            element_text(&rt, "rollback-diff-file-0-added"),
+            "+2",
+            "counts stay"
+        );
+
+        click(&mut rt, "rollback-diff-file-0-header");
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.find("rollback-diff-line-4").is_some(),
+            "expanding restores the rows"
+        );
+    }
+}

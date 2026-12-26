@@ -1,6 +1,6 @@
 //! All Rune views for the Phase 0 Hermes client.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
@@ -3694,7 +3694,13 @@ fn diff_status_card(key: &str, message: &str, color: Color, p: &Palette) -> El {
         )
 }
 
-fn diff_files_view(key_prefix: &str, parsed: &ParsedDiff, p: &Palette) -> El {
+fn diff_files_view(
+    key_prefix: &str,
+    parsed: &ParsedDiff,
+    collapsed: &BTreeSet<usize>,
+    checkpoint: bool,
+    p: &Palette,
+) -> El {
     let mut files = col()
         .key(format!("{key_prefix}-files"))
         .w_full()
@@ -3712,6 +3718,68 @@ fn diff_files_view(key_prefix: &str, parsed: &ParsedDiff, p: &Palette) -> El {
     }
     let mut line_index = 0usize;
     for (file_index, file) in parsed.files.iter().enumerate() {
+        let added = file
+            .lines
+            .iter()
+            .filter(|line| line.kind == DiffLineKind::Added)
+            .count();
+        let removed = file
+            .lines
+            .iter()
+            .filter(|line| line.kind == DiffLineKind::Removed)
+            .count();
+        let expanded = !collapsed.contains(&file_index);
+        let mut header = row()
+            .key(format!("{key_prefix}-file-{file_index}-header"))
+            .w_full()
+            .min_w(0.0)
+            .items_center()
+            .gap(6.0)
+            .px(8.0)
+            .py(4.0)
+            .fill(p.code_header);
+        if checkpoint {
+            header = header
+                .role("button")
+                .label(if expanded {
+                    "Collapse file"
+                } else {
+                    "Expand file"
+                })
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut State| s.toggle_rollback_diff_file(file_index))
+                .child(
+                    text(if expanded { "▾" } else { "▸" })
+                        .key(format!("{key_prefix}-file-{file_index}-chevron"))
+                        .font(CODE_LABEL)
+                        .color(p.text_faint),
+                );
+        }
+        header = header
+            .child(text("FILE".to_owned()).font(CODE_LABEL).color(p.text_faint))
+            .child(
+                text(file.path.clone())
+                    .key(format!("{key_prefix}-file-{file_index}-path"))
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .truncate()
+                    .font(CODE_LABEL)
+                    .color(p.text),
+            )
+            .child(
+                text(format!("+{added}"))
+                    .key(format!("{key_prefix}-file-{file_index}-added"))
+                    .font(CODE_LABEL)
+                    .color(p.success),
+            )
+            .child(
+                text(format!("-{removed}"))
+                    .key(format!("{key_prefix}-file-{file_index}-removed"))
+                    .font(CODE_LABEL)
+                    .color(p.danger),
+            );
         let mut card = col()
             .key(format!("{key_prefix}-file-{file_index}"))
             .w_full()
@@ -3721,28 +3789,13 @@ fn diff_files_view(key_prefix: &str, parsed: &ParsedDiff, p: &Palette) -> El {
             .clip_rounded(7.0)
             .fill(p.code_bg)
             .border(1.0, p.border_soft)
-            .child(
-                row()
-                    .key(format!("{key_prefix}-file-{file_index}-header"))
-                    .w_full()
-                    .min_w(0.0)
-                    .items_center()
-                    .gap(6.0)
-                    .px(8.0)
-                    .py(4.0)
-                    .fill(p.code_header)
-                    .child(text("FILE".to_owned()).font(CODE_LABEL).color(p.text_faint))
-                    .child(
-                        text(file.path.clone())
-                            .key(format!("{key_prefix}-file-{file_index}-path"))
-                            .grow(1.0)
-                            .min_w(0.0)
-                            .truncate()
-                            .font(CODE_LABEL)
-                            .color(p.text),
-                    ),
-            );
+            .child(header);
         for line in &file.lines {
+            // Collapsed files skip their rows, but keep counting so every row keeps its key.
+            if !expanded {
+                line_index += 1;
+                continue;
+            }
             let (fill, color) = match line.kind {
                 DiffLineKind::FileHeader => (p.code_header, p.accent),
                 DiffLineKind::HunkHeader => (p.panel_alt, p.syn_function),
@@ -3772,13 +3825,15 @@ fn diff_files_view(key_prefix: &str, parsed: &ParsedDiff, p: &Palette) -> El {
     files
 }
 
+#[allow(clippy::too_many_arguments)]
 fn diff_panel(
     key_prefix: &str,
     title: &str,
     stat: &str,
     raw: &str,
     line_limit: usize,
-    show_more: bool,
+    collapsed: &BTreeSet<usize>,
+    checkpoint: bool,
     p: &Palette,
 ) -> El {
     let parsed = parse_unified_diff_limited(raw, line_limit);
@@ -3847,7 +3902,7 @@ fn diff_panel(
             p,
             Some(raw.to_owned()),
         ));
-    if show_more && can_show_more_lines(&parsed) {
+    if checkpoint && can_show_more_lines(&parsed) {
         actions = actions.child(agent_action_button(
             &format!("{key_prefix}-show-more"),
             "Show more",
@@ -3867,7 +3922,9 @@ fn diff_panel(
                 .color(p.text_faint),
         )
     } else {
-        panel.child(diff_files_view(key_prefix, &parsed, p))
+        panel.child(diff_files_view(
+            key_prefix, &parsed, collapsed, checkpoint, p,
+        ))
     }
 }
 
@@ -4093,6 +4150,7 @@ fn right_sidebar_rollbacks_section(state: &State, p: &Palette) -> El {
                 &diff.stat,
                 raw,
                 state.rollback_diff_lines,
+                &state.rollback_diff_collapsed,
                 true,
                 p,
             ));
@@ -4134,6 +4192,7 @@ fn right_sidebar_rollbacks_section(state: &State, p: &Palette) -> El {
                 &diff.stat,
                 &diff.diff,
                 crate::diff::DIFF_MAX_RENDER_LINES,
+                &BTreeSet::new(),
                 false,
                 p,
             ));
