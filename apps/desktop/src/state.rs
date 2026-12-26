@@ -41,32 +41,34 @@ use hermes_protocol::{
     ClarifyQuestion, ClientIdentity, CommandsCatalogResult, CompleteSlashResult, CompletionItem,
     CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse, ConfigSetReceipt,
     ConnectionRegistry, ConnectionRoute, ContextBreakdownResult, DEFAULT_LOGIN_TIMEOUT,
-    DetachedHold, Endpoint, Entry, FileAttachResult, GROUPS_APPROVE, GROUPS_CAPABILITIES,
-    GROUPS_CONTINUE, GROUPS_CREATE, GROUPS_DISCARD, GROUPS_LIST, GROUPS_LOG, GROUPS_RETRY,
-    GROUPS_SEND, GROUPS_STATE, GROUPS_STOP, GatewayClient, GatewayEvent, GroupApprovalChoice,
-    GroupApproveResult, GroupCapabilitiesAssessment, GroupContinueResult, GroupDiscardResult,
-    GroupDriverStatus, GroupError, GroupExecutionMode, GroupListPage, GroupLogEvent, GroupLogPage,
-    GroupMemberActivity, GroupMemberStatus, GroupMethods, GroupPendingAction,
-    GroupPendingActionControls, GroupRefusalReason, GroupRetryResult, GroupRoom, GroupRoomCycle,
-    GroupRoomHandoff, GroupRoomMemberInput, GroupRoomResult, GroupState, GroupStopResult,
-    GroupTombstone, GroupUnavailableReason, GroupsChangedRouter, LocalGroupMemberSeed,
-    LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt, ModelOptionsResult,
-    ModelProvider, Notice, OpenRequestEntry, OperationAction, OperationalModule, PaginatedSessions,
-    ProfileModelPin, ProfileRow, ProfilesConfigureResult, ProfilesCreateResult,
-    ProfilesDescribeResult, ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult,
-    PromptHistoryAddResult, PromptHistoryListResult, PromptReceiptResult,
-    PromptRecheckDetachedHoldResult, PromptSubmitResult, ProtocolError, RemoteAuthInfo,
-    RollbackCheckpoint, RollbackDiffResult, RollbackListResult, RollbackRestoreResult,
-    RollbackSessionDiffResult, RoutedNotice, ServerRequestCard, SessionAccountUsage,
-    SessionActiveItem, SessionActiveListResult, SessionCompressResult, SessionControlReadResult,
-    SessionControlResult, SessionControlSnapshot, SessionCorrectionResult, SessionCreateResult,
-    SessionEventsSinceResult, SessionExportResult, SessionInfoLite, SessionInfoResult,
-    SessionListResult, SessionMessagesResult, SessionResumeResult, SessionRow, SessionSearchHit,
-    SessionSearchResult, SessionStats, SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry,
-    SlashExecResult, SubagentInterruptResult, SubagentListResult, SubagentSteerResult,
-    SubagentTailResult, SupervisionPolicy, Timeline, ToolsetEntry, TranscriptMessage,
-    assess_group_capabilities, base64_data_url, build_local_group_roster,
-    classify_group_capabilities_protocol_error, decode_data_url, decode_group_error, encode_base64,
+    DetachedHold, EMPTY_PROMPT_SUGGESTION, Endpoint, Entry, FileAttachResult, GROUPS_APPROVE,
+    GROUPS_CAPABILITIES, GROUPS_CONTINUE, GROUPS_CREATE, GROUPS_DISCARD, GROUPS_LIST, GROUPS_LOG,
+    GROUPS_RETRY, GROUPS_SEND, GROUPS_STATE, GROUPS_STOP, GatewayClient, GatewayEvent,
+    GroupApprovalChoice, GroupApproveResult, GroupCapabilitiesAssessment, GroupContinueResult,
+    GroupDiscardResult, GroupDriverStatus, GroupError, GroupExecutionMode, GroupListPage,
+    GroupLogEvent, GroupLogPage, GroupMemberActivity, GroupMemberStatus, GroupMethods,
+    GroupPendingAction, GroupPendingActionControls, GroupRefusalReason, GroupRetryResult,
+    GroupRoom, GroupRoomCycle, GroupRoomHandoff, GroupRoomMemberInput, GroupRoomResult, GroupState,
+    GroupStopResult, GroupTombstone, GroupUnavailableReason, GroupsChangedRouter,
+    LocalGroupMemberSeed, LoopbackError, McpServerEntry, ModelCapabilities, ModelMutationReceipt,
+    ModelOptionsResult, ModelProvider, Notice, OpenRequestEntry, OperationAction,
+    OperationalModule, PROMPT_SUGGESTION_FRAME_TYPES, PaginatedSessions, ProfileModelPin,
+    ProfileRow, ProfilesConfigureResult, ProfilesCreateResult, ProfilesDescribeResult,
+    ProfilesGetAssetResult, ProfilesListResult, ProfilesSetAssetResult, PromptHistoryAddResult,
+    PromptHistoryListResult, PromptReceiptResult, PromptRecheckDetachedHoldResult,
+    PromptSubmitResult, PromptSuggestionComposerContext, PromptSuggestionTrack, ProtocolError,
+    RemoteAuthInfo, RollbackCheckpoint, RollbackDiffResult, RollbackListResult,
+    RollbackRestoreResult, RollbackSessionDiffResult, RoutedNotice, ServerRequestCard,
+    SessionAccountUsage, SessionActiveItem, SessionActiveListResult, SessionCompressResult,
+    SessionControlReadResult, SessionControlResult, SessionControlSnapshot,
+    SessionCorrectionResult, SessionCreateResult, SessionEventsSinceResult, SessionExportResult,
+    SessionInfoLite, SessionInfoResult, SessionListResult, SessionMessagesResult,
+    SessionResumeResult, SessionRow, SessionSearchHit, SessionSearchResult, SessionStats,
+    SessionUsageResult, SessionWorkspaceMoveResult, SkillEntry, SlashExecResult,
+    SubagentInterruptResult, SubagentListResult, SubagentSteerResult, SubagentTailResult,
+    SupervisionPolicy, Timeline, ToolsetEntry, TranscriptMessage, assess_group_capabilities,
+    base64_data_url, build_local_group_roster, classify_group_capabilities_protocol_error,
+    decode_data_url, decode_group_error, dismiss_prompt_suggestion, encode_base64,
     encode_path_segment, flatten_project_sessions, group_approval_choices,
     group_approval_request_id, group_error_mentions_outdated_peer, group_log_page_after,
     group_log_should_reset, group_member_outcomes, group_member_status,
@@ -76,9 +78,9 @@ use hermes_protocol::{
     groups_continue_params, groups_create_params, groups_discard_params, groups_list_params,
     groups_log_params, groups_retry_params, groups_send_params, groups_state_params,
     groups_stop_params, import_hermes_session_with_headers, is_supported_server_request,
-    normalize_remote_headers, oauth_session_from_tokens_with_headers,
+    normalize_remote_headers, oauth_session_from_tokens_with_headers, offered_prompt_suggestion,
     probe_remote_auth_with_headers, read_gateway_media_for, request_operation, resolve_target,
-    sign_in_remote_with_provider_with_headers, start_native_login,
+    sign_in_remote_with_provider_with_headers, start_native_login, track_prompt_suggestion,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
@@ -96,6 +98,8 @@ use crate::preferences::{ChatWidth, ToolActionPreview};
 pub const TOOL_ACTION_PREVIEW_SECS: f64 = 4.0;
 
 /// Prompt history cache limits and background refresh cadence (matches the gateway/Desktop).
+/// Bounded per-session next-message suggestion tracks kept in each profile workspace.
+pub const PROMPT_SUGGESTION_SESSION_LIMIT: usize = 64;
 const PROMPT_HISTORY_LIMIT: usize = 1000;
 const PROMPT_HISTORY_MAX_CHARS: usize = 2000;
 const PROMPT_HISTORY_REFRESH_SECS: f64 = 60.0;
@@ -1857,6 +1861,10 @@ struct ProfileWorkspace {
     deferred_media_sync: bool,
     applying_replay: bool,
     own_prompt_pending: bool,
+    /// Next-message suggestion track per runtime session id in this profile workspace.
+    prompt_suggestion_tracks: HashMap<String, PromptSuggestionTrack>,
+    /// Touch order for evicting the oldest suggestion track at the session cap.
+    prompt_suggestion_order: VecDeque<String>,
     external_turn: bool,
     external_turn_insert_at: Option<usize>,
     error: Option<String>,
@@ -3013,6 +3021,10 @@ pub struct State {
     pub completion: ComposerCompletion,
     command_catalog: Option<CommandsCatalogResult>,
     command_catalog_supported: Option<bool>,
+    /// Next-message suggestion track per runtime session id (bounded, profile-workspace local).
+    prompt_suggestion_tracks: HashMap<String, PromptSuggestionTrack>,
+    /// Touch order for evicting the oldest suggestion track at the session cap.
+    prompt_suggestion_order: VecDeque<String>,
     prompt_history: Vec<String>,
     prompt_history_owner: String,
     prompt_history_loaded_at: f64,
@@ -4131,6 +4143,8 @@ impl State {
             completion: ComposerCompletion::default(),
             command_catalog: None,
             command_catalog_supported: None,
+            prompt_suggestion_tracks: HashMap::new(),
+            prompt_suggestion_order: VecDeque::new(),
             prompt_history: Vec::new(),
             prompt_history_owner: String::new(),
             prompt_history_loaded_at: 0.0,
@@ -4895,6 +4909,14 @@ impl State {
         std::mem::swap(
             &mut self.own_prompt_pending,
             &mut workspace.own_prompt_pending,
+        );
+        std::mem::swap(
+            &mut self.prompt_suggestion_tracks,
+            &mut workspace.prompt_suggestion_tracks,
+        );
+        std::mem::swap(
+            &mut self.prompt_suggestion_order,
+            &mut workspace.prompt_suggestion_order,
         );
         std::mem::swap(&mut self.external_turn, &mut workspace.external_turn);
         std::mem::swap(
@@ -7476,6 +7498,124 @@ impl State {
             "Composer autopredict: {}.",
             if enabled { "On" } else { "Off" }
         ));
+    }
+
+    /// Feed one `message.start` / `message.complete` / `prompt.suggestion` frame into its
+    /// runtime session's isolated suggestion track. Frames without a session id or other kinds
+    /// are ignored; the per-workspace map keeps at most
+    /// [`PROMPT_SUGGESTION_SESSION_LIMIT`] sessions, evicting the least recently touched one.
+    fn track_prompt_suggestion_frame(&mut self, event: &GatewayEvent) {
+        if !PROMPT_SUGGESTION_FRAME_TYPES.contains(&event.kind.as_str()) {
+            return;
+        }
+        let Some(session_id) = event
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|session_id| !session_id.is_empty())
+        else {
+            return;
+        };
+        let previous = self
+            .prompt_suggestion_tracks
+            .get(session_id)
+            .cloned()
+            .unwrap_or(EMPTY_PROMPT_SUGGESTION);
+        let next = track_prompt_suggestion(previous, &event.kind, Some(&event.payload));
+        if let Some(position) = self
+            .prompt_suggestion_order
+            .iter()
+            .position(|key| key == session_id)
+        {
+            self.prompt_suggestion_order.remove(position);
+        } else {
+            while self.prompt_suggestion_tracks.len() >= PROMPT_SUGGESTION_SESSION_LIMIT {
+                let Some(oldest) = self.prompt_suggestion_order.pop_front() else {
+                    break;
+                };
+                self.prompt_suggestion_tracks.remove(&oldest);
+            }
+        }
+        self.prompt_suggestion_order
+            .push_back(session_id.to_owned());
+        self.prompt_suggestion_tracks
+            .insert(session_id.to_owned(), next);
+    }
+
+    /// Whether a blocking prompt, edit, loading state or reconnect currently owns the composer.
+    #[allow(dead_code)]
+    fn prompt_suggestion_blocked(&self) -> bool {
+        self.pending_approval.is_some()
+            || self.pending_clarify.is_some()
+            || !self.pending_clarifies.is_empty()
+            || self.pending_server_request.is_some()
+            || !self.queued_server_requests.is_empty()
+            || self.server_request_submitting
+            || self.editing.is_some()
+            || self.queue_edit.is_some()
+            || self.loading_history
+            || self.loading_initial_chat
+            || self.loading_more_sessions
+            || self.queue_held
+            || self.pending_resume
+    }
+
+    /// The next-message suggestion the active composer offers right now, after all visibility
+    /// gates. `None` on older gateways that never send `prompt.suggestion`.
+    #[allow(dead_code)]
+    pub fn active_prompt_suggestion(&self) -> Option<&str> {
+        if !self.composer_autopredict
+            || !(self.phase == Phase::Ready || self.demo)
+            || self.prompt_suggestion_blocked()
+        {
+            return None;
+        }
+        let session_id = self.runtime_session.as_deref()?;
+        let track = self.prompt_suggestion_tracks.get(session_id)?;
+        offered_prompt_suggestion(
+            track,
+            PromptSuggestionComposerContext {
+                blocked: false,
+                busy: self.busy,
+                has_draft: !self.draft.text.is_empty(),
+                has_attachments: !self.attachments.is_empty(),
+            },
+        )
+    }
+
+    /// Accept the currently offered next-message suggestion into the empty draft as one undo
+    /// step, never sending. The track stays intact so clearing the draft can offer it again.
+    #[allow(dead_code)]
+    pub fn accept_active_prompt_suggestion(&mut self) -> bool {
+        let Some(text) = self.active_prompt_suggestion().map(str::to_owned) else {
+            return false;
+        };
+        if !self.draft.text.is_empty() {
+            return false;
+        }
+        self.draft.insert(&text);
+        true
+    }
+
+    /// Esc dismisses only the currently offered suggestion, hiding it until the next suggestion
+    /// or turn resets the track.
+    #[allow(dead_code)]
+    pub fn dismiss_active_prompt_suggestion(&mut self) -> bool {
+        if self.active_prompt_suggestion().is_none() {
+            return false;
+        }
+        let Some(session_id) = self.runtime_session.clone() else {
+            return false;
+        };
+        let Some(track) = self.prompt_suggestion_tracks.get_mut(&session_id) else {
+            return false;
+        };
+        let next = dismiss_prompt_suggestion(track.clone());
+        if next == *track {
+            return false;
+        }
+        *track = next;
+        true
     }
 
     /// Record the composer text field's laid-out size for inline ghost layout.
@@ -16398,6 +16538,8 @@ impl State {
         self.command_catalog = None;
         self.command_catalog_supported = None;
         self.clear_prompt_history_cache();
+        self.prompt_suggestion_tracks.clear();
+        self.prompt_suggestion_order.clear();
         self.runtime_session = None;
         self.execution_generation = None;
         self.session_revision = None;
@@ -25331,8 +25473,10 @@ impl State {
             && session_id != active
             && is_transcript_or_prompt_event(&event.kind)
         {
-            // Transcript/prompt events from a detached/previous session must never render in
-            // the new one; list/title notifications may still refresh the sidebar.
+            // Next-message suggestions are tracked per runtime session even while another chat
+            // is selected, but transcript/prompt events from the detached session never render
+            // in the active one; list/title notifications may still refresh the sidebar.
+            self.track_prompt_suggestion_frame(&event);
             return;
         }
         let tracks_cursor = match event.session_id.as_deref() {
@@ -25361,6 +25505,7 @@ impl State {
                 self.replay_epoch = Some(epoch.clone());
             }
         }
+        self.track_prompt_suggestion_frame(&event);
         self.handle_event_inner(event);
         if self.suppress_side_effects {
             // Background workspace events must stay side-effect free; remember that media /
@@ -25382,6 +25527,7 @@ impl State {
         let event_generation = event.execution_generation.or(payload_generation);
 
         match event.kind.as_str() {
+            "prompt.suggestion" => {}
             "session.usage" => {
                 if event.session_id.as_deref() == self.runtime_session.as_deref()
                     && event.session_id.is_some()
@@ -44769,5 +44915,416 @@ mod connection_status_stream_tests {
             !state.dispatch_connection_status(change("research", 7, ConnectionStatus::Error)),
             "no registry entry means the change is stale"
         );
+    }
+
+    fn suggestion_event(kind: &str, session: Option<&str>, payload: Value) -> GatewayEvent {
+        GatewayEvent::new(kind, session, payload)
+    }
+
+    /// Feed suggestion frames for `session` while another runtime session is selected, so the
+    /// track is isolated from the active transcript, then select `session`.
+    fn suggestion_test_state(session: &str, text: &str) -> State {
+        let mut state = State::demo_scene("empty");
+        state.runtime_session = Some("rt-observer".to_owned());
+        state.handle_event(suggestion_event(
+            "message.start",
+            Some(session),
+            json!({"turn_id": "turn-1"}),
+        ));
+        state.handle_event(suggestion_event(
+            "message.complete",
+            Some(session),
+            json!({}),
+        ));
+        state.handle_event(suggestion_event(
+            "prompt.suggestion",
+            Some(session),
+            json!({"text": text, "turn_id": "turn-1"}),
+        ));
+        state.runtime_session = Some(session.to_owned());
+        state
+    }
+
+    fn feed_suggestion_frame(state: &mut State, session: &str, kind: &str, payload: Value) {
+        let saved = state.runtime_session.clone();
+        state.runtime_session = Some("rt-observer".to_owned());
+        state.handle_event(suggestion_event(kind, Some(session), payload));
+        state.runtime_session = saved;
+    }
+
+    #[test]
+    fn prompt_suggestion_anchors_to_completed_turn_and_ignores_bad_frames() {
+        let mut state = State::demo_scene("empty");
+        state.runtime_session = Some("rt-1".to_owned());
+        assert_eq!(state.active_prompt_suggestion(), None);
+
+        // A suggestion before message.start or before message.complete is ignored.
+        state.handle_event(suggestion_event(
+            "prompt.suggestion",
+            Some("rt-1"),
+            json!({"text": "too early", "turn_id": "turn-1"}),
+        ));
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.handle_event(suggestion_event(
+            "message.start",
+            Some("rt-1"),
+            json!({"turn_id": "turn-1"}),
+        ));
+        state.handle_event(suggestion_event(
+            "prompt.suggestion",
+            Some("rt-1"),
+            json!({"text": "before complete", "turn_id": "turn-1"}),
+        ));
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.handle_event(suggestion_event(
+            "message.complete",
+            Some("rt-1"),
+            json!({}),
+        ));
+
+        // Wrong, null, mismatched, blank or non-string payloads leave the track untouched.
+        for payload in [
+            json!({"text": "old turn", "turn_id": "turn-0"}),
+            json!({"text": "null turn", "turn_id": null}),
+            json!({"text": "", "turn_id": "turn-1"}),
+            json!({"text": "   ", "turn_id": "turn-1"}),
+            json!({"text": 7, "turn_id": "turn-1"}),
+            json!({"text": "missing turn"}),
+            json!({"turn_id": "turn-1"}),
+            json!("not an object"),
+            json!({"text": "no session", "turn_id": "turn-1"}),
+        ] {
+            if payload.get("text").and_then(Value::as_str) == Some("no session") {
+                state.handle_event(suggestion_event("prompt.suggestion", None, payload));
+            } else {
+                state.handle_event(suggestion_event("prompt.suggestion", Some("rt-1"), payload));
+            }
+            assert_eq!(state.active_prompt_suggestion(), None);
+        }
+
+        let entries = state.timeline.entries().len();
+        let note = state.note.clone();
+        state.handle_event(suggestion_event(
+            "prompt.suggestion",
+            Some("rt-1"),
+            json!({"text": "  Next step  ", "turn_id": "turn-1"}),
+        ));
+        assert_eq!(state.active_prompt_suggestion(), Some("Next step"));
+        assert_eq!(state.timeline.entries().len(), entries);
+        assert_eq!(state.note, note);
+        assert_eq!(state.error, None);
+
+        // A new message.start resets the previous turn/suggestion and its old suggestion cannot
+        // resurrect; only the new completed turn accepts its own suggestion.
+        state.handle_event(suggestion_event(
+            "message.start",
+            Some("rt-1"),
+            json!({"turn_id": "turn-2"}),
+        ));
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.handle_event(suggestion_event(
+            "prompt.suggestion",
+            Some("rt-1"),
+            json!({"text": "stale", "turn_id": "turn-1"}),
+        ));
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.handle_event(suggestion_event(
+            "message.complete",
+            Some("rt-1"),
+            json!({}),
+        ));
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.handle_event(suggestion_event(
+            "prompt.suggestion",
+            Some("rt-1"),
+            json!({"text": "Second", "turn_id": "turn-2"}),
+        ));
+        assert_eq!(state.active_prompt_suggestion(), Some("Second"));
+    }
+
+    #[test]
+    fn prompt_suggestion_tracks_are_isolated_per_session_and_bounded() {
+        let mut state = State::demo_scene("empty");
+        state.runtime_session = Some("rt-a".to_owned());
+        assert_eq!(state.active_prompt_suggestion(), None);
+
+        feed_suggestion_frame(
+            &mut state,
+            "rt-b",
+            "message.start",
+            json!({"turn_id": "tb-1"}),
+        );
+        feed_suggestion_frame(&mut state, "rt-b", "message.complete", json!({}));
+        feed_suggestion_frame(
+            &mut state,
+            "rt-b",
+            "prompt.suggestion",
+            json!({"text": "For B", "turn_id": "tb-1"}),
+        );
+        assert_eq!(state.active_prompt_suggestion(), None);
+        assert!(state.timeline.entries().is_empty());
+
+        state.runtime_session = Some("rt-b".to_owned());
+        assert_eq!(state.active_prompt_suggestion(), Some("For B"));
+        feed_suggestion_frame(
+            &mut state,
+            "rt-a",
+            "message.start",
+            json!({"turn_id": "ta-1"}),
+        );
+        feed_suggestion_frame(&mut state, "rt-a", "message.complete", json!({}));
+        feed_suggestion_frame(
+            &mut state,
+            "rt-a",
+            "prompt.suggestion",
+            json!({"text": "For A", "turn_id": "ta-1"}),
+        );
+        assert_eq!(state.active_prompt_suggestion(), Some("For B"));
+        state.runtime_session = Some("rt-a".to_owned());
+        assert_eq!(state.active_prompt_suggestion(), Some("For A"));
+        state.runtime_session = Some("rt-b".to_owned());
+        assert_eq!(state.active_prompt_suggestion(), Some("For B"));
+
+        // Frames without a session id never touch any track.
+        let tracks_before = state.prompt_suggestion_tracks.clone();
+        state.handle_event(suggestion_event(
+            "prompt.suggestion",
+            None,
+            json!({"text": "ignored", "turn_id": "no-session"}),
+        ));
+        assert_eq!(state.prompt_suggestion_tracks, tracks_before);
+        assert_eq!(state.active_prompt_suggestion(), Some("For B"));
+        state.handle_event(suggestion_event(
+            "message.start",
+            None,
+            json!({"turn_id": "no-session"}),
+        ));
+        assert_eq!(state.prompt_suggestion_tracks, tracks_before);
+        assert!(!state.prompt_suggestion_tracks.contains_key(""));
+
+        // The map is bounded to 64 sessions, evicting the least recently touched one.
+        let mut state = State::demo_scene("empty");
+        state.runtime_session = Some("rt-observer".to_owned());
+        for index in 0..70 {
+            feed_suggestion_frame(
+                &mut state,
+                &format!("session-{index}"),
+                "message.start",
+                json!({"turn_id": format!("turn-{index}")}),
+            );
+        }
+        assert_eq!(
+            state.prompt_suggestion_tracks.len(),
+            PROMPT_SUGGESTION_SESSION_LIMIT
+        );
+        assert_eq!(
+            state.prompt_suggestion_order.len(),
+            PROMPT_SUGGESTION_SESSION_LIMIT
+        );
+        for evicted in 0..6 {
+            assert!(
+                !state
+                    .prompt_suggestion_tracks
+                    .contains_key(&format!("session-{evicted}"))
+            );
+        }
+        assert!(state.prompt_suggestion_tracks.contains_key("session-6"));
+        assert!(state.prompt_suggestion_tracks.contains_key("session-69"));
+
+        feed_suggestion_frame(&mut state, "session-6", "message.complete", json!({}));
+        feed_suggestion_frame(
+            &mut state,
+            "session-70",
+            "message.start",
+            json!({"turn_id": "turn-70"}),
+        );
+        assert!(state.prompt_suggestion_tracks.contains_key("session-6"));
+        assert!(!state.prompt_suggestion_tracks.contains_key("session-7"));
+        assert!(state.prompt_suggestion_tracks.contains_key("session-70"));
+    }
+
+    #[test]
+    fn prompt_suggestion_gate_checks_draft_busy_attachments_and_blockers() {
+        let mut state = suggestion_test_state("rt-1", "Next step");
+        assert_eq!(state.active_prompt_suggestion(), Some("Next step"));
+
+        state.draft = TextEdit::new(" ");
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.draft = TextEdit::new("typed");
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.draft = TextEdit::new("");
+        assert_eq!(state.active_prompt_suggestion(), Some("Next step"));
+
+        state.attachments.push(ComposerAttachment {
+            id: 1,
+            name: "note.txt".to_owned(),
+            kind: AttachmentKind::File,
+            bytes: None,
+            loading: false,
+            error: None,
+        });
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.attachments.clear();
+        assert_eq!(state.active_prompt_suggestion(), Some("Next step"));
+
+        state.busy = true;
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.busy = false;
+        assert_eq!(state.active_prompt_suggestion(), Some("Next step"));
+
+        state.pending_approval = Some(PendingApproval::new(ApprovalReply::Demo, demo_approval()));
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.pending_approval = None;
+        state.pending_clarify = Some(demo_clarify());
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.pending_clarify = None;
+        state.pending_clarifies.push_back(demo_clarify());
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.pending_clarifies.clear();
+        state.pending_server_request = Some(PendingServerRequest::new(
+            json!("s1"),
+            "plugin.request".to_owned(),
+            &json!({}),
+        ));
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.pending_server_request = None;
+        state
+            .queued_server_requests
+            .push_back(PendingServerRequest::new(
+                json!("s2"),
+                "plugin.request".to_owned(),
+                &json!({}),
+            ));
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.queued_server_requests.clear();
+        state.server_request_submitting = true;
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.server_request_submitting = false;
+        state.editing = Some(EditingMessage {
+            entry_id: "entry-1".to_owned(),
+            row_id: None,
+        });
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.editing = None;
+        state.queue_edit = Some(QueueEditState {
+            admission_id: "a1".to_owned(),
+            submission_id: "s1".to_owned(),
+            original_text: "queued".to_owned(),
+            draft: TextEdit::new(""),
+        });
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.queue_edit = None;
+        state.loading_history = true;
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.loading_history = false;
+        state.loading_initial_chat = true;
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.loading_initial_chat = false;
+        state.loading_more_sessions = true;
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.loading_more_sessions = false;
+        state.queue_held = true;
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.queue_held = false;
+        state.pending_resume = true;
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.pending_resume = false;
+        assert_eq!(state.active_prompt_suggestion(), Some("Next step"));
+
+        state.set_composer_autopredict(false);
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.set_composer_autopredict(true);
+        assert_eq!(state.active_prompt_suggestion(), Some("Next step"));
+
+        state.runtime_session = None;
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.runtime_session = Some("rt-1".to_owned());
+        state.demo = false;
+        state.phase = Phase::Connecting;
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.phase = Phase::Ready;
+        assert_eq!(state.active_prompt_suggestion(), Some("Next step"));
+    }
+
+    #[test]
+    fn prompt_suggestion_accepts_as_undo_step_and_dismisses_until_next() {
+        let mut state = suggestion_test_state("rt-1", "Next step");
+        let entries = state.timeline.entries().len();
+        let note = state.note.clone();
+        assert!(state.accept_active_prompt_suggestion());
+        assert_eq!(state.draft.text, "Next step");
+        assert_eq!(state.draft.focus, "Next step".len());
+        assert_eq!(state.draft.anchor, state.draft.focus);
+        assert_eq!(state.timeline.entries().len(), entries);
+        assert_eq!(state.note, note);
+        assert!(!state.busy);
+        assert_eq!(state.active_prompt_suggestion(), None);
+        assert!(!state.accept_active_prompt_suggestion());
+        state.draft.undo();
+        assert_eq!(state.draft.text, "");
+        assert_eq!(state.active_prompt_suggestion(), Some("Next step"));
+
+        // Accepting and clearing the draft offers the same suggestion again.
+        assert!(state.accept_active_prompt_suggestion());
+        state.draft = TextEdit::new("");
+        assert_eq!(state.active_prompt_suggestion(), Some("Next step"));
+
+        assert!(state.dismiss_active_prompt_suggestion());
+        assert_eq!(state.active_prompt_suggestion(), None);
+        assert!(!state.dismiss_active_prompt_suggestion());
+        assert!(!state.accept_active_prompt_suggestion());
+
+        // A fresh suggestion clears the dismiss; dismissing while the draft hides it does nothing.
+        state.handle_event(suggestion_event(
+            "prompt.suggestion",
+            Some("rt-1"),
+            json!({"text": "Fresh", "turn_id": "turn-1"}),
+        ));
+        assert_eq!(state.active_prompt_suggestion(), Some("Fresh"));
+        state.draft = TextEdit::new("typing");
+        assert!(!state.dismiss_active_prompt_suggestion());
+        state.draft = TextEdit::new("");
+        assert_eq!(state.active_prompt_suggestion(), Some("Fresh"));
+
+        assert!(state.dismiss_active_prompt_suggestion());
+        state.handle_event(suggestion_event(
+            "prompt.suggestion",
+            Some("rt-1"),
+            json!({"text": "After dismiss", "turn_id": "turn-1"}),
+        ));
+        assert_eq!(state.active_prompt_suggestion(), Some("After dismiss"));
+
+        // A new turn resets the track and dismissal; only its completed suggestion shows.
+        assert!(state.dismiss_active_prompt_suggestion());
+        state.handle_event(suggestion_event(
+            "message.start",
+            Some("rt-1"),
+            json!({"turn_id": "turn-2"}),
+        ));
+        assert_eq!(state.active_prompt_suggestion(), None);
+        state.handle_event(suggestion_event(
+            "message.complete",
+            Some("rt-1"),
+            json!({}),
+        ));
+        state.handle_event(suggestion_event(
+            "prompt.suggestion",
+            Some("rt-1"),
+            json!({"text": "Next turn", "turn_id": "turn-2"}),
+        ));
+        assert_eq!(state.active_prompt_suggestion(), Some("Next turn"));
+    }
+
+    #[test]
+    fn prompt_suggestion_absence_on_old_gateway_is_silent() {
+        let mut state = State::demo_scene("empty");
+        state.runtime_session = Some("rt-1".to_owned());
+        let note = state.note.clone();
+        let error = state.error.clone();
+        let entries = state.timeline.entries().len();
+        assert_eq!(state.active_prompt_suggestion(), None);
+        assert_eq!(state.note, note);
+        assert_eq!(state.error, error);
+        assert_eq!(state.timeline.entries().len(), entries);
     }
 }

@@ -11,6 +11,18 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Next-message suggestion state tracking: each profile workspace keeps bounded (64) isolated
+  `PromptSuggestionTrack`s keyed by runtime session id, fed in wire order only by
+  `message.start`/`message.complete`/`prompt.suggestion` with a session id and reusing the pure
+  protocol rule (new start resets the turn, suggestions require the newest completed turn's id,
+  malformed/blank/stale frames are ignored). The active composer gate offers a suggestion only
+  with autopredict on, ready composer, empty draft (whitespace blocks), no attachments, not busy,
+  and no approval/clarify/server-request, edit, queue-edit, history/session loading or reconnect
+  blocker; acceptance fills the draft as one undo step without sending and keeps the track,
+  while Esc dismisses only the currently offered suggestion until the next one/turn. Old
+  gateways stay silent, frames from other sessions never change active transcript or sanitized
+  notes, and state tests cover anchors, isolation, session switching, cap/eviction, blockers
+  and accept/dismiss/undo.
 - Composer prompt-history ghost completion: while **Composer autopredict** is On, typing a
   prefix of the last line of a clean history entry paints the remaining suffix as a dimmed ghost
   after the caret via a mirrored invisible-draft layout, so wrapping and baselines match the
