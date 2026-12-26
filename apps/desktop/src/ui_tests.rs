@@ -12378,3 +12378,85 @@ fn capabilities_required_rows_mark_gaps_and_show_with_an_empty_matrix() {
     assert!(rt.find("capabilities-panel").is_some());
     assert!(rt.find("capabilities-required-0").is_some());
 }
+
+fn inbox_state(data: serde_json::Value) -> State {
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.set_settings_section(crate::state::SettingsSection::Operations);
+    state.select_operations_module(hermes_protocol::OperationalModule::Inbox);
+    state.operations_data = Some(data);
+    state
+}
+
+#[test]
+fn operations_inbox_panel_renders_rows_preview_empty_loading_error_and_stale_states() {
+    let data = serde_json::json!({
+        "unread_count": 1,
+        "items": [
+            {"session_id": "sess-a", "job_name": "Morning brief", "delivered_at": 1766736000.0,
+             "preview": "Plain <b>text</b> only", "unread": true, "running": false},
+            {"session_id": "sess-b", "job_name": "Weekly report", "unread": false, "running": true}
+        ]
+    });
+    let mut rt = runtime(inbox_state(data.clone()), true);
+    assert!(rt.find("inbox-panel").is_some());
+    assert!(rt.find("inbox-summary").is_some());
+    assert!(rt.find("inbox-item-0").is_some());
+    assert!(rt.find("inbox-item-1").is_some());
+    assert!(
+        rt.find("operations-content").is_none(),
+        "no raw JSON for the Inbox"
+    );
+    assert!(rt.find("inbox-preview").is_none());
+
+    scroll_right_sidebar_to(&mut rt, "inbox-item-0");
+    click(&mut rt, "inbox-item-0");
+    rt.frame(1.0 / 60.0);
+    let preview = element_text(&rt, "inbox-preview");
+    assert_eq!(
+        preview, "Plain <b>text</b> only",
+        "preview is shown as plain text"
+    );
+
+    // A selected item that a refresh dropped shows a stale note instead of a blank preview.
+    let mut state = inbox_state(serde_json::json!({
+        "items": [{"session_id": "sess-b", "job_name": "Weekly report"}]
+    }));
+    state.operations_inbox_selected = Some("sess-a".to_owned());
+    let rt = runtime(state, true);
+    assert!(rt.find("inbox-stale").is_some());
+    assert!(rt.find("inbox-preview").is_none());
+
+    // An empty list is explicit.
+    let rt = runtime(inbox_state(serde_json::json!({"items": []})), true);
+    assert!(rt.find("inbox-empty").is_some());
+
+    // Loading and error states replace the panel.
+    let mut state = inbox_state(data.clone());
+    state.operations_loading = true;
+    let rt = runtime(state, true);
+    assert!(rt.find("operations-loading").is_some());
+    assert!(rt.find("inbox-panel").is_none());
+
+    let mut state = inbox_state(data);
+    state.operations_error = Some("gateway busy".to_owned());
+    let rt = runtime(state, true);
+    assert!(rt.find("operations-error").is_some());
+    assert!(rt.find("inbox-panel").is_none());
+}
+
+#[test]
+fn operations_inbox_demo_fixture_is_redacted_and_renders_without_a_gateway() {
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.set_settings_section(crate::state::SettingsSection::Operations);
+    state.select_operations_module(hermes_protocol::OperationalModule::Inbox);
+    let rt = runtime(state, true);
+    assert!(rt.find("inbox-panel").is_some());
+    assert!(rt.find("inbox-item-1").is_some());
+    let shown: Vec<String> = rt.elements().into_iter().filter_map(|e| e.text).collect();
+    assert!(
+        shown.iter().all(|text| !text.contains("demo-secret-inbox")),
+        "secrets from the fixture never reach the screen"
+    );
+}

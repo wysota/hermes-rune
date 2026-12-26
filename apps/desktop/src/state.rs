@@ -2330,6 +2330,82 @@ pub fn required_feature_statuses(
         .collect()
 }
 
+/// One row in the Operations → Inbox panel (HER-195): a scheduled run filed for the user.
+#[derive(Debug, Clone, PartialEq)]
+pub struct OperationsInboxItem {
+    pub session_id: String,
+    /// The scheduled job's name, which is the item's sender or channel.
+    pub title: String,
+    /// Plain text from the gateway. The panel never renders it as markup.
+    pub preview: Option<String>,
+    /// Unix seconds when the run was delivered to the Inbox.
+    pub delivered_at: Option<f64>,
+    pub unread: bool,
+    pub running: bool,
+}
+
+/// The Inbox list: items newest first as the gateway sends them, plus the unread count.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct OperationsInbox {
+    pub items: Vec<OperationsInboxItem>,
+    pub unread_count: usize,
+}
+
+const INBOX_ITEM_LIMIT: usize = 200;
+const INBOX_PREVIEW_CHARS: usize = 600;
+
+/// Parse `inbox.list` tolerantly. Only the named fields are read, so any other payload value
+/// (tokens, keys, raw metadata) never reaches the panel. Rows without a session id are skipped.
+pub fn parse_operations_inbox(data: &Value) -> OperationsInbox {
+    let source = ["items", "inbox", "entries"]
+        .iter()
+        .find_map(|key| data.get(*key))
+        .unwrap_or(data);
+    let Value::Array(entries) = source else {
+        return OperationsInbox::default();
+    };
+    let mut items = Vec::new();
+    for entry in entries {
+        if items.len() >= INBOX_ITEM_LIMIT {
+            break;
+        }
+        let Some(session_id) = messaging_text(entry, &["session_id", "id"]) else {
+            continue;
+        };
+        items.push(OperationsInboxItem {
+            session_id,
+            title: messaging_text(entry, &["job_name", "name", "title"])
+                .unwrap_or_else(|| "Scheduled run".to_owned()),
+            preview: entry
+                .get("preview")
+                .and_then(log_scalar_text)
+                .map(|text| clip(text.trim(), INBOX_PREVIEW_CHARS))
+                .filter(|text| !text.is_empty()),
+            delivered_at: entry
+                .get("delivered_at")
+                .and_then(Value::as_f64)
+                .filter(|seconds| seconds.is_finite()),
+            unread: entry
+                .get("unread")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            running: entry
+                .get("running")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        });
+    }
+    let unread_count = data
+        .get("unread_count")
+        .and_then(Value::as_u64)
+        .map(|count| count as usize)
+        .unwrap_or_else(|| items.iter().filter(|item| item.unread).count());
+    OperationsInbox {
+        items,
+        unread_count,
+    }
+}
+
 /// One endpoint row in the Operations → Webhooks panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationsWebhookEndpoint {
@@ -3490,6 +3566,8 @@ pub struct State {
     pub operations_logs_level: String,
     pub operations_logs_query: TextEdit,
     pub operations_logs_expanded: HashSet<usize>,
+    /// Session id of the Inbox item whose preview is open (HER-195). Cleared when the module changes.
+    pub operations_inbox_selected: Option<String>,
     pub operations_logs_show_all: bool,
     demo_agent_souls: HashMap<String, String>,
     pub avatar_photos: crate::media::MediaStore,
@@ -4572,6 +4650,7 @@ impl State {
             operations_logs_level: "all".to_owned(),
             operations_logs_query: TextEdit::new(""),
             operations_logs_expanded: HashSet::new(),
+            operations_inbox_selected: None,
             operations_logs_show_all: false,
             demo_agent_souls: HashMap::new(),
             avatar_photos: crate::media::MediaStore::default(),
@@ -5788,6 +5867,7 @@ impl State {
     /// Select an operational module in the Settings → Operations view and load its read model.
     pub fn select_operations_module(&mut self, module: OperationalModule) {
         self.operations_module = module;
+        self.operations_inbox_selected = None;
         self.operations_action_error = None;
         self.operations_action_note = None;
         self.operations_action_result = None;
@@ -5949,6 +6029,33 @@ impl State {
                             "enabled": false,
                             "prompt_preview": "Write weekly summary",
                             "refresh_token": "demo-secret-cron-refresh"
+                        }
+                    ]
+                }),
+                OperationalModule::Inbox => json!({
+                    "module": module.id(),
+                    "demo": true,
+                    "unread_count": 1,
+                    "items": [
+                        {
+                            "session_id": "sess-inbox-1",
+                            "job_id": "job-morning",
+                            "job_name": "Morning brief",
+                            "delivered_at": 1766736000.0,
+                            "preview": "Three new messages overnight; the deploy finished.",
+                            "unread": true,
+                            "running": false,
+                            "api_key": "demo-secret-inbox-key"
+                        },
+                        {
+                            "session_id": "sess-inbox-2",
+                            "job_id": "job-weekly",
+                            "job_name": "Weekly report",
+                            "delivered_at": 1766649600.0,
+                            "preview": "The report is still being written.",
+                            "unread": false,
+                            "running": true,
+                            "token": "demo-secret-inbox-token"
                         }
                     ]
                 }),
@@ -6215,6 +6322,19 @@ impl State {
             .as_ref()
             .map(parse_operations_capabilities)
             .unwrap_or_default()
+    }
+
+    /// Inbox rows for the Operations → Inbox panel (HER-195).
+    pub fn operations_inbox(&self) -> OperationsInbox {
+        self.operations_data
+            .as_ref()
+            .map(parse_operations_inbox)
+            .unwrap_or_default()
+    }
+
+    /// Open one Inbox item's read-only preview. Only the session id is kept.
+    pub fn select_operations_inbox_item(&mut self, session_id: &str) {
+        self.operations_inbox_selected = Some(session_id.to_owned());
     }
 
     /// Endpoint rows for the Operations → Webhooks panel.
@@ -49775,5 +49895,89 @@ mod operations_logs_tick_tests {
         assert!(!rt.state.operations_logs_tail_tick());
         assert!(!rt.state.operations_logs_tail);
         drop(connection);
+    }
+}
+
+#[cfg(test)]
+mod operations_inbox_tests {
+    use super::*;
+
+    #[test]
+    fn inbox_parse_reads_named_fields_counts_unread_and_skips_rows_without_an_id() {
+        let inbox = parse_operations_inbox(&json!({
+            "items": [
+                {"session_id": "s1", "job_name": "Morning brief", "delivered_at": 1766736000.0,
+                 "preview": "Hello <b>there</b>", "unread": true, "running": false,
+                 "api_key": "inbox-secret-key", "token": "inbox-secret-token"},
+                {"job_name": "no id"},
+                {"session_id": "s2", "unread": false, "running": true}
+            ]
+        }));
+        assert_eq!(
+            inbox.items.len(),
+            2,
+            "the row without a session id is skipped"
+        );
+        assert_eq!(
+            inbox.unread_count, 1,
+            "counted from the rows when the gateway sends no total"
+        );
+        assert_eq!(inbox.items[0].title, "Morning brief");
+        assert_eq!(
+            inbox.items[0].preview.as_deref(),
+            Some("Hello <b>there</b>"),
+            "plain text kept as text"
+        );
+        assert_eq!(inbox.items[0].delivered_at, Some(1766736000.0));
+        assert_eq!(
+            inbox.items[1].title, "Scheduled run",
+            "a missing name gets a neutral label"
+        );
+        assert!(inbox.items[1].running);
+        let shown = format!("{inbox:?}");
+        assert!(
+            !shown.contains("inbox-secret"),
+            "secret fields are never read"
+        );
+    }
+
+    #[test]
+    fn inbox_parse_limits_rows_and_clips_previews_and_tolerates_bad_shapes() {
+        let long = "x".repeat(2000);
+        let many: Vec<Value> = (0..250)
+            .map(|index| json!({"session_id": format!("s{index}"), "preview": long}))
+            .collect();
+        let inbox = parse_operations_inbox(&json!({"items": many, "unread_count": 7}));
+        assert_eq!(inbox.items.len(), INBOX_ITEM_LIMIT);
+        assert_eq!(
+            inbox.unread_count, 7,
+            "the gateway total wins over the shown rows"
+        );
+        let preview = inbox.items[0].preview.clone().unwrap();
+        assert!(
+            preview.chars().count() <= INBOX_PREVIEW_CHARS + 1,
+            "previews are clipped"
+        );
+        assert_eq!(
+            parse_operations_inbox(&json!(null)),
+            OperationsInbox::default()
+        );
+        assert_eq!(
+            parse_operations_inbox(&json!({"items": "nope"})),
+            OperationsInbox::default()
+        );
+    }
+
+    #[test]
+    fn inbox_selection_is_cleared_when_the_module_changes() {
+        let mut state = State::demo_scene("empty");
+        state.select_operations_module(OperationalModule::Inbox);
+        state.select_operations_inbox_item("sess-inbox-1");
+        assert_eq!(
+            state.operations_inbox_selected.as_deref(),
+            Some("sess-inbox-1")
+        );
+        state.select_operations_module(OperationalModule::Cron);
+        assert_eq!(state.operations_inbox_selected, None);
     }
 }

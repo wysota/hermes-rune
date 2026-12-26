@@ -11,6 +11,7 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Settings → Operations → Inbox has a dedicated panel: a list of delivered runs with the sender, unread and running status, time and session, plus a read-only plain-text preview of the selected item. Empty, stale-item, loading and error states are explicit, and raw JSON is no longer shown for this module.
 - A gateway WebSocket close with code 4403, 4404 or 4500 shows a readable reason ("the gateway refused this connection" and so on) with the code kept in brackets, instead of the raw close text.
 - Gateway group chat management: header **Rename**, **Members**, **Settings** and **Dissolve**
   actions appear only when the gateway advertises their methods and operate on the bound room

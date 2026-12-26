@@ -19152,6 +19152,120 @@ fn log_level_color(level: &str, p: &Palette) -> Color {
 
 /// Webhook endpoints as rows: name, direction, enabled state, event count and last delivery.
 /// Secret fields never reach this panel, and the raw JSON below stays as the fallback.
+/// Operations → Inbox (HER-195): a structured list of delivered runs with a read-only preview.
+/// Rows show the sender (job name), status, time and unread state; the preview is plain text.
+fn operations_inbox_panel(state: &State, p: &Palette) -> El {
+    let inbox = state.operations_inbox();
+    let mut panel = col()
+        .key("inbox-panel")
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .px(12.0)
+        .py(10.0)
+        .radius(10.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border_soft)
+        .child(
+            text(format!(
+                "Inbox · {} item(s) · {} unread",
+                inbox.items.len(),
+                inbox.unread_count
+            ))
+            .key("inbox-summary")
+            .font(SMALL_STRONG)
+            .color(p.text),
+        );
+    if inbox.items.is_empty() {
+        return panel.child(
+            text("The Inbox is empty.")
+                .key("inbox-empty")
+                .font(SMALL)
+                .color(p.text_faint),
+        );
+    }
+    for (index, item) in inbox.items.iter().enumerate() {
+        let selected = state.operations_inbox_selected.as_deref() == Some(item.session_id.as_str());
+        let mut status = Vec::new();
+        if item.unread {
+            status.push("unread");
+        }
+        if item.running {
+            status.push("running");
+        }
+        let when = item
+            .delivered_at
+            .map(relative_time)
+            .unwrap_or_else(|| "time not reported".to_owned());
+        status.push(&when);
+        let status = status.join(" · ");
+        let session_id = item.session_id.clone();
+        panel = panel.child(
+            row()
+                .key(format!("inbox-item-{index}"))
+                .role("button")
+                .label(format!("{}, {status}", item.title))
+                .focusable(true)
+                .press_on_return()
+                .cursor(Cursor::Pointer)
+                .w_full()
+                .min_w(0.0)
+                .items_center()
+                .gap(8.0)
+                .px(8.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(if selected {
+                    p.selected
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(p.hover)
+                .on_press(move |s: &mut State| s.select_operations_inbox_item(&session_id))
+                .child(
+                    text(item.title.clone())
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .truncate()
+                        .font(SMALL_STRONG)
+                        .color(if item.unread { p.text } else { p.text_muted }),
+                )
+                .child(text(status).font(SMALL).color(p.text_faint)),
+        );
+    }
+    if let Some(selected) = state.operations_inbox_selected.as_deref() {
+        match inbox.items.iter().find(|item| item.session_id == selected) {
+            Some(item) => {
+                let preview = item
+                    .preview
+                    .clone()
+                    .unwrap_or_else(|| "No preview reported for this item.".to_owned());
+                panel = panel.child(
+                    text(preview)
+                        .key("inbox-preview")
+                        .w_full()
+                        .wrap()
+                        .selectable(true)
+                        .selection_color(p.selection)
+                        .font(BODY)
+                        .color(p.text),
+                );
+            }
+            None => {
+                panel = panel.child(
+                    text("This item is no longer in the Inbox. Refresh or pick another one.")
+                        .key("inbox-stale")
+                        .w_full()
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.warning),
+                );
+            }
+        }
+    }
+    panel
+}
+
 fn operations_webhooks_panel(state: &State, p: &Palette) -> El {
     let endpoints = state.operations_webhook_endpoints();
     let mut panel = col()
@@ -21893,28 +22007,34 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 if state.operations_module == hermes_protocol::OperationalModule::Webhooks {
                     body = body.child(operations_webhooks_panel(state, p));
                 }
+                if state.operations_module == hermes_protocol::OperationalModule::Inbox {
+                    body = body.child(operations_inbox_panel(state, p));
+                }
+                // The Inbox panel replaces the raw JSON; other modules keep it below their panel.
                 let rendered =
                     serde_json::to_string_pretty(data).unwrap_or_else(|_| data.to_string());
-                let empty = data.is_null()
-                    || data.as_array().is_some_and(|items| items.is_empty())
-                    || data.as_object().is_some_and(|map| map.is_empty());
-                body = body.child(
-                    text(if empty {
-                        "No data reported by this module.".to_owned()
-                    } else {
-                        clip(&rendered, 6000)
-                    })
-                    .key(if empty {
-                        "operations-empty"
-                    } else {
-                        "operations-content"
-                    })
-                    .w_full()
-                    .wrap()
-                    .selectable(true)
-                    .font(CODE)
-                    .color(p.text_muted),
-                );
+                if state.operations_module != hermes_protocol::OperationalModule::Inbox {
+                    let empty = data.is_null()
+                        || data.as_array().is_some_and(|items| items.is_empty())
+                        || data.as_object().is_some_and(|map| map.is_empty());
+                    body = body.child(
+                        text(if empty {
+                            "No data reported by this module.".to_owned()
+                        } else {
+                            clip(&rendered, 6000)
+                        })
+                        .key(if empty {
+                            "operations-empty"
+                        } else {
+                            "operations-content"
+                        })
+                        .w_full()
+                        .wrap()
+                        .selectable(true)
+                        .font(CODE)
+                        .color(p.text_muted),
+                    );
+                }
             } else {
                 body = body.child(
                     text("Press Refresh to load this module.")
