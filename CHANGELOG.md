@@ -11,6 +11,9 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Operations → Logs has a Live tail toggle. While the Logs view is open in Settings, it re-reads the
+  newest page every 3 seconds without collapsing expanded rows or flickering the list. It is off in
+  demo mode and without a gateway connection, and it stops when the view or Settings is closed.
 - The model picker list shows an always-visible scroll bar when the models overflow, the same bar
   as Settings. The cut last row under the edge fade stays as the scroll cue, and the list stays inside
   the popover frame.

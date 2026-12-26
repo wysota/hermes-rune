@@ -98,6 +98,8 @@ pub const TOOL_ACTION_PREVIEW_SECS: f64 = 4.0;
 /// Failed `groups.capabilities` reads are retried at this interval while the group panel is open
 /// and the socket stays open.
 const GROUP_CAPABILITIES_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// How often the Logs live tail re-reads the newest page.
+const OPERATIONS_LOGS_TAIL_INTERVAL: Duration = Duration::from_secs(3);
 /// Backstop refresh for the room list while the group sidebar/panel stays visible and connected.
 const GROUP_ROOMS_BACKSTOP_DELAY: Duration = Duration::from_secs(10);
 const GROUP_ROOMS_PAGE_LIMIT: i64 = 100;
@@ -2774,6 +2776,9 @@ pub struct State {
     operations_action_seq: u64,
     pub operations_logs_limit: usize,
     pub operations_logs_offset: usize,
+    /// Live tail for the Logs module: re-reads the newest page on a timer while the view is open.
+    pub operations_logs_tail: bool,
+    operations_logs_tail_seq: u64,
     /// Logs panel filters/expansion (stored in state so re-renders keep user choices).
     pub operations_logs_level: String,
     pub operations_logs_query: TextEdit,
@@ -3828,6 +3833,8 @@ impl State {
             operations_action_seq: 0,
             operations_logs_limit: hermes_protocol::OPERATION_LOGS_PAGE_SIZES[0],
             operations_logs_offset: 0,
+            operations_logs_tail: false,
+            operations_logs_tail_seq: 0,
             operations_logs_level: "all".to_owned(),
             operations_logs_query: TextEdit::new(""),
             operations_logs_expanded: HashSet::new(),
@@ -4999,6 +5006,54 @@ impl State {
     }
 
     /// Fetch the selected operational module through the guarded `request_operation` helper.
+    /// Turns live tail on or off. It needs a connected, non-demo gateway and the Logs module.
+    pub fn set_operations_logs_tail(&mut self, on: bool) {
+        self.operations_logs_tail = on && self.operations_logs_tail_possible();
+        self.operations_logs_tail_seq = self.operations_logs_tail_seq.wrapping_add(1);
+        if self.operations_logs_tail {
+            self.schedule_operations_logs_tail();
+        }
+    }
+
+    pub fn operations_logs_tail_possible(&self) -> bool {
+        !self.demo && self.client.is_some() && self.operations_module == OperationalModule::Logs
+    }
+
+    /// Tail keeps running only while the Logs view is open in Settings.
+    fn operations_logs_tail_active(&self) -> bool {
+        self.operations_logs_tail && self.settings_open && self.operations_logs_tail_possible()
+    }
+
+    fn schedule_operations_logs_tail(&mut self) {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        self.operations_logs_tail_seq = self.operations_logs_tail_seq.wrapping_add(1);
+        let seq = self.operations_logs_tail_seq;
+        let _ = rune::task::spawn_after(
+            "hermes logs live tail",
+            OPERATIONS_LOGS_TAIL_INTERVAL,
+            move || {
+                handle.update(move |s, tx| {
+                    if s.operations_logs_tail_seq != seq {
+                        return;
+                    }
+                    if !s.operations_logs_tail_active() {
+                        s.operations_logs_tail = false;
+                        tx.instant();
+                        return;
+                    }
+                    // Paged-back views stay put; a tick never overlaps a manual load.
+                    if s.operations_logs_offset == 0 && !s.operations_loading {
+                        s.load_operations_module(true);
+                    }
+                    s.schedule_operations_logs_tail();
+                    tx.instant();
+                });
+            },
+        );
+    }
+
     pub fn refresh_operations_module(&mut self) {
         let module = self.operations_module;
         if module == OperationalModule::UsageBilling {
@@ -5010,6 +5065,13 @@ impl State {
             self.operations_logs_expanded.clear();
             self.operations_logs_show_all = false;
         }
+        self.load_operations_module(false);
+    }
+
+    /// Loads the selected module. `silent` is the live-tail path: it keeps the current data and the
+    /// loading state, so the list does not flicker or lose its expanded rows on every tick.
+    fn load_operations_module(&mut self, silent: bool) {
+        let module = self.operations_module;
         if self.demo {
             self.operations_loading = false;
             self.operations_error = None;
@@ -5137,9 +5199,11 @@ impl State {
         self.operations_seq = self.operations_seq.wrapping_add(1);
         let seq = self.operations_seq;
         let generation = self.connect_gen;
-        self.operations_loading = true;
-        self.operations_error = None;
-        self.operations_data = None;
+        if !silent {
+            self.operations_loading = true;
+            self.operations_error = None;
+            self.operations_data = None;
+        }
         let method = module.primary_method();
         let params = if module == OperationalModule::Logs {
             hermes_protocol::logs_list_params(
@@ -5155,7 +5219,9 @@ impl State {
                 if s.connect_gen != generation || s.operations_seq != seq {
                     return;
                 }
-                s.operations_loading = false;
+                if !silent {
+                    s.operations_loading = false;
+                }
                 match result {
                     Ok(mut value) => {
                         redact_operation_value(&mut value);
@@ -5163,13 +5229,17 @@ impl State {
                         s.operations_error = None;
                     }
                     Err(error) if error.is_method_not_found() => {
-                        s.operations_data = None;
+                        if !silent {
+                            s.operations_data = None;
+                        }
                         s.operations_error = Some(format!(
                             "This gateway does not provide the `{method}` operational method."
                         ));
                     }
                     Err(error) => {
-                        s.operations_data = None;
+                        if !silent {
+                            s.operations_data = None;
+                        }
                         s.operations_error = Some(format!(
                             "Could not load {}: {}",
                             module.title(),
@@ -42298,5 +42368,38 @@ mod operations_webhooks_tests {
             parse_operations_webhooks(&json!(many)).len(),
             WEBHOOK_ENDPOINT_LIMIT
         );
+    }
+}
+
+#[cfg(test)]
+mod operations_logs_tail_tests {
+    use super::*;
+
+    #[test]
+    fn live_tail_never_starts_in_demo_or_without_a_gateway_connection() {
+        let mut state = State::demo_scene("empty");
+        state.select_operations_module(OperationalModule::Logs);
+        assert!(
+            !state.operations_logs_tail_possible(),
+            "demo has no gateway to poll"
+        );
+        state.set_operations_logs_tail(true);
+        assert!(!state.operations_logs_tail);
+
+        state.demo = false;
+        assert!(!state.operations_logs_tail_possible(), "no client yet");
+        state.set_operations_logs_tail(true);
+        assert!(!state.operations_logs_tail);
+    }
+
+    #[test]
+    fn live_tail_is_only_possible_on_the_logs_module() {
+        let mut state = State::demo_scene("empty");
+        state.demo = false;
+        state.select_operations_module(OperationalModule::Cron);
+        assert!(!state.operations_logs_tail_possible());
+        state.select_operations_module(OperationalModule::Logs);
+        // Still false without a client, but the module check is what the timer relies on.
+        assert!(!state.operations_logs_tail_possible());
     }
 }

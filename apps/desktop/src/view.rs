@@ -17725,7 +17725,33 @@ fn operations_logs_panel(state: &State, p: &Palette) -> El {
                         .key("operations-logs-count")
                         .font(SMALL)
                         .color(p.text_muted),
-                ),
+                )
+                .child(
+                    text(if state.operations_logs_tail {
+                        "Live tail: on"
+                    } else {
+                        "Live tail: off"
+                    })
+                    .key("operations-logs-tail-state")
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .font(SMALL)
+                    .color(p.text_faint),
+                )
+                .child(agent_action_button(
+                    "operations-logs-tail",
+                    if state.operations_logs_tail {
+                        "Stop tail"
+                    } else {
+                        "Live tail"
+                    },
+                    state.operations_logs_tail_possible(),
+                    p,
+                    |s| {
+                        let on = !s.operations_logs_tail;
+                        s.set_operations_logs_tail(on);
+                    },
+                )),
         );
     let mut filters = row()
         .key("operations-logs-filters")

@@ -10284,3 +10284,21 @@ fn model_picker_list_stays_inside_the_popover_and_signals_overflow_with_a_scroll
         "thumb {thumb:?} fills the track {track:?}: the list does not signal overflow"
     );
 }
+
+#[test]
+fn operations_logs_live_tail_toggle_renders_off_and_is_disabled_in_demo() {
+    let mut state = State::demo_scene("empty");
+    state.settings_open = true;
+    state.set_settings_section(crate::state::SettingsSection::Operations);
+    state.select_operations_module(hermes_protocol::OperationalModule::Logs);
+    let rt = runtime(state, true);
+    assert!(rt.find("operations-logs-tail").is_some());
+    assert!(rt.find("operations-logs-tail-state").is_some());
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("Live tail: off"), "{rendered}");
+}
