@@ -77,6 +77,25 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- Gateway group room sending with a durable idempotent journal: one atomic CAS-guarded prepared
+  `groups.send` intent per `(connection, profile, room)` outside preferences/backups with limited
+  permissions, `event_id`/payload/`thread_id` (default event id), attempt counter and handed-back
+  flag; the screen blocks Send until the journal reads, and an unreadable entry shows only
+  **Try reading again** without overwriting it. Each request increments attempts before leaving;
+  `data.admitted === false` or a request proven never to leave decrements attempts and returns
+  the words/thread to editing at zero (`handedBack`), a confirmed receipt requires matching
+  `client_event_id` and `accepted !== false` then compare-deletes the intent and refreshes the
+  feed, and timeouts/undecorated refusals/unconfirmed replies keep the intent for **Retry** with
+  the exact same `event_id`. Sending replaces a handed-back intent with a fresh event id, a
+  shared intent from another window is sent first while this window's draft/thread are restored
+  after it finishes, stale or wrong confirmations cannot clear a newer intent, failed journal
+  cleanup is retried before the next Send, errors show below the composer without losing text,
+  and sending/pending/journal-error/retry states disable Send (and input while busy). Protocol
+  helpers validate send receipts and admitted-nothing proofs; state/mock tests (`group_room_send`)
+  cover journal CAS/validation/malformed files, confirmed delivery, timeout + same-id retry,
+  `admitted:false` handback, undecorated refusal, stale/wrong receipts, unreadable journal reload
+  and shared-window restoration, plus headless composer states and demo Send marking own
+  messages as **You**.
 - Native group chat room workspace view: a full-page room header with Back, room name/binding,
   member chips showing live tool/time/outcome/stalled status, waiting/blocked/approval summary
   (a stopping-only settlement is not called blocked), driver-unavailable and disbanded banners,
@@ -90,9 +109,9 @@ GitHub and shown inside the app are extracted from the matching version section.
   `thread_id` in the composer (and `@handle` prefix for active members), supports replying to
   departed historical members in their old thread and **New message** reset; cycle focus follows
   the reply/newest user thread. Loading, empty, read error + Refresh, timeout and disbanded states
-  keep the last good log visible; the composer skeleton is multiline with a disabled Send, round/
-  limit footer, Stop requested indicator while stopping, and a note that sending/attachments are
-  later tasks. Includes state tests (`group_room_view`) and headless Rune tests for all event
+  keep the last good log visible; the composer skeleton is multiline with round/limit footer
+  and Stop requested indicator while stopping (sending is covered above; attachments remain a
+  later task). Includes state tests (`group_room_view`) and headless Rune tests for all event
   kinds, threads, gating and light/dark scenes `group-room`, `group-room-light`, `group-room-empty`,
   `group-room-error`, `group-room-loading` with render/tree outputs.
 - Gateway group chat room feed sync (`groups.state` + `groups.log`): one serialized read with one

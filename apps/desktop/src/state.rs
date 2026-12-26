@@ -42,7 +42,7 @@ use hermes_protocol::{
     CompletionItem, CompletionItemsResult, ConfigFieldSchema, ConfigSchemaResponse,
     ConfigSetReceipt, ConnectionRegistry, ConnectionRoute, ContextBreakdownResult,
     DEFAULT_LOGIN_TIMEOUT, DetachedHold, Endpoint, Entry, FileAttachResult, GROUPS_CAPABILITIES,
-    GROUPS_CREATE, GROUPS_LIST, GROUPS_LOG, GROUPS_STATE, GatewayClient, GatewayEvent,
+    GROUPS_CREATE, GROUPS_LIST, GROUPS_LOG, GROUPS_SEND, GROUPS_STATE, GatewayClient, GatewayEvent,
     GroupCapabilitiesAssessment, GroupDriverStatus, GroupExecutionMode, GroupListPage,
     GroupLogEvent, GroupLogPage, GroupMemberActivity, GroupMemberStatus, GroupMethods, GroupRoom,
     GroupRoomCycle, GroupRoomHandoff, GroupRoomMemberInput, GroupRoomResult, GroupState,
@@ -65,16 +65,18 @@ use hermes_protocol::{
     build_local_group_roster, classify_group_capabilities_protocol_error, decode_data_url,
     encode_base64, encode_path_segment, flatten_project_sessions, group_log_page_after,
     group_log_should_reset, group_member_outcomes, group_member_status, group_room_cycle,
-    group_room_handoffs, group_stop_confirmed, groups_capabilities_params, groups_create_params,
-    groups_list_params, groups_log_params, groups_state_params, import_hermes_session_with_headers,
+    group_room_handoffs, group_send_error_proves_nothing_published, group_send_result_confirms,
+    group_stop_confirmed, groups_capabilities_params, groups_create_params, groups_list_params,
+    groups_log_params, groups_send_params, groups_state_params, import_hermes_session_with_headers,
     is_supported_server_request, normalize_remote_headers, oauth_session_from_tokens_with_headers,
     probe_remote_auth_with_headers, read_gateway_media_for, request_operation, resolve_target,
     sign_in_remote_with_provider_with_headers, start_native_login,
 };
 use rune::{AppHandle, TextEdit};
 use serde::de::DeserializeOwned;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 
+use crate::group_send::{GROUP_SEND_JOURNAL_WRITE_ERROR, GroupSendIntent, GroupSendJournal};
 use crate::keybindings::KeybindingAction;
 use crate::palette::{
     PaletteCategory, PaletteCommand, PaletteEffect, PaletteItem, SETTINGS_SECTIONS, fuzzy_score,
@@ -1823,6 +1825,14 @@ pub struct GroupRoomReply {
     pub thread_id: Option<String>,
 }
 
+/// This window's own draft/thread while another window's unresolved send intent goes first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupRoomHeldWords {
+    pub text: String,
+    pub thread_id: Option<String>,
+    pub reply: Option<GroupRoomReply>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct GroupRoomReadFlight {
     token: u64,
@@ -2343,6 +2353,17 @@ pub struct State {
     /// Group room composer skeleton draft and reply chip/thread selection.
     pub group_composer_draft: TextEdit,
     pub group_reply: Option<GroupRoomReply>,
+    group_send_journal: GroupSendJournal,
+    group_send_intent: Option<GroupSendIntent>,
+    pub group_send_journal_loaded: bool,
+    pub group_send_journal_error: Option<String>,
+    pub group_send_busy: bool,
+    pub group_send_error: Option<String>,
+    pub group_send_notice: Option<String>,
+    pub group_send_thread_id: Option<String>,
+    group_send_held: Option<GroupRoomHeldWords>,
+    group_send_seq: u64,
+    group_send_cleanup: Option<(GroupRoomBinding, GroupSendIntent)>,
     /// Source path and matched-motion id of the image open in the full-window preview overlay.
     pub image_viewer: Option<ImageViewer>,
     pub diagram_viewer: Option<DiagramViewer>,
@@ -3334,6 +3355,17 @@ impl State {
             group_room_owners: Vec::new(),
             group_composer_draft: TextEdit::new(""),
             group_reply: None,
+            group_send_journal: GroupSendJournal::from_config(),
+            group_send_intent: None,
+            group_send_journal_loaded: false,
+            group_send_journal_error: None,
+            group_send_busy: false,
+            group_send_error: None,
+            group_send_notice: None,
+            group_send_thread_id: None,
+            group_send_held: None,
+            group_send_seq: 0,
+            group_send_cleanup: None,
             image_viewer: None,
             diagram_viewer: None,
             last_event_seq: None,
@@ -10543,6 +10575,24 @@ impl State {
     }
 
     #[allow(dead_code)]
+    #[cfg(test)]
+    pub(crate) fn set_group_send_journal_for_test(
+        &mut self,
+        journal: crate::group_send::GroupSendJournal,
+    ) {
+        self.group_send_journal = journal;
+    }
+
+    #[allow(dead_code)]
+    #[cfg(test)]
+    pub(crate) fn seed_group_send_intent_for_test(
+        &mut self,
+        intent: Option<crate::group_send::GroupSendIntent>,
+    ) {
+        self.group_send_intent = intent;
+    }
+
+    #[allow(dead_code)]
     pub fn group_rooms_for_route(
         &self,
         route: &GroupCapabilitiesRoute,
@@ -10609,9 +10659,12 @@ impl State {
             return;
         }
         let binding = GroupRoomBinding::from_route(&route, room_id);
-        if self.selected_group_room.as_ref() != Some(&binding) {
+        let binding_changed = self.selected_group_room.as_ref() != Some(&binding);
+        if binding_changed {
             self.group_reply = None;
             self.group_composer_draft = TextEdit::new("");
+            self.group_send_thread_id = None;
+            self.group_send_held = None;
         }
         self.group_room_feeds
             .entry(binding.clone())
@@ -10626,6 +10679,7 @@ impl State {
         self.session_menu_open = false;
         self.close_screenshot_menu();
         self.close_completions();
+        self.load_group_send_journal();
         self.refresh_group_room_feed();
     }
 
@@ -11707,11 +11761,462 @@ impl State {
     }
 
     /// Leave the room workspace and return to the group chat capability panel.
+    fn reset_group_send_state(&mut self) {
+        self.group_send_seq = self.group_send_seq.wrapping_add(1);
+        self.group_send_intent = None;
+        self.group_send_journal_loaded = false;
+        self.group_send_journal_error = None;
+        self.group_send_busy = false;
+        self.group_send_error = None;
+        self.group_send_notice = None;
+        self.group_send_thread_id = None;
+        self.group_send_held = None;
+    }
+
     pub fn close_group_room_workspace(&mut self) {
         self.selected_group_room = None;
         self.group_reply = None;
         self.group_composer_draft = TextEdit::new("");
+        self.group_send_cleanup = None;
+        self.reset_group_send_state();
         self.cancel_group_room_feed_reads();
+    }
+
+    /// Read this room's prepared-send journal. Send stays locked until the read succeeds; an
+    /// unreadable journal keeps its message and offers only an explicit reload.
+    pub fn load_group_send_journal(&mut self) {
+        if self.group_send_busy {
+            return;
+        }
+        let Some(binding) = self.selected_group_room.clone() else {
+            self.reset_group_send_state();
+            return;
+        };
+        self.group_send_intent = None;
+        self.group_send_journal_loaded = false;
+        self.group_send_journal_error = None;
+        self.group_send_error = None;
+        self.group_send_notice = None;
+        if self.demo {
+            self.group_send_journal_loaded = true;
+            return;
+        }
+        match self.group_send_journal.read_intent(&binding) {
+            Ok(intent) => {
+                self.group_send_journal_loaded = true;
+                if let Some(intent) = intent {
+                    self.adopt_group_send_intent(intent);
+                }
+            }
+            Err(error) => {
+                self.group_send_journal_loaded = true;
+                self.group_send_journal_error = Some(error.to_string());
+            }
+        }
+    }
+
+    fn adopt_group_send_intent(&mut self, intent: GroupSendIntent) {
+        if let Some(text) = intent.text() {
+            self.group_composer_draft.replace_text(text);
+        }
+        self.group_send_thread_id = intent.thread_id().map(str::to_owned);
+        if intent.handed_back {
+            self.group_send_notice = Some("Saved draft restored for editing.".to_owned());
+        }
+        self.group_send_intent = Some(intent);
+    }
+
+    pub fn can_send_group_message(&self) -> bool {
+        if self.group_send_busy
+            || self.group_send_journal_error.is_some()
+            || !self.group_send_journal_loaded
+            || !self.group_offers_method(GROUPS_SEND)
+        {
+            return false;
+        }
+        if !self.demo
+            && !self.selected_group_room.as_ref().is_some_and(|binding| {
+                self.active_group_capabilities_route()
+                    .is_some_and(|route| binding.matches_route(&route))
+            })
+        {
+            return false;
+        }
+        if self
+            .group_send_intent
+            .as_ref()
+            .is_some_and(|intent| !intent.handed_back)
+        {
+            return false;
+        }
+        !self.group_composer_draft.text.trim().is_empty()
+    }
+
+    pub fn group_send_retry_visible(&self) -> bool {
+        !self.group_send_busy
+            && self.group_send_journal_error.is_none()
+            && self.group_send_journal_loaded
+            && self
+                .group_send_intent
+                .as_ref()
+                .is_some_and(|intent| !intent.handed_back)
+    }
+
+    fn group_send_payload_map(&self) -> Map<String, Value> {
+        let mut payload = Map::new();
+        payload.insert(
+            "text".to_owned(),
+            Value::String(self.group_composer_draft.text.clone()),
+        );
+        if let Some(thread) = self
+            .group_room_composer_thread_id()
+            .filter(|t| !t.trim().is_empty())
+        {
+            payload.insert("thread_id".to_owned(), Value::String(thread));
+        }
+        payload
+    }
+
+    fn restore_held_group_words(&mut self, held: GroupRoomHeldWords) {
+        self.group_composer_draft.replace_text(held.text);
+        self.group_reply = held.reply;
+        self.group_send_thread_id = held.thread_id;
+    }
+
+    fn clear_group_composer_after_send(&mut self) {
+        if let Some(held) = self.group_send_held.take() {
+            self.restore_held_group_words(held);
+        } else {
+            self.group_composer_draft = TextEdit::new("");
+            self.group_reply = None;
+            self.group_send_thread_id = None;
+        }
+    }
+
+    fn finish_group_send_elsewhere(&mut self, notice: &str) {
+        self.group_send_intent = None;
+        self.group_send_error = None;
+        self.clear_group_composer_after_send();
+        self.group_send_notice = Some(notice.to_owned());
+    }
+
+    fn set_group_send_error(&mut self, message: impl Into<String>) {
+        self.group_send_error = Some(message.into());
+        self.group_send_notice = None;
+    }
+
+    fn retry_pending_group_send_cleanup(&mut self) -> bool {
+        let Some((binding, intent)) = self.group_send_cleanup.clone() else {
+            return true;
+        };
+        match self
+            .group_send_journal
+            .retire(&binding, &intent.params.event_id)
+        {
+            Ok(()) => {
+                self.group_send_cleanup = None;
+                true
+            }
+            Err(error) => {
+                self.set_group_send_error(error.to_string());
+                false
+            }
+        }
+    }
+
+    /// Send the current draft or explicitly retry the stored idempotent intent. Only confirmed
+    /// receipts (`client_event_id` match, `accepted != false`) deliver the message; uncertain
+    /// outcomes keep one intent for an explicit Retry of the same `event_id`.
+    pub fn send_group_message(&mut self) {
+        if !self.can_send_group_message() {
+            return;
+        }
+        let Some(binding) = self.selected_group_room.clone() else {
+            return;
+        };
+        if self.demo {
+            self.demo_send_group_message(binding);
+            return;
+        }
+        if !self.retry_pending_group_send_cleanup() {
+            return;
+        }
+        self.group_send_error = None;
+        self.group_send_notice = None;
+        let payload = self.group_send_payload_map();
+        let fresh = match self.group_send_journal.read_intent(&binding) {
+            Ok(intent) => intent,
+            Err(error) => {
+                self.group_send_journal_error = Some(error.to_string());
+                return;
+            }
+        };
+        let intent = match fresh {
+            Some(existing) if existing.handed_back => {
+                match self
+                    .group_send_journal
+                    .replace(&binding, &existing.params.event_id, payload)
+                {
+                    Ok(Some(replaced)) => {
+                        self.group_send_intent = Some(replaced.clone());
+                        replaced
+                    }
+                    Ok(None) => {
+                        self.finish_group_send_elsewhere(
+                            "The saved message was handled in another window.",
+                        );
+                        return;
+                    }
+                    Err(error) => {
+                        self.set_group_send_error(error.to_string());
+                        return;
+                    }
+                }
+            }
+            Some(existing) => {
+                let ours = self
+                    .group_send_intent
+                    .as_ref()
+                    .is_some_and(|intent| intent.params.event_id == existing.params.event_id);
+                if !ours {
+                    let text = self.group_composer_draft.text.clone();
+                    if !text.trim().is_empty() {
+                        let held = GroupRoomHeldWords {
+                            text,
+                            thread_id: self.group_room_composer_thread_id(),
+                            reply: self.group_reply.clone(),
+                        };
+                        self.group_send_held = Some(held);
+                    }
+                }
+                self.group_send_intent = Some(existing.clone());
+                existing
+            }
+            None => match self.group_send_journal.prepare(&binding, payload) {
+                Ok(intent) => {
+                    self.group_send_intent = Some(intent.clone());
+                    intent
+                }
+                Err(error) => {
+                    self.set_group_send_error(error.to_string());
+                    return;
+                }
+            },
+        };
+        self.start_group_send_request(binding, intent);
+    }
+
+    /// Retry the retained intent with the exact same `event_id` and payload.
+    pub fn retry_group_message(&mut self) {
+        if self.group_send_busy
+            || self.group_send_journal_error.is_some()
+            || !self.group_send_journal_loaded
+            || !self.group_offers_method(GROUPS_SEND)
+        {
+            return;
+        }
+        let Some(binding) = self.selected_group_room.clone() else {
+            return;
+        };
+        if !self.retry_pending_group_send_cleanup() {
+            return;
+        }
+        let fresh = match self.group_send_journal.read_intent(&binding) {
+            Ok(intent) => intent,
+            Err(error) => {
+                self.group_send_journal_error = Some(error.to_string());
+                return;
+            }
+        };
+        let Some(intent) = fresh.filter(|intent| !intent.handed_back) else {
+            self.finish_group_send_elsewhere("The saved message was handled in another window.");
+            return;
+        };
+        self.group_send_error = None;
+        self.group_send_notice = None;
+        self.group_send_intent = Some(intent.clone());
+        self.start_group_send_request(binding, intent);
+    }
+
+    fn start_group_send_request(&mut self, binding: GroupRoomBinding, intent: GroupSendIntent) {
+        let event_id = intent.params.event_id.clone();
+        let attempted = match self.group_send_journal.attempt(&binding, &event_id) {
+            Ok(Some(intent)) => intent,
+            Ok(None) => {
+                self.finish_group_send_elsewhere(
+                    "The saved message was handled in another window.",
+                );
+                return;
+            }
+            Err(error) => {
+                self.set_group_send_error(error.to_string());
+                return;
+            }
+        };
+        self.group_send_intent = Some(attempted.clone());
+        let Some(client) = self.client.clone() else {
+            self.withdraw_group_send_request(&binding, &event_id);
+            self.set_group_send_error(GROUP_ROOM_READ_NO_CONNECTION);
+            return;
+        };
+        let Some(handle) = self.handle.clone() else {
+            self.withdraw_group_send_request(&binding, &event_id);
+            self.set_group_send_error(GROUP_ROOM_READ_ERROR_GENERIC);
+            return;
+        };
+        self.group_send_seq = self.group_send_seq.wrapping_add(1);
+        let seq = self.group_send_seq;
+        self.group_send_busy = true;
+        let request_binding = binding.clone();
+        let request_event_id = event_id.clone();
+        let params = groups_send_params(
+            &binding.profile,
+            &binding.room_id,
+            &event_id,
+            attempted.params.payload.clone(),
+        );
+        let spawned = rune::task::spawn("hermes groups.send", move || {
+            let result = client.request(GROUPS_SEND, params);
+            handle.update(move |s, tx| {
+                if s.apply_group_send_result(&request_binding, &request_event_id, seq, result) {
+                    tx.instant();
+                }
+            });
+        });
+        if spawned.is_err() {
+            self.group_send_busy = false;
+            self.withdraw_group_send_request(&binding, &event_id);
+            self.set_group_send_error(GROUP_SEND_JOURNAL_WRITE_ERROR);
+        }
+    }
+
+    fn withdraw_group_send_request(&mut self, binding: &GroupRoomBinding, event_id: &str) {
+        match self.group_send_journal.withdraw(binding, event_id) {
+            Ok(Some(intent)) => {
+                self.group_send_intent = Some(intent);
+            }
+            Ok(None) => self.group_send_intent = None,
+            Err(_) => {}
+        }
+    }
+
+    pub(crate) fn apply_group_send_result(
+        &mut self,
+        binding: &GroupRoomBinding,
+        event_id: &str,
+        seq: u64,
+        result: Result<Value, ProtocolError>,
+    ) -> bool {
+        if self.group_send_seq != seq
+            || !self.group_send_busy
+            || self.selected_group_room.as_ref() != Some(binding)
+            || self
+                .group_send_intent
+                .as_ref()
+                .is_none_or(|intent| intent.params.event_id != event_id)
+        {
+            return false;
+        }
+        self.group_send_busy = false;
+        let confirmed = match &result {
+            Ok(value) => group_send_result_confirms(event_id, value),
+            Err(_) => false,
+        };
+        if confirmed {
+            let mut cleanup_failed = false;
+            if self.group_send_journal.retire(binding, event_id).is_err() {
+                if let Ok(Some(current)) = self.group_send_journal.read_intent(binding)
+                    && current.params.event_id == event_id
+                {
+                    self.group_send_cleanup = Some((binding.clone(), current));
+                }
+                cleanup_failed = true;
+            }
+            self.group_send_intent = None;
+            self.group_send_error = None;
+            self.group_send_notice = Some(if cleanup_failed {
+                "Message sent; the saved copy could not be cleared yet.".to_owned()
+            } else {
+                "Message sent.".to_owned()
+            });
+            self.clear_group_composer_after_send();
+            self.refresh_group_room_feed_after_change();
+            return true;
+        }
+        if let Err(error) = &result
+            && group_send_error_proves_nothing_published(error)
+        {
+            match self.group_send_journal.withdraw(binding, event_id) {
+                Ok(Some(intent)) => {
+                    if intent.handed_back {
+                        if let Some(held) = self.group_send_held.take() {
+                            self.restore_held_group_words(held);
+                        } else if let Some(text) = intent.text() {
+                            self.group_composer_draft.replace_text(text);
+                            self.group_send_thread_id = intent.thread_id().map(str::to_owned);
+                        }
+                        self.group_send_intent = Some(intent);
+                        self.set_group_send_error(
+                            "Message was not sent. Edit it and press Send again.",
+                        );
+                    } else {
+                        self.group_send_intent = Some(intent);
+                        self.set_group_send_error("Message was not sent. Retry sends it again.");
+                    }
+                }
+                Ok(None) => self.finish_group_send_elsewhere(
+                    "The saved message was handled in another window.",
+                ),
+                Err(error) => self.set_group_send_error(error.to_string()),
+            }
+            return true;
+        }
+        // Timeout, unconfirmed response or undecorated refusal: keep the exact intent for Retry.
+        if let Ok(Some(stored)) = self.group_send_journal.read_intent(binding)
+            && stored.params.event_id == event_id
+        {
+            self.group_send_intent = Some(stored);
+        }
+        self.set_group_send_error(
+            "Message delivery could not be confirmed. Retry safely resends the same message.",
+        );
+        true
+    }
+
+    fn demo_send_group_message(&mut self, binding: GroupRoomBinding) {
+        if self.group_send_busy || self.group_composer_draft.text.trim().is_empty() {
+            return;
+        }
+        let eventually = self;
+        let text = eventually.group_composer_draft.text.clone();
+        let thread = eventually
+            .group_room_composer_thread_id()
+            .unwrap_or_else(crate::group_send::group_send_event_id);
+        let event_id = crate::group_send::group_send_event_id();
+        if let Some(feed) = eventually.group_room_feeds.get_mut(&binding) {
+            let seq = feed.events.last().map(|event| event.seq).unwrap_or(0) + 1;
+            let event: GroupLogEvent = serde_json::from_value(json!({
+                "seq": seq,
+                "event_id": event_id,
+                "room_id": binding.room_id,
+                "kind": "message.user",
+                "payload": {"text": text, "thread_id": thread},
+                "actor": {"kind": "user", "id": "desktop"},
+                "created_at": unix_now()
+            }))
+            .unwrap_or_default();
+            feed.events.push(event);
+            if let Some(snapshot) = feed.snapshot.as_mut() {
+                snapshot.room.latest_seq = Some(seq);
+            }
+        }
+        eventually.group_composer_draft = TextEdit::new("");
+        eventually.group_reply = None;
+        eventually.group_send_thread_id = None;
+        eventually.group_send_intent = None;
+        eventually.group_send_busy = false;
+        eventually.group_send_notice = Some("Message sent.".to_owned());
+        eventually.group_send_error = None;
     }
 
     /// Members to attribute history to: historical `room.members_changed.previous_members`
@@ -11994,6 +12499,7 @@ impl State {
                 self.group_composer_draft.replace_text(next);
             }
         }
+        self.group_send_thread_id = None;
         self.group_reply = Some(GroupRoomReply {
             member_id,
             author: author.trim().to_owned(),
@@ -12009,8 +12515,9 @@ impl State {
 
     /// Return the composer to a fresh message (no reply chip / thread), keeping any draft text.
     pub fn focus_group_room_new_message(&mut self) -> bool {
-        let had_reply = self.group_reply.is_some();
+        let had_reply = self.group_reply.is_some() || self.group_send_thread_id.is_some();
         self.group_reply = None;
+        self.group_send_thread_id = None;
         had_reply
     }
 
@@ -12019,6 +12526,7 @@ impl State {
         self.group_reply
             .as_ref()
             .and_then(|reply| reply.thread_id.clone())
+            .or_else(|| self.group_send_thread_id.clone())
     }
 
     /// The thread the room is currently read in: the reply thread when composing a reply, else
@@ -22842,6 +23350,7 @@ impl State {
             };
             state.group_room_feeds.insert(binding.clone(), feed);
             state.selected_group_room = Some(binding);
+            state.group_send_journal_loaded = true;
         }
         if name == "groups-create" {
             state.title = "New group chat demo".to_owned();
@@ -38186,5 +38695,414 @@ mod tests {
         {
             driver.counts.insert("indeterminate".to_owned(), 1);
         }
+    }
+
+    fn group_room_send_temp_journal(
+        label: &str,
+    ) -> (std::path::PathBuf, crate::group_send::GroupSendJournal) {
+        let path = std::env::temp_dir().join(format!(
+            "hermes-rune-send-{label}-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let journal = crate::group_send::GroupSendJournal::at(path.clone());
+        (path, journal)
+    }
+
+    fn group_room_send_live_state(path: std::path::PathBuf) -> (State, GroupRoomBinding) {
+        let mut state = live_group_capabilities_state();
+        let route = state.active_group_capabilities_route().unwrap();
+        state.group_capabilities.insert(
+            route.clone(),
+            GroupCapabilitiesStatus::Ready(assess_group_capabilities(
+                &gateway_group_capabilities_value(),
+            )),
+        );
+        let binding = GroupRoomBinding::from_route(&route, "r1");
+        state.selected_group_room = Some(binding.clone());
+        state
+            .group_room_feeds
+            .insert(binding.clone(), GroupRoomFeed::new(binding.clone()));
+        state.group_send_journal = crate::group_send::GroupSendJournal::at(path);
+        state.load_group_send_journal();
+        state.group_composer_draft = TextEdit::new("Hello room");
+        (state, binding)
+    }
+
+    #[test]
+    fn group_room_send_journal_cas_attempts_handback_replace_and_unreadable() {
+        use crate::group_send::{GROUP_SEND_JOURNAL_UNREADABLE, GroupSendJournal};
+        let (path, journal) = group_room_send_temp_journal("journal");
+        let binding = GroupRoomBinding {
+            connection_id: "conn".to_owned(),
+            profile: "team".to_owned(),
+            room_id: "room-1".to_owned(),
+        };
+        let payload = |text: &str, thread: Option<&str>| {
+            let mut map = Map::new();
+            map.insert("text".to_owned(), Value::String(text.to_owned()));
+            if let Some(thread) = thread {
+                map.insert("thread_id".to_owned(), Value::String(thread.to_owned()));
+            }
+            map
+        };
+        let first = journal.prepare(&binding, payload("hello", None)).unwrap();
+        let event_id = first.params.event_id.clone();
+        assert_eq!(event_id.len(), 36);
+        assert_eq!(event_id.chars().nth(14), Some('4'));
+        assert_eq!(
+            event_id
+                .chars()
+                .nth(19)
+                .map(|c| matches!(c, '8' | '9' | 'a' | 'b')),
+            Some(true)
+        );
+        assert_eq!(first.thread_id(), Some(event_id.as_str()));
+        assert_eq!(first.attempts, Some(0));
+        assert!(!first.handed_back);
+        // Create-if-absent converges on the existing intent.
+        let again = journal.prepare(&binding, payload("other", None)).unwrap();
+        assert_eq!(again.params.event_id, event_id);
+        assert_eq!(again.text(), Some("hello"));
+
+        let a1 = journal.attempt(&binding, &event_id).unwrap().unwrap();
+        assert_eq!(a1.attempts, Some(1));
+        assert!(!a1.handed_back);
+        // A pending intent is never replaced while attempts > 0.
+        let pending = journal
+            .replace(&binding, &event_id, payload("edited", Some("thread-old")))
+            .unwrap()
+            .unwrap();
+        assert_eq!(pending.params.event_id, event_id);
+        assert_eq!(pending.params.payload["text"], "hello");
+        let a2 = journal.attempt(&binding, &event_id).unwrap().unwrap();
+        assert_eq!(a2.attempts, Some(2));
+        let w1 = journal.withdraw(&binding, &event_id).unwrap().unwrap();
+        assert_eq!(w1.attempts, Some(1));
+        assert!(!w1.handed_back);
+        let w0 = journal.withdraw(&binding, &event_id).unwrap().unwrap();
+        assert_eq!(w0.attempts, Some(0));
+        assert!(w0.handed_back);
+        // Withdraw at zero/legacy is a no-op returning the entry.
+        let w0_again = journal.withdraw(&binding, &event_id).unwrap().unwrap();
+        assert!(w0_again.handed_back);
+        assert!(journal.attempt(&binding, "wrong-event").unwrap().is_none());
+
+        // Sending replaces a handed-back intent with a fresh event_id and preserves its thread.
+        let edited = journal
+            .replace(&binding, &event_id, payload("edited", Some("thread-old")))
+            .unwrap()
+            .unwrap();
+        assert_ne!(edited.params.event_id, event_id);
+        assert_eq!(edited.text(), Some("edited"));
+        assert_eq!(edited.thread_id(), Some("thread-old"));
+        assert_eq!(edited.attempts, Some(0));
+        assert!(!edited.handed_back);
+        assert!(
+            journal
+                .replace(&binding, &event_id, payload("stale", None))
+                .unwrap()
+                .is_none()
+        );
+        journal.retire(&binding, &event_id).unwrap();
+        assert!(journal.read_intent(&binding).unwrap().is_some());
+        journal.retire(&binding, &edited.params.event_id).unwrap();
+        assert!(journal.read_intent(&binding).unwrap().is_none());
+
+        // Legacy entries without attempts read as one; invalid handback/unreadable JSON fail safely.
+        let key = GroupSendJournal::journal_key(&binding).unwrap();
+        let legacy = json!({
+            "binding": {"connection_id": "conn", "profile": "team", "room_id": "room-1"},
+            "params": {"room_id": "room-1", "event_id": "e-legacy", "payload": {"text": "old"}}
+        });
+        let mut raw = Map::new();
+        raw.insert(key.clone(), legacy);
+        std::fs::write(&path, serde_json::to_string(&raw).unwrap()).unwrap();
+        let legacy = journal.read_intent(&binding).unwrap().unwrap();
+        assert_eq!(legacy.attempts, None);
+        assert_eq!(legacy.effective_attempts(), 1);
+        let bad_handback = json!({
+            "binding": {"connection_id": "conn", "profile": "team", "room_id": "room-1"},
+            "params": {"room_id": "room-1", "event_id": "e-bad", "payload": {"text": "old"}},
+            "handedBack": true
+        });
+        raw.insert(key.clone(), bad_handback);
+        std::fs::write(&path, serde_json::to_string(&raw).unwrap()).unwrap();
+        assert_eq!(
+            journal.read_intent(&binding).unwrap_err().to_string(),
+            GROUP_SEND_JOURNAL_UNREADABLE
+        );
+        std::fs::write(&path, "{not-json").unwrap();
+        assert_eq!(
+            journal.read_intent(&binding).unwrap_err().to_string(),
+            GROUP_SEND_JOURNAL_UNREADABLE
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn group_room_send_state_confirms_retries_refusals_and_ignores_stale_results() {
+        // Confirmed receipt: matching client_event_id retires the intent, clears draft, refreshes feed.
+        let (path, journal) = group_room_send_temp_journal("confirmed");
+        let (mut state, binding) = group_room_send_live_state(path.clone());
+        assert!(state.can_send_group_message());
+        let payload = Map::from_iter([("text".to_owned(), Value::String("Hello room".to_owned()))]);
+        let prepared = journal.prepare(&binding, payload).unwrap();
+        let attempted = journal
+            .attempt(&binding, &prepared.params.event_id)
+            .unwrap()
+            .unwrap();
+        let event_id = prepared.params.event_id.clone();
+        state.group_send_intent = Some(attempted.clone());
+        state.group_send_busy = true;
+        state.group_send_seq = state.group_send_seq.wrapping_add(1);
+        let seq = state.group_send_seq;
+        let feed_revision = state.group_room_feed_revision;
+        assert!(state.apply_group_send_result(
+            &binding,
+            &event_id,
+            seq,
+            Ok(json!({"event": {"seq": 1}, "client_event_id": event_id, "accepted": true}))
+        ));
+        assert_eq!(journal.read_intent(&binding).unwrap(), None);
+        assert!(!state.group_send_busy);
+        assert!(state.group_send_intent.is_none());
+        assert_eq!(state.group_send_notice.as_deref(), Some("Message sent."));
+        assert!(state.group_composer_draft.text.is_empty());
+        assert!(state.group_room_feed_revision > feed_revision);
+        let _ = std::fs::remove_file(&path);
+
+        // Timeout keeps the intent; Retry increments attempts and keeps the same event_id.
+        let (path, journal) = group_room_send_temp_journal("timeout");
+        let (mut state, binding) = group_room_send_live_state(path.clone());
+        let prepared = journal
+            .prepare(
+                &binding,
+                Map::from_iter([("text".to_owned(), Value::String("Hello room".to_owned()))]),
+            )
+            .unwrap();
+        let event_id = prepared.params.event_id.clone();
+        let attempted = journal.attempt(&binding, &event_id).unwrap().unwrap();
+        state.group_send_intent = Some(attempted);
+        state.group_send_busy = true;
+        state.group_send_seq += 1;
+        let seq = state.group_send_seq;
+        assert!(state.apply_group_send_result(
+            &binding,
+            &event_id,
+            seq,
+            Err(ProtocolError::Timeout)
+        ));
+        assert!(state.group_send_retry_visible());
+        assert!(!state.can_send_group_message());
+        assert!(!state.group_send_error.as_deref().unwrap_or("").is_empty());
+        assert_eq!(state.group_composer_draft.text, "Hello room");
+        let before_retry = journal.read_intent(&binding).unwrap().unwrap();
+        assert_eq!(before_retry.params.event_id, event_id);
+        assert_eq!(before_retry.attempts, Some(1));
+        // No client: retry records the request then withdraws it as never sent, same event_id.
+        state.retry_group_message();
+        let after_retry = journal.read_intent(&binding).unwrap().unwrap();
+        assert_eq!(after_retry.params.event_id, event_id);
+        assert_eq!(after_retry.attempts, Some(1));
+        assert!(!after_retry.handed_back);
+        assert!(!state.group_send_busy);
+        let _ = std::fs::remove_file(&path);
+
+        // admitted:false returns the words to editing with attempts 0/handedBack.
+        let (path, journal) = group_room_send_temp_journal("admitted");
+        let (mut state, binding) = group_room_send_live_state(path.clone());
+        let prepared = journal
+            .prepare(
+                &binding,
+                Map::from_iter([("text".to_owned(), Value::String("Hello room".to_owned()))]),
+            )
+            .unwrap();
+        let event_id = prepared.params.event_id.clone();
+        let attempted = journal.attempt(&binding, &event_id).unwrap().unwrap();
+        state.group_send_intent = Some(attempted);
+        state.group_send_busy = true;
+        state.group_send_seq += 1;
+        let seq = state.group_send_seq;
+        assert!(state.apply_group_send_result(
+            &binding,
+            &event_id,
+            seq,
+            Err(ProtocolError::rpc(
+                4001,
+                "invalid_params",
+                Some(json!({"reason": "invalid_params", "admitted": false}))
+            ))
+        ));
+        let handed = journal.read_intent(&binding).unwrap().unwrap();
+        assert_eq!(handed.attempts, Some(0));
+        assert!(handed.handed_back);
+        assert_eq!(
+            state.group_send_intent.as_ref().map(|i| i.handed_back),
+            Some(true)
+        );
+        assert!(state.can_send_group_message());
+        assert!(!state.group_send_retry_visible());
+        assert_eq!(state.group_composer_draft.text, "Hello room");
+        assert!(
+            state
+                .group_send_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("not sent")
+        );
+        // An undecorated refusal is uncertain and keeps Retry on the same event id.
+        let replaced = journal
+            .replace(
+                &binding,
+                &event_id,
+                Map::from_iter([("text".to_owned(), Value::String("Retry me".to_owned()))]),
+            )
+            .unwrap()
+            .unwrap();
+        let new_event = replaced.params.event_id.clone();
+        let attempted = journal.attempt(&binding, &new_event).unwrap().unwrap();
+        state.group_send_intent = Some(attempted);
+        state.group_send_busy = true;
+        state.group_send_seq += 1;
+        let seq = state.group_send_seq;
+        assert!(state.apply_group_send_result(
+            &binding,
+            &new_event,
+            seq,
+            Err(ProtocolError::rpc(
+                4001,
+                "invalid_params",
+                Some(json!({"reason": "invalid_params"}))
+            ))
+        ));
+        assert!(state.group_send_retry_visible());
+        let kept = journal.read_intent(&binding).unwrap().unwrap();
+        assert_eq!(kept.params.event_id, new_event);
+        assert_eq!(kept.attempts, Some(1));
+        assert!(!kept.handed_back);
+
+        // A stale receipt for an older event_id cannot clear the newer intent or draft.
+        state.group_send_error = None;
+        state.group_send_busy = true;
+        state.group_send_seq += 1;
+        let stale_seq = state.group_send_seq;
+        assert!(!state.apply_group_send_result(
+            &binding,
+            &event_id,
+            stale_seq,
+            Ok(json!({"event": {"seq": 1}, "client_event_id": event_id, "accepted": true}))
+        ));
+        assert!(journal.read_intent(&binding).unwrap().is_some());
+        assert_eq!(state.group_composer_draft.text, "Hello room");
+        let _ = std::fs::remove_file(&path);
+
+        // A wrong/missing client_event_id receipt is not confirmation and retains Retry.
+        let (path, journal) = group_room_send_temp_journal("badreceipt");
+        let (mut state, binding) = group_room_send_live_state(path.clone());
+        let prepared = journal
+            .prepare(
+                &binding,
+                Map::from_iter([("text".to_owned(), Value::String("Hello room".to_owned()))]),
+            )
+            .unwrap();
+        let event_id = prepared.params.event_id.clone();
+        let attempted = journal.attempt(&binding, &event_id).unwrap().unwrap();
+        state.group_send_intent = Some(attempted);
+        state.group_send_busy = true;
+        state.group_send_seq += 1;
+        let seq = state.group_send_seq;
+        assert!(state.apply_group_send_result(
+            &binding,
+            &event_id,
+            seq,
+            Ok(json!({"event": {"seq": 1}, "client_event_id": "someone-else", "accepted": true}))
+        ));
+        assert!(journal.read_intent(&binding).unwrap().is_some());
+        assert!(state.group_send_retry_visible());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn group_room_send_journal_unreadable_blocks_send_and_shared_intent_restores_own_words() {
+        use crate::group_send::{GROUP_SEND_JOURNAL_UNREADABLE, GroupSendJournal};
+        let path = std::env::temp_dir().join(format!(
+            "hermes-rune-send-corrupt-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::write(&path, "{broken").unwrap();
+        let (mut state, _binding) = group_room_send_live_state(path.clone());
+        assert_eq!(
+            state.group_send_journal_error.as_deref(),
+            Some(GROUP_SEND_JOURNAL_UNREADABLE)
+        );
+        assert!(!state.can_send_group_message());
+        assert!(!state.group_send_retry_visible());
+        state.send_group_message();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{broken");
+        std::fs::remove_file(&path).unwrap();
+        state.load_group_send_journal();
+        assert!(state.group_send_journal_error.is_none());
+        assert!(state.can_send_group_message());
+
+        // An intent written by another window is sent first; this window's words/thread return.
+        let (path, journal) = group_room_send_temp_journal("shared");
+        let (mut state, binding) = group_room_send_live_state(path.clone());
+        state.reply_to_group_event(1);
+        let own_thread = Some("thread-own".to_owned());
+        state.group_reply = Some(GroupRoomReply {
+            member_id: None,
+            author: "Reviewer".to_owned(),
+            quote: "quote".to_owned(),
+            thread_id: own_thread.clone(),
+        });
+        state.group_composer_draft = TextEdit::new("My own words");
+        let other = journal
+            .prepare(
+                &binding,
+                Map::from_iter([(
+                    "text".to_owned(),
+                    Value::String("Other window words".to_owned()),
+                )]),
+            )
+            .unwrap();
+        journal.attempt(&binding, &other.params.event_id).unwrap();
+        state.send_group_message();
+        assert_eq!(
+            state
+                .group_send_held
+                .as_ref()
+                .map(|held| held.text.as_str()),
+            Some("My own words")
+        );
+        assert_eq!(
+            state.group_send_intent.as_ref().unwrap().params.event_id,
+            other.params.event_id
+        );
+        assert!(state.group_send_retry_visible());
+        // Simulate the other intent's confirmed receipt: it is retired and our words/thread return.
+        state.group_send_busy = true;
+        state.group_send_seq += 1;
+        let seq = state.group_send_seq;
+        assert!(state.apply_group_send_result(
+            &binding,
+            &other.params.event_id,
+            seq,
+            Ok(json!({"event": {"seq": 1}, "client_event_id": other.params.event_id, "accepted": true}))
+        ));
+        assert!(journal.read_intent(&binding).unwrap().is_none());
+        assert_eq!(state.group_composer_draft.text, "My own words");
+        assert_eq!(state.group_room_composer_thread_id(), own_thread);
+        assert!(state.group_send_held.is_none());
+        assert_eq!(state.selected_group_room.as_ref(), Some(&binding));
+        let _ = GroupSendJournal::journal_key(&binding);
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -8923,7 +8923,7 @@ fn group_room_view_workspace_renders_header_members_transcript_threads_and_compo
         "Discussion continued",
         "Hermes gave this to Reviewer, Scribe",
         "Hermes · Turn deferred: The bot did not answer",
-        "Sending and attachments arrive in a later task.",
+        "Attachments arrive in a later task.",
     ] {
         assert!(
             rendered.contains(expected),
@@ -9300,4 +9300,143 @@ fn agent_sidebar_scrolls_active_section_into_view_with_bottom_room() {
         rt.frame(1.0 / 60.0);
     }
     assert_revealed(&rt, "agent-tab-mcp");
+}
+
+#[test]
+fn group_room_send_composer_states_journal_reload_retry_and_demo_delivery() {
+    // Demo delivery: empty draft disables Send; typing enables it and Send appends our message.
+    let mut rt = runtime(State::demo_scene("group-room"), true);
+    assert!(rt.find("group-composer-send").is_some());
+    assert!(element_disabled(&rt, "group-composer-send"));
+    rt.update(|s, tx| {
+        s.group_composer_draft = rune::TextEdit::new("Hello from the room");
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(!element_disabled(&rt, "group-composer-send"));
+    click(&mut rt, "group-composer-send");
+    assert!(rt.state.group_composer_draft.text.is_empty());
+    assert_eq!(rt.state.group_send_notice.as_deref(), Some("Message sent."));
+    let feed = rt.state.active_group_room_feed().unwrap();
+    assert_eq!(
+        feed.events
+            .last()
+            .and_then(|event| event.payload.get("text"))
+            .and_then(|text| text.as_str()),
+        Some("Hello from the room")
+    );
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("Hello from the room"), "{rendered}");
+    assert!(rendered.contains("Message sent."), "{rendered}");
+
+    // Sending blocks input and Send; the busy status is explicit.
+    let mut state = State::demo_scene("group-room");
+    state.group_composer_draft = rune::TextEdit::new("Sending now");
+    state.group_send_busy = true;
+    let rt = runtime(state, true);
+    assert!(rt.find("group-send-busy").is_some());
+    assert!(element_disabled(&rt, "group-composer-send"));
+    assert!(element_disabled(&rt, "group-composer-input"));
+    assert!(rt.find("group-send-retry").is_none());
+
+    // Unreadable journal blocks Send with only an explicit reload; draft text is retained.
+    let mut state = State::demo_scene("group-room");
+    state.group_composer_draft = rune::TextEdit::new("Keep my text");
+    state.group_send_journal_error =
+        Some(crate::group_send::GROUP_SEND_JOURNAL_UNREADABLE.to_owned());
+    let mut rt = runtime(state, true);
+    assert!(rt.find("group-send-journal-error").is_some());
+    assert!(rt.find("group-send-journal-reload").is_some());
+    assert!(element_disabled(&rt, "group-composer-send"));
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        rendered.contains("Saved group message is unreadable."),
+        "{rendered}"
+    );
+    click(&mut rt, "group-send-journal-reload");
+    assert!(rt.state.group_send_journal_error.is_none());
+    assert!(rt.find("group-send-journal-error").is_none());
+    assert!(!element_disabled(&rt, "group-composer-send"));
+    assert_eq!(rt.state.group_composer_draft.text, "Keep my text");
+
+    // Retained intent shows Retry and error below the composer while Send stays blocked.
+    let mut state = State::demo_scene("group-room");
+    let binding = state.selected_group_room.clone().unwrap();
+    let intent = crate::group_send::GroupSendIntent {
+        binding: crate::group_send::GroupSendBinding {
+            connection_id: binding.connection_id.clone(),
+            profile: binding.profile.clone(),
+            room_id: binding.room_id.clone(),
+        },
+        params: crate::group_send::GroupSendParams {
+            room_id: binding.room_id.clone(),
+            event_id: "evt-retained".to_owned(),
+            payload: json!({"text": "Retry me", "thread_id": "evt-retained"}),
+        },
+        attempts: Some(1),
+        handed_back: false,
+    };
+    state.group_composer_draft = rune::TextEdit::new("Retry me");
+    state.seed_group_send_intent_for_test(Some(intent));
+    state.group_send_error = Some(
+        "Message delivery could not be confirmed. Retry safely resends the same message."
+            .to_owned(),
+    );
+    let rt = runtime(state, true);
+    assert!(rt.find("group-send-retry").is_some());
+    assert!(rt.find("group-composer-send-error").is_some());
+    assert!(element_disabled(&rt, "group-composer-send"));
+    let rendered = rt
+        .elements()
+        .iter()
+        .filter_map(|element| element.text.clone())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(rendered.contains("Retry safely resends"), "{rendered}");
+
+    // A handed-back intent restores its draft + thread for editing and lets Send replace it.
+    let mut state = State::demo_scene("group-room");
+    let binding = state.selected_group_room.clone().unwrap();
+    let intent = crate::group_send::GroupSendIntent {
+        binding: crate::group_send::GroupSendBinding {
+            connection_id: binding.connection_id.clone(),
+            profile: binding.profile.clone(),
+            room_id: binding.room_id.clone(),
+        },
+        params: crate::group_send::GroupSendParams {
+            room_id: binding.room_id.clone(),
+            event_id: "evt-handed".to_owned(),
+            payload: json!({"text": "Edited draft", "thread_id": "thread-saved"}),
+        },
+        attempts: Some(0),
+        handed_back: true,
+    };
+    state.group_composer_draft = rune::TextEdit::new("Edited draft");
+    state.group_send_thread_id = Some("thread-saved".to_owned());
+    state.seed_group_send_intent_for_test(Some(intent));
+    let mut rt = runtime(state, true);
+    assert!(rt.find("group-send-retry").is_none());
+    assert!(!element_disabled(&rt, "group-composer-send"));
+    assert_eq!(
+        rt.state.group_room_composer_thread_id().as_deref(),
+        Some("thread-saved")
+    );
+    click(&mut rt, "group-composer-send");
+    assert!(
+        rt.state
+            .group_send_notice
+            .as_deref()
+            .unwrap_or("")
+            .contains("Message sent")
+    );
 }

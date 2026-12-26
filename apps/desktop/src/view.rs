@@ -13019,10 +13019,7 @@ fn group_room_workspace(state: &State, p: &Palette) -> El {
     )
     .key("group-composer-input")
     .label("Message group chat")
-    .placeholder(
-        "Message group chat (sending arrives in a later task)…",
-        p.text_faint,
-    )
+    .placeholder("Message group chat…", p.text_faint)
     .color(p.text)
     .selection_color(p.selection)
     .grow(1.0)
@@ -13031,16 +13028,94 @@ fn group_room_workspace(state: &State, p: &Palette) -> El {
     .max_h(120.0)
     .px(8.0)
     .py(7.0)
+    .disabled(state.group_send_busy)
     .on_edit(|s: &mut State| &mut s.group_composer_draft);
     let send = button(
         "group-composer-send",
         "Send",
         p,
         ButtonKind::Primary,
-        false,
-        |_| {},
+        state.can_send_group_message(),
+        |s| s.send_group_message(),
     );
-    composer = composer.child(row().w_full().items_end().gap(8.0).child(field).child(send));
+    let mut input_row = row().w_full().items_end().gap(8.0).child(field);
+    if state.group_send_retry_visible() {
+        input_row = input_row.child(button(
+            "group-send-retry",
+            "Retry",
+            p,
+            ButtonKind::Secondary,
+            true,
+            |s| s.retry_group_message(),
+        ));
+    }
+    input_row = input_row.child(send);
+    composer = composer.child(input_row);
+    if !state.group_send_journal_loaded && state.group_send_journal_error.is_none() {
+        composer = composer.child(
+            text("Reading saved message…".to_owned())
+                .key("group-send-loading")
+                .role("status")
+                .font(SMALL)
+                .color(p.text_muted),
+        );
+    }
+    if let Some(error) = state.group_send_journal_error.as_ref() {
+        composer = composer.child(
+            row()
+                .key("group-send-journal-error")
+                .role("alert")
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    text(error.clone())
+                        .key("group-send-journal-error-text")
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .wrap()
+                        .font(SMALL)
+                        .color(p.danger),
+                )
+                .child(group_room_inline_button(
+                    "group-send-journal-reload",
+                    "Try reading again",
+                    p,
+                    |s| s.load_group_send_journal(),
+                )),
+        );
+    }
+    if state.group_send_busy {
+        composer = composer.child(
+            text("Sending…".to_owned())
+                .key("group-send-busy")
+                .role("status")
+                .font(SMALL)
+                .color(p.accent),
+        );
+    }
+    if let Some(error) = state.group_send_error.as_ref() {
+        composer = composer.child(
+            text(error.clone())
+                .key("group-composer-send-error")
+                .role("alert")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.danger),
+        );
+    }
+    if let Some(notice) = state.group_send_notice.as_ref() {
+        composer = composer.child(
+            text(notice.clone())
+                .key("group-send-notice")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        );
+    }
     let mut footer = row()
         .key("group-composer-footer")
         .w_full()
@@ -13065,7 +13140,7 @@ fn group_room_workspace(state: &State, p: &Palette) -> El {
         );
     }
     footer = footer.child(el().grow(1.0)).child(
-        text("Sending and attachments arrive in a later task.".to_owned())
+        text("Attachments arrive in a later task.".to_owned())
             .key("group-composer-note")
             .font(SMALL)
             .color(p.text_faint),

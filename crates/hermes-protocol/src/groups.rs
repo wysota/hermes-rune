@@ -500,6 +500,32 @@ pub fn groups_send_params(profile: &str, room_id: &str, event_id: &str, payload:
     Value::Object(params)
 }
 
+/// Only a receipt naming this exact `event_id` with `accepted !== false` confirms delivery.
+/// A timeout/unknown refusal is never proof that nothing was published.
+pub fn group_send_receipt_confirms(event_id: &str, receipt: &GroupSendResult) -> bool {
+    !event_id.trim().is_empty()
+        && receipt.client_event_id.as_deref() == Some(event_id)
+        && receipt.accepted
+}
+
+/// Parse one `groups.send` success result and require the matching receipt fields.
+pub fn group_send_result_confirms(event_id: &str, value: &Value) -> bool {
+    serde_json::from_value::<GroupSendResult>(value.clone())
+        .is_ok_and(|receipt| group_send_receipt_confirms(event_id, &receipt))
+}
+
+/// True only when the refusal explicitly carries `error.data.admitted === false`.
+pub fn group_send_error_admitted_nothing(error: &ProtocolError) -> bool {
+    decode_group_error(error).admitted_nothing()
+}
+
+/// True when a request provably published nothing: `admitted: false` or it never left the
+/// client (closed/stopped transport before dispatch). Timeouts and undecorated refusals stay
+/// uncertain and keep the intent for an idempotent retry.
+pub fn group_send_error_proves_nothing_published(error: &ProtocolError) -> bool {
+    group_send_error_admitted_nothing(error) || matches!(error, ProtocolError::Disconnected(_))
+}
+
 /// `groups.stop` parameters. Keep one `cancel_id` per stop intent until the gateway answers.
 pub fn groups_stop_params(profile: &str, room_id: &str, cancel_id: Option<&str>) -> Value {
     let mut params = group_params(profile);
@@ -4082,5 +4108,67 @@ stack..."
                 .is_empty()
         );
         assert_eq!(group_room_handoffs(&handoff_events, &[]), Vec::new());
+    }
+
+    #[test]
+    fn groups_send_receipt_requires_matching_event_id_and_accepted_not_false() {
+        let base = json!({
+            "event": {"seq": 1, "event_id": "evt-1", "kind": "message.user"},
+            "client_event_id": "evt-1",
+            "accepted": true,
+            "driver_started": true
+        });
+        assert!(group_send_result_confirms("evt-1", &base));
+        let mut missing_accepted = base.clone();
+        missing_accepted.as_object_mut().unwrap().remove("accepted");
+        assert!(group_send_result_confirms("evt-1", &missing_accepted));
+        let mut wrong_id = base.clone();
+        wrong_id["client_event_id"] = json!("evt-other");
+        assert!(!group_send_result_confirms("evt-1", &wrong_id));
+        let mut missing_id = base.clone();
+        missing_id
+            .as_object_mut()
+            .unwrap()
+            .remove("client_event_id");
+        assert!(!group_send_result_confirms("evt-1", &missing_id));
+        let mut refused = base.clone();
+        refused["accepted"] = json!(false);
+        assert!(!group_send_result_confirms("evt-1", &refused));
+        assert!(!group_send_result_confirms("", &base));
+        assert!(!group_send_result_confirms("evt-1", &json!("bad receipt")));
+    }
+
+    #[test]
+    fn groups_send_error_proof_requires_admitted_false_or_never_left() {
+        let admitted = ProtocolError::rpc(
+            4001,
+            "invalid_params",
+            Some(json!({"reason": "invalid_params", "admitted": false})),
+        );
+        assert!(group_send_error_admitted_nothing(&admitted));
+        assert!(group_send_error_proves_nothing_published(&admitted));
+        let undecorated = ProtocolError::rpc(
+            4001,
+            "invalid_params",
+            Some(json!({"reason": "invalid_params"})),
+        );
+        assert!(!group_send_error_admitted_nothing(&undecorated));
+        assert!(!group_send_error_proves_nothing_published(&undecorated));
+        assert!(!group_send_error_proves_nothing_published(
+            &ProtocolError::Timeout
+        ));
+        assert!(!group_send_error_proves_nothing_published(
+            &ProtocolError::Transport("socket closed after write".to_owned())
+        ));
+        assert!(group_send_error_proves_nothing_published(
+            &ProtocolError::Disconnected("connection closed".to_owned())
+        ));
+        // A bare `admitted: true` is never proof that nothing was published.
+        let admitted_true = ProtocolError::rpc(
+            4001,
+            "invalid_params",
+            Some(json!({"reason": "invalid_params", "admitted": true})),
+        );
+        assert!(!group_send_error_proves_nothing_published(&admitted_true));
     }
 }

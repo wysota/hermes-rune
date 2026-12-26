@@ -10,6 +10,7 @@ mod agent_avatar;
 mod agent_config;
 mod backup;
 mod changelog;
+mod group_send;
 mod keybindings;
 mod markdown;
 mod media;
