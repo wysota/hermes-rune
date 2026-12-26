@@ -159,6 +159,7 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Changed
 
+- Clicked links in chat and group rooms no longer open by themselves. Each link is checked by the group link policy and then waits for an **Open in browser** confirmation; blocked links (credentials, local or private hosts, unsafe schemes) show their reason. The app still has no embedded browser.
 - The composer footer picks its keyboard hint from the composer width: the full hint when it fits, the
   short "Enter = send" when only that fits, and none when the row would wrap. At 1240×800 the footer is one
   row again, with the status still visible.

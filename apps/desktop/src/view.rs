@@ -152,6 +152,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     if state.confirm_rollback.is_some()
         || state.confirm_control.is_some()
         || state.pending_branch_message.is_some()
+        || state.pending_external_link.is_some()
         || state.screenshot_area_selecting
         || state.screenshot_menu_open
         || state.screenshot_busy
@@ -160,6 +161,7 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
             if s.confirm_rollback.is_some()
                 || s.confirm_control.is_some()
                 || s.pending_branch_message.is_some()
+                || s.pending_external_link.is_some()
             {
                 s.dismiss_confirmations();
             } else if s.screenshot_area_selecting {
@@ -3292,6 +3294,71 @@ fn rollback_confirm_card(checkpoint: &RollbackCheckpoint, p: &Palette) -> El {
         .on_escape(|s: &mut State, _tx: &mut rune::Tx| s.cancel_rollback_restore())
 }
 
+/// Asks before an external link opens in the system browser (HER-173). The app has no embedded
+/// browser: the page loads outside Hermes Rune, after this confirmation only.
+fn external_link_confirm_card(target: &str, p: &Palette) -> El {
+    col()
+        .key("external-link-confirm-card")
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .px(8.0)
+        .py(6.0)
+        .radius(8.0)
+        .fill(p.panel_alt)
+        .border(1.0, p.border)
+        .child(
+            text("Open this link in your browser?".to_owned())
+                .w_full()
+                .wrap()
+                .font(SMALL_STRONG)
+                .color(p.text),
+        )
+        .child(
+            text(target.to_owned())
+                .w_full()
+                .wrap_anywhere()
+                .font(SMALL_REGULAR)
+                .color(p.text_muted),
+        )
+        .child(
+            row()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap(5.0)
+                .child(
+                    mini_action_button("external-link-open", "Open in browser", p).on_press(
+                        |s: &mut State, tx: &mut rune::Tx| {
+                            if let Some(target) = s.take_external_link() {
+                                let reopened =
+                                    tx.open_url_then(&target, |state: &mut State, result, tx| {
+                                        if let Err(error) = result {
+                                            state.error =
+                                                Some(format!("Could not open link: {error}"));
+                                            tx.instant();
+                                        }
+                                    });
+                                if let Err(error) = reopened {
+                                    s.error = Some(format!("Could not open link: {error}"));
+                                }
+                            }
+                        },
+                    ),
+                )
+                .child(
+                    mini_action_button("external-link-cancel", "Cancel", p).on_press(
+                        |s: &mut State| {
+                            s.take_external_link();
+                        },
+                    ),
+                ),
+        )
+        .on_escape(|s: &mut State, _tx: &mut rune::Tx| {
+            s.take_external_link();
+        })
+}
+
 fn control_confirm_card(action: &str, p: &Palette) -> El {
     let (title, confirm_label, warning) = match action {
         "goal.clear" => (
@@ -5599,6 +5666,9 @@ fn main(state: &State, p: &Palette, dark: bool, reduced_motion: bool) -> El {
     }
     if state.transcript_search_open {
         content = content.child(transcript_search_bar(state, p));
+    }
+    if let Some(target) = state.pending_external_link.as_deref() {
+        content = content.child(external_link_confirm_card(target, p));
     }
     content = content
         .child(transcript(state, p, dark, reduced_motion))
@@ -9002,22 +9072,7 @@ fn group_safe_inline_text(
         );
     }
     body = body.on_link(|state: &mut State, url: &str, tx: &mut rune::Tx| {
-        match classify_group_link(url) {
-            Ok(target) => {
-                let reopened = tx.open_url_then(&target, |state: &mut State, result, tx| {
-                    if let Err(error) = result {
-                        state.error = Some(format!("Could not open link: {error}"));
-                        tx.instant();
-                    }
-                });
-                if let Err(error) = reopened {
-                    state.error = Some(format!("Could not open link: {error}"));
-                }
-            }
-            Err(reason) => {
-                state.note = Some(reason.message().to_owned());
-            }
-        }
+        state.request_external_link(url);
         tx.instant();
     });
     let mut column = col()
@@ -10995,15 +11050,7 @@ fn inline_text(inline: Inline, style: TextStyle, p: &Palette, base_color: Color)
             open_local_link(state, tx, url);
             return;
         }
-        let reopened = tx.open_url_then(url, |state: &mut State, result, tx| {
-            if let Err(error) = result {
-                state.error = Some(format!("Could not open link: {error}"));
-                tx.instant();
-            }
-        });
-        if let Err(error) = reopened {
-            state.error = Some(format!("Could not open link: {error}"));
-        }
+        state.request_external_link(url);
         tx.instant();
     })
 }

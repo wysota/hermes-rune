@@ -3335,9 +3335,21 @@ fn chat_urls_and_email_addresses_open_through_the_default_handler() {
     let mut rt = runtime(state, true);
     rt.click_by_role("link", "https://example.com/docs");
     rt.frame(1.0 / 60.0);
+    assert!(
+        rt.take_url_requests().is_empty(),
+        "a link waits for confirmation"
+    );
+    click(&mut rt, "external-link-open");
+    rt.frame(1.0 / 60.0);
     assert_eq!(rt.take_url_requests(), ["https://example.com/docs"]);
 
     rt.click_by_role("link", "team@example.com");
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.take_url_requests().is_empty(),
+        "an email waits for confirmation"
+    );
+    click(&mut rt, "external-link-open");
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.take_url_requests(), ["mailto:team@example.com"]);
 }
@@ -3369,9 +3381,21 @@ fn hermes_url_directive_in_user_message_is_a_clickable_url() {
         }),
         "the URL should be visible in the bubble"
     );
+    // localhost is a local target: the link policy blocks it, so nothing opens and the reason shows.
     rt.click_by_role("link", url);
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.take_url_requests(), [url]);
+    assert!(
+        rt.take_url_requests().is_empty(),
+        "a localhost link must not open"
+    );
+    assert!(rt.state.pending_external_link.is_none());
+    assert!(
+        rt.state
+            .note
+            .as_deref()
+            .is_some_and(|note| note.starts_with("Link not opened")),
+        "the block reason must be visible"
+    );
 }
 
 #[test]
@@ -10896,7 +10920,14 @@ fn group_content_safety_headless_room_and_archived_preview() {
     }));
     rt.click_by_role("link", "https://example.com/docs");
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.take_url_requests(), ["https://example.com/docs"]);
+    assert!(
+        rt.take_url_requests().is_empty(),
+        "a room link waits for confirmation"
+    );
+    assert_eq!(
+        rt.state.pending_external_link.as_deref(),
+        Some("https://example.com/docs")
+    );
 
     // The same safe renderer covers gateway-backed read-only archived history.
     let mut archived = runtime_with_size(State::demo_scene("empty"), true, (1240.0, 1600.0));
@@ -10941,7 +10972,14 @@ fn group_content_safety_headless_room_and_archived_preview() {
     );
     archived.click_by_role("link", "https://example.com/docs");
     archived.frame(1.0 / 60.0);
-    assert_eq!(archived.take_url_requests(), ["https://example.com/docs"]);
+    assert!(
+        archived.take_url_requests().is_empty(),
+        "an archived link waits for confirmation"
+    );
+    assert_eq!(
+        archived.state.pending_external_link.as_deref(),
+        Some("https://example.com/docs")
+    );
 
     // Light theme renders the same safe content.
     let mut light_state = State::demo_scene("group-room-safety");
@@ -11713,4 +11751,42 @@ fn composer_hint_shrinks_with_the_composer_width() {
     );
     // Without any status the full hint fits sooner.
     assert_eq!(composer_hint_mode(800.0, ""), ComposerHint::Full);
+}
+
+#[test]
+fn external_link_confirmation_card_cancels_by_button_and_escape_without_opening() {
+    let mut state = State::demo_scene("empty");
+    state.pending_external_link = Some("https://example.com/docs".to_owned());
+    let mut rt = runtime(state, true);
+    assert!(
+        rt.find("external-link-confirm-card").is_some(),
+        "the card must show the link before anything opens"
+    );
+
+    click(&mut rt, "external-link-cancel");
+    assert!(rt.state.pending_external_link.is_none());
+    assert!(
+        rt.state.note.is_none(),
+        "Cancel opens nothing and leaves no note"
+    );
+
+    // A fresh runtime so the view is built with the card open (Escape is wired while it is).
+    let mut state = State::demo_scene("empty");
+    state.pending_external_link = Some("https://example.com/docs".to_owned());
+    let mut rt = runtime(state, true);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.state.pending_external_link.is_none(),
+        "Escape cancels the card"
+    );
+}
+
+#[test]
+fn no_external_link_card_without_a_pending_link() {
+    let rt = runtime(State::demo_scene("empty"), true);
+    assert!(rt.find("external-link-confirm-card").is_none());
 }

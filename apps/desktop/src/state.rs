@@ -3103,6 +3103,8 @@ pub struct State {
     /// Destructive session control action (`goal.clear`, `loop.stop`, `heartbeat.clear`)
     /// awaiting explicit confirmation before dispatch.
     pub confirm_control: Option<String>,
+    /// External link (checked by the group link policy) waiting for the user's Open (HER-173).
+    pub pending_external_link: Option<String>,
     pub rollback_restore: Option<RollbackRestoreResult>,
     /// Set after a restore rewound history; refresh the checkpoint list once the fresh snapshot
     /// has been applied.
@@ -4200,6 +4202,7 @@ impl State {
             rollbacks: None,
             confirm_rollback: None,
             confirm_control: None,
+            pending_external_link: None,
             rollback_restore: None,
             rollback_refresh_after_resume: false,
             rollback_diff: None,
@@ -23894,7 +23897,34 @@ impl State {
         let control = self.confirm_control.take().is_some();
         let branch = self.pending_branch_message.take().is_some();
         let discard = self.confirm_group_discard.take().is_some();
-        rollback || control || branch || discard
+        let link = self.pending_external_link.take().is_some();
+        rollback || control || branch || discard || link
+    }
+
+    /// A clicked link never opens by itself (HER-173). It must pass the group link policy (only
+    /// public http/https, no credentials, no local or private hosts), then waits for the user's Open.
+    /// A blocked link leaves its reason in the note and opens nothing.
+    pub fn request_external_link(&mut self, raw: &str) {
+        if let Some(address) = plain_mailto_address(raw) {
+            self.pending_external_link = Some(format!("mailto:{address}"));
+            self.note = None;
+            return;
+        }
+        match crate::group_content::classify_group_link(raw) {
+            Ok(target) => {
+                self.pending_external_link = Some(target);
+                self.note = None;
+            }
+            Err(reason) => {
+                self.pending_external_link = None;
+                self.note = Some(format!("Link not opened: {}", reason.message()));
+            }
+        }
+    }
+
+    /// The confirmed target, taken once. None when nothing is waiting.
+    pub fn take_external_link(&mut self) -> Option<String> {
+        self.pending_external_link.take()
     }
 
     pub fn restore_rollback(&mut self, hash: &str, file_path: Option<&str>, all: Option<bool>) {
@@ -45422,5 +45452,99 @@ mod plugin_request_tests {
         assert!(is_plugin_request_method("plugin"));
         assert!(!is_plugin_request_method("device.exec"));
         assert!(!is_plugin_request_method("pluginx"));
+    }
+}
+
+/// A `mailto:` address in the plain `local@domain` form, without spaces, queries or credentials.
+fn plain_mailto_address(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    let address = trimmed
+        .get(..7)
+        .filter(|scheme| scheme.eq_ignore_ascii_case("mailto:"))
+        .map(|_| &trimmed[7..])?;
+    let (local, domain) = address.split_once('@')?;
+    let plain = |part: &str| {
+        !part.is_empty()
+            && !part
+                .chars()
+                .any(|c| c.is_whitespace() || "?#/:@".contains(c))
+    };
+    (plain(local) && plain(domain) && domain.contains('.')).then_some(address)
+}
+
+#[cfg(test)]
+mod external_link_tests {
+    use super::*;
+
+    #[test]
+    fn a_plain_email_address_is_the_only_mailto_that_waits_for_confirmation() {
+        let mut state = State::demo_scene("empty");
+        state.request_external_link("mailto:team@example.com");
+        assert_eq!(
+            state.pending_external_link.as_deref(),
+            Some("mailto:team@example.com")
+        );
+        for raw in [
+            "mailto:team@example.com?subject=x",
+            "mailto:a b@example.com",
+            "mailto:@example.com",
+            "mailto:team",
+        ] {
+            let mut blocked = State::demo_scene("empty");
+            blocked.request_external_link(raw);
+            assert!(
+                blocked.pending_external_link.is_none(),
+                "{raw} must not be pending"
+            );
+        }
+    }
+
+    #[test]
+    fn a_public_https_link_waits_for_confirmation_and_opens_nothing_by_itself() {
+        let mut state = State::demo_scene("empty");
+        state.request_external_link("https://example.com/docs");
+        assert_eq!(
+            state.pending_external_link.as_deref(),
+            Some("https://example.com/docs")
+        );
+        assert!(state.note.is_none());
+    }
+
+    #[test]
+    fn blocked_schemes_credentials_and_local_hosts_never_reach_the_confirmation() {
+        for raw in [
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "file:///etc/passwd",
+            "https://user:secret@example.com/",
+            "http://localhost:8080/admin",
+        ] {
+            let mut state = State::demo_scene("empty");
+            state.request_external_link(raw);
+            assert!(
+                state.pending_external_link.is_none(),
+                "{raw} must not be pending"
+            );
+            assert!(
+                state
+                    .note
+                    .as_deref()
+                    .is_some_and(|note| note.starts_with("Link not opened")),
+                "{raw} must leave its reason"
+            );
+        }
+    }
+
+    #[test]
+    fn a_new_blocked_link_clears_an_earlier_pending_one_and_dismiss_clears_it() {
+        let mut state = State::demo_scene("empty");
+        state.request_external_link("https://example.com/a");
+        state.request_external_link("javascript:alert(1)");
+        assert!(state.pending_external_link.is_none());
+
+        state.request_external_link("https://example.com/b");
+        assert!(state.dismiss_confirmations());
+        assert!(state.pending_external_link.is_none());
+        assert_eq!(state.take_external_link(), None);
     }
 }
