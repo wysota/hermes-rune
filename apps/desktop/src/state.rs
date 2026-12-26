@@ -3139,6 +3139,9 @@ pub struct State {
     pub draft: TextEdit,
     /// Laid-out composer text field size `[width, height]` in points for the inline history ghost.
     pub(crate) composer_field_size: [f32; 2],
+    /// Vertical scroll offset of the composer text field, reported by the field itself (HER-290).
+    /// The history ghost is offset by it so it stays on the caret line while the field scrolls.
+    pub(crate) composer_scroll_y: rune::Live<f32>,
     /// Draft content revision where an accepted history ghost stays suppressed until the draft changes.
     history_ghost_dismissed_rev: Option<u64>,
     /// Composer autocomplete popover (`/` commands, `@` references, history).
@@ -4276,6 +4279,7 @@ impl State {
             stream_reveal: HashMap::new(),
             draft: TextEdit::new(""),
             composer_field_size: [0.0, 0.0],
+            composer_scroll_y: rune::Live::new(0.0),
             history_ghost_dismissed_rev: None,
             completion: ComposerCompletion::default(),
             command_catalog: None,
@@ -7930,12 +7934,12 @@ impl State {
         {
             return None;
         }
-        let [width, height] = self.composer_field_size;
+        let width = self.composer_field_size[0];
         let suffix = crate::history_ghost::suggest_from_history(
             &self.draft.text,
             &self.prompt_history_entries(),
         )?;
-        crate::history_ghost::ghost_fits_on_caret_line(&self.draft.text, &suffix, width, height)
+        crate::history_ghost::ghost_fits_on_caret_line(&self.draft.text, &suffix, width)
             .then_some(suffix)
     }
 

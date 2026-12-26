@@ -22389,7 +22389,6 @@ fn composer(state: &State, p: &Palette) -> El {
         .w_full()
         .min_w(0.0)
         .min_h(44.0)
-        .max_h(150.0)
         .px(8.0)
         .py(7.0)
         .disabled(!input_enabled)
@@ -22533,12 +22532,25 @@ fn composer(state: &State, p: &Palette) -> El {
             }
         });
 
+    // Grows with wrapped lines up to 7 (about 150 pt), then scrolls; the offset feeds the ghost
+    // (HER-290). `auto_grow` lifts the offset handler onto its scroll viewport.
+    let scroll_y = state.composer_scroll_y.clone();
+    let field = rune::auto_grow(
+        field.on_scroll_offset(move |pos: rune::ScrollPos| {
+            scroll_y.set(pos.offset[1]);
+        }),
+        1,
+        7,
+    );
+    // The ghost is clipped to the field and moved with its scroll offset (HER-290).
     let mut composer_field = col()
         .key("composer-field")
         .grow(1.0)
         .min_w(0.0)
+        .clip_rounded(0.0)
         .child(field);
     if let Some(suffix) = state.composer_history_ghost() {
+        let scroll_offset = state.composer_scroll_y.get();
         use crate::history_ghost::{COMPOSER_PAD_X, COMPOSER_PAD_Y, COMPOSER_TEXT};
         let draft_len = state.draft.text.len();
         let mut full = String::with_capacity(draft_len + suffix.len());
@@ -22558,7 +22570,7 @@ fn composer(state: &State, p: &Palette) -> El {
                     Span::new(0, draft_len).color(Color::TRANSPARENT),
                     Span::new(draft_len, full_len).color(p.text_faint),
                 ])
-                .absolute(0.0, 0.0)
+                .absolute(0.0, -scroll_offset)
                 .inert()
                 .a11y_hidden(),
         );

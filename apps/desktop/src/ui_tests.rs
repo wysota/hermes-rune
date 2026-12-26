@@ -12250,3 +12250,49 @@ fn rollback_diff_files_show_counts_collapse_and_keep_their_row_keys_in_both_them
         );
     }
 }
+
+#[test]
+fn history_ghost_stays_on_the_caret_line_of_a_scrolled_composer() {
+    let mut state = State::demo_scene("autopredict-history");
+    state.appearance = Some(true);
+    let lines = (1..=12)
+        .map(|index| format!("draft line {index}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    state.draft = rune::TextEdit::new(format!("{lines}\nExplain the"));
+    let mut rt = runtime(state, true);
+    click(&mut rt, "composer");
+    // The click lands mid-draft. Moving the caret with real keys to the end scrolls the field to
+    // it, and the ghost needs the caret at the end.
+    let end = rt.state.draft.text.len();
+    rt.state.draft.anchor = end - 1;
+    rt.state.draft.focus = end - 1;
+    rt.frame(1.0 / 60.0);
+    press_key(&mut rt, Key::Right, Mods::default());
+    for _ in 0..3 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(
+        rt.state.composer_scroll_y.get() > 0.0,
+        "the field reports that it scrolled"
+    );
+    assert!(
+        rt.find("composer-history-ghost").is_some(),
+        "the ghost is not hidden by scrolling"
+    );
+    // The ghost moves with the field's scroll: it sits at the field's top minus the offset.
+    let rect_of = |rt: &Runtime<State>, key: &str| {
+        rt.elements()
+            .into_iter()
+            .find(|element| element.key.as_deref() == Some(key))
+            .map(|element| element.rect)
+            .unwrap_or_else(|| panic!("element `{key}` was not found"))
+    };
+    let field_top = rect_of(&rt, "composer-field")[1];
+    let ghost_top = rect_of(&rt, "composer-history-ghost")[1];
+    let offset = rt.state.composer_scroll_y.get();
+    assert!(
+        (ghost_top - (field_top - offset)).abs() < 0.5,
+        "ghost top {ghost_top} should be field top {field_top} minus scroll {offset}"
+    );
+}

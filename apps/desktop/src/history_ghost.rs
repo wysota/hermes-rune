@@ -29,15 +29,13 @@ pub fn suggest_from_history(draft: &str, entries: &[String]) -> Option<String> {
 }
 
 /// Whether the suffix can be painted after the caret on its current visual line without the
-/// field wrapping it onto a new line or scrolling vertically. The overlay mirrors the whole
-/// draft plus suffix; if either condition fails it must not be shown or accepted.
-pub(crate) fn ghost_fits_on_caret_line(
-    draft: &str,
-    suffix: &str,
-    field_width: f32,
-    field_height: f32,
-) -> bool {
-    if suffix.is_empty() || !field_width.is_finite() || !field_height.is_finite() {
+/// field wrapping it onto a new line. The overlay mirrors the whole draft plus suffix; if the
+/// suffix would wrap, it must not be shown or accepted.
+///
+/// Vertical scrolling is not a reason to hide the ghost (HER-290): the overlay takes the field's
+/// scroll offset and is clipped to the field, so it stays on the caret line as the field scrolls.
+pub(crate) fn ghost_fits_on_caret_line(draft: &str, suffix: &str, field_width: f32) -> bool {
+    if suffix.is_empty() || !field_width.is_finite() {
         return false;
     }
     let content_width = field_width - 2.0 * COMPOSER_PAD_X;
@@ -53,8 +51,7 @@ pub(crate) fn ghost_fits_on_caret_line(
     if full_lines.len() != draft_lines.len() {
         return false;
     }
-    let (_, full_height) = rune::text::measure(&full, &[], COMPOSER_TEXT, Some(content_width));
-    full_height + 2.0 * COMPOSER_PAD_Y <= field_height + 0.5
+    true
 }
 
 #[cfg(test)]
@@ -156,5 +153,33 @@ mod tests {
         assert_eq!(suggest_from_history("three", &entries), None);
         assert_eq!(suggest_from_history("x", &[]), None);
         assert_eq!(suggest_from_history("on", &entries).as_deref(), Some("e"));
+    }
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    use super::*;
+
+    #[test]
+    fn a_scrolled_field_keeps_the_ghost_while_the_suffix_stays_on_the_caret_line() {
+        // Twenty lines overflow the field's 44 pt height, so the field scrolls; the ghost still
+        // fits because the suffix does not wrap onto a new line (HER-290).
+        let draft = (1..=20)
+            .map(|index| format!("line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\nExplain the";
+        assert!(ghost_fits_on_caret_line(&draft, " approval bridge", 798.0));
+    }
+
+    #[test]
+    fn a_suffix_that_wraps_or_an_empty_suffix_or_no_width_is_refused() {
+        assert!(!ghost_fits_on_caret_line(
+            "Explain the",
+            " approval bridge and retries",
+            120.0
+        ));
+        assert!(!ghost_fits_on_caret_line("Explain the", "", 798.0));
+        assert!(!ghost_fits_on_caret_line("Explain the", " approval", 0.0));
     }
 }
