@@ -8780,22 +8780,37 @@ fn right_sidebar_scenes_keep_chat_and_composer_clear_of_the_sidebar() {
                 );
             }
 
-            // The keyboard hint may wrap, but must not be clipped at the sidebar edge.
-            let hint = rt
-                .elements()
-                .into_iter()
-                .find(|element| {
-                    element
-                        .text
-                        .as_deref()
-                        .is_some_and(|text| text.starts_with("Enter = send"))
-                })
-                .unwrap_or_else(|| panic!("{context}: keyboard hint is missing"));
+            // HER-240: at the default size the footer stays one row and keeps its status.
+            let controls = rect(&rt, "composer-controls");
+            if size == (1240.0, 800.0) {
+                assert!(
+                    controls[3] <= 32.0,
+                    "{context}: composer footer wraps to {} px tall",
+                    controls[3]
+                );
+            }
             assert!(
-                hint.rect[0] + hint.rect[2] <= shell_right + 1.0,
-                "{context}: keyboard hint is clipped by the composer frame: {:?}",
-                hint.rect
+                rt.elements()
+                    .iter()
+                    .any(|element| element.text.as_deref() == Some("Demo mode")),
+                "{context}: the footer status is missing"
             );
+
+            // The keyboard hint is sized to the composer. When shown it must not be clipped at the
+            // sidebar edge; when the composer is too narrow it is hidden.
+            let hint = rt.elements().into_iter().find(|element| {
+                element
+                    .text
+                    .as_deref()
+                    .is_some_and(|text| text.starts_with("Enter = send"))
+            });
+            if let Some(hint) = hint {
+                assert!(
+                    hint.rect[0] + hint.rect[2] <= shell_right + 1.0,
+                    "{context}: keyboard hint is clipped by the composer frame: {:?}",
+                    hint.rect
+                );
+            }
         }
     }
 }
@@ -10638,4 +10653,21 @@ fn signin_card_lists_discovered_regions_and_asks_for_an_agent_only_for_portal_re
     click(&mut rt, "signin-cloud-regions-refresh");
     assert!(rt.find("signin-cloud-regions-error").is_some());
     assert!(rt.find("signin-cloud-regions-loading").is_none());
+}
+
+#[test]
+fn composer_hint_shrinks_with_the_composer_width() {
+    use crate::view::{ComposerHint, composer_hint_mode};
+    // Measured at the default model: the full hint needs about 840 px of frame with `Demo mode`,
+    // the short one about 640 px.
+    assert_eq!(composer_hint_mode(600.0, "Demo mode"), ComposerHint::Hidden);
+    assert_eq!(composer_hint_mode(760.0, "Demo mode"), ComposerHint::Short);
+    assert_eq!(composer_hint_mode(880.0, "Demo mode"), ComposerHint::Full);
+    // A longer status takes its room from the hint.
+    assert_eq!(
+        composer_hint_mode(880.0, "Turn in progress"),
+        ComposerHint::Short
+    );
+    // Without any status the full hint fits sooner.
+    assert_eq!(composer_hint_mode(800.0, ""), ComposerHint::Full);
 }

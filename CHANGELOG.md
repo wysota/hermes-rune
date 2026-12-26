@@ -111,6 +111,9 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Changed
 
+- The composer footer picks its keyboard hint from the composer width: the full hint when it fits, the
+  short "Enter = send" when only that fits, and none when the row would wrap. At 1240×800 the footer is one
+  row again, with the status still visible.
 - The Usage & billing summary cards are capped at 340 px. A card that wraps alone keeps that width instead of
   stretching across the row, and cards do not keep growing in very wide windows. Cards on one line keep equal heights.
 

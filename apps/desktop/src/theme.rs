@@ -41,6 +41,8 @@ pub struct Palette {
     pub syn_variable: Color,
     /// Maximum diagram card width in points, fit to the current transcript panel.
     pub max_diagram_width: f32,
+    /// Width of the composer frame in points, used to pick the footer keyboard hint (HER-240).
+    pub composer_width: f32,
 }
 
 fn color(hex: &str) -> Color {
@@ -85,6 +87,7 @@ pub fn palette(dark: bool) -> Palette {
             syn_punct: color("#9AA1AE"),
             syn_variable: color("#E6E8ED"),
             max_diagram_width: 680.0,
+            composer_width: 1_000.0,
         }
     } else {
         Palette {
@@ -123,6 +126,7 @@ pub fn palette(dark: bool) -> Palette {
             syn_punct: color("#626874"),
             syn_variable: color("#1D1E22"),
             max_diagram_width: 680.0,
+            composer_width: 1_000.0,
         }
     }
 }

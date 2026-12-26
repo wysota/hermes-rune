@@ -130,6 +130,9 @@ pub fn view(state: &State, cx: &mut Cx<State>) -> El {
     }
     let content_limit = state.chat_width.max_width().unwrap_or(chat_width);
     p.max_diagram_width = (chat_width.min(content_limit) - 96.0).clamp(260.0, 1_560.0);
+    // The composer frame: the chat column minus the 24 px padding on each side, capped like the
+    // chat itself (HER-240).
+    p.composer_width = (chat_width - 48.0).min(content_limit).max(0.0);
     let max_right_sidebar_width = (available_width - left_width - MIN_MAIN_CHAT_WIDTH).max(0.0);
     if state.left_sidebar_open() {
         app = app.child(sidebar_shell(state, &p, dark));
@@ -20991,6 +20994,93 @@ fn completion_popover(state: &State, p: &Palette) -> Option<El> {
     )
 }
 
+/// Footer keyboard hint size, chosen from the composer width (HER-240).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ComposerHint {
+    Full,
+    Short,
+    Hidden,
+}
+
+/// Measured footer widths in points at the default model (HER-240): the attach, screenshot, model
+/// and options pills with their gaps, the full and short keyboard hints, and a per-character
+/// estimate for the status text (`Demo mode` measures about 69 points).
+const COMPOSER_CONTROLS_W: f32 = 456.0;
+const COMPOSER_HINT_FULL_W: f32 = 276.0;
+const COMPOSER_HINT_SHORT_W: f32 = 76.0;
+const COMPOSER_STATUS_CHAR_W: f32 = 8.0;
+const COMPOSER_GAP_W: f32 = 8.0;
+/// Horizontal inset of the controls row inside the composer frame (8 px on each side).
+const COMPOSER_INSET_W: f32 = 16.0;
+
+/// Status text shown at the end of the footer, empty when there is none.
+fn composer_status_text(state: &State) -> &'static str {
+    if state.busy {
+        if state.can_stop {
+            "Turn in progress"
+        } else {
+            "Starting turn…"
+        }
+    } else if state.drop_hover {
+        "Drop files to attach"
+    } else if state.demo {
+        "Demo mode"
+    } else {
+        ""
+    }
+}
+
+/// Picks the largest keyboard hint whose row still fits on one line with the controls and status.
+pub(crate) fn composer_hint_mode(composer_width: f32, status: &str) -> ComposerHint {
+    let status_w = if status.is_empty() {
+        0.0
+    } else {
+        status.chars().count() as f32 * COMPOSER_STATUS_CHAR_W + COMPOSER_GAP_W
+    };
+    let fixed = COMPOSER_INSET_W + COMPOSER_CONTROLS_W + status_w;
+    let fits = |hint_w: f32| fixed + hint_w + COMPOSER_GAP_W <= composer_width;
+    if fits(COMPOSER_HINT_FULL_W) {
+        ComposerHint::Full
+    } else if fits(COMPOSER_HINT_SHORT_W) {
+        ComposerHint::Short
+    } else {
+        ComposerHint::Hidden
+    }
+}
+
+/// Footer row under the composer: attach, screenshot, model and options, the keyboard hint sized
+/// by the composer width, and the status text (HER-240).
+fn composer_controls(state: &State, p: &Palette) -> El {
+    let controls = row()
+        .key("composer-controls")
+        .w_full()
+        .min_w(0.0)
+        .flex_wrap()
+        .items_center()
+        .gap(8.0)
+        .px(2.0)
+        .pt(2.0)
+        .child(attach_button(state, p))
+        .child(screenshot_button(state, p))
+        .child(model_pill(state, p))
+        .child(options_pill(state, p))
+        .child(el().grow(1.0));
+    let controls = match composer_hint_mode(p.composer_width, composer_status_text(state)) {
+        ComposerHint::Full => controls.child(
+            text("Enter = send  ·  Shift + Enter / Ctrl + J = newline")
+                .font(SMALL)
+                .color(p.text_faint),
+        ),
+        ComposerHint::Short => controls.child(text("Enter = send").font(SMALL).color(p.text_faint)),
+        ComposerHint::Hidden => controls,
+    };
+    controls.child(
+        text(composer_status_text(state))
+            .font(SMALL)
+            .color(if state.busy { p.accent } else { p.text_faint }),
+    )
+}
+
 fn composer(state: &State, p: &Palette) -> El {
     let input_enabled = (state.phase == Phase::Ready || state.demo) && !state.loading_history;
     let field = text_input(&state.draft, TextStyle::new(14.0, 400.0).lh(21.5))
@@ -21212,44 +21302,7 @@ fn composer(state: &State, p: &Palette) -> El {
                 .child(field)
                 .child(action),
         )
-        .child(
-            row()
-                .key("composer-controls")
-                .w_full()
-                .min_w(0.0)
-                .flex_wrap()
-                .items_center()
-                .gap(8.0)
-                .px(2.0)
-                .pt(2.0)
-                .child(attach_button(state, p))
-                .child(screenshot_button(state, p))
-                .child(model_pill(state, p))
-                .child(options_pill(state, p))
-                .child(el().grow(1.0))
-                .child(
-                    text("Enter = send  ·  Shift + Enter / Ctrl + J = newline")
-                        .font(SMALL)
-                        .color(p.text_faint),
-                )
-                .child(
-                    text(if state.busy {
-                        if state.can_stop {
-                            "Turn in progress"
-                        } else {
-                            "Starting turn…"
-                        }
-                    } else if state.drop_hover {
-                        "Drop files to attach"
-                    } else if state.demo {
-                        "Demo mode"
-                    } else {
-                        ""
-                    })
-                    .font(SMALL)
-                    .color(if state.busy { p.accent } else { p.text_faint }),
-                ),
-        );
+        .child(composer_controls(state, p));
 
     let mut column = col().w_full().max_w(chat_panel_max_width(state)).gap(6.0);
     if let Some(banner) = update_banner(state, p) {
