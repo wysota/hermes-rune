@@ -11,6 +11,7 @@ GitHub and shown inside the app are extracted from the matching version section.
 
 ### Added
 
+- A **Terminal** tab in the right sidebar opens a gateway host terminal for the active connection. It starts at once: the confirmation step (host, profile, start directory) is not shown yet. The panel has keyboard input to the focused tab, a status line, and **Reconnect** after a stop that needs you (taken over, sign-in, failed). Output goes through a VT/ANSI emulator with colours, the alternate screen, scroll regions, OSC title and cwd, and DSR/DA replies. Local attach reports unavailable until the gateway offers a native host-terminal ticket. There is no local PTY or shell fallback.
 - The protocol has a host terminal socket client (`WS /api/host-terminal`): metadata, replay, raw output bytes, input, resize, detach and an acknowledged close action. A close is reported as success only after `{closed: true}` and the normal close. Close codes 4401, 4403, 4404, 4408, 4409, 4410 (process exited or expired), 1001, 1011 and 1013 map to stable outcomes.
 - Group room attachments: composers advertise **Attach files** (`groups.attachment.upload`)
   and accept picked, dropped and pasted files, queueing additions during an in-flight batch
