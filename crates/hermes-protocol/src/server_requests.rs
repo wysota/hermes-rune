@@ -25,6 +25,8 @@ pub const SUPPORTED_SERVER_REQUESTS: &[&str] = &[
     "theme.apply",
     "theme.pick",
     "clarify",
+    "terminal.read",
+    "preview.read",
 ];
 
 /// True when `method` is a server→client request this client knows how to present and answer.
@@ -546,16 +548,16 @@ mod tests {
     }
 
     #[test]
-    fn device_terminal_and_preview_requests_stay_refused_until_implemented() {
-        // The gateway asks the desktop for these (HER-209). The desktop has no grant UI or
-        // terminal/preview readers yet, so they must keep getting method-not-found, never a card.
+    fn device_preview_act_and_window_requests_stay_refused() {
+        // The gateway asks the desktop for these (HER-209). terminal.read and preview.read are
+        // answered from the active buffers (HER-296); the rest must keep getting method-not-found.
+        assert!(is_supported_server_request("terminal.read"));
+        assert!(is_supported_server_request("preview.read"));
         for method in [
             "device.authorize",
             "device.exec",
             "device.cancel",
             "device.release",
-            "terminal.read",
-            "preview.read",
             "preview.act",
             "window.read",
         ] {

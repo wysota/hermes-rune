@@ -28568,6 +28568,8 @@ impl State {
                                 Some(format!("Declined a malformed approval request ({error})."));
                         }
                     }
+                } else if matches!(method.as_str(), "terminal.read" | "preview.read") {
+                    self.answer_read_request(id, &method, &params);
                 } else if is_supported_server_request(&method) {
                     let wrong_session = params
                         .get("session_id")
@@ -28675,6 +28677,96 @@ impl State {
                 let _ = client.respond(id, answer);
             });
         }
+    }
+
+    /// Answers `terminal.read` or `preview.read` from what the window shows (HER-296). Only the
+    /// session on screen gets its buffer: any other session gets an empty answer, which the agent
+    /// reads as "nothing open", as the original client does.
+    fn answer_read_request(&mut self, id: Value, method: &str, params: &Value) {
+        let on_screen = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .is_none_or(|session| self.runtime_session.as_deref() == Some(session));
+        let value = match (on_screen, method) {
+            (false, _) => String::new(),
+            (true, "terminal.read") => self.read_active_terminal(params),
+            (true, _) => self.read_active_preview(params),
+        };
+        if let Some(client) = self.client.clone() {
+            let answer = json!({ "value": value });
+            let _ = rune::task::spawn("hermes read request answer", move || {
+                let _ = client.respond(id, answer);
+            });
+        }
+    }
+
+    /// The active sidebar terminal as the `terminal.read` JSON text, or empty when none is shown.
+    fn read_active_terminal(&self, params: &Value) -> String {
+        let Some(RightSidebarTab::Terminal { id }) =
+            self.right_sidebar_tabs.get(self.right_sidebar_active)
+        else {
+            return String::new();
+        };
+        let start = params
+            .get("start")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let count = params
+            .get("count")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        self.terminal
+            .read(*id, start, count)
+            .and_then(|read| serde_json::to_string(&read).ok())
+            .unwrap_or_default()
+    }
+
+    /// The active sidebar file preview as the `preview.read` JSON text. A preview that is still
+    /// loading, failed, or binary gives nothing to read.
+    fn read_active_preview(&self, params: &Value) -> String {
+        let Some(RightSidebarTab::FilePreview { id, .. }) =
+            self.right_sidebar_tabs.get(self.right_sidebar_active)
+        else {
+            return String::new();
+        };
+        let Some(preview) = self.files.previews.iter().find(|preview| preview.id == *id) else {
+            return String::new();
+        };
+        let FilePreviewStatus::Ready(file) = &preview.status else {
+            return String::new();
+        };
+        if file.binary {
+            return String::new();
+        }
+        let start = params
+            .get("start")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let count = params
+            .get("count")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize);
+        let (window, text) = crate::agent_reads::char_window(&file.text, start, count);
+        let kind = if Self::is_html_preview(preview) {
+            "html"
+        } else {
+            "file"
+        };
+        let note = file.truncated.then(|| {
+            "The file is longer than the preview; only the loaded part is readable.".to_owned()
+        });
+        let read = crate::agent_reads::PreviewRead {
+            kind,
+            title: preview.display_path.clone(),
+            path: file.path.clone(),
+            url: String::new(),
+            start: window.from,
+            end: window.to,
+            total_chars: window.total,
+            text,
+            note,
+        };
+        serde_json::to_string(&read).unwrap_or_default()
     }
 
     fn decline_server_request(&mut self, id: Value, reason: &str) {
@@ -52220,5 +52312,115 @@ mod project_selector_loading_tests {
             .clone()
             .expect("the failure is kept for Retry");
         assert!(message.starts_with("Could not load projects:"), "{message}");
+    }
+}
+
+#[cfg(test)]
+mod agent_read_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn read_json(text: &str) -> Value {
+        serde_json::from_str(text).expect("read answer is JSON")
+    }
+
+    #[test]
+    fn terminal_read_returns_the_shown_terminal_and_nothing_when_none_is_shown() {
+        let mut state = State::demo_scene("terminal-open");
+        let id = state
+            .right_sidebar_tabs()
+            .iter()
+            .find_map(|tab| match tab {
+                RightSidebarTab::Terminal { id } => Some(*id),
+                _ => None,
+            })
+            .expect("terminal tab");
+        state.right_sidebar_active = state
+            .right_sidebar_tabs
+            .iter()
+            .position(
+                |tab| matches!(tab, RightSidebarTab::Terminal { id: tab_id } if *tab_id == id),
+            )
+            .expect("terminal index");
+
+        let read = read_json(&state.read_active_terminal(&json!({})));
+        let text = read["text"].as_str().unwrap_or_default();
+        assert!(text.contains("demo@gateway"), "{text:?}");
+        assert!(read["total_lines"].as_u64().unwrap_or(0) >= 24);
+        assert_eq!(read["viewport_rows"].as_u64(), Some(24));
+
+        let first = read_json(&state.read_active_terminal(&json!({"start": 0, "count": 1})));
+        assert_eq!(first["start"].as_u64(), Some(0));
+        assert_eq!(first["end"].as_u64(), Some(1));
+
+        state.right_sidebar_active = 0;
+        assert_eq!(
+            state.read_active_terminal(&json!({})),
+            "",
+            "no terminal shown"
+        );
+    }
+
+    #[test]
+    fn preview_read_returns_the_shown_file_text_in_characters() {
+        let mut state = State::demo_scene("empty");
+        state.files.previews.push(FilePreviewState {
+            id: 950,
+            root: String::new(),
+            relative_path: "notes.txt".to_owned(),
+            display_path: "notes.txt".to_owned(),
+            status: FilePreviewStatus::Ready(hermes_protocol::WorkspaceFilePreview {
+                text: "zażółć gęślą".to_owned(),
+                truncated: true,
+                ..Default::default()
+            }),
+            seq: 1,
+            html_view: HtmlPreviewView::Source,
+            html_render: HtmlRender::Idle,
+        });
+        state.right_sidebar_tabs.push(RightSidebarTab::FilePreview {
+            id: 950,
+            name: "notes.txt".to_owned(),
+        });
+        state.right_sidebar_active = state.right_sidebar_tabs.len() - 1;
+
+        let read = read_json(&state.read_active_preview(&json!({"start": 7, "count": 4})));
+        assert_eq!(read["text"].as_str(), Some("gęśl"));
+        assert_eq!(read["kind"].as_str(), Some("file"));
+        assert_eq!(read["total_chars"].as_u64(), Some(12));
+        assert!(read["note"].as_str().unwrap_or_default().contains("longer"));
+    }
+
+    #[test]
+    fn an_html_preview_reads_as_html_source_text() {
+        let mut state = State::demo_scene("empty");
+        state.files.previews.push(FilePreviewState {
+            id: 951,
+            root: String::new(),
+            relative_path: "page.html".to_owned(),
+            display_path: "page.html".to_owned(),
+            status: FilePreviewStatus::Ready(hermes_protocol::WorkspaceFilePreview {
+                language: "html".to_owned(),
+                text: "<p>hi</p>".to_owned(),
+                ..Default::default()
+            }),
+            seq: 1,
+            html_view: HtmlPreviewView::Source,
+            html_render: HtmlRender::Idle,
+        });
+        state.right_sidebar_tabs.push(RightSidebarTab::FilePreview {
+            id: 951,
+            name: "page.html".to_owned(),
+        });
+        state.right_sidebar_active = state.right_sidebar_tabs.len() - 1;
+        let read = read_json(&state.read_active_preview(&json!({})));
+        assert_eq!(read["kind"].as_str(), Some("html"));
+        assert_eq!(read["text"].as_str(), Some("<p>hi</p>"));
+    }
+
+    #[test]
+    fn a_read_with_no_shown_preview_is_empty() {
+        let state = State::demo_scene("empty");
+        assert_eq!(state.read_active_preview(&json!({})), "");
     }
 }

@@ -182,6 +182,31 @@ impl TerminalPanel {
         id
     }
 
+    /// The lines `terminal.read` returns for tab `id`. Line indices run over scrollback then the
+    /// screen; the default window is the visible screen.
+    pub fn read(
+        &self,
+        id: u64,
+        start: Option<usize>,
+        count: Option<usize>,
+    ) -> Option<crate::agent_reads::TerminalRead> {
+        let runtime = self.runtimes.get(&id)?;
+        let emulator = &runtime.emulator;
+        let lines = history_lines(emulator);
+        let (_, rows) = emulator.size();
+        let screen_top = lines.len().saturating_sub(rows);
+        let window = crate::agent_reads::window(lines.len(), start, count, screen_top, rows);
+        let text = crate::agent_reads::terminal_text(&lines[window.from..window.to]);
+        Some(crate::agent_reads::TerminalRead {
+            total_lines: window.total,
+            start: window.from,
+            end: window.to,
+            viewport_rows: rows,
+            cursor_row: screen_top + emulator.cursor().1,
+            text,
+        })
+    }
+
     /// The tabs to save: every tab that holds a gateway terminal id and has not ended, with the
     /// tail of its output. A tab that is still waiting for its saved output keeps that text.
     pub fn snapshot(&self) -> Vec<crate::terminal_store::StoredTab> {
