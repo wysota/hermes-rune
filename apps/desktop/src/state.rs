@@ -10966,7 +10966,7 @@ impl State {
         if self.demo {
             let fixture = json!({
                 "runtime.describe": {
-                    "version": "0.2.0-beta.1",
+                    "version": "0.2.0-beta.2",
                     "protocol": 1,
                     "status": "ready",
                     "gateway": "local mock"

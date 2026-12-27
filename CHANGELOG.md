@@ -7,9 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 Release sections use the heading form `## [X.Y.Z] - YYYY-MM-DD`; release notes published on
 GitHub and shown inside the app are extracted from the matching version section.
 
-## [Unreleased]
+## [0.2.0-beta.2] - 2026-12-27
 
 ### Added
+- Native system notifications through Rune's safe `rune-notify` wrapper (D-Bus `org.freedesktop.Notifications`/portal on Linux, platform backends elsewhere; no `unsafe` in `apps/desktop`): a shared layer reports Available/Blocked/Unsupported without panicking or blocking the UI, posts stable ids with title/body/app icon and non-secret click routing, redacts and shortens snippets, deduplicates by prompt/action/turn identity and throttles per kind/route. Settings → Keybindings & notifications → Notifications has safe persisted master and per-kind booleans (turn finished/failed, clarify/input, approvals, group attention, scheduled/background tasks), service status, **Send test notification** and **Check availability**. Event triggers cover background turn completion/errors for tracked chat sessions (bounded LRU, no cron/messenger spam), clarify questions (single/batch/legacy server request, including another session while focused), approvals (redacted tool/command summary, never Allow/Deny from the notification), group room pending actions/blocked state (deduplicated, quiet for the focused open room) and explicitly tracked scheduled/Inbox jobs. Clicking restores/focuses the window and routes to the exact session, approval/clarify card, Inbox result or group room without sending or approving anything; documentation and mock/headless tests cover preferences, unsupported/denied, redaction, focus/click routing and the absence of `unsafe` blocks.
 - Host terminal tabs survive a relaunch: the gateway terminal id and the last 200 lines of output are saved in `terminals.json` in the Rune config directory, each tab reattaches to its shell, and an expired shell is replaced by a new one under the saved output (HER-322).
 - The host terminal sends mouse reports when the program asks for them (left button press, release and drag, and the vertical wheel, in SGR or X10 form), and the screen scrolls its last 500 scrollback rows. Quitting the app detaches live terminal sockets first.
 
