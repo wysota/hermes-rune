@@ -92,6 +92,13 @@ use serde_json::{Map, Value, json};
 
 use crate::group_send::{GROUP_SEND_JOURNAL_WRITE_ERROR, GroupSendIntent, GroupSendJournal};
 use crate::keybindings::KeybindingAction;
+#[cfg(test)]
+use crate::notifications::MockNotificationBackend;
+use crate::notifications::{
+    NotificationAvailability, NotificationClick, NotificationKind, NotificationOutcome,
+    NotificationPrefs, NotificationRequest, NotificationRoute, NotificationService,
+    SNIPPET_MAX_CHARS, redact_notification_text, safe_label,
+};
 use crate::palette::{
     PaletteCategory, PaletteCommand, PaletteEffect, PaletteItem, SETTINGS_SECTIONS, fuzzy_score,
     settings_section_meta, sort_palette_items,
@@ -3148,6 +3155,55 @@ pub(crate) struct GroupRoomReadFlight {
     base_last_seq: i64,
 }
 
+/// Bound on the per-window LRU of sessions that may produce turn/background notifications.
+pub const NOTIFICATION_TRACKED_SESSIONS_LIMIT: usize = 32;
+/// Bound on resolved prompt ids remembered to suppress late/replayed notifications.
+const NOTIFICATION_RESOLVED_PROMPTS_LIMIT: usize = 256;
+
+#[derive(Debug, Default)]
+struct NotificationPendingRoutes {
+    session: Option<(String, String)>,
+    group: Option<GroupRoomBinding>,
+}
+
+/// One session this window opened, sent to, or saw in the scheduled Inbox. Only tracked
+/// sessions can produce turn/background notifications, which keeps cron/communication sessions
+/// from spamming the OS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrackedNotificationSession {
+    pub profile: String,
+    pub session_id: String,
+    pub runtime_id: Option<String>,
+    pub source: String,
+    pub title: String,
+    pub inbox: bool,
+}
+
+/// All native-notification runtime state kept behind one Box so `State`'s stack frame stays
+/// unchanged.
+#[derive(Debug, Default)]
+pub struct NotificationState {
+    pub prefs: NotificationPrefs,
+    pub service: NotificationService,
+    pub test_result: Option<Box<NotificationOutcome>>,
+    pub window_focused: bool,
+    tracked_sessions: VecDeque<TrackedNotificationSession>,
+    pending_routes: NotificationPendingRoutes,
+    resolved_prompts: VecDeque<String>,
+    generations: HashMap<String, i64>,
+    restoring_snapshot: bool,
+    foreign_server_requests: HashMap<String, Vec<(Value, String, Value)>>,
+}
+
+impl NotificationState {
+    fn new() -> Self {
+        Self {
+            window_focused: true,
+            ..Self::default()
+        }
+    }
+}
+
 /// Local owner record saved after `groups.create` confirms a room. Contains only non-secret
 /// routing identity and the user-visible room name.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3649,6 +3705,9 @@ pub struct State {
     agent_manage_seq: u64,
     pub default_profile: Option<String>,
     pub notification_sound: bool,
+    /// Safe native-notification switches, backend layer, routing and dedupe state. One Box keeps
+    /// State small on the stack (headless Rune tests rely on a tight stack budget).
+    pub notification_state: Box<NotificationState>,
     pub compact_keybindings: bool,
     pub chat_width: ChatWidth,
     /// Compact one-line rows in the session list with the last activity time beside the title.
@@ -4760,6 +4819,7 @@ impl State {
             agent_manage_seq: 0,
             default_profile: None,
             notification_sound: true,
+            notification_state: Box::new(NotificationState::new()),
             compact_keybindings: false,
             chat_width: ChatWidth::default(),
             compact_session_list: false,
@@ -5881,6 +5941,7 @@ impl State {
         }
         self.tool_action_preview_mode = prefs.tool_action_preview;
         self.notification_sound = prefs.notification_sound;
+        self.notification_state.prefs = prefs.notifications.sanitized();
         self.compact_keybindings = prefs.compact_keybindings;
         self.chat_width = prefs.chat_width;
         self.compact_session_list = prefs.compact_session_list;
@@ -5954,6 +6015,7 @@ impl State {
             prefs.last_seen_version = self.last_seen_version.clone();
         }
         prefs.notification_sound = self.notification_sound;
+        prefs.notifications = self.notification_state.prefs.clone().sanitized();
         prefs.compact_keybindings = self.compact_keybindings;
         prefs.chat_width = self.chat_width;
         prefs.compact_session_list = self.compact_session_list;
@@ -6336,6 +6398,9 @@ impl State {
             };
             redact_operation_value(&mut fixture);
             self.operations_data = Some(fixture);
+            if module == OperationalModule::Inbox {
+                self.track_inbox_sessions_from_operations_data();
+            }
             return;
         }
         let (Some(client), Some(handle)) = (self.client.clone(), self.handle.clone()) else {
@@ -6373,6 +6438,9 @@ impl State {
                     Ok(mut value) => {
                         redact_operation_value(&mut value);
                         s.operations_data = Some(value);
+                        if module == OperationalModule::Inbox {
+                            s.track_inbox_sessions_from_operations_data();
+                        }
                         s.operations_error = None;
                     }
                     Err(error) if error.is_method_not_found() => {
@@ -6713,6 +6781,9 @@ impl State {
         if section == SettingsSection::System && self.system_data.is_none() && !self.system_loading
         {
             self.refresh_system_page();
+        }
+        if section == SettingsSection::KeybindingsNotifications {
+            self.refresh_notification_availability();
         }
     }
 
@@ -8427,6 +8498,1233 @@ impl State {
     pub fn set_notification_sound(&mut self, enabled: bool) {
         self.notification_sound = enabled;
         self.persist_preferences();
+    }
+
+    pub fn set_native_notifications_enabled(&mut self, enabled: bool) {
+        self.notification_state.prefs.enabled = enabled;
+        self.persist_preferences();
+    }
+
+    pub fn set_notification_kind_enabled(&mut self, kind: NotificationKind, enabled: bool) {
+        self.notification_state.prefs.set_kind(kind, enabled);
+        self.persist_preferences();
+    }
+
+    pub fn refresh_notification_availability(&mut self) -> NotificationAvailability {
+        self.notification_state.service.refresh_availability()
+    }
+
+    pub fn notification_prefs(&self) -> &NotificationPrefs {
+        &self.notification_state.prefs
+    }
+
+    #[cfg(test)]
+    pub fn install_notification_backend_for_test(
+        &mut self,
+        backend: Box<dyn crate::notifications::NotificationBackend>,
+    ) {
+        self.notification_state.service = NotificationService::with_backend(backend);
+        self.notification_state.service.refresh_availability();
+    }
+
+    pub fn set_notification_permission(&mut self, permission: rune_notify::Permission) {
+        let availability = NotificationService::availability_from_permission(permission);
+        self.notification_state
+            .service
+            .set_availability(availability);
+    }
+
+    #[cfg(test)]
+    pub fn notification_availability(&self) -> NotificationAvailability {
+        self.notification_state.service.availability().clone()
+    }
+
+    pub fn notification_status_label(&self) -> &'static str {
+        self.notification_state.service.availability().label()
+    }
+
+    /// Settings action: ask the OS notification backend for a test notification and keep the
+    /// success/error/unsupported result for the UI.
+    pub fn send_test_notification(&mut self) {
+        self.refresh_notification_availability();
+        let outcome = self
+            .notification_state
+            .service
+            .dispatch_test(self.notification_sound, unix_now());
+        self.notification_state.test_result = Some(Box::new(outcome));
+    }
+
+    pub fn dismiss_notification_test_result(&mut self) {
+        self.notification_state.test_result = None;
+    }
+
+    /// Shared trigger -> platform seam. Every event kind goes through the master and per-kind
+    /// switches, availability, redaction (already applied by callers via safe fields), dedupe
+    /// and throttle in [`NotificationService`].
+    pub(crate) fn dispatch_native_notification(
+        &mut self,
+        request: NotificationRequest,
+    ) -> NotificationOutcome {
+        self.notification_state.service.dispatch(
+            &self.notification_state.prefs,
+            request,
+            self.notification_sound,
+            unix_now(),
+        )
+    }
+
+    pub fn set_window_focused(&mut self, focused: bool) {
+        self.notification_state.window_focused = focused;
+    }
+
+    pub(crate) fn track_notification_session(&mut self, mut session: TrackedNotificationSession) {
+        let session_id = session.session_id.trim().to_owned();
+        if session_id.is_empty() {
+            return;
+        }
+        session.session_id = session_id;
+        if let Some(existing) = self
+            .notification_state
+            .tracked_sessions
+            .iter_mut()
+            .find(|entry| {
+                entry.profile == session.profile && entry.session_id == session.session_id
+            })
+        {
+            if session.runtime_id.is_some() {
+                existing.runtime_id = session.runtime_id;
+            }
+            if !session.source.is_empty() {
+                existing.source = session.source;
+            }
+            if !session.title.is_empty() {
+                existing.title = session.title;
+            }
+            existing.inbox |= session.inbox;
+            let touched = existing.clone();
+            self.notification_state.tracked_sessions.retain(|entry| {
+                entry.profile != touched.profile || entry.session_id != touched.session_id
+            });
+            self.notification_state.tracked_sessions.push_front(touched);
+        } else {
+            self.notification_state.tracked_sessions.push_front(session);
+        }
+        while self.notification_state.tracked_sessions.len() > NOTIFICATION_TRACKED_SESSIONS_LIMIT {
+            self.notification_state.tracked_sessions.pop_back();
+        }
+    }
+
+    pub(crate) fn track_current_session_for_notification(&mut self) {
+        let Some(session_id) = self.selected.clone() else {
+            return;
+        };
+        let row = self
+            .sessions
+            .iter()
+            .find(|row| row.key() == session_id)
+            .or_else(|| {
+                self.session_search_hits
+                    .iter()
+                    .find(|row| row.key() == session_id)
+            });
+        let source = row.map(|row| row.source.clone()).unwrap_or_default();
+        let title = row
+            .map(|row| row.display_title().to_owned())
+            .unwrap_or_else(|| self.title.clone());
+        let runtime_id = self
+            .active_sessions
+            .get(&session_id)
+            .map(|entry| entry.runtime_id.clone())
+            .or_else(|| (!self.demo).then(|| self.runtime_session.clone()).flatten());
+        self.track_notification_session(TrackedNotificationSession {
+            profile: self.profile.clone(),
+            session_id,
+            runtime_id,
+            source,
+            title,
+            inbox: false,
+        });
+    }
+
+    pub(crate) fn is_notification_prompt_resolved(&self, key: &str) -> bool {
+        self.notification_state
+            .resolved_prompts
+            .iter()
+            .any(|item| item == key)
+    }
+
+    pub(crate) fn mark_notification_prompt_resolved(&mut self, key: String) {
+        if key.is_empty() {
+            return;
+        }
+        self.notification_state
+            .resolved_prompts
+            .retain(|item| item != &key);
+        self.notification_state.resolved_prompts.push_front(key);
+        while self.notification_state.resolved_prompts.len() > NOTIFICATION_RESOLVED_PROMPTS_LIMIT {
+            self.notification_state.resolved_prompts.pop_back();
+        }
+    }
+
+    pub(crate) fn notification_generation_accepts(
+        &mut self,
+        session_key: &str,
+        generation: Option<i64>,
+    ) -> bool {
+        let Some(generation) = generation else {
+            return true;
+        };
+        let key = format!("{}:{}", self.profile, session_key);
+        let current = self.notification_state.generations.get(&key).copied();
+        if current.is_some_and(|current| generation < current) {
+            return false;
+        }
+        if current.is_none_or(|current| generation > current) {
+            self.notification_state.generations.insert(key, generation);
+        }
+        true
+    }
+
+    fn notification_session_row(&self, session_id: &str) -> Option<&SessionRow> {
+        self.sessions
+            .iter()
+            .find(|row| row.key() == session_id)
+            .or_else(|| {
+                self.session_search_hits
+                    .iter()
+                    .find(|row| row.key() == session_id)
+            })
+    }
+
+    fn resolve_tracked_notification_session(
+        &self,
+        session_id: &str,
+    ) -> Option<TrackedNotificationSession> {
+        if let Some(entry) = self
+            .notification_state
+            .tracked_sessions
+            .iter()
+            .find(|entry| {
+                entry.profile == self.profile
+                    && (entry.session_id == session_id
+                        || entry.runtime_id.as_deref() == Some(session_id))
+            })
+        {
+            return Some(entry.clone());
+        }
+        if self.runtime_session.as_deref() == Some(session_id)
+            && let Some(selected) = self.selected.clone()
+        {
+            let row = self.notification_session_row(&selected);
+            return Some(TrackedNotificationSession {
+                profile: self.profile.clone(),
+                session_id: selected,
+                runtime_id: Some(session_id.to_owned()),
+                source: row.map(|row| row.source.clone()).unwrap_or_default(),
+                title: row
+                    .map(|row| row.display_title().to_owned())
+                    .unwrap_or_else(|| self.title.clone()),
+                inbox: false,
+            });
+        }
+        if let Some((stored, entry)) = self
+            .active_sessions
+            .iter()
+            .find(|(_, entry)| entry.runtime_id == session_id)
+        {
+            let row = self.notification_session_row(stored);
+            return Some(TrackedNotificationSession {
+                profile: self.profile.clone(),
+                session_id: stored.clone(),
+                runtime_id: Some(entry.runtime_id.clone()),
+                source: row.map(|row| row.source.clone()).unwrap_or_default(),
+                title: row
+                    .map(|row| row.display_title().to_owned())
+                    .unwrap_or_else(|| "Session".to_owned()),
+                inbox: false,
+            });
+        }
+        let row = self
+            .sessions
+            .iter()
+            .find(|row| row.key() == session_id)
+            .or_else(|| {
+                self.sessions
+                    .iter()
+                    .find(|row| row.gateway_session_id == session_id)
+            });
+        row.map(|row| TrackedNotificationSession {
+            profile: self.profile.clone(),
+            session_id: row.key().to_owned(),
+            runtime_id: (row.key() != session_id).then(|| session_id.to_owned()),
+            source: row.source.clone(),
+            title: row.display_title().to_owned(),
+            inbox: false,
+        })
+    }
+
+    /// Apply a notification click: focus/restore happens in the click bridge; here the route
+    /// selects the right profile, session or group room/card without sending or approving
+    /// anything.
+    pub fn handle_notification_click(&mut self, click: NotificationClick) {
+        self.notification_state.window_focused = true;
+        match click.route() {
+            NotificationRoute::Session {
+                profile,
+                session_id,
+            } => self.route_notification_to_session(&profile, &session_id),
+            NotificationRoute::Inbox {
+                profile,
+                session_id,
+            } => {
+                if !profile.is_empty() && profile != self.profile {
+                    self.select_profile(&profile);
+                }
+                self.settings_open = true;
+                self.set_settings_section(SettingsSection::Operations);
+                self.select_operations_module(OperationalModule::Inbox);
+                self.select_operations_inbox_item(&session_id);
+            }
+            NotificationRoute::GroupRoom {
+                connection_id,
+                profile,
+                room_id,
+            } => self.route_notification_to_group_room(&connection_id, &profile, &room_id),
+            NotificationRoute::None => {}
+        }
+    }
+
+    fn route_notification_to_session(&mut self, profile: &str, session_id: &str) {
+        if !profile.is_empty() && profile != self.profile {
+            self.select_profile(profile);
+        }
+        let known = self.notification_session_row(session_id).is_some() || self.demo;
+        if known {
+            self.notification_state.pending_routes.session = None;
+            if self.selected.as_deref() == Some(session_id) {
+                // Already on this session: keep the open approval/clarify card intact.
+                self.settings_open = false;
+                self.agents_open = false;
+                self.groups_open = false;
+                self.profile_picker_open = false;
+                return;
+            }
+            self.select_session(session_id);
+        } else {
+            self.notification_state.pending_routes.session =
+                Some((self.profile.clone(), session_id.to_owned()));
+            if self.selected.as_deref() != Some(session_id) {
+                self.refresh_sessions();
+            }
+        }
+    }
+
+    fn route_notification_to_group_room(
+        &mut self,
+        connection_id: &str,
+        profile: &str,
+        room_id: &str,
+    ) {
+        if !profile.is_empty() && profile != self.profile {
+            self.select_profile(profile);
+        }
+        let binding = GroupRoomBinding {
+            connection_id: connection_id.to_owned(),
+            profile: if profile.is_empty() {
+                self.profile.clone()
+            } else {
+                profile.to_owned()
+            },
+            room_id: room_id.to_owned(),
+        };
+        let binding_changed = self.selected_group_room.as_ref() != Some(&binding);
+        if binding_changed {
+            self.group_reply = None;
+            self.group_composer_draft = TextEdit::new("");
+            self.group_send_thread_id = None;
+            self.group_send_held = None;
+            self.reset_group_room_actions();
+            self.reset_group_management_dialogs();
+            self.reset_group_attachment_state();
+        }
+        self.group_room_feeds
+            .entry(binding.clone())
+            .or_insert_with(|| GroupRoomFeed::new(binding.clone()));
+        self.selected_group_room = Some(binding.clone());
+        self.groups_open = true;
+        self.settings_open = false;
+        self.agents_open = false;
+        self.profile_picker_open = false;
+        self.model_picker_open = false;
+        self.model_options_open = false;
+        self.session_menu_open = false;
+        self.close_screenshot_menu();
+        self.close_completions();
+        self.load_group_send_journal();
+        if matches!(
+            self.group_capabilities_status(),
+            GroupCapabilitiesStatus::Ready(_)
+        ) {
+            self.notification_state.pending_routes.group = None;
+            self.refresh_group_rooms();
+            self.refresh_group_room_feed();
+        } else {
+            self.notification_state.pending_routes.group = Some(binding);
+            self.refresh_group_capabilities();
+        }
+        self.sync_group_attachment_previews();
+    }
+
+    pub(crate) fn flush_pending_notification_routes(&mut self) {
+        if let Some((profile, session_id)) = self.notification_state.pending_routes.session.clone()
+            && profile == self.profile
+            && self.notification_session_row(&session_id).is_some()
+        {
+            self.notification_state.pending_routes.session = None;
+            self.select_session(&session_id);
+        }
+        if let Some(binding) = self.notification_state.pending_routes.group.clone()
+            && binding.matches_route(&GroupCapabilitiesRoute {
+                connection_id: binding.connection_id.clone(),
+                profile: binding.profile.clone(),
+                socket_generation: self.connection_instance.unwrap_or(1),
+            })
+            && self.selected_group_room.as_ref() == Some(&binding)
+            && matches!(
+                self.group_capabilities_status(),
+                GroupCapabilitiesStatus::Ready(_)
+            )
+        {
+            self.notification_state.pending_routes.group = None;
+            self.refresh_group_room_feed();
+        }
+    }
+
+    pub(crate) fn track_inbox_sessions_from_operations_data(&mut self) {
+        let inbox = self
+            .operations_data
+            .as_ref()
+            .map(parse_operations_inbox)
+            .unwrap_or_default();
+        for item in inbox.items {
+            self.track_notification_session(TrackedNotificationSession {
+                profile: self.profile.clone(),
+                session_id: item.session_id,
+                runtime_id: None,
+                source: "cron".to_owned(),
+                title: item.title,
+                inbox: true,
+            });
+        }
+    }
+
+    fn foreign_request_key(&self, runtime: &str) -> String {
+        format!("{}:{}", self.profile, runtime)
+    }
+
+    fn stash_foreign_server_request(
+        &mut self,
+        runtime: &str,
+        id: Value,
+        method: String,
+        params: Value,
+    ) {
+        let key = self.foreign_request_key(runtime);
+        let entry = self
+            .notification_state
+            .foreign_server_requests
+            .entry(key)
+            .or_default();
+        entry.retain(|(existing, _, _)| existing != &id);
+        entry.push((id, method, params));
+        if entry.len() > 16 {
+            let overflow = entry.len() - 16;
+            entry.drain(0..overflow);
+        }
+    }
+
+    fn remove_foreign_server_request(&mut self, runtime: &str, id: &Value) {
+        let key = self.foreign_request_key(runtime);
+        if let Some(entry) = self
+            .notification_state
+            .foreign_server_requests
+            .get_mut(&key)
+        {
+            entry.retain(|(existing, _, _)| existing != id);
+            if entry.is_empty() {
+                self.notification_state.foreign_server_requests.remove(&key);
+            }
+        }
+    }
+
+    fn server_request_already_open(&self, id: &Value) -> bool {
+        self.pending_approval.as_ref().is_some_and(|pending| {
+            matches!(&pending.reply, ApprovalReply::ServerRequest(open) if open == id)
+        }) || self.pending_clarify.as_ref().is_some_and(|pending| {
+            matches!(&pending.reply, ClarifyReply::ServerRequest { id: open } if open == id)
+        }) || self.pending_clarifies.iter().any(|pending| {
+            matches!(&pending.reply, ClarifyReply::ServerRequest { id: open } if open == id)
+        }) || self
+            .pending_server_request
+            .as_ref()
+            .is_some_and(|open| &open.id == id)
+            || self
+                .queued_server_requests
+                .iter()
+                .any(|queued| &queued.id == id)
+    }
+
+    pub(crate) fn flush_foreign_server_requests_for_active_session(&mut self) {
+        let Some(runtime) = self.runtime_session.clone() else {
+            return;
+        };
+        let key = self.foreign_request_key(&runtime);
+        let Some(pending) = self.notification_state.foreign_server_requests.remove(&key) else {
+            return;
+        };
+        let previous = self.notification_state.restoring_snapshot;
+        self.notification_state.restoring_snapshot = true;
+        for (id, method, params) in pending {
+            if self.suppress_side_effects || self.server_request_already_open(&id) {
+                continue;
+            }
+            self.handle_notice(Notice::ServerRequest { id, method, params });
+        }
+        self.notification_state.restoring_snapshot = previous;
+        self.sync_media();
+    }
+
+    fn prompt_resolved_key(kind: &str, profile: &str, prompt_id: &str) -> String {
+        format!("{kind}:{profile}:{prompt_id}")
+    }
+
+    pub(crate) fn mark_prompt_resolved(&mut self, kind: &str, prompt_id: &str) {
+        let key = Self::prompt_resolved_key(kind, &self.profile, prompt_id);
+        self.mark_notification_prompt_resolved(key);
+    }
+
+    pub(crate) fn prompt_is_resolved(&self, kind: &str, prompt_id: &str) -> bool {
+        let key = Self::prompt_resolved_key(kind, &self.profile, prompt_id);
+        self.is_notification_prompt_resolved(&key)
+    }
+
+    fn notification_event_generation(event: &GatewayEvent) -> Option<i64> {
+        event.execution_generation.or_else(|| {
+            event
+                .payload
+                .get("execution_generation")
+                .and_then(Value::as_i64)
+        })
+    }
+
+    fn notification_source_is_noisy(source: &str) -> bool {
+        let source = source.trim().to_ascii_lowercase();
+        if source.is_empty() {
+            return false;
+        }
+        if hermes_protocol::NON_CHAT_SESSION_SOURCES
+            .iter()
+            .any(|excluded| source == *excluded)
+            || source.starts_with("cron")
+        {
+            return true;
+        }
+        matches!(
+            source.as_str(),
+            "discord"
+                | "slack"
+                | "telegram"
+                | "whatsapp"
+                | "matrix"
+                | "signal"
+                | "imessage"
+                | "sms"
+                | "email"
+                | "teams"
+                | "messenger"
+        )
+    }
+
+    fn notification_source_is_background(tracked: &TrackedNotificationSession) -> bool {
+        let source = tracked.source.trim().to_ascii_lowercase();
+        tracked.inbox
+            || source.starts_with("cron")
+            || matches!(
+                source.as_str(),
+                "scheduled"
+                    | "background"
+                    | "background_process"
+                    | "gateway_background"
+                    | "automation"
+            )
+    }
+
+    fn notification_route_for_session(tracked: &TrackedNotificationSession) -> NotificationRoute {
+        if tracked.inbox {
+            NotificationRoute::Inbox {
+                profile: tracked.profile.clone(),
+                session_id: tracked.session_id.clone(),
+            }
+        } else {
+            NotificationRoute::Session {
+                profile: tracked.profile.clone(),
+                session_id: tracked.session_id.clone(),
+            }
+        }
+    }
+
+    fn notification_session_context(
+        &mut self,
+        event: &GatewayEvent,
+    ) -> Option<(TrackedNotificationSession, bool)> {
+        let runtime = event.session_id.as_deref()?;
+        let active = self.runtime_session.as_deref() == Some(runtime);
+        if active && self.selected.is_some() {
+            self.track_current_session_for_notification();
+        }
+        let tracked = self.resolve_tracked_notification_session(runtime)?;
+        let viewed_active = active && !self.suppress_side_effects;
+        Some((tracked, viewed_active))
+    }
+
+    fn maybe_notify_turn_event(&mut self, event: &GatewayEvent, failed: bool) {
+        if event.replayed || self.applying_replay || self.notification_state.restoring_snapshot {
+            return;
+        }
+        if self.notification_state.window_focused {
+            return;
+        }
+        let generation = Self::notification_event_generation(event);
+        let Some(runtime) = event.session_id.clone() else {
+            return;
+        };
+        let Some((tracked, viewed_active)) = self.notification_session_context(event) else {
+            return;
+        };
+        let session_key = format!("session:{}", event.session_id.as_deref().unwrap_or(""));
+        if !self.notification_generation_accepts(&session_key, generation) {
+            return;
+        }
+        let is_background =
+            Self::notification_source_is_background(&tracked) || self.suppress_side_effects;
+        if !is_background && Self::notification_source_is_noisy(&tracked.source) {
+            return;
+        }
+        if viewed_active && self.notification_state.window_focused {
+            return;
+        }
+        let session_label = {
+            let label = if tracked.title.trim().is_empty() {
+                "Session"
+            } else {
+                tracked.title.trim()
+            };
+            safe_label(label, 60)
+        };
+        let payload = &event.payload;
+        let raw_snippet = if failed {
+            payload
+                .get("message")
+                .and_then(Value::as_str)
+                .or_else(|| payload.get("error").and_then(Value::as_str))
+                .unwrap_or("Hermes reported an error.")
+                .to_owned()
+        } else {
+            payload
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .filter(|text| !text.trim().is_empty())
+                .or_else(|| {
+                    if self.runtime_session.as_deref() == Some(runtime.as_str()) {
+                        self.timeline
+                            .entries()
+                            .iter()
+                            .rev()
+                            .find(|entry| entry.role == hermes_protocol::EntryRole::Assistant)
+                            .map(|entry| entry.text.clone())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_default()
+        };
+        let snippet = redact_notification_text(&raw_snippet, SNIPPET_MAX_CHARS);
+        let (kind, title, body) = if is_background {
+            let scheduled = tracked
+                .source
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("cron")
+                || tracked.source.eq_ignore_ascii_case("scheduled")
+                || tracked.inbox;
+            if failed {
+                let title = if scheduled {
+                    "Scheduled run failed"
+                } else {
+                    "Background task failed"
+                };
+                let body = if snippet.is_empty() {
+                    format!("{session_label} failed.")
+                } else {
+                    format!("{session_label}: {snippet}")
+                };
+                (NotificationKind::BackgroundDone, title, body)
+            } else {
+                let title = if scheduled {
+                    "Scheduled run finished"
+                } else {
+                    "Background task finished"
+                };
+                (
+                    NotificationKind::BackgroundDone,
+                    title,
+                    format!("{session_label} finished successfully."),
+                )
+            }
+        } else if failed {
+            (
+                NotificationKind::TurnError,
+                "Turn failed",
+                if snippet.is_empty() {
+                    format!("{session_label}: Hermes reported an error.")
+                } else {
+                    format!("{session_label}: {snippet}")
+                },
+            )
+        } else {
+            (
+                NotificationKind::TurnDone,
+                "Response ready",
+                if snippet.is_empty() {
+                    format!("{session_label} finished a reply.")
+                } else {
+                    format!("{session_label}: {snippet}")
+                },
+            )
+        };
+        let turn_token = payload
+            .get("turn_id")
+            .or_else(|| payload.get("turnId"))
+            .or_else(|| payload.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| event.seq.map(|seq| seq.to_string()))
+            .unwrap_or_else(|| "0".to_owned());
+        let dedupe_key = format!(
+            "turn:{}:{}:{}:{}:{}",
+            self.profile,
+            tracked.session_id,
+            kind.id(),
+            generation.unwrap_or(0),
+            turn_token
+        );
+        let request = NotificationRequest::new(
+            kind,
+            title,
+            body,
+            Self::notification_route_for_session(&tracked),
+            dedupe_key,
+        )
+        .group(kind.id());
+        self.dispatch_native_notification(request);
+    }
+
+    fn approval_body(
+        &self,
+        tracked: &TrackedNotificationSession,
+        request: Option<&ApprovalRequest>,
+    ) -> String {
+        let label = safe_label(
+            if tracked.title.trim().is_empty() {
+                "Session"
+            } else {
+                tracked.title.trim()
+            },
+            60,
+        );
+        let Some(request) = request else {
+            return format!("{label}: an approval is waiting.");
+        };
+        let tool = request.tool_name.trim();
+        let tool = if tool.is_empty() {
+            request.card_kind()
+        } else {
+            tool
+        };
+        let tool = safe_label(tool, 40);
+        let detail = if !request.description.trim().is_empty() {
+            request.description.trim()
+        } else {
+            request.command.lines().next().unwrap_or("").trim()
+        };
+        let detail = redact_notification_text(detail, 90);
+        if detail.is_empty() {
+            format!("{label} · {tool} needs approval.")
+        } else {
+            format!("{label} · {tool} needs approval: {detail}")
+        }
+    }
+
+    fn maybe_notify_approval_request_event(
+        &mut self,
+        event: &GatewayEvent,
+        generation: Option<i64>,
+        viewed_active: bool,
+        tracked: TrackedNotificationSession,
+        prompt_id: &str,
+        legacy: bool,
+    ) {
+        if event.replayed || self.applying_replay || self.notification_state.restoring_snapshot {
+            return;
+        }
+        if viewed_active && self.notification_state.window_focused {
+            return;
+        }
+        let resolved_id = if legacy {
+            format!("server:{prompt_id}")
+        } else {
+            prompt_id.to_owned()
+        };
+        if self.prompt_is_resolved("approval", &resolved_id) {
+            return;
+        }
+        let session_key = format!(
+            "session:{}",
+            event.session_id.as_deref().unwrap_or(&tracked.session_id)
+        );
+        if !self.notification_generation_accepts(&session_key, generation) {
+            return;
+        }
+        let request = ApprovalRequest::from_params(&event.payload).ok();
+        let body = self.approval_body(&tracked, request.as_ref());
+        let dedupe_key = format!(
+            "approval:{}:{}:{}",
+            self.profile, tracked.session_id, resolved_id
+        );
+        let notification = NotificationRequest::new(
+            NotificationKind::Approval,
+            "Approval needed",
+            body,
+            Self::notification_route_for_session(&tracked),
+            dedupe_key,
+        )
+        .group("approval")
+        .id_hint(resolved_id);
+        self.dispatch_native_notification(notification);
+    }
+
+    fn maybe_notify_active_approval_request(
+        &mut self,
+        event: &GatewayEvent,
+        generation: Option<i64>,
+    ) {
+        let Some(prompt_id) = event
+            .payload
+            .get("prompt_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let accepted = self.pending_approval.as_ref().is_some_and(|pending| {
+            matches!(
+                &pending.reply,
+                ApprovalReply::Canonical { prompt_id: open, .. } if open == &prompt_id
+            )
+        });
+        if !accepted {
+            return;
+        }
+        let Some((tracked, viewed_active)) = self.notification_session_context(event) else {
+            return;
+        };
+        self.maybe_notify_approval_request_event(
+            event,
+            generation,
+            viewed_active,
+            tracked,
+            &prompt_id,
+            false,
+        );
+    }
+
+    fn clarify_body(
+        &self,
+        tracked: &TrackedNotificationSession,
+        prompt: Option<&ClarifyPrompt>,
+    ) -> String {
+        let label = safe_label(
+            if tracked.title.trim().is_empty() {
+                "Session"
+            } else {
+                tracked.title.trim()
+            },
+            60,
+        );
+        let Some(prompt) = prompt else {
+            return format!("{label} asked a question.");
+        };
+        let questions = prompt.normalized_questions();
+        let question = questions
+            .first()
+            .map(|question| question.question.trim())
+            .unwrap_or("Hermes asked a question.");
+        let snippet = redact_notification_text(question, SNIPPET_MAX_CHARS);
+        if questions.len() > 1 {
+            format!("{label}: {} questions — {snippet}", questions.len())
+        } else {
+            format!("{label}: {snippet}")
+        }
+    }
+
+    fn maybe_notify_clarify_request_event(
+        &mut self,
+        event: &GatewayEvent,
+        generation: Option<i64>,
+        viewed_active: bool,
+        tracked: TrackedNotificationSession,
+        prompt_id: &str,
+        legacy: bool,
+    ) {
+        if event.replayed || self.applying_replay || self.notification_state.restoring_snapshot {
+            return;
+        }
+        if viewed_active && self.notification_state.window_focused {
+            return;
+        }
+        let resolved_id = if legacy {
+            format!("server:{prompt_id}")
+        } else {
+            prompt_id.to_owned()
+        };
+        if self.prompt_is_resolved("clarify", &resolved_id) {
+            return;
+        }
+        let session_key = format!(
+            "session:{}",
+            event.session_id.as_deref().unwrap_or(&tracked.session_id)
+        );
+        if !self.notification_generation_accepts(&session_key, generation) {
+            return;
+        }
+        let prompt: Option<ClarifyPrompt> = if legacy {
+            event
+                .payload
+                .get("params")
+                .and_then(|params| ClarifyPrompt::from_params(params).ok())
+                .or_else(|| ClarifyPrompt::from_params(&event.payload).ok())
+        } else {
+            ClarifyPrompt::from_params(&event.payload).ok()
+        };
+        let body = self.clarify_body(&tracked, prompt.as_ref());
+        let dedupe_key = format!(
+            "clarify:{}:{}:{}",
+            self.profile, tracked.session_id, resolved_id
+        );
+        let notification = NotificationRequest::new(
+            NotificationKind::Input,
+            "Hermes asked a question",
+            body,
+            Self::notification_route_for_session(&tracked),
+            dedupe_key,
+        )
+        .group("input")
+        .id_hint(resolved_id);
+        self.dispatch_native_notification(notification);
+    }
+
+    fn maybe_notify_active_clarify_request(
+        &mut self,
+        event: &GatewayEvent,
+        generation: Option<i64>,
+    ) {
+        let Some(prompt_id) = event
+            .payload
+            .get("prompt_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let accepted = self
+            .pending_clarify
+            .as_ref()
+            .is_some_and(|pending| pending.prompt_id == prompt_id)
+            || self
+                .pending_clarifies
+                .iter()
+                .any(|pending| pending.prompt_id == prompt_id);
+        if !accepted {
+            return;
+        }
+        let Some((tracked, viewed_active)) = self.notification_session_context(event) else {
+            return;
+        };
+        self.maybe_notify_clarify_request_event(
+            event,
+            generation,
+            viewed_active,
+            tracked,
+            &prompt_id,
+            false,
+        );
+    }
+
+    fn group_attention_quiet_for(&self, binding: &GroupRoomBinding) -> bool {
+        self.notification_state.window_focused
+            && self.selected_group_room.as_ref() == Some(binding)
+            && self.group_chat_view_visible()
+    }
+
+    fn maybe_notify_group_attention_state(
+        &mut self,
+        binding: &GroupRoomBinding,
+        state: &GroupState,
+    ) {
+        if self.group_attention_quiet_for(binding) {
+            return;
+        }
+        let room_name = safe_label(
+            if state.room.name.trim().is_empty() {
+                binding.room_id.trim()
+            } else {
+                state.room.name.trim()
+            },
+            60,
+        );
+        let Some(driver) = state.driver_status.as_ref() else {
+            return;
+        };
+        let route = NotificationRoute::GroupRoom {
+            connection_id: binding.connection_id.clone(),
+            profile: binding.profile.clone(),
+            room_id: binding.room_id.clone(),
+        };
+        let member_label = |member_id: &str| {
+            state
+                .room
+                .members
+                .iter()
+                .find(|member| member.member_id == member_id)
+                .map(|member| {
+                    let label = if !member.display_name.trim().is_empty() {
+                        member.display_name.trim()
+                    } else if !member.handle.trim().is_empty() {
+                        member.handle.trim()
+                    } else {
+                        member_id
+                    };
+                    safe_label(label, 40)
+                })
+                .filter(|label| !label.is_empty())
+                .unwrap_or_else(|| "A member".to_owned())
+        };
+        for action in &driver.pending_actions {
+            let identity = format!(
+                "{}|{}|{}|{}|{}|{:?}",
+                binding.room_id,
+                action.member_id,
+                action.task_id,
+                action.execution_generation,
+                action.request_id.as_deref().unwrap_or(""),
+                action.kind
+            );
+            let member = member_label(&action.member_id);
+            let (title, body) = match action.kind {
+                hermes_protocol::GroupPendingActionKind::Approval => {
+                    let detail = action
+                        .approval
+                        .as_ref()
+                        .and_then(|approval| {
+                            approval
+                                .description
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty())
+                                .or_else(|| {
+                                    approval
+                                        .command
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|text| !text.is_empty())
+                                })
+                        })
+                        .map(|text| redact_notification_text(text.lines().next().unwrap_or(""), 90))
+                        .unwrap_or_default();
+                    let body = if detail.is_empty() {
+                        format!("{room_name} · {member} needs approval.")
+                    } else {
+                        format!("{room_name} · {member} needs approval: {detail}")
+                    };
+                    ("Group approval needed", body)
+                }
+                hermes_protocol::GroupPendingActionKind::Retry => (
+                    "Group chat needs retry",
+                    format!("{room_name} · {member} needs a retry."),
+                ),
+                hermes_protocol::GroupPendingActionKind::Discard => (
+                    "Group chat needs attention",
+                    format!("{room_name} · {member} has a pending action."),
+                ),
+                hermes_protocol::GroupPendingActionKind::Unknown => (
+                    "Group chat needs attention",
+                    format!("{room_name} · {member} has a pending action."),
+                ),
+            };
+            let dedupe_key = format!(
+                "group-action:{}:{}:{}",
+                binding.connection_id, binding.profile, identity
+            );
+            let request = NotificationRequest::new(
+                NotificationKind::GroupAttention,
+                title,
+                body,
+                route.clone(),
+                dedupe_key,
+            )
+            .group("group_attention")
+            .id_hint(format!(
+                "group-{}-{}-{}-{}",
+                binding.room_id, action.member_id, action.task_id, action.execution_generation
+            ));
+            self.dispatch_native_notification(request);
+        }
+        let stopping = driver.counts.get("stopping").copied().unwrap_or(0);
+        let indeterminate = driver.counts.get("indeterminate").copied().unwrap_or(0);
+        if driver.blocked
+            && (indeterminate > 0 || stopping == 0)
+            && driver.pending_actions.is_empty()
+        {
+            let dedupe_key = format!(
+                "group-blocked:{}:{}:{}",
+                binding.connection_id, binding.profile, binding.room_id
+            );
+            let request = NotificationRequest::new(
+                NotificationKind::GroupAttention,
+                "Group chat blocked",
+                format!("{room_name} is blocked and needs attention."),
+                route,
+                dedupe_key,
+            )
+            .group("group_attention");
+            self.dispatch_native_notification(request);
+        }
+    }
+
+    /// Read-only groups.state probe used for rooms touched by `groups.changed` that are not the
+    /// open room, so background rooms can still alert about pending actions.
+    fn poll_group_attention_room(&self, route: &GroupCapabilitiesRoute, room_id: &str) {
+        let Some(handle) = self.handle.clone() else {
+            return;
+        };
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let binding = GroupRoomBinding::from_route(route, room_id);
+        let request_route = route.clone();
+        let profile = route.profile.clone();
+        let room_id = room_id.to_owned();
+        let _ = rune::task::spawn("hermes group attention poll", move || {
+            let params = groups_state_params(&profile, &room_id, false);
+            if let Ok(value) = client.request(GROUPS_STATE, params)
+                && let Ok(state) = serde_json::from_value::<GroupState>(value)
+                && binding.matches_route(&request_route)
+            {
+                handle.update(move |s, tx| {
+                    if s.active_group_capabilities_route().as_ref() != Some(&request_route) {
+                        return;
+                    }
+                    if !matches!(
+                        s.group_capabilities.get(&request_route),
+                        Some(GroupCapabilitiesStatus::Ready(_))
+                    ) {
+                        return;
+                    }
+                    s.maybe_notify_group_attention_state(&binding, &state);
+                    tx.instant();
+                });
+            }
+        });
+    }
+
+    fn handle_foreign_notification_event(&mut self, event: &GatewayEvent) {
+        match event.kind.as_str() {
+            "message.complete" => {
+                let failed = event
+                    .payload
+                    .get("error")
+                    .is_some_and(|value| !value.is_null())
+                    || event
+                        .payload
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(|status| matches!(status, "failed" | "error"));
+                self.maybe_notify_turn_event(event, failed);
+            }
+            "error" => self.maybe_notify_turn_event(event, true),
+            "approval.request" => {
+                let Some(prompt_id) = event
+                    .payload
+                    .get("prompt_id")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .map(str::to_owned)
+                else {
+                    return;
+                };
+                let Some(tracked) = self.resolve_tracked_notification_session(
+                    event.session_id.as_deref().unwrap_or(""),
+                ) else {
+                    return;
+                };
+                self.maybe_notify_approval_request_event(
+                    event,
+                    Self::notification_event_generation(event),
+                    false,
+                    tracked,
+                    &prompt_id,
+                    false,
+                );
+            }
+            "clarify.request" => {
+                let Some(prompt_id) = event
+                    .payload
+                    .get("prompt_id")
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.trim().is_empty())
+                    .map(str::to_owned)
+                else {
+                    return;
+                };
+                let Some(tracked) = self.resolve_tracked_notification_session(
+                    event.session_id.as_deref().unwrap_or(""),
+                ) else {
+                    return;
+                };
+                self.maybe_notify_clarify_request_event(
+                    event,
+                    Self::notification_event_generation(event),
+                    false,
+                    tracked,
+                    &prompt_id,
+                    false,
+                );
+            }
+            "approval.settled" | "clarify.settled" => {
+                if let Some(prompt_id) = event.payload.get("prompt_id").and_then(Value::as_str) {
+                    let kind = if event.kind.starts_with("approval") {
+                        "approval"
+                    } else {
+                        "clarify"
+                    };
+                    self.mark_prompt_resolved(kind, prompt_id);
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn set_compact_keybindings(&mut self, enabled: bool) {
@@ -12991,6 +14289,7 @@ impl State {
                 GROUP_CAPABILITIES_RETRY_DELAY,
             );
         }
+        self.flush_pending_notification_routes();
         true
     }
 
@@ -15557,6 +16856,7 @@ impl State {
         let touches_selected = self.selected_group_room.as_ref().is_some_and(|binding| {
             binding.matches_route(&route) && change.touches_room(&binding.room_id)
         });
+        let changed_room_ids = change.room_ids.clone();
         let notify_route =
             hermes_protocol::GroupRoute::new(route.connection_id.clone(), route.profile.clone());
         if self
@@ -15577,6 +16877,32 @@ impl State {
             self.refresh_group_rooms();
             if touches_selected {
                 self.refresh_group_room_feed();
+            }
+            let selected_room = self
+                .selected_group_room
+                .as_ref()
+                .filter(|binding| binding.matches_route(&route))
+                .map(|binding| binding.room_id.clone());
+            let targets: Vec<String> = match changed_room_ids {
+                Some(ids) => ids,
+                None => self
+                    .group_rooms
+                    .get(&route)
+                    .map(|state| {
+                        state
+                            .rooms
+                            .iter()
+                            .take(32)
+                            .map(|room| room.room_id.clone())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            };
+            for room_id in targets {
+                if room_id.trim().is_empty() || selected_room.as_deref() == Some(room_id.as_str()) {
+                    continue;
+                }
+                self.poll_group_attention_room(&route, &room_id);
             }
         }
     }
@@ -15780,6 +17106,7 @@ impl State {
             );
         let mut changed = false;
         let mut delay = GROUP_ROOM_POLL_DELAY;
+        let mut attention_to_notify: Option<GroupState> = None;
         if current {
             let feed = self
                 .group_room_feeds
@@ -15796,6 +17123,7 @@ impl State {
                     }
                     feed.epoch = Some(epoch);
                     feed.change_events = read.state.change_events == Some(true);
+                    attention_to_notify = Some(read.state.clone());
                     feed.snapshot = Some(read.state);
                     feed.loaded = true;
                     feed.error = None;
@@ -15807,6 +17135,9 @@ impl State {
             }
             delay = group_room_poll_delay(feed);
             changed = true;
+        }
+        if let Some(state) = attention_to_notify {
+            self.maybe_notify_group_attention_state(&flight.binding, &state);
         }
         self.sync_group_stop_with_feed();
         self.sync_group_attachment_previews();
@@ -22197,6 +23528,7 @@ impl State {
                 if !append {
                     s.loading_initial_chat = false;
                 }
+                s.flush_pending_notification_routes();
                 tx.instant();
             });
         });
@@ -22346,6 +23678,7 @@ impl State {
             },
         );
         self.current_active = Some(stored_key);
+        self.track_current_session_for_notification();
         self.pending_model = None;
         self.model_options_open = false;
         self.session_revision = revision;
@@ -22404,6 +23737,7 @@ impl State {
         self.replay_gap_refresh_in_flight = false;
         // Outstanding prompts arrive inside the snapshot on canonical owners; feed them through
         // the same handler as live events so approval and clarify cards are restored.
+        self.notification_state.restoring_snapshot = true;
         for prompt in prompts {
             let Some(kind) = prompt
                 .get("kind")
@@ -22422,7 +23756,9 @@ impl State {
             self.handle_event_inner(event);
             self.sync_media();
         }
+        self.notification_state.restoring_snapshot = false;
         self.restore_open_requests(open_requests);
+        self.flush_foreign_server_requests_for_active_session();
         self.request_session_info(&session_id);
         self.replay_events_since(session_id, last_sequence, replay_epoch);
     }
@@ -22650,6 +23986,7 @@ impl State {
             self.title = row
                 .map(|row| row.display_title().to_owned())
                 .unwrap_or_else(|| "Session".to_owned());
+            self.track_current_session_for_notification();
             return;
         }
         let Some(row) = row else { return };
@@ -22659,6 +23996,7 @@ impl State {
         self.selected = Some(id.to_owned());
         self.open_session_tab(id);
         self.runtime_session = None;
+        self.track_current_session_for_notification();
         self.execution_generation = None;
         self.replay_gap_refreshes = 0;
         self.title = row.display_title().to_owned();
@@ -28077,6 +29415,20 @@ impl State {
         let Some(pending) = self.pending_approval.take() else {
             return;
         };
+        match &pending.reply {
+            ApprovalReply::Canonical { prompt_id, .. } => {
+                let prompt_id = prompt_id.clone();
+                self.mark_prompt_resolved("approval", &prompt_id);
+            }
+            ApprovalReply::ServerRequest(id) => {
+                let id_text = match id {
+                    Value::String(value) => value.clone(),
+                    other => other.to_string(),
+                };
+                self.mark_prompt_resolved("approval", &format!("server:{id_text}"));
+            }
+            ApprovalReply::Demo => {}
+        }
         let include = match pending.include_for_choice(choice) {
             Ok(include) => include,
             Err(message) => {
@@ -28335,6 +29687,16 @@ impl State {
         let Some(pending) = self.pending_clarify.take() else {
             return;
         };
+        match &pending.reply {
+            ClarifyReply::ServerRequest { .. } => {
+                let prompt_id = pending.prompt_id.clone();
+                self.mark_prompt_resolved("clarify", &format!("server:{prompt_id}"));
+            }
+            ClarifyReply::Canonical { .. } | ClarifyReply::Demo => {
+                let prompt_id = pending.prompt_id.clone();
+                self.mark_prompt_resolved("clarify", &prompt_id);
+            }
+        }
         let answers: Vec<(String, Option<String>)> = pending
             .questions
             .iter()
@@ -28556,14 +29918,44 @@ impl State {
                         Ok(request) => {
                             let active = self.runtime_session.as_deref();
                             if active != Some(request.session_id.as_str()) {
-                                self.decline_server_request(
-                                    id,
-                                    "approval request is not for the active session",
-                                );
-                                self.note = Some(
-                                    "Declined an approval request for a session that is not active."
-                                        .to_owned(),
-                                );
+                                let runtime = request.session_id.clone();
+                                let id_text = match &id {
+                                    Value::String(value) => value.clone(),
+                                    other => other.to_string(),
+                                };
+                                let event = GatewayEvent {
+                                    kind: "approval.request".to_owned(),
+                                    session_id: Some(runtime.clone()),
+                                    payload: params.clone(),
+                                    ..GatewayEvent::default()
+                                };
+                                let tracked = self
+                                    .notification_session_context(&event)
+                                    .map(|(tracked, _)| tracked);
+                                if let Some(tracked) = tracked.filter(|_| !runtime.is_empty()) {
+                                    self.stash_foreign_server_request(
+                                        &runtime,
+                                        id,
+                                        "approval".to_owned(),
+                                        params.clone(),
+                                    );
+                                    self.maybe_notify_approval_request_event(
+                                        &event, None, false, tracked, &id_text, true,
+                                    );
+                                    self.note = Some(
+                                        "An approval request for another session is waiting; open it from the notification."
+                                            .to_owned(),
+                                    );
+                                } else {
+                                    self.decline_server_request(
+                                        id,
+                                        "approval request is not for the active session",
+                                    );
+                                    self.note = Some(
+                                        "Declined an approval request for a session that is not active."
+                                            .to_owned(),
+                                    );
+                                }
                             } else if self.pending_approval.is_some() {
                                 self.decline_server_request(id, "another approval is already open");
                                 self.note = Some(
@@ -28571,11 +29963,41 @@ impl State {
                                         .to_owned(),
                                 );
                             } else {
+                                let id_text = match &id {
+                                    Value::String(value) => value.clone(),
+                                    other => other.to_string(),
+                                };
+                                let runtime = request.session_id.clone();
                                 self.set_pending_approval(PendingApproval::new(
                                     ApprovalReply::ServerRequest(id),
                                     request,
                                 ));
                                 self.note = None;
+                                if let Some(runtime) = self
+                                    .runtime_session
+                                    .clone()
+                                    .or(Some(runtime))
+                                    .filter(|runtime| !runtime.is_empty())
+                                {
+                                    let event = GatewayEvent {
+                                        kind: "approval.request".to_owned(),
+                                        session_id: Some(runtime),
+                                        payload: params.clone(),
+                                        ..GatewayEvent::default()
+                                    };
+                                    if let Some((tracked, viewed_active)) =
+                                        self.notification_session_context(&event)
+                                    {
+                                        self.maybe_notify_approval_request_event(
+                                            &event,
+                                            None,
+                                            viewed_active,
+                                            tracked,
+                                            &id_text,
+                                            true,
+                                        );
+                                    }
+                                }
                             }
                         }
                         Err(error) => {
@@ -28591,7 +30013,61 @@ impl State {
                         .get("session_id")
                         .and_then(Value::as_str)
                         .is_some_and(|session| self.runtime_session.as_deref() != Some(session));
-                    if wrong_session {
+                    if wrong_session && method == "clarify" {
+                        let runtime = params
+                            .get("session_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("")
+                            .to_owned();
+                        let id_text = match &id {
+                            Value::String(value) => value.clone(),
+                            other => other.to_string(),
+                        };
+                        let prompt_id = params
+                            .get("prompt_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| id_text.clone());
+                        let valid = ClarifyPrompt::from_params(&params)
+                            .ok()
+                            .is_some_and(|prompt| !prompt.normalized_questions().is_empty());
+                        let event = GatewayEvent {
+                            kind: "clarify.request".to_owned(),
+                            session_id: Some(runtime.clone()),
+                            payload: params.clone(),
+                            ..GatewayEvent::default()
+                        };
+                        let tracked = self
+                            .notification_session_context(&event)
+                            .map(|(tracked, _)| tracked);
+                        if valid && let Some(tracked) = tracked.filter(|_| !runtime.is_empty()) {
+                            self.stash_foreign_server_request(
+                                &runtime,
+                                id,
+                                "clarify".to_owned(),
+                                params.clone(),
+                            );
+                            self.maybe_notify_clarify_request_event(
+                                &event, None, false, tracked, &prompt_id, true,
+                            );
+                            self.note = Some(
+                                "A clarify question for another session is waiting; open it from the notification."
+                                    .to_owned(),
+                            );
+                        } else {
+                            self.decline_server_request(
+                                id,
+                                "server request is not for the active session",
+                            );
+                            self.note = Some(
+                                "Declined a server request for a session that is not active."
+                                    .to_owned(),
+                            );
+                        }
+                    } else if wrong_session {
                         self.decline_server_request(
                             id,
                             "server request is not for the active session",
@@ -28601,7 +30077,57 @@ impl State {
                                 .to_owned(),
                         );
                     } else if method == "clarify" {
+                        let id_text = match &id {
+                            Value::String(value) => value.clone(),
+                            other => other.to_string(),
+                        };
+                        let prompt_id = params
+                            .get("prompt_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| id_text.clone());
                         self.open_server_request_clarify(id, &params);
+                        let accepted = self
+                            .pending_clarify
+                            .as_ref()
+                            .is_some_and(|pending| pending.prompt_id == prompt_id)
+                            || self
+                                .pending_clarifies
+                                .iter()
+                                .any(|pending| pending.prompt_id == prompt_id);
+                        if accepted
+                            && let Some(runtime) = self
+                                .runtime_session
+                                .clone()
+                                .or_else(|| {
+                                    params
+                                        .get("session_id")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_owned)
+                                })
+                                .filter(|runtime| !runtime.is_empty())
+                        {
+                            let event = GatewayEvent {
+                                kind: "clarify.request".to_owned(),
+                                session_id: Some(runtime),
+                                payload: params.clone(),
+                                ..GatewayEvent::default()
+                            };
+                            if let Some((tracked, viewed_active)) =
+                                self.notification_session_context(&event)
+                            {
+                                self.maybe_notify_clarify_request_event(
+                                    &event,
+                                    None,
+                                    viewed_active,
+                                    tracked,
+                                    &prompt_id,
+                                    true,
+                                );
+                            }
+                        }
                     } else if is_plugin_request_method(&method) {
                         self.answer_plugin_request(id, &params);
                     } else if crate::device_execution::is_device_method(&method) {
@@ -29025,17 +30551,27 @@ impl State {
             self.buffered_events.push_back(event);
             return;
         }
+        if matches!(event.kind.as_str(), "approval.settled" | "clarify.settled")
+            && let Some(prompt_id) = event.payload.get("prompt_id").and_then(Value::as_str)
+        {
+            let kind = if event.kind.starts_with("approval") {
+                "approval"
+            } else {
+                "clarify"
+            };
+            self.mark_prompt_resolved(kind, prompt_id);
+        }
         // Watermarks belong to the attached session: an event for another session must not
         // advance (or deduplicate against) the active transcript's replay cursor.
-        if let (Some(session_id), Some(active)) =
-            (event.session_id.as_deref(), self.runtime_session.as_deref())
-            && session_id != active
+        if let Some(session_id) = event.session_id.as_deref()
+            && self.runtime_session.as_deref() != Some(session_id)
             && is_transcript_or_prompt_event(&event.kind)
         {
             // Next-message suggestions are tracked per runtime session even while another chat
-            // is selected, but transcript/prompt events from the detached session never render
-            // in the active one; list/title notifications may still refresh the sidebar.
+            // is selected; transcript/prompt events from the detached session never render in
+            // the active one, but approval/clarify/turn notifications may still fire.
             self.track_prompt_suggestion_frame(&event);
+            self.handle_foreign_notification_event(&event);
             return;
         }
         let tracks_cursor = match event.session_id.as_deref() {
@@ -29130,10 +30666,13 @@ impl State {
                     .is_none_or(|session| self.runtime_session.as_deref() == Some(session))
                 {
                     self.on_request_cancel(&event.payload);
+                } else if let Some(session) = event.session_id.as_deref() {
+                    self.cancel_foreign_server_request(session, &event.payload);
                 }
             }
             "approval.request" => {
                 self.on_canonical_approval_request(&event, event_generation);
+                self.maybe_notify_active_approval_request(&event, event_generation);
             }
             "approval.settled" => {
                 let prompt_id = event.payload.get("prompt_id").and_then(Value::as_str);
@@ -29153,6 +30692,7 @@ impl State {
             }
             "clarify.request" => {
                 self.on_canonical_clarify_request(&event, event_generation);
+                self.maybe_notify_active_clarify_request(&event, event_generation);
             }
             "clarify.settled" => {
                 let prompt_id = event.payload.get("prompt_id").and_then(Value::as_str);
@@ -29347,10 +30887,23 @@ impl State {
                     if external {
                         self.refresh_external_transcript(insert_at);
                     }
-                } else if event.kind == "error" && self.external_turn {
-                    let insert_at = self.external_turn_insert_at.take();
-                    self.external_turn = false;
-                    self.refresh_external_transcript(insert_at);
+                    let failed = event
+                        .payload
+                        .get("error")
+                        .is_some_and(|value| !value.is_null())
+                        || event
+                            .payload
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .is_some_and(|status| matches!(status, "failed" | "error"));
+                    self.maybe_notify_turn_event(&event, failed);
+                } else if event.kind == "error" {
+                    if self.external_turn {
+                        let insert_at = self.external_turn_insert_at.take();
+                        self.external_turn = false;
+                        self.refresh_external_transcript(insert_at);
+                    }
+                    self.maybe_notify_turn_event(&event, true);
                 }
             }
             _ => {
@@ -29393,6 +30946,7 @@ impl State {
             self.clear_pending_approval_drop_draft();
             self.approval_command_drafts
                 .remove(&format!("approval:server:{}", request_id_key(&id)));
+            self.mark_prompt_resolved("approval", &format!("server:{id_text}"));
             removed = true;
         }
 
@@ -29404,6 +30958,11 @@ impl State {
             if self.pending_clarify.as_ref().is_some_and(matches_clarify) {
                 let done = self.pending_clarify.take();
                 if let Some(done) = done {
+                    let resolved = match &done.reply {
+                        ClarifyReply::ServerRequest { .. } => format!("server:{}", done.prompt_id),
+                        _ => done.prompt_id.clone(),
+                    };
+                    self.mark_prompt_resolved("clarify", &resolved);
                     self.drop_clarify_drafts(&done.prompt_id);
                 }
                 self.pending_clarify = self.pending_clarifies.pop_front();
@@ -29411,6 +30970,11 @@ impl State {
             } else if let Some(position) = self.pending_clarifies.iter().position(matches_clarify) {
                 let done = self.pending_clarifies.remove(position);
                 if let Some(done) = done {
+                    let resolved = match &done.reply {
+                        ClarifyReply::ServerRequest { .. } => format!("server:{}", done.prompt_id),
+                        _ => done.prompt_id.clone(),
+                    };
+                    self.mark_prompt_resolved("clarify", &resolved);
                     self.drop_clarify_drafts(&done.prompt_id);
                 }
                 removed = true;
@@ -29440,6 +31004,36 @@ impl State {
         }
         if removed {
             self.note = Some("Gateway withdrew an open request.".to_owned());
+        }
+    }
+
+    fn cancel_foreign_server_request(&mut self, runtime: &str, payload: &Value) {
+        let Some(raw_id) = payload.get("id") else {
+            return;
+        };
+        let id = match raw_id {
+            Value::String(value) => Value::String(value.trim().to_owned()),
+            Value::Number(_) => raw_id.clone(),
+            _ => return,
+        };
+        let id_text = match &id {
+            Value::String(value) => value.clone(),
+            other => other.to_string(),
+        };
+        let method = payload
+            .get("method")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        self.remove_foreign_server_request(runtime, &id);
+        if method.is_empty() || method == "approval" {
+            self.mark_prompt_resolved("approval", &format!("server:{id_text}"));
+        }
+        if method.is_empty() || method == "clarify" {
+            self.mark_prompt_resolved("clarify", &format!("server:{id_text}"));
+            if let Some(prompt_id) = payload.get("prompt_id").and_then(Value::as_str) {
+                self.mark_prompt_resolved("clarify", &format!("server:{prompt_id}"));
+            }
         }
     }
 
@@ -29611,6 +31205,7 @@ impl State {
 
     fn settle_clarify(&mut self, prompt_id: &str) {
         self.settled_clarify_ids.insert(prompt_id.to_owned());
+        self.mark_prompt_resolved("clarify", prompt_id);
         self.drop_clarify_drafts(prompt_id);
         if self
             .pending_clarify
@@ -30380,6 +31975,7 @@ impl State {
             state.group_create_name = TextEdit::new("Release planning");
             state.group_create_selected = vec!["default".to_owned(), "research".to_owned()];
         }
+        state.track_current_session_for_notification();
         state
     }
 
@@ -31172,6 +32768,7 @@ fn submit_turn(
         if (s.title == "Hermes" || s.title == "New chat") && !prompt_for_ui.trim().is_empty() {
             s.title = preview_title(&prompt_for_ui);
         }
+        s.track_current_session_for_notification();
         tx.instant();
     });
 
@@ -31329,6 +32926,7 @@ fn rewrite_turn_blocking(
             s.pending_approval = None;
             s.clear_clarify_prompts();
             s.note = Some("Sending…".to_owned());
+            s.track_current_session_for_notification();
             tx.instant();
         });
     }
@@ -52823,5 +54421,1010 @@ mod device_request_tests {
             json!({"session_id": "s1", "device_id": state.device.device_id, "exec_id": "nope"});
         state.handle_device_request(json!("c1"), "device.cancel", &cancel);
         assert_eq!(last_reply(&state), json!({"cancelled": false}));
+    }
+}
+
+#[cfg(test)]
+mod native_notification_tests {
+    use super::*;
+
+    fn state_with_mock(scene: &str) -> (State, MockNotificationBackend) {
+        let mut state = State::demo_scene(scene);
+        let mock = MockNotificationBackend::new();
+        state.notification_state.service =
+            NotificationService::with_backend(Box::new(mock.clone()));
+        state.refresh_notification_availability();
+        (state, mock)
+    }
+
+    fn track(
+        state: &mut State,
+        session_id: &str,
+        runtime_id: Option<&str>,
+        source: &str,
+        title: &str,
+        inbox: bool,
+    ) {
+        state.track_notification_session(TrackedNotificationSession {
+            profile: state.profile.clone(),
+            session_id: session_id.to_owned(),
+            runtime_id: runtime_id.map(str::to_owned),
+            source: source.to_owned(),
+            title: title.to_owned(),
+            inbox,
+        });
+    }
+
+    #[test]
+    fn notification_preferences_are_safe_booleans_and_test_button_reports_states() {
+        let (mut state, mock) = state_with_mock("empty");
+        state.set_native_notifications_enabled(false);
+        state.set_notification_kind_enabled(NotificationKind::Approval, false);
+        let prefs = state.build_preferences_for_tests();
+        assert!(!prefs.notifications.enabled);
+        assert!(!prefs.notifications.kind_enabled(NotificationKind::Approval));
+        assert!(prefs.notifications.kind_enabled(NotificationKind::TurnDone));
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(json.contains("\"notifications\""));
+        assert!(!json.contains("token"));
+        assert!(!json.contains("prompt"));
+
+        mock.set_unsupported();
+        state.send_test_notification();
+        assert_eq!(
+            state.notification_availability(),
+            NotificationAvailability::Unsupported
+        );
+        assert_eq!(
+            state.notification_state.test_result.as_deref(),
+            Some(&NotificationOutcome::Unsupported)
+        );
+        assert!(state.notification_status_label().contains("Unsupported"));
+
+        mock.set_available();
+        state.refresh_notification_availability();
+        state.send_test_notification();
+        assert_eq!(
+            state.notification_state.test_result.as_deref(),
+            Some(&NotificationOutcome::Sent)
+        );
+        assert_eq!(mock.posted().len(), 1);
+        assert_eq!(mock.posted()[0].title, "Hermes Rune");
+
+        mock.set_failure(Some("broker unavailable"));
+        state.send_test_notification();
+        assert!(matches!(
+            state.notification_state.test_result.as_deref(),
+            Some(NotificationOutcome::Error(_))
+        ));
+    }
+
+    #[test]
+    fn turn_done_and_error_notify_only_in_background_for_tracked_chat_sessions() {
+        let (mut state, mock) = state_with_mock("demo");
+        state.notification_state.window_focused = true;
+        state.handle_event(GatewayEvent {
+            kind: "message.complete".to_owned(),
+            session_id: Some("demo-runtime".to_owned()),
+            execution_generation: Some(1),
+            payload: json!({"text": "Done token=supersecretvalue"}),
+            ..GatewayEvent::default()
+        });
+        assert!(
+            mock.posted().is_empty(),
+            "focused active session stays quiet"
+        );
+
+        let (mut state, mock) = state_with_mock("demo");
+        state.notification_state.window_focused = false;
+        state.handle_event(GatewayEvent {
+            kind: "message.complete".to_owned(),
+            session_id: Some("demo-runtime".to_owned()),
+            execution_generation: Some(2),
+            payload: json!({"text": "Finished: Authorization: Bearer abcdef123456789", "turn_id": "turn-9"}),
+            ..GatewayEvent::default()
+        });
+        let posted = mock.posted();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].kind, NotificationKind::TurnDone);
+        assert_eq!(posted[0].title, "Response ready");
+        assert!(
+            posted[0].body.contains("Porting the Hermes UI to Rune"),
+            "{}",
+            posted[0].body
+        );
+        assert!(posted[0].body.contains("Finished"), "{}", posted[0].body);
+        assert!(
+            !posted[0].body.contains("abcdef123456789"),
+            "{}",
+            posted[0].body
+        );
+        assert_eq!(
+            NotificationRoute::from_info(&posted[0].info),
+            NotificationRoute::Session {
+                profile: "default".to_owned(),
+                session_id: "demo-rust".to_owned(),
+            }
+        );
+
+        // The same frame replayed/deduped never alerts twice.
+        state.handle_event(GatewayEvent {
+            kind: "message.complete".to_owned(),
+            session_id: Some("demo-runtime".to_owned()),
+            execution_generation: Some(2),
+            payload: json!({"text": "Finished", "turn_id": "turn-9"}),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(mock.posted().len(), 1);
+        state.handle_event(GatewayEvent {
+            kind: "message.complete".to_owned(),
+            session_id: Some("demo-runtime".to_owned()),
+            execution_generation: Some(2),
+            replayed: true,
+            payload: json!({"text": "Replayed", "turn_id": "turn-replay"}),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(mock.posted().len(), 1);
+
+        state.handle_event(GatewayEvent {
+            kind: "error".to_owned(),
+            session_id: Some("demo-runtime".to_owned()),
+            execution_generation: Some(2),
+            payload: json!({"message": "Provider failed with api_key=secretkey123"}),
+            ..GatewayEvent::default()
+        });
+        let posted = mock.posted();
+        assert_eq!(posted.len(), 2);
+        assert_eq!(posted[1].kind, NotificationKind::TurnError);
+        assert_eq!(posted[1].title, "Turn failed");
+        assert!(
+            posted[1].body.contains("Provider failed"),
+            "{}",
+            posted[1].body
+        );
+        assert!(
+            !posted[1].body.contains("secretkey123"),
+            "{}",
+            posted[1].body
+        );
+
+        // Untracked foreign sessions and noisy communication sessions stay silent.
+        state.handle_event(GatewayEvent {
+            kind: "message.complete".to_owned(),
+            session_id: Some("rt-unknown".to_owned()),
+            payload: json!({"text": "unknown"}),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(mock.posted().len(), 2);
+        track(
+            &mut state,
+            "demo-audit",
+            Some("rt-discord"),
+            "discord",
+            "Discord",
+            false,
+        );
+        state.handle_event(GatewayEvent {
+            kind: "message.complete".to_owned(),
+            session_id: Some("rt-discord".to_owned()),
+            payload: json!({"text": "noisy"}),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(mock.posted().len(), 2);
+
+        // Tracked chat session in another profile notifies only in the background and clicking
+        // selects that session without sending or changing the draft.
+        let (mut state, mock) = state_with_mock("demo");
+        track(
+            &mut state,
+            "demo-audit",
+            Some("rt-audit"),
+            "desktop",
+            "Audit session",
+            false,
+        );
+        let draft_before = state.draft.text.clone();
+        state.notification_state.window_focused = false;
+        state.handle_event(GatewayEvent {
+            kind: "message.complete".to_owned(),
+            session_id: Some("rt-audit".to_owned()),
+            execution_generation: Some(4),
+            payload: json!({"text": "Audit complete"}),
+            ..GatewayEvent::default()
+        });
+        let posted = mock.posted();
+        assert_eq!(posted.len(), 1);
+        assert!(posted[0].body.contains("Audit session"));
+        let click = NotificationClick {
+            id: posted[0].id.clone(),
+            info: posted[0].info.clone(),
+        };
+        state.handle_notification_click(click);
+        assert_eq!(state.selected.as_deref(), Some("demo-audit"));
+        assert_eq!(state.draft.text, draft_before);
+        assert!(!state.busy);
+        assert_eq!(state.send_seq, 0);
+    }
+
+    #[test]
+    fn approval_notifications_dedupe_resolve_redact_generate_and_route() {
+        let (mut state, mock) = state_with_mock("demo");
+        state.notification_state.window_focused = true;
+        track(
+            &mut state,
+            "demo-audit",
+            Some("rt-audit"),
+            "desktop",
+            "Audit session",
+            false,
+        );
+        let approval = |prompt_id: &str, generation: i64, command: &str| GatewayEvent {
+            kind: "approval.request".to_owned(),
+            session_id: Some("rt-audit".to_owned()),
+            execution_generation: Some(generation),
+            payload: json!({
+                "kind": "approval",
+                "session_id": "rt-audit",
+                "prompt_id": prompt_id,
+                "execution_generation": generation,
+                "tool_name": "terminal",
+                "description": "Run deployment with token=supersecretvalue",
+                "command": command,
+                "choices": ["once", "deny"]
+            }),
+            ..GatewayEvent::default()
+        };
+        state.handle_event(approval(
+            "appr-1",
+            5,
+            "curl -H 'Authorization: Bearer abcdef123456789' https://example.test/deploy",
+        ));
+        let posted = mock.posted();
+        assert_eq!(posted.len(), 1, "another session alerts even while focused");
+        assert_eq!(posted[0].kind, NotificationKind::Approval);
+        assert_eq!(posted[0].title, "Approval needed");
+        assert!(
+            posted[0].body.contains("Audit session"),
+            "{}",
+            posted[0].body
+        );
+        assert!(posted[0].body.contains("terminal"), "{}", posted[0].body);
+        assert!(
+            !posted[0].body.contains("supersecretvalue"),
+            "{}",
+            posted[0].body
+        );
+        assert!(
+            !posted[0].body.contains("abcdef123456789"),
+            "{}",
+            posted[0].body
+        );
+        assert_eq!(
+            NotificationRoute::from_info(&posted[0].info),
+            NotificationRoute::Session {
+                profile: "default".to_owned(),
+                session_id: "demo-audit".to_owned(),
+            }
+        );
+
+        // Replay/reconnect of the same prompt id is deduped.
+        state.handle_event(approval("appr-1", 5, "curl again"));
+        assert_eq!(mock.posted().len(), 1);
+        // A superseded generation is ignored.
+        state.handle_event(approval("appr-old", 1, "old command"));
+        assert_eq!(mock.posted().len(), 1);
+
+        let click = NotificationClick {
+            id: posted[0].id.clone(),
+            info: posted[0].info.clone(),
+        };
+        state.handle_notification_click(click);
+        assert_eq!(state.selected.as_deref(), Some("demo-audit"));
+        assert!(
+            state.pending_approval.is_none(),
+            "clicking never approves by itself"
+        );
+
+        // Settled/decided prompts never alert again, even if a replay arrives after history reset.
+        state.handle_event(GatewayEvent {
+            kind: "approval.settled".to_owned(),
+            session_id: Some("rt-audit".to_owned()),
+            payload: json!({"prompt_id": "appr-1"}),
+            ..GatewayEvent::default()
+        });
+        state.notification_state.service.clear_history();
+        state.handle_event(approval("appr-1", 5, "curl again"));
+        assert_eq!(mock.posted().len(), 1);
+
+        // Active session: focused is quiet, background alerts; a second concurrent prompt is
+        // auto-declined and never alerts.
+        let (mut state, mock) = state_with_mock("demo");
+        state.notification_state.window_focused = true;
+        let active = GatewayEvent {
+            kind: "approval.request".to_owned(),
+            session_id: Some("demo-runtime".to_owned()),
+            execution_generation: Some(3),
+            payload: json!({
+                "kind": "approval",
+                "session_id": "demo-runtime",
+                "prompt_id": "active-1",
+                "execution_generation": 3,
+                "tool_name": "terminal",
+                "command": "cargo test",
+                "choices": ["once", "deny"]
+            }),
+            ..GatewayEvent::default()
+        };
+        state.handle_event(active.clone());
+        assert!(state.pending_approval.is_some());
+        assert!(
+            mock.posted().is_empty(),
+            "active focused request stays quiet"
+        );
+        state.notification_state.window_focused = false;
+        let mut second = active.clone();
+        second.payload["prompt_id"] = json!("active-2");
+        state.handle_event(second);
+        assert!(
+            mock.posted().is_empty(),
+            "second concurrent prompt is auto-declined"
+        );
+        state.respond_approval("deny");
+        state.notification_state.service.clear_history();
+        let mut next = active;
+        next.payload["prompt_id"] = json!("active-3");
+        next.payload["execution_generation"] = json!(4);
+        next.execution_generation = Some(4);
+        state.handle_event(next);
+        let posted = mock.posted();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].kind, NotificationKind::Approval);
+        assert_eq!(
+            state
+                .pending_approval
+                .as_ref()
+                .and_then(|pending| match &pending.reply {
+                    ApprovalReply::Canonical { prompt_id, .. } => Some(prompt_id.as_str()),
+                    _ => None,
+                }),
+            Some("active-3")
+        );
+    }
+
+    #[test]
+    fn clarify_notifications_cover_canonical_batch_server_request_dedupe_and_settle() {
+        let (mut state, mock) = state_with_mock("demo");
+        state.notification_state.window_focused = false;
+        state.handle_event(GatewayEvent {
+            kind: "clarify.request".to_owned(),
+            session_id: Some("demo-runtime".to_owned()),
+            execution_generation: Some(3),
+            payload: json!({
+                "kind": "clarify",
+                "session_id": "demo-runtime",
+                "prompt_id": "c-1",
+                "execution_generation": 3,
+                "question": "Which target? token=secretvalue123",
+                "choices": ["staging", "prod"]
+            }),
+            ..GatewayEvent::default()
+        });
+        let posted = mock.posted();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].kind, NotificationKind::Input);
+        assert_eq!(posted[0].title, "Hermes asked a question");
+        assert!(posted[0].body.contains("Porting the Hermes UI to Rune"));
+        assert!(posted[0].body.contains("Which target?"));
+        assert!(
+            !posted[0].body.contains("secretvalue123"),
+            "{}",
+            posted[0].body
+        );
+        assert_eq!(
+            NotificationRoute::from_info(&posted[0].info),
+            NotificationRoute::Session {
+                profile: "default".to_owned(),
+                session_id: "demo-rust".to_owned(),
+            }
+        );
+
+        // Duplicate open prompt does not notify twice.
+        state.handle_event(GatewayEvent {
+            kind: "clarify.request".to_owned(),
+            session_id: Some("demo-runtime".to_owned()),
+            execution_generation: Some(3),
+            payload: json!({
+                "kind": "clarify",
+                "session_id": "demo-runtime",
+                "prompt_id": "c-1",
+                "execution_generation": 3,
+                "question": "Duplicate?"
+            }),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(mock.posted().len(), 1);
+
+        // Answering/skipping marks the prompt resolved so replay after history reset stays quiet.
+        state.skip_clarify();
+        state.notification_state.service.clear_history();
+        state.handle_event(GatewayEvent {
+            kind: "clarify.request".to_owned(),
+            session_id: Some("demo-runtime".to_owned()),
+            execution_generation: Some(3),
+            payload: json!({
+                "kind": "clarify",
+                "session_id": "demo-runtime",
+                "prompt_id": "c-1",
+                "execution_generation": 3,
+                "question": "Replay?"
+            }),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(mock.posted().len(), 1);
+
+        // Active focused session is quiet.
+        let (mut state, mock) = state_with_mock("demo");
+        state.notification_state.window_focused = true;
+        state.handle_event(GatewayEvent {
+            kind: "clarify.request".to_owned(),
+            session_id: Some("demo-runtime".to_owned()),
+            execution_generation: Some(3),
+            payload: json!({
+                "kind": "clarify",
+                "session_id": "demo-runtime",
+                "prompt_id": "c-focused",
+                "execution_generation": 3,
+                "question": "Focused?"
+            }),
+            ..GatewayEvent::default()
+        });
+        assert!(mock.posted().is_empty());
+        assert!(state.pending_clarify.is_some());
+
+        // Foreign session with batched questions alerts while focused, with dedupe by prompt id.
+        let (mut state, mock) = state_with_mock("demo");
+        state.notification_state.window_focused = true;
+        track(
+            &mut state,
+            "demo-audit",
+            Some("rt-audit"),
+            "desktop",
+            "Audit session",
+            false,
+        );
+        state.handle_event(GatewayEvent {
+            kind: "clarify.request".to_owned(),
+            session_id: Some("rt-audit".to_owned()),
+            execution_generation: Some(4),
+            payload: json!({
+                "kind": "clarify",
+                "session_id": "rt-audit",
+                "prompt_id": "batch-1",
+                "execution_generation": 4,
+                "questions": [
+                    {"qid": "q1", "question": "Target?", "choices": ["a", "b"]},
+                    {"qid": "q2", "question": "Mode?", "choices": ["x", "y"]}
+                ]
+            }),
+            ..GatewayEvent::default()
+        });
+        let posted = mock.posted();
+        assert_eq!(posted.len(), 1);
+        assert!(posted[0].body.contains("2 questions"), "{}", posted[0].body);
+        state.handle_event(GatewayEvent {
+            kind: "clarify.request".to_owned(),
+            session_id: Some("rt-audit".to_owned()),
+            execution_generation: Some(4),
+            payload: json!({
+                "kind": "clarify",
+                "session_id": "rt-audit",
+                "prompt_id": "batch-1",
+                "execution_generation": 4,
+                "questions": [{"qid": "q1", "question": "Target?"}]
+            }),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(mock.posted().len(), 1);
+        state.handle_event(GatewayEvent {
+            kind: "clarify.settled".to_owned(),
+            session_id: Some("rt-audit".to_owned()),
+            payload: json!({"prompt_id": "batch-1"}),
+            ..GatewayEvent::default()
+        });
+        state.notification_state.service.clear_history();
+        state.handle_event(GatewayEvent {
+            kind: "clarify.request".to_owned(),
+            session_id: Some("rt-audit".to_owned()),
+            execution_generation: Some(4),
+            payload: json!({
+                "kind": "clarify",
+                "session_id": "rt-audit",
+                "prompt_id": "batch-1",
+                "execution_generation": 4,
+                "question": "After settle?"
+            }),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(mock.posted().len(), 1);
+
+        // Legacy server request `clarify` for the active session in background.
+        let (mut state, mock) = state_with_mock("demo");
+        state.notification_state.window_focused = false;
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("legacy-clarify-1"),
+            method: "clarify".to_owned(),
+            params: json!({
+                "session_id": "demo-runtime",
+                "question": "Proceed with deploy?",
+                "choices": ["yes", "no"]
+            }),
+        });
+        let posted = mock.posted();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].kind, NotificationKind::Input);
+        assert!(posted[0].body.contains("Proceed with deploy?"));
+        assert!(state.pending_clarify.is_some());
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("legacy-clarify-1"),
+            method: "clarify".to_owned(),
+            params: json!({
+                "session_id": "demo-runtime",
+                "question": "Proceed with deploy?",
+                "choices": ["yes", "no"]
+            }),
+        });
+        assert_eq!(mock.posted().len(), 1, "repeated server request dedupes");
+        state.skip_clarify();
+        state.notification_state.service.clear_history();
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("legacy-clarify-2"),
+            method: "clarify".to_owned(),
+            params: json!({
+                "session_id": "demo-runtime",
+                "question": "Second question?"
+            }),
+        });
+        assert_eq!(mock.posted().len(), 2);
+        let click = NotificationClick {
+            id: mock.posted()[1].id.clone(),
+            info: mock.posted()[1].info.clone(),
+        };
+        state.handle_notification_click(click);
+        assert_eq!(state.selected.as_deref(), Some("demo-rust"));
+    }
+
+    #[test]
+    fn legacy_approval_server_request_notifies_in_background_with_safe_body() {
+        let (mut state, mock) = state_with_mock("demo");
+        state.notification_state.window_focused = true;
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("legacy-approval-focused"),
+            method: "approval".to_owned(),
+            params: json!({
+                "session_id": "demo-runtime",
+                "command": "cargo test",
+                "description": "Run the test suite",
+                "tool_name": "terminal",
+                "choices": ["once", "deny"]
+            }),
+        });
+        assert!(mock.posted().is_empty());
+        state.respond_approval("once");
+
+        let (mut state, mock) = state_with_mock("demo");
+        state.notification_state.window_focused = false;
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("legacy-approval-1"),
+            method: "approval".to_owned(),
+            params: json!({
+                "session_id": "demo-runtime",
+                "command": "curl -H 'Authorization: Bearer abcdef123456789' https://example.test",
+                "description": "Reach the deployment endpoint with password=hunter2secret",
+                "tool_name": "terminal",
+                "choices": ["once", "deny"]
+            }),
+        });
+        let posted = mock.posted();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].kind, NotificationKind::Approval);
+        assert!(posted[0].body.contains("terminal"), "{}", posted[0].body);
+        assert!(
+            !posted[0].body.contains("hunter2secret"),
+            "{}",
+            posted[0].body
+        );
+        assert!(
+            !posted[0].body.contains("abcdef123456789"),
+            "{}",
+            posted[0].body
+        );
+        assert!(state.pending_approval.is_some());
+        let click = NotificationClick {
+            id: posted[0].id.clone(),
+            info: posted[0].info.clone(),
+        };
+        state.handle_notification_click(click);
+        assert_eq!(state.selected.as_deref(), Some("demo-rust"));
+        assert!(
+            state.pending_approval.is_some(),
+            "click opens the card but does not answer it"
+        );
+    }
+
+    #[test]
+    fn foreign_server_request_clarify_and_approval_notify_stash_and_restore_when_opened() {
+        let (mut state, mock) = state_with_mock("demo");
+        state.notification_state.window_focused = true;
+        track(
+            &mut state,
+            "demo-audit",
+            Some("rt-audit"),
+            "desktop",
+            "Audit session",
+            false,
+        );
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("legacy-c-foreign"),
+            method: "clarify".to_owned(),
+            params: json!({
+                "session_id": "rt-audit",
+                "question": "Which target should deploy use? token=supersecretvalue",
+                "choices": ["staging", "prod"]
+            }),
+        });
+        let posted = mock.posted();
+        assert_eq!(posted.len(), 1, "foreign clarify alerts even while focused");
+        assert_eq!(posted[0].kind, NotificationKind::Input);
+        assert!(
+            posted[0].body.contains("Audit session"),
+            "{}",
+            posted[0].body
+        );
+        assert!(
+            posted[0].body.contains("Which target"),
+            "{}",
+            posted[0].body
+        );
+        assert!(
+            !posted[0].body.contains("supersecretvalue"),
+            "{}",
+            posted[0].body
+        );
+        assert!(
+            state
+                .notification_state
+                .foreign_server_requests
+                .values()
+                .flatten()
+                .any(|(id, method, _)| id == &json!("legacy-c-foreign") && method == "clarify")
+        );
+
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("legacy-a-foreign"),
+            method: "approval".to_owned(),
+            params: json!({
+                "session_id": "rt-audit",
+                "command": "cargo test",
+                "description": "Run the audit tests",
+                "tool_name": "terminal",
+                "choices": ["once", "deny"]
+            }),
+        });
+        let posted = mock.posted();
+        assert_eq!(posted.len(), 2, "foreign approval alerts while focused");
+        assert_eq!(posted[1].kind, NotificationKind::Approval);
+        assert!(posted[1].body.contains("Audit session"));
+        assert!(posted[1].body.contains("terminal"));
+
+        // A foreign cancel removes the stashed request and resolves it for notifications.
+        state.handle_event(GatewayEvent {
+            kind: "request.cancel".to_owned(),
+            session_id: Some("rt-audit".to_owned()),
+            payload: json!({"id": "legacy-a-foreign", "method": "approval"}),
+            ..GatewayEvent::default()
+        });
+        state.notification_state.service.clear_history();
+        state.handle_notice(Notice::ServerRequest {
+            id: json!("legacy-a-foreign"),
+            method: "approval".to_owned(),
+            params: json!({
+                "session_id": "rt-audit",
+                "command": "cargo test",
+                "description": "Run the audit tests",
+                "tool_name": "terminal",
+                "choices": ["once", "deny"]
+            }),
+        });
+        assert_eq!(
+            mock.posted().len(),
+            2,
+            "cancelled foreign request never re-alerts"
+        );
+
+        // Opening that session from the notification restores its clarify card from the stash.
+        let snapshot: SessionResumeResult = serde_json::from_value(json!({
+            "session_id": "rt-audit",
+            "stored_session_id": "demo-audit",
+            "messages": [{"role": "user", "text": "Hello"}],
+            "running": true,
+            "execution_generation": 4,
+            "last_sequence": 12,
+            "replay_epoch": "epoch-audit"
+        }))
+        .expect("snapshot parses");
+        state.runtime_session = Some("rt-audit".to_owned());
+        state.selected = Some("demo-audit".to_owned());
+        state.apply_resumed_session(snapshot, "demo-audit");
+        let pending = state
+            .pending_clarify
+            .as_ref()
+            .expect("stashed clarify card opens when the session is shown");
+        assert_eq!(pending.prompt_id, "legacy-c-foreign");
+        assert!(
+            state
+                .notification_state
+                .foreign_server_requests
+                .values()
+                .all(|items| items.is_empty())
+        );
+    }
+
+    #[test]
+    fn group_attention_notifies_once_redacts_quiets_focused_room_and_routes_exactly() {
+        let binding = GroupRoomBinding {
+            connection_id: "demo".to_owned(),
+            profile: "default".to_owned(),
+            room_id: "demo-release".to_owned(),
+        };
+        let mut room = demo_group_rooms()
+            .into_iter()
+            .find(|room| room.room_id == "demo-release")
+            .unwrap();
+        room.name = "Release room".to_owned();
+        let action = |task_id: &str, request_id: &str, command: &str| GroupPendingAction {
+            kind: hermes_protocol::GroupPendingActionKind::Approval,
+            member_id: "reviewer".to_owned(),
+            task_id: task_id.to_owned(),
+            execution_generation: 3,
+            request_id: Some(request_id.to_owned()),
+            approval: Some(hermes_protocol::GroupApprovalPreview {
+                request_id: Some(request_id.to_owned()),
+                prompt_id: None,
+                command: Some(command.to_owned()),
+                description: None,
+                choices: vec!["once".to_owned(), "deny".to_owned()],
+            }),
+        };
+        let group_state = |pending: Vec<GroupPendingAction>, blocked: bool| GroupState {
+            room: room.clone(),
+            context: None,
+            driver_status: Some(GroupDriverStatus {
+                running: true,
+                working: false,
+                blocked,
+                counts: Default::default(),
+                pending_actions: pending,
+                member_activity: Vec::new(),
+                last_error: None,
+                max_rounds: None,
+                max_continues: None,
+                routing_modes: None,
+                peer_routes: Vec::new(),
+            }),
+            change_events: Some(true),
+        };
+
+        let (mut state, mock) = state_with_mock("groups-sidebar");
+        state.notification_state.window_focused = true;
+        state.selected_group_room = Some(binding.clone());
+        state.groups_open = true;
+        state.settings_open = false;
+        state.agents_open = false;
+        let pending = vec![action(
+            "task-1",
+            "req-1",
+            "curl -H 'Authorization: Bearer groupsecret123456' https://example.test/?token=abc",
+        )];
+        state.maybe_notify_group_attention_state(&binding, &group_state(pending.clone(), false));
+        assert!(mock.posted().is_empty(), "focused open room is quiet");
+
+        // Not looking at the room: one notification per new action identity.
+        state.selected_group_room = None;
+        state.groups_open = false;
+        state.maybe_notify_group_attention_state(&binding, &group_state(pending.clone(), false));
+        let posted = mock.posted();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].kind, NotificationKind::GroupAttention);
+        assert_eq!(posted[0].title, "Group approval needed");
+        assert!(
+            posted[0].body.contains("Release room"),
+            "{}",
+            posted[0].body
+        );
+        assert!(posted[0].body.contains("Reviewer"), "{}", posted[0].body);
+        assert!(
+            !posted[0].body.contains("groupsecret123456"),
+            "{}",
+            posted[0].body
+        );
+        assert!(!posted[0].body.contains("token=abc"), "{}", posted[0].body);
+        assert_eq!(
+            NotificationRoute::from_info(&posted[0].info),
+            NotificationRoute::GroupRoom {
+                connection_id: "demo".to_owned(),
+                profile: "default".to_owned(),
+                room_id: "demo-release".to_owned(),
+            }
+        );
+        // Polling/replay of the same snapshot does not duplicate the alert.
+        state.maybe_notify_group_attention_state(&binding, &group_state(pending.clone(), false));
+        assert_eq!(mock.posted().len(), 1);
+        // A new action identity alerts once (elapsed throttle window simulated by clearing history).
+        state.notification_state.service.clear_history();
+        let second = vec![action("task-2", "req-2", "cargo test")];
+        state.maybe_notify_group_attention_state(&binding, &group_state(second, false));
+        assert_eq!(mock.posted().len(), 2);
+
+        // Background (window unfocused) open room still alerts.
+        state.notification_state.service.clear_history();
+        state.notification_state.window_focused = false;
+        state.selected_group_room = Some(binding.clone());
+        state.groups_open = true;
+        let third = vec![action("task-3", "req-3", "cargo check")];
+        state.maybe_notify_group_attention_state(&binding, &group_state(third, false));
+        assert_eq!(mock.posted().len(), 3);
+
+        // Blocked without pending actions alerts as its own state.
+        state.notification_state.service.clear_history();
+        state.maybe_notify_group_attention_state(&binding, &group_state(Vec::new(), true));
+        assert_eq!(mock.posted().len(), 4);
+        assert_eq!(mock.posted()[3].title, "Group chat blocked");
+
+        // Click opens the exact room binding without performing any card action.
+        let (mut state, mock) = state_with_mock("groups-sidebar");
+        state.notification_state.window_focused = true;
+        state.selected_group_room = None;
+        state.groups_open = false;
+        state.maybe_notify_group_attention_state(
+            &binding,
+            &group_state(vec![action("task-9", "req-9", "cargo test")], false),
+        );
+        let posted = mock.posted();
+        assert_eq!(posted.len(), 1);
+        let click = NotificationClick {
+            id: posted[0].id.clone(),
+            info: posted[0].info.clone(),
+        };
+        state.handle_notification_click(click);
+        assert_eq!(state.selected_group_room.as_ref(), Some(&binding));
+        assert!(state.groups_open);
+        assert!(!state.settings_open);
+        assert!(state.group_pending_busy.is_none());
+        assert!(state.group_send_intent.is_none());
+        assert!(state.group_room_feeds.contains_key(&binding));
+    }
+
+    #[test]
+    fn background_done_notifications_track_inbox_and_scheduled_jobs_only_in_background() {
+        let (mut state, mock) = state_with_mock("operations-inbox");
+        assert!(
+            state
+                .notification_state
+                .tracked_sessions
+                .iter()
+                .any(|entry| entry.inbox && entry.session_id == "sess-inbox-1"),
+            "Inbox sessions are explicitly tracked"
+        );
+        state.notification_state.window_focused = true;
+        state.handle_event(GatewayEvent {
+            kind: "message.complete".to_owned(),
+            session_id: Some("sess-inbox-1".to_owned()),
+            execution_generation: Some(1),
+            payload: json!({"text": "Scheduled result with token=supersecretvalue"}),
+            ..GatewayEvent::default()
+        });
+        assert!(mock.posted().is_empty(), "focused window stays quiet");
+
+        state.notification_state.window_focused = false;
+        state.handle_event(GatewayEvent {
+            kind: "message.complete".to_owned(),
+            session_id: Some("sess-inbox-1".to_owned()),
+            execution_generation: Some(1),
+            payload: json!({"text": "Scheduled result with token=supersecretvalue"}),
+            ..GatewayEvent::default()
+        });
+        let posted = mock.posted();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].kind, NotificationKind::BackgroundDone);
+        assert_eq!(posted[0].title, "Scheduled run finished");
+        assert!(posted[0].body.contains("finished successfully"));
+        assert!(
+            !posted[0].body.contains("supersecretvalue"),
+            "{}",
+            posted[0].body
+        );
+        assert_eq!(
+            NotificationRoute::from_info(&posted[0].info),
+            NotificationRoute::Inbox {
+                profile: "default".to_owned(),
+                session_id: "sess-inbox-1".to_owned(),
+            }
+        );
+        state.handle_event(GatewayEvent {
+            kind: "message.complete".to_owned(),
+            session_id: Some("sess-inbox-1".to_owned()),
+            execution_generation: Some(1),
+            payload: json!({"text": "duplicate"}),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(mock.posted().len(), 1);
+
+        // Clicking an Inbox result opens Operations → Inbox with that item selected.
+        let click = NotificationClick {
+            id: posted[0].id.clone(),
+            info: posted[0].info.clone(),
+        };
+        state.handle_notification_click(click);
+        assert!(state.settings_open);
+        assert_eq!(state.settings_section, SettingsSection::Operations);
+        assert_eq!(state.operations_module, OperationalModule::Inbox);
+        assert_eq!(
+            state.operations_inbox_selected.as_deref(),
+            Some("sess-inbox-1")
+        );
+
+        // Explicitly tracked cron job failure alerts only in background; untracked sessions stay
+        // silent and secret text is redacted.
+        let (mut state, mock) = state_with_mock("demo");
+        track(
+            &mut state,
+            "job-2",
+            Some("rt-job-2"),
+            "cron",
+            "Nightly cleanup",
+            false,
+        );
+        state.notification_state.window_focused = false;
+        state.handle_event(GatewayEvent {
+            kind: "error".to_owned(),
+            session_id: Some("rt-job-2".to_owned()),
+            execution_generation: Some(2),
+            payload: json!({"message": "cleanup failed api_key=secretkey987"}),
+            ..GatewayEvent::default()
+        });
+        let posted = mock.posted();
+        assert_eq!(posted.len(), 1);
+        assert_eq!(posted[0].kind, NotificationKind::BackgroundDone);
+        assert_eq!(posted[0].title, "Scheduled run failed");
+        assert!(
+            posted[0].body.contains("Nightly cleanup"),
+            "{}",
+            posted[0].body
+        );
+        assert!(
+            !posted[0].body.contains("secretkey987"),
+            "{}",
+            posted[0].body
+        );
+        assert_eq!(
+            NotificationRoute::from_info(&posted[0].info),
+            NotificationRoute::Session {
+                profile: "default".to_owned(),
+                session_id: "job-2".to_owned(),
+            }
+        );
+        state.handle_event(GatewayEvent {
+            kind: "message.complete".to_owned(),
+            session_id: Some("unknown-cron".to_owned()),
+            payload: json!({"text": "unknown"}),
+            ..GatewayEvent::default()
+        });
+        assert_eq!(mock.posted().len(), 1);
+        let click = NotificationClick {
+            id: posted[0].id.clone(),
+            info: posted[0].info.clone(),
+        };
+        state.handle_notification_click(click);
+        assert_eq!(state.selected.as_deref(), Some("job-2"));
     }
 }

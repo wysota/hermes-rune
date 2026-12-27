@@ -22,6 +22,7 @@ mod keybindings;
 mod keycaps;
 mod markdown;
 mod media;
+mod notifications;
 mod palette;
 mod preferences;
 mod session_source;
@@ -333,6 +334,11 @@ fn on_key(state: &mut State, event: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
+fn on_window_focus(state: &mut State, focused: bool, tx: &mut Tx) {
+    state.set_window_focused(focused);
+    tx.instant();
+}
+
 fn main() {
     updater::run_cli_if_asked();
 
@@ -341,6 +347,10 @@ fn main() {
         std::process::exit(2);
     });
     branding::install_window_icon();
+    let _ = rune_notify::register(
+        &rune_notify::Identity::new("hermes-rune", "Hermes Rune").icon_name("hermes-rune"),
+    );
+    rune_notify::prepare();
 
     let mut spec = AppSpec::<State> {
         setup: Some(|state: &mut State, waker: rune::Waker| state.attach_media_waker(waker)),
@@ -477,22 +487,61 @@ fn main() {
     spec.min_size = Some((920.0, 600.0));
 
     // Quit detaches every live terminal socket first, so the gateway keeps those sessions (HER-313).
-    let app = App::new(spec).keep_running().on_quit_cleanup(
-        std::time::Duration::from_secs(2),
-        |s: &mut State, cleanup, _tx| {
-            s.terminal_shutdown();
-            cleanup.finish();
-        },
-    );
+    let app = App::new(spec)
+        .keep_running()
+        .on_focus(on_window_focus)
+        .on_quit_cleanup(
+            std::time::Duration::from_secs(2),
+            |s: &mut State, cleanup, _tx| {
+                s.terminal_shutdown();
+                cleanup.finish();
+            },
+        );
     let handle = app.handle();
     let init_handle = handle.clone();
     let init_cli = cli.clone();
     let tray_holder = tray::tray_holder();
     let ready_tray = tray_holder.clone();
     let ready_handle = handle.clone();
+    let ready_click_handle = handle.clone();
+    let ready_permission_handle = handle.clone();
     app.init(move || init_cli.state(Some(init_handle)))
         .on_ready(move |_| {
             tray::install_once(&ready_tray, ready_handle.clone());
+            let permission_handle = ready_permission_handle.clone();
+            rune_notify::permission(move |permission| {
+                let handle = permission_handle.clone();
+                handle.update(move |state, tx| {
+                    state.set_notification_permission(permission);
+                    tx.instant();
+                });
+            });
+            let change_handle = ready_permission_handle.clone();
+            rune_notify::on_permission_change(move |permission| {
+                let handle = change_handle.clone();
+                handle.update(move |state, tx| {
+                    state.set_notification_permission(permission);
+                    tx.instant();
+                });
+            });
+            let click_handle = ready_click_handle.clone();
+            rune_notify::on_click(move |click| {
+                let activation_token = click.activation_token().map(str::to_owned);
+                let payload = notifications::NotificationClick {
+                    id: click.id.clone(),
+                    info: click.info.clone(),
+                };
+                let ui_handle = click_handle.clone();
+                if let Some(token) = activation_token {
+                    click_handle.activate(token);
+                } else {
+                    click_handle.open();
+                }
+                ui_handle.update(move |state, tx| {
+                    state.handle_notification_click(payload);
+                    tx.instant();
+                });
+            });
             handle.update(|state, tx| {
                 state.start_updater();
                 state.begin();

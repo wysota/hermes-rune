@@ -131,6 +131,9 @@ pub struct Preferences {
     pub last_seen_version: Option<String>,
     #[serde(default = "default_true")]
     pub notification_sound: bool,
+    /// Safe boolean native-notification switches: master enable plus per-kind toggles.
+    #[serde(default)]
+    pub notifications: crate::notifications::NotificationPrefs,
     #[serde(default)]
     pub compact_keybindings: bool,
     #[serde(default = "default_locale")]
@@ -205,6 +208,7 @@ impl Default for Preferences {
             auto_check: default_auto_check(),
             last_seen_version: None,
             notification_sound: true,
+            notifications: crate::notifications::NotificationPrefs::default(),
             compact_keybindings: false,
             locale: "system".to_owned(),
             backup_encrypted: true,
@@ -255,6 +259,7 @@ impl Preferences {
             auto_check,
             last_seen_version: None,
             notification_sound: true,
+            notifications: crate::notifications::NotificationPrefs::default(),
             compact_keybindings: false,
             locale: "system".to_owned(),
             backup_encrypted: true,
@@ -481,6 +486,36 @@ mod tests {
         assert_eq!(ChatWidth::Wide.max_width(), Some(1200.0));
         let defaulted: Preferences = serde_json::from_str("{}").unwrap();
         assert_eq!(defaulted.chat_width, ChatWidth::Standard);
+    }
+
+    #[test]
+    fn notification_preferences_roundtrip_booleans_only() {
+        let mut prefs = Preferences::default();
+        assert!(prefs.notifications.enabled);
+        prefs.notifications.enabled = false;
+        prefs.notifications.set_kind(
+            crate::notifications::NotificationKind::GroupAttention,
+            false,
+        );
+        let json = serde_json::to_string(&prefs).unwrap();
+        assert!(json.contains("\"notifications\""));
+        assert!(json.contains("\"group_attention\":false"));
+        assert!(!json.contains("token"));
+        assert!(!json.contains("prompt"));
+        let restored: Preferences = serde_json::from_str(&json).unwrap();
+        assert!(!restored.notifications.enabled);
+        assert!(
+            !restored
+                .notifications
+                .kind_enabled(crate::notifications::NotificationKind::GroupAttention)
+        );
+        let legacy: Preferences = serde_json::from_str("{}").unwrap();
+        assert!(legacy.notifications.enabled);
+        assert!(
+            legacy
+                .notifications
+                .kind_enabled(crate::notifications::NotificationKind::TurnDone)
+        );
     }
 
     #[test]

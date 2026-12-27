@@ -7806,6 +7806,60 @@ fn settings_expose_keybindings_language_backup_plugins_and_billing() {
 }
 
 #[test]
+fn settings_notifications_switches_and_send_test_button_render_states() {
+    use crate::notifications::MockNotificationBackend;
+    let mock = MockNotificationBackend::new();
+    let mut state = State::demo_scene("empty");
+    state.install_notification_backend_for_test(Box::new(mock.clone()));
+    state.settings_open = true;
+    state.set_settings_section(crate::state::SettingsSection::KeybindingsNotifications);
+    let mut rt = runtime_with_size(state, true, (1240.0, 2200.0));
+    assert!(rt.find("settings-card-notifications").is_some());
+    assert_eq!(
+        element_text(&rt, "settings-notification-status"),
+        "Available"
+    );
+    click(&mut rt, "settings-native-notifications-off");
+    assert!(!rt.state.notification_state.prefs.enabled);
+    click(&mut rt, "settings-notify-kind-approval-off");
+    assert!(
+        !rt.state
+            .notification_prefs()
+            .kind_enabled(crate::notifications::NotificationKind::Approval)
+    );
+    click(&mut rt, "settings-notification-test");
+    assert_eq!(
+        element_text(&rt, "settings-notification-test-result"),
+        "Test notification sent."
+    );
+    assert_eq!(mock.posted().len(), 1);
+
+    mock.set_unsupported();
+    rt.update(|state, tx| {
+        state.refresh_notification_availability();
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(
+        element_text(&rt, "settings-notification-status").contains("Unsupported"),
+        "{}",
+        element_text(&rt, "settings-notification-status")
+    );
+    click(&mut rt, "settings-notification-test");
+    let result = element_text(&rt, "settings-notification-test-result");
+    assert!(result.contains("unsupported"), "{result}");
+    assert_eq!(mock.posted().len(), 1);
+
+    mock.set_denied();
+    rt.update(|state, tx| {
+        state.refresh_notification_availability();
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+    assert!(element_text(&rt, "settings-notification-status").contains("Blocked"));
+}
+
+#[test]
 fn chat_image_context_menu_adds_and_closes_sidebar_image_tab() {
     let mut rt = runtime(State::demo_scene("media"), true);
     let entry_id = rt.state.timeline.entries()[1].id.clone();

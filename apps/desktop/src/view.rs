@@ -20796,6 +20796,116 @@ fn operational_page_rows(
         .color(p.text_faint)
 }
 
+fn settings_notifications_card(state: &State, p: &Palette) -> El {
+    use crate::notifications::NotificationKind;
+    let mut rows = vec![settings_row(
+        "Native notification service",
+        "Availability of the desktop notification service. Unsupported systems degrade safely.",
+        col().max_w(360.0).items_end().child(
+            text(state.notification_status_label().to_owned())
+                .key("settings-notification-status")
+                .role("status")
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(p.text_muted),
+        ),
+        p,
+    )];
+    rows.push(settings_row(
+        "Native notifications",
+        "Master switch for OS notifications. Preferences are safe booleans and never store prompt content or secrets.",
+        row()
+            .items_center()
+            .gap(6.0)
+            .child(settings_choice_button(
+                "settings-native-notifications-on",
+                "On",
+                state.notification_prefs().enabled,
+                p,
+                |s| s.set_native_notifications_enabled(true),
+            ))
+            .child(settings_choice_button(
+                "settings-native-notifications-off",
+                "Off",
+                !state.notification_prefs().enabled,
+                p,
+                |s| s.set_native_notifications_enabled(false),
+            )),
+        p,
+    ));
+    let mut test_control = col().w_full().min_w(0.0).gap(6.0).child(
+        row()
+            .items_center()
+            .flex_wrap()
+            .gap(8.0)
+            .child(agent_action_button(
+                "settings-notification-test",
+                "Send test notification",
+                true,
+                p,
+                |s| s.send_test_notification(),
+            ))
+            .child(agent_action_button(
+                "settings-notification-refresh",
+                "Check availability",
+                true,
+                p,
+                |s| {
+                    s.dismiss_notification_test_result();
+                    s.refresh_notification_availability();
+                },
+            )),
+    );
+    if let Some(result) = &state.notification_state.test_result {
+        test_control = test_control.child(
+            text(result.message())
+                .key("settings-notification-test-result")
+                .role(if result.was_sent() { "status" } else { "alert" })
+                .w_full()
+                .wrap()
+                .font(SMALL)
+                .color(if result.was_sent() {
+                    p.success
+                } else {
+                    p.danger
+                }),
+        );
+    }
+    rows.push(settings_row(
+        "Send test notification",
+        "Posts one test notification through the system service and reports success, error or unsupported.",
+        test_control,
+        p,
+    ));
+    for kind in NotificationKind::ALL {
+        let enabled = state.notification_prefs().kind_enabled(kind);
+        rows.push(settings_row(
+            kind.title(),
+            kind.description(),
+            row()
+                .items_center()
+                .gap(6.0)
+                .child(settings_choice_button(
+                    &format!("settings-notify-kind-{}-on", kind.id()),
+                    "On",
+                    enabled,
+                    p,
+                    move |s| s.set_notification_kind_enabled(kind, true),
+                ))
+                .child(settings_choice_button(
+                    &format!("settings-notify-kind-{}-off", kind.id()),
+                    "Off",
+                    !enabled,
+                    p,
+                    move |s| s.set_notification_kind_enabled(kind, false),
+                )),
+            p,
+        ));
+    }
+    settings_card("settings-card-notifications", "Notifications", rows, p)
+}
+
 fn settings_row(title: &str, description: &str, control: El, p: &Palette) -> El {
     row()
         .w_full()
@@ -22267,12 +22377,16 @@ fn settings_popup(state: &State, p: &Palette) -> El {
                 }),
                 p,
             ));
-            settings_card(
-                "settings-card-keybindings",
-                "Keybindings & notifications",
-                rows,
-                p,
-            )
+            col()
+                .w_full()
+                .gap(18.0)
+                .child(settings_card(
+                    "settings-card-keybindings",
+                    "Keybindings & notifications",
+                    rows,
+                    p,
+                ))
+                .child(settings_notifications_card(state, p))
         }
         SettingsSection::LanguageBackup => {
             let mut rows = vec![
